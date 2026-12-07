@@ -58,7 +58,7 @@ type TaskDTO struct {
 	GoalsTotal            int                `json:"goals_total"`
 	GoalsMet              int                `json:"goals_met"`
 	InFlight              int                `json:"in_flight"`                // number of running workers (intents with state=running)
-	Findings              FindingSeverityDTO `json:"findings"`                 // findings registered for this task (findings table, bucketed by severity)
+	Findings              FindingSeverityDTO `json:"findings"`                 // confirmed findings for this task (findings table, status='confirmed', bucketed by severity)
 	LLMProfileID          *int64             `json:"llm_profile_id,omitempty"` // LLM profile used for this task; nil = default
 	LLMProfileIDs         []int64            `json:"llm_profile_ids"`
 	ActiveLLMProfileID    *int64             `json:"active_llm_profile_id,omitempty"`
