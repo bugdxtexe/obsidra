@@ -61,7 +61,10 @@ func TestEnsureMobileDeviceCloudRealDevice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if gotReq.TaskID != "2533" || gotReq.Prefer != "cloud" || gotReq.DeviceID != "vsphone-hk1" || gotReq.AndroidVersion != ">=12" || gotReq.Region != "HK" {
+	// 4027060 routes the region through normalizeCloudRegion, which maps the
+	// ISO-2 alias "HK" to the canonical fleet region name "Hong Kong"; the wire
+	// request carries the canonical name.
+	if gotReq.TaskID != "2533" || gotReq.Prefer != "cloud" || gotReq.DeviceID != "vsphone-hk1" || gotReq.AndroidVersion != ">=12" || gotReq.Region != "Hong Kong" {
 		t.Fatalf("unexpected request sent to device_agent: %+v", gotReq)
 	}
 	if dev.Serial != "localhost:63831" || dev.DeviceType != "cloud_real" || dev.ProxyMode != "adb_reverse" || dev.DeviceProxy != "127.0.0.1:8788" {

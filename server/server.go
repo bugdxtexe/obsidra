@@ -367,7 +367,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	}
 	go s.startPriceFeedRefresh(s.ctx)
 	s.restoreTaskRuntimes()
-	go s.reconcileReconAfterStartup()
+	// Read s.ctx here, once, and hand the value to the goroutine: nothing may
+	// read the field again after spawn, so a later reassignment (tests swap it
+	// after cancel) cannot race this reader (go test -race proved the read at
+	// recon_agent.go raced the fixture's s.ctx write).
+	reconCtx := s.ctx
+	go s.reconcileReconAfterStartup(reconCtx)
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM fallback approval: commands that miss the intercept rules are judged by the model

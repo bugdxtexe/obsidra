@@ -397,13 +397,15 @@ func (s *Server) maybeRearmReconAfterResume(t *Task) {
 
 // reconcileReconAfterStartup restores recon lanes that were interrupted by a
 // backend restart or update. Paused tasks are left to the resume hook above.
-func (s *Server) reconcileReconAfterStartup() {
+// ctx is captured by the caller before the goroutine starts (never read from
+// s.Server again), so tests that reassign Server.ctx cannot race this reader.
+func (s *Server) reconcileReconAfterStartup(ctx context.Context) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return
 	}
 	select {
 	case <-time.After(20 * time.Second):
-	case <-s.ctx.Done():
+	case <-ctx.Done():
 		return
 	}
 	rows, err := s.m.pg.Query(`SELECT key FROM settings WHERE key LIKE 'recon\_auto\_dispatch\_task\_%' AND value='true'`)

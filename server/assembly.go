@@ -332,6 +332,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 				inList[t.Name()] = true
 			}
 			var taskReg map[string]actool.CoreTool
+			var taskTS *agent.ToolSet
 			for _, row := range rows {
 				if row.Kind == "shell" || !row.Enabled || !contains(row.Agents, agentKey) || inList[row.Key] {
 					continue
@@ -345,7 +346,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 				ok := false
 				if runInfo.ExplorationID > 0 && pg != nil {
 					if taskReg == nil {
-						taskTS := agent.NewToolSet(pg.Exploration(runInfo.ExplorationID), agentKey)
+						taskTS = agent.NewToolSet(pg.Exploration(runInfo.ExplorationID), agentKey)
 						taskTS.SetTaskID(runInfo.TaskID)
 						taskTS.SetOwnerNode(runInfo.IntentID)
 						if assembledVisionAnalyzer != nil {
@@ -365,7 +366,12 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 					}
 					inst, ok = taskReg[row.Key]
 				}
-				if !ok {
+				// The registry fallback must not defeat the task's coverage switch: on a
+				// coverage-disabled task a coverage-only tool (list_untested_assets) stays
+				// out even though the server-level copy exists. go test -run
+				// TestToolResolveInjectsTaskBoundInstancesAndHonorsCoverage proved the
+				// fallback re-injected it (the registry copy also lacks task context).
+				if !ok && !(taskTS != nil && taskTS.CoverageDisabled() && taskTS.IsCoverageOnlyTool(row.Key)) {
 					inst, ok = domainReg[row.Key]
 				}
 				if !ok {

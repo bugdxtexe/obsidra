@@ -539,9 +539,16 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).
 	if _, err := tx.ExecContext(ctx, `UPDATE findings SET status=$2 WHERE id=$1`, id, status); err != nil {
 		return from, true, false, false, err
 	}
-	_ = appendFindingEventTx(ctx, tx, FindingEvent{
+	// The status_change event is the audit trail for this transition: it must
+	// commit with the status it describes. Returning the error rolls the whole
+	// transaction back — a refused transition is honest; a status change with
+	// no audit row is not. (Before this check the failed insert merely poisoned
+	// the tx and surfaced later as an opaque commit-rollback error.)
+	if err := appendFindingEventTx(ctx, tx, FindingEvent{
 		FindingID: id, Kind: "status_change", Actor: "system", FromStatus: from, ToStatus: status,
-	})
+	}); err != nil {
+		return from, true, false, false, fmt.Errorf("finding status audit event: %w", err)
+	}
 	var assets []int64
 	_ = json.Unmarshal(assetIDs, &assets)
 	notified = RecordNotificationEventTx(ctx, tx, notify.EventFindingStatusChanged, id, notify.Snapshot{

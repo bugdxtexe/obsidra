@@ -71,6 +71,13 @@ func TestSetFindingTriageRequiresReportForAccepted(t *testing.T) {
 	s, f, _ := trafficEvidenceServer(t)
 	ctx := context.Background()
 	tool := s.toolSetFindingTriage()
+	// The shared fixture seeds severity "low", but the submission-readiness gate
+	// floors accepted findings at Medium (below_medium_submission_floor) — a gate
+	// added after this test was written. This test exercises the report/verification
+	// requirement, not the severity floor, so raise the finding to Medium first.
+	if _, err := s.m.pg.SetFindingSeverity(f.FindingID, "medium"); err != nil {
+		t.Fatal(err)
+	}
 	workflowCall(t, ctx, tool, map[string]any{
 		"finding_id": f.FindingID, "status": "accepted", "reason": "looks valid",
 	}, true)

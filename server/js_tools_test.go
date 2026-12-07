@@ -146,6 +146,19 @@ func seedPipelineJSExchange(t *testing.T, m *Manager, id, rawURL string, body []
 	}
 }
 
+// jsPipelineSeedTS returns an exchange timestamp the js_pipeline export accepts:
+// b6c8714 floored traffic export at the task's CreatedAt (anti-replay: a restart
+// must not re-import a previous task's poisoned responses on the same hostname),
+// so the fixtures must seed exchanges after task creation, not at ts=1.
+func jsPipelineSeedTS(t *testing.T, f *jsPipelineFixture) int64 {
+	t.Helper()
+	tsk, ok := f.manager.Task(fmt.Sprint(f.taskID))
+	if !ok || tsk == nil {
+		t.Fatal("js fixture task missing")
+	}
+	return tsk.CreatedAt + 10
+}
+
 func jsContentSHA(body string) string {
 	sum := sha256.Sum256([]byte(body))
 	return hex.EncodeToString(sum[:])
@@ -272,7 +285,7 @@ api.post(%q, {data: {role: "admin", verbose: "true"}});
 element.innerHTML = config.routes;
 `, jsPipelineSecretCanary, fixture.apiURL("/v1/health"), fixture.apiURL("/v1/tickets"))
 	fileURL := fixture.staticURL()
-	seedPipelineJSExchange(t, fixture.manager, "jspipe-e2e-1", fileURL, []byte(body), 1)
+	seedPipelineJSExchange(t, fixture.manager, "jspipe-e2e-1", fileURL, []byte(body), jsPipelineSeedTS(t, fixture))
 	tool := jsPipelineToolFor(t, fixture.server, ctx)
 
 	// --- Run 1: export -> analyze -> persist -> promote.
@@ -518,7 +531,7 @@ func TestIntegrationJSPipelineManifestRejectsHostileSourcePaths(t *testing.T) {
 	ctx := fixture.taskContext()
 
 	goodBody := fmt.Sprintf("api.post(%q, {data: {ok: \"yes\"}});\n", fixture.apiURL("/v1/good"))
-	seedPipelineJSExchange(t, fixture.manager, "jspipe-hostile-1", fixture.staticURL(), []byte(goodBody), 1)
+	seedPipelineJSExchange(t, fixture.manager, "jspipe-hostile-1", fixture.staticURL(), []byte(goodBody), jsPipelineSeedTS(t, fixture))
 	tool := jsPipelineToolFor(t, fixture.server, ctx)
 	first, _ := callJSPipeline(t, tool, ctx, `{"source":"traffic"}`)
 	if first.Analyzed != 1 || len(first.Files) != 1 {
@@ -756,7 +769,7 @@ func TestIntegrationJSPipelineRejectsUnusableRequests(t *testing.T) {
 		enableJSPipelineForWorker(t, fixture.server)
 		ctx := fixture.taskContext()
 		htmlBody := []byte("<!doctype html><html><body>not javascript</body></html>\n")
-		seedPipelineJSExchange(t, fixture.manager, "jspipe-degraded", "https://static."+fixture.baseHost+"/error.js", htmlBody, 2)
+		seedPipelineJSExchange(t, fixture.manager, "jspipe-degraded", "https://static."+fixture.baseHost+"/error.js", htmlBody, jsPipelineSeedTS(t, fixture)+1)
 		tool := jsPipelineToolFor(t, fixture.server, ctx)
 		result, text := callJSPipeline(t, tool, ctx, `{"source":"traffic"}`)
 		if strings.Contains(text, "not javascript") {

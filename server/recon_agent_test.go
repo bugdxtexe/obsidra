@@ -129,6 +129,12 @@ func TestReconAutoDispatchIncomplete(t *testing.T) {
 	s := &Server{m: &Manager{pg: f.pg}}
 	s.seedReconHunterAgent()
 	const taskID = "987654"
+	// A prior run on the shared test database can leave an "auto recon dispatch ·
+	// task#987654" conversation behind; its presence would flip the first
+	// assertion (the fixed taskID collides across runs). Clear it first.
+	if _, err := f.pg.Exec(`DELETE FROM conversations WHERE title LIKE 'auto recon dispatch · task#987654%'`); err != nil {
+		t.Fatal(err)
+	}
 	// No auto conversation at all: the marker was written but the trigger never
 	// produced a conversation. The lane must be considered incomplete.
 	if !s.reconAutoDispatchIncomplete(taskID) {
