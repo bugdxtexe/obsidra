@@ -600,9 +600,11 @@ func (p *ProgramPoller) pollPlatform(ctx context.Context, source programSource, 
 		if prev := byHandle[snap.Handle]; prev != nil {
 			round.Prev = prev
 			round.Baseline = prev.Baseline
-		} else {
-			round.Prev = &db.BountyProgram{ID: id, Platform: snap.Platform, Handle: snap.Handle, Name: snap.Name, Baseline: baselineRound}
 		}
+		// Created rows keep round.Prev nil, per the programRound contract: a
+		// synthetic zero row here made carryForward "restore" Private/Invited
+		// from zeros and silently drop an invitation listing's access flags
+		// (TestPollPlatformSkipsInvitedScopeRead proved the drop end-to-end).
 		rounds[snap.Handle] = round
 	}
 	if platformBaseline && len(rounds) > 0 {

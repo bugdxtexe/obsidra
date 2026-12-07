@@ -104,7 +104,7 @@ func TestSeedMobileSkillVisibility(t *testing.T) {
 // the environment upgraded once, without losing an operator-added variable.
 func TestMobileMCPEnvUpgrade(t *testing.T) {
 	f := newAPIFixture(t)
-	if _, err := f.pg.Exec(`DELETE FROM settings WHERE key IN ('mcp_mobile_seed_v1','mcp_mobile_env_legacy_v1')`); err != nil {
+	if _, err := f.pg.Exec(`DELETE FROM settings WHERE key IN ('mcp_mobile_seed_v1','mcp_mobile_env_legacy_v1','mcp_mobile_env_legacy_v2')`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.pg.Exec(`DELETE FROM agent_visibility WHERE resource_kind='mcp' AND resource_id IN (SELECT id FROM mcp_servers WHERE name=$1)`, mobileMCPName); err != nil {
@@ -116,7 +116,10 @@ func TestMobileMCPEnvUpgrade(t *testing.T) {
 	t.Cleanup(func() {
 		_, _ = f.pg.Exec(`DELETE FROM agent_visibility WHERE resource_kind='mcp' AND resource_id IN (SELECT id FROM mcp_servers WHERE name=$1)`, mobileMCPName)
 		_, _ = f.pg.Exec(`DELETE FROM mcp_servers WHERE name=$1`, mobileMCPName)
-		_, _ = f.pg.Exec(`DELETE FROM settings WHERE key IN ('mcp_mobile_seed_v1','mcp_mobile_env_legacy_v1')`)
+		// v2 flag too: seedMobileMCP sets it when upgrading the env, and a leftover
+		// value makes the next run on the shared test database see "already upgraded"
+		// and skip, failing the legacy-robot assertion.
+		_, _ = f.pg.Exec(`DELETE FROM settings WHERE key IN ('mcp_mobile_seed_v1','mcp_mobile_env_legacy_v1','mcp_mobile_env_legacy_v2')`)
 	})
 	// The old seed shape: telemetry + adb socket, no legacy robot, plus a user key.
 	oldEnv := `{"MOBILEMCP_DISABLE_TELEMETRY":"1","ADB_SERVER_SOCKET":"tcp:host.docker.internal:5037","EXTRA":"kept"}`

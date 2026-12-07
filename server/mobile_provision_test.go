@@ -237,7 +237,9 @@ func TestEnsureMobileDeviceFallsBackWhenRequestedRegionUnavailable(t *testing.T)
 		var req mobileDeviceRequest
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		seenRegions = append(seenRegions, req.Region)
-		if req.Region == "US" {
+		// 4027060 normalizes the requested region before the wire call, so the
+		// stub must refuse the canonical name ("US" becomes "United States").
+		if req.Region == "United States" {
 			w.WriteHeader(http.StatusInternalServerError)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok":    false,
@@ -266,11 +268,11 @@ func TestEnsureMobileDeviceFallsBackWhenRequestedRegionUnavailable(t *testing.T)
 	if err != nil {
 		t.Fatalf("expected region fallback to succeed, got err=%v", err)
 	}
-	if dev.Serial != "localhost:51796" || !strings.Contains(dev.CloudFallbackReason, `region "US"`) {
+	if dev.Serial != "localhost:51796" || !strings.Contains(dev.CloudFallbackReason, `region "United States"`) {
 		t.Fatalf("unexpected dev: %+v", dev)
 	}
-	if len(seenRegions) != 2 || seenRegions[0] != "US" || seenRegions[1] != "" {
-		t.Fatalf("expected [US, \"\"], got %v", seenRegions)
+	if len(seenRegions) != 2 || seenRegions[0] != "United States" || seenRegions[1] != "" {
+		t.Fatalf("expected [United States, \"\"], got %v", seenRegions)
 	}
 }
 

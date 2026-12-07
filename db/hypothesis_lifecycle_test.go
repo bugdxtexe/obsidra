@@ -6,9 +6,11 @@ import (
 )
 
 // The hypothesis close/reopen lifecycle: closing requires a reason and a valid
-// terminal state, stores the reason, and marks the hypothesis's canonical
-// coordinates tested so the backlog stops offering the dead direction; reopening
-// requires both new evidence and a reason, and returns the row to proposed.
+// terminal state, stores the reason, and — for refuted closes only — marks the
+// hypothesis's canonical coordinates tested so the backlog stops offering the
+// disproven direction (a blocked close deliberately leaves the coordinate
+// offerable: the blocker may be temporary); reopening requires both new evidence
+// and a reason, and returns the row to proposed.
 func TestCloseReopenHypothesisLifecycle(t *testing.T) {
 	d := openScratchDB(t, "_hyp_lifecycle_it")
 	// The goal names the test host: a scope-less task authorizes only hosts its
@@ -51,19 +53,17 @@ func TestCloseReopenHypothesisLifecycle(t *testing.T) {
 	if closed.State != "blocked" || closed.CloseReason == "" {
 		t.Fatalf("expected blocked with reason, got %+v", closed)
 	}
-	// The coordinate is out of the backlog: tested_classes carries the class.
+	// The coordinate stays offerable: a blocked close means testing never really
+	// happened (WAF/auth/rate-limit/budget), so marking tested_classes would let a
+	// temporary blocker suppress retries forever. Only "refuted" marks coordinates
+	// (deliberate: shouldMarkHypothesisCoordinatesTested, added in 7a7aeae; the
+	// refuted positive case is covered by TestCanonicalSurfaceScansTestedClasses).
 	var classes stringArray
 	if err := d.QueryRowContext(ctx, `SELECT tested_classes FROM canonical_inputs WHERE route_id=$1 LIMIT 1`, routeID).Scan(&classes); err != nil {
 		t.Fatal(err)
 	}
-	found := false
-	for _, c := range classes {
-		if c == "idor" {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatalf("closed hypothesis must mark its route's inputs tested, got %v", classes)
+	if len(classes) != 0 {
+		t.Fatalf("blocked close must not mark its route's inputs tested, got %v", classes)
 	}
 	// It is visible to the add_intent guard's source.
 	closedList, err := d.ClosedHypothesesForTask(ctx, task.ID)

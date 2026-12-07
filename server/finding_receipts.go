@@ -360,11 +360,8 @@ func (s *Server) toolRecordArtifactReceipt() actool.CoreTool {
 				fmt.Sprintf("host-executed artifact receipt #%d: command reproduced the expected output from the real artifact and not from the mutated copy (artifact sha256 %s)", id, receipt.ArtifactSHA256)); err != nil {
 				return actool.Errorf("receipt stored but verification could not be updated: " + err.Error()), nil
 			}
-			_ = s.m.pg.AppendFindingEvent(db.FindingEvent{
-				FindingID: findingID, Kind: "verification", Actor: "triager",
-				Note: fmt.Sprintf("artifact receipt #%d verified: %s", id, receipt.ArtifactURL),
-			})
-			return jsonResult(map[string]any{
+			auditErr := s.appendVerificationEvent(findingID, id, receipt.ArtifactURL)
+			result := map[string]any{
 				"receipt_id":      id,
 				"finding_id":      findingID,
 				"artifact_url":    receipt.ArtifactURL,
@@ -375,7 +372,15 @@ func (s *Server) toolRecordArtifactReceipt() actool.CoreTool {
 				"verification":    db.VerificationVerified,
 				"poe_level":       3,
 				"next":            "call set_finding_triage with status=accepted (the report must already be written)",
-			})
+			}
+			// The verification is already committed, so a failed audit event cannot be
+			// rolled back with it. Surface the failure instead of swallowing it: the
+			// caller sees exactly why the trail has a gap, with no retry pressure on a
+			// completed state change.
+			if auditErr != nil {
+				result["audit_event_error"] = auditErr.Error()
+			}
+			return jsonResult(result)
 		})
 }
 
@@ -390,3 +395,14 @@ func taskIDFromRunInfo(ctx context.Context) string {
 
 // utf8RuneLen counts runes without importing unicode/utf8 just for a size check.
 func utf8RuneLen(s string) int { return len([]rune(s)) }
+
+// appendVerificationEvent records the audit event for a host-verified finding.
+// The verification state change is already committed when this runs, so a sink
+// failure cannot be rolled back with it; the caller must surface it (see the
+// record_artifact_receipt tool result) rather than swallow it.
+func (s *Server) appendVerificationEvent(findingID, receiptID int64, artifactURL string) error {
+	return s.m.pg.AppendFindingEvent(db.FindingEvent{
+		FindingID: findingID, Kind: "verification", Actor: "triager",
+		Note: fmt.Sprintf("artifact receipt #%d verified: %s", receiptID, artifactURL),
+	})
+}

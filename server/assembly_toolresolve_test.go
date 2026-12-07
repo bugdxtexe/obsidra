@@ -30,6 +30,9 @@ func TestToolResolveInjectsTaskBoundInstancesAndHonorsCoverage(t *testing.T) {
 	resolve := agent.CurrentToolResolve()
 
 	// A coverage-off task: injection must not re-add list_untested_assets.
+	// The tool is seeded to ["mainagent","planner"] (its only consumers: MainAgentTools
+	// and PlannerTools; prove_goal's coverage hint addresses the planner), so resolve
+	// as the planner — a worker is never bound and would pass vacuously.
 	enabled := false
 	taskOff, err := m.CreateTaskWithOptions("coverage off task", "test", pgdb.TaskCreateOptions{CoverageEnabled: &enabled})
 	if err != nil {
@@ -37,7 +40,7 @@ func TestToolResolveInjectsTaskBoundInstancesAndHonorsCoverage(t *testing.T) {
 	}
 	offID, _ := strconv.ParseInt(taskOff.ID, 10, 64)
 	ctxOff := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: offID, ExplorationID: taskOff.ExpID, IntentID: 1})
-	for _, tool := range resolve(ctxOff, "worker", nil) {
+	for _, tool := range resolve(ctxOff, "planner", nil) {
 		if tool.Name() == "list_untested_assets" {
 			t.Fatal("list_untested_assets was injected into a coverage-off task")
 		}
@@ -52,7 +55,7 @@ func TestToolResolveInjectsTaskBoundInstancesAndHonorsCoverage(t *testing.T) {
 	onID, _ := strconv.ParseInt(taskOn.ID, 10, 64)
 	ctxOn := agent.WithRunInfo(context.Background(), agent.RunInfo{TaskID: onID, ExplorationID: taskOn.ExpID, IntentID: 1})
 	var luaFound bool
-	for _, tool := range resolve(ctxOn, "worker", nil) {
+	for _, tool := range resolve(ctxOn, "planner", nil) {
 		if tool.Name() != "list_untested_assets" {
 			continue
 		}
