@@ -1482,6 +1482,10 @@ type GoalCounts struct{ Total, Met int }
 
 // FindingSeverityCounts breaks a task's findings down by severity for the task
 // list (records outside the severity whitelist, or empty, count in no bucket).
+// Only status='confirmed' rows count: the badge is verified evidence, not a
+// tally of every registered claim. Untriaged (pending, in_progress) or
+// dismissed (false_positive, duplicate, quarantined, ...) findings stay out;
+// see DeliverableFindingStatus for the deliverable allowlist used elsewhere.
 type FindingSeverityCounts struct{ Critical, High, Medium, Low int }
 
 // TaskListMetrics contains the aggregates rendered in task lists.
@@ -1544,7 +1548,7 @@ func (d *DB) TaskListMetricsAll() (map[int64]TaskListMetrics, error) {
 			       COUNT(*) FILTER (WHERE severity='medium')   AS medium,
 			       COUNT(*) FILTER (WHERE severity='low')      AS low
 			FROM findings
-			WHERE task_id=task.id
+			WHERE task_id=task.id AND status='confirmed'
 		) finding_metrics ON true
 		WHERE task.deleted_at IS NULL`)
 	if err != nil {

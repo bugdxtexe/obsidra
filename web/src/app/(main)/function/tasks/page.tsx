@@ -1142,7 +1142,7 @@ export default function TasksPage() {
                       <TableHead className="hidden w-24 text-center lg:table-cell">Progress</TableHead>
                       <TableHead
                         className="hidden w-32 text-center md:table-cell"
-                        title="Findings by severity: Critical / High / Medium / Low"
+                        title="Confirmed findings by severity: Critical / High / Medium / Low"
                       >
                         Findings
                       </TableHead>
@@ -1431,10 +1431,10 @@ const TaskRow = React.memo(function TaskRow({
           ) : null}
           {findings && (
             <div className="mt-1 hidden flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[9px] tabular-nums sm:flex 2xl:hidden">
-              <span className="font-sans text-[10px] font-medium text-foreground">{findingsTotal} findings</span>
+              <span className="font-sans text-[10px] font-medium text-foreground">{findingsTotal} confirmed</span>
               {findingsTotal > 0 && (
                 <>
-                  <span title="Critical / High / Medium / Low" className="text-muted-foreground">
+                  <span title="Confirmed findings: Critical / High / Medium / Low" className="text-muted-foreground">
                     C{findings.critical} H{findings.high} M{findings.medium} L{findings.low}
                   </span>
                   <span className="bg-muted flex h-[3px] w-14 overflow-hidden rounded-full" aria-hidden="true">
@@ -1464,9 +1464,9 @@ const TaskRow = React.memo(function TaskRow({
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 font-mono text-[9px] text-muted-foreground tabular-nums lg:hidden">
             {durationSeconds > 0 && <span>{fmtDuration(durationSeconds)}</span>}
-            {findings && <span>{findingsTotal} findings</span>}
+            {findings && <span>{findingsTotal} confirmed</span>}
             {findingsTotal > 0 && findings && (
-              <span title="Findings: critical / high / medium / low">
+              <span title="Confirmed findings: critical / high / medium / low">
                 C{findings.critical} H{findings.high} M{findings.medium} L{findings.low}
               </span>
             )}
@@ -1505,7 +1505,7 @@ const TaskRow = React.memo(function TaskRow({
           <div className="flex flex-col items-center gap-1">
             <span
               className="inline-flex items-center gap-1.5 text-[10px] font-medium whitespace-nowrap"
-              title="Critical / High / Medium / Low"
+              title="Confirmed findings: Critical / High / Medium / Low"
             >
               <span className={findings.critical > 0 ? "text-rose-600 dark:text-rose-400" : "text-muted-foreground"}>
                 C{findings.critical}
