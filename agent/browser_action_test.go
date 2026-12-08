@@ -455,7 +455,16 @@ func TestBrowserSensitiveCallFilterNoLeaseGuidanceUsesValidOpenAction(t *testing
 	if strings.Contains(verdict.Reason, `action="acquire"`) {
 		t.Fatalf("no-lease guidance must not recommend nonexistent action=acquire: %q", verdict.Reason)
 	}
-	if !strings.Contains(verdict.Reason, `browser_session(action="open"`) {
-		t.Fatalf("no-lease guidance must recommend browser_session(action=\"open\"...): %q", verdict.Reason)
+	if !strings.Contains(verdict.Reason, `browser_session`) || !strings.Contains(verdict.Reason, `"action":"open"`) {
+		t.Fatalf("no-lease guidance must recommend browser_session(action open): %q", verdict.Reason)
+	}
+	// Task-2540 postmortem: mainagent read the old guidance as the MCP-prefixed
+	// name, got "unknown tool mcp__browser__browser_session", and never opened a
+	// lease. The guidance must name the exact callable form and the discovery path.
+	if !strings.Contains(verdict.Reason, "NO mcp__browser__ prefix") {
+		t.Fatalf("no-lease guidance must warn that the tool name has no mcp__browser__ prefix: %q", verdict.Reason)
+	}
+	if !strings.Contains(verdict.Reason, `SearchExtraTools {"query":"browser_session"}`) {
+		t.Fatalf("no-lease guidance must point to SearchExtraTools discovery: %q", verdict.Reason)
 	}
 }

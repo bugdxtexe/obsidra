@@ -77,7 +77,12 @@ func BrowserSensitiveCallFilter() mcphttp.SensitiveCallFilter {
 		reason := fmt.Sprintf("browser tool %s was not authorized: %s", tool, decision.Message)
 		if strings.Contains(strings.ToLower(decision.Message), "no lease") ||
 			strings.Contains(strings.ToLower(decision.Message), "lease is released") {
-			reason += ` — call browser_session(action="open", url="<target-url>") first to open an active browser lease instead of launching raw Chromium via Bash`
+			// Task-2540 postmortem: the model that had just called an
+			// mcp__browser__* tool read "call browser_session" as
+			// "mcp__browser__browser_session", got "unknown tool", and burned
+			// ~20 minutes probing Xvfb instead. Name the exact callable form
+			// and how to load the deferred host tool's schema.
+			reason += ` — open a lease first by calling the deferred host tool browser_session (its exact name has NO mcp__browser__ prefix; "mcp__browser__browser_session" does not exist) with {"action":"open","url":"<target-url>"}; if browser_session is not in your tool list, run SearchExtraTools {"query":"browser_session"} to load its schema and invoke it via ExecuteExtraTool`
 		}
 		if decision.Outcome == browser.OutcomeApprovalRequired {
 			reason = fmt.Sprintf("APPROVAL_REQUIRED: browser tool %s needs explicit approval (operation %s); the call was not sent",
