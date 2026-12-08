@@ -228,15 +228,16 @@ func (d *DB) ListFindings(limit int) ([]*DBFinding, error) {
 }
 
 // FindingFilter narrows a paginated findings query. Empty-string fields mean "no
-// filter on that column". Sort is "severity" (severity desc, then newest) or
-// anything else (newest first).
+// filter on that column". Sort is "severity" (severity desc, then newest),
+// "confirmed_first" (triage-confirmed above everything else, then severity,
+// then newest) or anything else (newest first).
 type FindingFilter struct {
 	Severity  string // high | medium | low
 	Status    string // pending | false_positive | ignored | resolved
 	VulnClass string
 	TaskID    string // task id as a string; empty/invalid = no task filter
 	Query     string // fuzzy search keyword across name/type/summary/evidence/report body
-	Sort      string // "severity" | "time"
+	Sort      string // "severity" | "confirmed_first" | "time"
 	// AssetScope is an asset-tree node key (a:<id> / c:<id> / r:<domain> / __none__);
 	// selecting a node selects its whole subtree. Empty = no asset filter.
 	AssetScope string
@@ -375,6 +376,12 @@ func (d *DB) ListFindingsPage(f FindingFilter, page, pageSize int) ([]*DBFinding
 		// critical > high > medium > low > everything else, then newest first.
 		order = `CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, f.created_at DESC, f.id DESC`
 	}
+	if f.Sort == "confirmed_first" {
+		// Triaged-confirmed rows lead the ledger (the operator's accepted
+		// results), then severity, then newest. Duplicates rank with the
+		// unconfirmed tail: they are not deliverable results.
+		order = `(CASE WHEN f.status = 'confirmed' THEN 1 ELSE 0 END) DESC, CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END DESC, f.created_at DESC, f.id DESC`
+	}
 	pageArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
 	q := fmt.Sprintf(`
 		SELECT %s
@@ -438,6 +445,11 @@ func (d *DB) ListFindingGroups(f FindingFilter, page, pageSize int) ([]FindingGr
 	order := "MAX(f.created_at) DESC, t.id DESC NULLS LAST"
 	if f.Sort == "severity" {
 		order = `MAX(CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END) DESC, MAX(f.created_at) DESC, t.id DESC NULLS LAST`
+	}
+	if f.Sort == "confirmed_first" {
+		// Tasks holding triage-confirmed findings group first, then by their
+		// strongest severity, then by recency.
+		order = `MAX(CASE WHEN f.status = 'confirmed' THEN 1 ELSE 0 END) DESC, MAX(CASE f.severity WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END) DESC, MAX(f.created_at) DESC, t.id DESC NULLS LAST`
 	}
 	pageArgs := append(append([]any{}, args...), pageSize, (page-1)*pageSize)
 	query := fmt.Sprintf(`SELECT t.id, COALESCE(t.name,''), COALESCE(t.description,''), COALESCE(

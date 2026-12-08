@@ -724,7 +724,7 @@ export interface FindingQuery {
   vulnclass?: string;
   task?: string; // task id; "all"/empty = no task filter
   query?: string;
-  sort?: "severity" | "time";
+  sort?: "severity" | "confirmed_first" | "time";
   // hide triage duplicates from the default list (explicit status filter wins)
   hide_duplicates?: boolean;
   // asset tree node key; selecting a node selects its whole subtree. empty = no asset filter.

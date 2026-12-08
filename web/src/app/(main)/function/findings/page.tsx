@@ -149,7 +149,7 @@ export default function FindingsPage() {
   const [hideDuplicates, setHideDuplicates] = React.useState(true);
   const [vulnclass, setVulnclass] = React.useState<string>("all");
   const [task, setTask] = React.useState<string>("all");
-  const [sort, setSort] = React.useState<"severity" | "time">("severity");
+  const [sort, setSort] = React.useState<"severity" | "confirmed_first" | "time">("severity");
   const [search, setSearch] = React.useState("");
   const [query, setQuery] = React.useState("");
   const [expanded, setExpanded] = React.useState<string | null>(null);
@@ -228,7 +228,7 @@ export default function FindingsPage() {
         }
         if (typeof parsed.vulnclass === "string" && parsed.vulnclass) setVulnclass(parsed.vulnclass);
         if (typeof parsed.task === "string" && parsed.task) setTask(parsed.task);
-        if (parsed.sort === "severity" || parsed.sort === "time") setSort(parsed.sort);
+        if (parsed.sort === "severity" || parsed.sort === "confirmed_first" || parsed.sort === "time") setSort(parsed.sort);
       } catch {
         // Ignore malformed or legacy preferences and retain the defaults.
       }
@@ -1127,12 +1127,13 @@ export default function FindingsPage() {
               </SelectContent>
             </Select>
 
-            <Select value={sort} onValueChange={(v) => setSort(v as "severity" | "time")}>
+            <Select value={sort} onValueChange={(v) => setSort(v as "severity" | "confirmed_first" | "time")}>
               <SelectTrigger size="sm" className="w-36" aria-label="Sort findings">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
                 <SelectItem value="severity">By severity</SelectItem>
+                <SelectItem value="confirmed_first">Confirmed first</SelectItem>
                 <SelectItem value="time">By time</SelectItem>
               </SelectContent>
             </Select>

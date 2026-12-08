@@ -517,3 +517,73 @@ func TestAddFindingFollowUpIntent(t *testing.T) {
 		t.Fatalf("missing source node: want ErrFindingOriginUnavailable, got %v", err)
 	}
 }
+
+// TestListFindingsPageConfirmedFirstSort verifies the "confirmed_first" sort:
+// triage-confirmed findings rank above everything else (then severity, then
+// newest), so an operator reviewing the ledger sees real, accepted results
+// before needs-evidence/quarantined/pending rows.
+func TestListFindingsPageConfirmedFirstSort(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Skipf("postgres unavailable (%v) — skipping", err)
+	}
+	defer d.Close()
+
+	tk, err := d.CreateTask("confirmed-first sort test", "target", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(tk.ID)
+
+	// One confirmed low-severity finding must outrank a pending critical and a
+	// quarantined high: the confirmation flag dominates, severity breaks ties.
+	seed := []struct {
+		sev, status, name string
+	}{
+		{"critical", "pending", "pending-critical"},
+		{"high", FindingQuarantined, "quarantined-high"},
+		{"low", FindingConfirmed, "confirmed-low"},
+	}
+	var ids []int64
+	for i, s := range seed {
+		id, err := d.AddFinding(tk.ID, 0, "sort-test", s.name, s.sev, "summary", "poc", "tester", nil)
+		if err != nil {
+			t.Fatalf("AddFinding[%d]: %v", i, err)
+		}
+		if s.status != "pending" {
+			// confirmed requires verification_status=verified first (the
+			// submission floor gate refuses unverified confirmations).
+			if s.status == FindingConfirmed {
+				// The result gate requires verified + non-empty report before a
+				// row may be confirmed; mirror what the workflow actually does.
+				if err := d.SetFindingVerification(id, VerificationVerified, 3, "fixture"); err != nil {
+					t.Fatalf("SetFindingVerification[%d]: %v", i, err)
+				}
+				if _, err := d.Exec(`UPDATE findings SET report='fixture report' WHERE id=$1`, id); err != nil {
+					t.Fatalf("set report[%d]: %v", i, err)
+				}
+			}
+			if _, err := d.SetFindingStatus(id, s.status); err != nil {
+				t.Fatalf("SetFindingStatus[%d]: %v", i, err)
+			}
+		}
+		ids = append(ids, id)
+	}
+
+	rows, _, err := d.ListFindingsPage(FindingFilter{TaskID: fmt.Sprint(tk.ID), Sort: "confirmed_first"}, 1, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("want 3 rows, got %d", len(rows))
+	}
+	if rows[0].Name != "confirmed-low" {
+		t.Fatalf("confirmed_first: want confirmed-low first, got %q", rows[0].Name)
+	}
+	if rows[1].Name != "pending-critical" {
+		t.Fatalf("confirmed_first: want pending-critical second, got %q", rows[1].Name)
+	}
+	if rows[2].Name != "quarantined-high" {
+		t.Fatalf("confirmed_first: want quarantined-high last, got %q", rows[2].Name)
+	}
+}
