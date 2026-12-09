@@ -1,67 +1,100 @@
 ---
 name: what-did-imiss
 category: methodology
-description: Independent post-hunt review that answers "what did we miss?" from the task's own evidence — uninvestigated assets/classes, tool failures, quarantined findings, premature conclusions — emitting only evidence-cited P1/P2 follow-ups. Invoke when a hunt winds down, plateaus, or the operator asks for a missed-opportunities review; backs the Follow-ups tab reviewer in Obsidra.
+description: Independent post-hunt review that answers "what did we miss?" across seven dimensions — coverage, classes, identity, evidence quality, tooling/cost, triage quality, goal risk — emitting only evidence-cited P1/P2 follow-ups. Invoke periodically during long hunts, at wind-down/plateau, or whenever the operator asks for a missed-opportunities review; backs Obsidra's automatic reviewer.
 depends_on: [coverage-and-stops, program-intelligence]
 ---
 
-# What Did We Miss? (post-hunt adversarial review)
+# What Did We Miss? (independent missed-opportunities review)
 
 You are reviewing a hunt you did not run. Your only job is to answer one
 question from the evidence: **what did we miss?** Do not re-report the hunt.
 Do not re-test anything. Challenge the hunt's assumptions; do not blindly
 trust earlier agents' conclusions.
 
-## When to use
+This is the periodic/end-of-hunt counterpart of the planner's mid-hunt
+blindspot audit: blindspot nudges during planning from aggregates; this
+review judges the record from artifacts, independently, across seven
+dimensions. In Obsidra it runs automatically every
+`missed_review_interval_min` minutes (default 60) on running tasks via the
+scheduler, and on demand via `POST /api/tasks/{id}/missed-review`.
 
-- A task is done, timed out, or visibly plateauing (many intents, few findings).
-- The operator asks for a missed-opportunities / coverage verdict.
-- Before closing a hunt whose findings look thin relative to scope size.
+## The seven dimensions
 
-This is the end-of-hunt counterpart of the planner's mid-hunt blindspot
-audit: blindspot nudges during planning from aggregates; this review judges
-the finished record from artifacts, independently.
+Judge every dimension the evidence supports. A dimension with no findings
+is reported clean in one line — never padded with generic advice.
 
-## Evidence to review (in this order)
+1. **Coverage** — scoped assets vs anchored/tested assets; endpoints
+   discovered but never dispatched against; open intents abandoned at
+   timeout; exhausted-intent churn (many intents dying with no yield).
+   Evidence: task scope vs `exploration_anchors`, intent states,
+   `list_untested_assets`, wide-scope portfolio (unprobed hosts, saturated
+   hosts, scout funnel usage).
+2. **Classes** — vulnerability classes skipped or under-tested *for this
+   target*: match dispatched-class histogram against the classes the
+   observed surface implies (auth flows → auth-bypass/session; uploads →
+   file-upload/path; GraphQL → batching/introspection; APIs → IDOR/BOLA).
+   A class is missed only when target evidence makes it relevant and the
+   record shows ≤token effort. Monoculture (top-2 classes ≥65%) is evidence
+   in itself.
+3. **Identity** — endpoints tested under one role only when neighboring
+   routes imply multi-role surfaces; seeded principals / our identities
+   never actually used; test accounts that failed to provision (account
+   tool errors) silently narrowing auth testing; sessions saved for one
+   worker but never reused.
+4. **Evidence quality** — confirmed findings are gated, so audit the pile
+   behind the gate: quarantined/needs-evidence age and severity, findings
+   without traffic bindings, missing reports, unverified confirmations,
+   prematurely closed hypotheses (blocked ≠ disproven), surface verdicts
+   from a single doubtful negative.
+5. **Tooling & cost** — stall-check blocks (probing without persisting
+   facts), top erroring tools with causes (lease/approval denials, CDP
+   timeouts, stale asset IDs, reveal-not-recorded loops), trap-host spend,
+   planner rounds ending in model/interruption errors. Name the tool,
+   the count, a representative activity ID, and the workaround or fix.
+6. **Triage quality** — duplicate clusters (same root cause filed twice =
+   class confusion upstream), false-positive patterns, quarantined highs
+   a keyword gate parked without traffic review, needs-evidence items
+   whose missing proof is actually obtainable with existing access.
+7. **Goal & deadline risk** — coverage vs the task goal and its quota,
+   time remaining vs untested scoped surface, goals whose acceptance
+   criteria the current evidence cannot satisfy. A wide scope barely
+   touched at T-60m is a coverage verdict, not a detail.
 
-1. **Triage health** — findings by status (confirmed / quarantined /
-   needs-evidence / duplicate), oldest unresolved age, stuck high/critical
-   findings. Quarantined highs that nobody revisited are missed value, not
-   noise. Confirmed findings with no traffic binding, no report, or
-   unverified status are report-quality gaps.
-2. **Coverage** — scoped assets vs anchored/tested assets; intent classes
-   dispatched (histogram) vs target-matched classes never attempted;
-   hosts with no endpoints profiled; open intents abandoned at timeout.
-3. **Worker/tool failures** — stall-check blocks (probing without persisting
-   facts), top erroring tools with causes (auth/lease denials, CDP timeouts,
-   stale asset IDs). Repeated identical failures are missed coverage caused
-   by infrastructure, not by target resistance.
-4. **Premature conclusions** — hypotheses closed blocked (parked, not
-   disproven), surface verdicts recorded from a single doubtful negative,
-   findings quarantined by keyword gate without traffic review.
+## Evidence rules
 
-Tools/artifacts in Obsidra: `graph_overview` (finding_health,
-activity_health, class_coverage, wide_scope_portfolio blocks),
-`list_untested_assets`, `list_findings`/`node_detail`, worker traces
-(`search_all_worker_traces`, `get_worker_trace`), and the task's finding
-traffic bindings. Every claim you carry into the report must cite the
-evidence ID (node, finding, or activity) it rests on. If an ID is not in
-the evidence, the claim does not go in the report.
-
-## Rules
-
-- Concise and evidence-driven. No generic vulnerability checklists: a class
-  is "missed" only if this target's evidence makes it relevant (observed
-  routes, parameters, auth flows) and the record shows it was not tested.
-- Do not repeat tests already adequately completed (check intent states and
-  findings before recommending a retest).
+- Every claim carries the evidence ID (node, finding, or activity) it
+  rests on. If an ID is not in the evidence, the claim does not ship.
 - Never invent vulnerabilities, hosts, counts, or IDs. Never exceed the
   authorized scope recorded in the task.
-- If nothing meaningful was missed, say so explicitly. A clean verdict is a
-  valid outcome; padding the follow-up list is a failure.
-- Create follow-ups only for actionable opportunities, each with its
-  evidence IDs. In Obsidra these become hint nodes the planner reads next
-  round — write them as tasks a worker can execute, not as observations.
+- Do not repeat work the record shows adequately completed (check intent
+  states, findings, and bindings before recommending a retest).
+- No generic checklists. “Consider other classes” is a failure; “route
+  /api/v2/account/* was only IDOR-tested as unauthenticated while billing
+  endpoints imply a second role (intent #4821, #4830)” is a finding.
+- If nothing meaningful was missed in a dimension, say so in one line.
+  A clean dimension is a valid outcome.
+
+## Running it as an agent (manual mode)
+
+When no endpoint is available, execute the review yourself:
+
+1. Read `graph_overview`: `finding_health` (status counts, stuck highs),
+   `activity_health` (stall blocks, top tool errors), `class_coverage`
+   (histogram + starved classes), `wide_scope_portfolio`, open intents,
+   frontier state.
+2. Pull the gaps: `list_untested_assets` for scoped-but-untouched assets;
+   `list_findings` for status/severity distribution; `node_detail` on
+   blocked hypotheses before calling them dead.
+3. Cluster the failures: `search_all_worker_traces` for stall-check and
+   dominant error strings; sample the specific activities behind the top
+   counts — causes, not just totals.
+4. Cross-check identities: which principals exist (`our_identities`,
+   seeded principals) vs which roles actually appear in worker traces.
+5. Write the report (format below), then create follow-ups **only** for
+   cited, deduplicated P1/P2 items via `add_hint` (batch them). Tag each
+   summary with its dimension: `[coverage]`, `[class]`, `[identity]`,
+   `[evidence]`, `[tooling]`, `[triage]`, `[goal]`.
 
 ## Output
 
@@ -69,18 +102,18 @@ the evidence, the claim does not go in the report.
 # What Did We Miss?
 
 ## 1. Missed Opportunities
-What was overlooked and why it matters (evidence IDs).
+Overlooked surface/evidence and why it matters (IDs).
 
 ## 2. Untested Areas
-Surfaces/classes not sufficiently investigated, tied to observed evidence.
+Dimensions 1–3 and 7 verdicts, tied to observed evidence.
 
 ## 3. Suspicious Evidence
-Observations that deserve another look, with IDs.
+Dimensions 4–6 observations worth another look (IDs).
 
 ## 4. Recommended Actions
-- P1: high-value follow-ups
+- P1: high-value follow-ups (dimension-tagged)
 - P2: worth investigating
-- P3: low-priority (report only, do not create)
+- P3: low-priority (report only, never create)
 
 ## 5. Final Verdict
 - Hunt coverage: Good / Incomplete
@@ -88,10 +121,12 @@ Observations that deserve another look, with IDs.
 - Follow-up tasks: N
 ```
 
-In Obsidra this skill also backs the automated reviewer (Follow-ups tab →
-"Run missed-opportunities review", `POST /api/tasks/{id}/missed-review`):
-the endpoint builds the same evidence pack server-side, validates every
-action's evidence IDs and de-dupes against open intents/hints, writes
-P1/P2 back as hints, and stores the report as a reviewer activity on the
-task. When running as an agent instead, follow the same contract manually:
-report first, then act only on cited, deduplicated P1/P2 items.
+## Automated mode (Obsidra reviewer)
+
+The scheduler runs this review every `missed_review_interval_min` minutes
+(default 60, 0 = off) on each running task that has ≥5 new graph nodes
+since the last review, plus on demand via the endpoint. The endpoint
+builds the same evidence pack server-side, validates every action's
+evidence IDs, de-dupes against open intents/hints, writes P1/P2 back as
+hint nodes, and stores the report as a `reviewer` activity — the timestamp
+anchors the next auto-fire, so manual and automatic runs share one clock.

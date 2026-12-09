@@ -3,6 +3,7 @@ package server
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 const missedReviewSample = "# What Did We Miss?\n\n## Final Verdict\n- Hunt coverage: Incomplete\n\n```json\n{\"verdict\":\"incomplete\",\"actions\":[{\"priority\":\"P1\",\"summary\":\"Revive quarantined critical finding with deepen intent\",\"evidence_ids\":[2231]},{\"priority\":\"P2\",\"summary\":\"Probe untested scoped assets from list_untested_assets\",\"evidence_ids\":[901]},{\"priority\":\"P3\",\"summary\":\"Low value cleanup task that must not be created\",\"evidence_ids\":[901]}]}\n```\n"
@@ -71,5 +72,39 @@ func TestMissedDuplicateContainment(t *testing.T) {
 	}
 	if missedDuplicate("Probe entirely unrelated surface with credentials", existing) {
 		t.Fatal("false positive duplicate")
+	}
+}
+
+func TestMissedReviewDue(t *testing.T) {
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	start := now.Add(-61 * time.Minute)
+	last := now.Add(-30 * time.Minute)
+
+	// Never reviewed, hunt older than interval, enough new nodes → due.
+	if !missedReviewDue(now, true, 60, time.Time{}, false, start, 6) {
+		t.Fatal("first review should be due at 61m with 6 new nodes")
+	}
+	// Too soon after first activity.
+	if missedReviewDue(now, true, 60, time.Time{}, false, now.Add(-30*time.Minute), 50) {
+		t.Fatal("must not fire before the interval from first activity")
+	}
+	// Reviewed 30m ago → not due even with many new nodes.
+	if missedReviewDue(now, true, 60, last, true, start, 50) {
+		t.Fatal("must respect interval since last review")
+	}
+	// Idle hunt: interval elapsed but <5 new nodes → skip.
+	if missedReviewDue(now, true, 60, last.Add(-time.Hour), true, start, 4) {
+		t.Fatal("must skip when fewer than 5 new nodes since last review")
+	}
+	// Off switch and non-running tasks never fire.
+	if missedReviewDue(now, true, 0, time.Time{}, false, start, 50) {
+		t.Fatal("interval 0 must disable auto-fire")
+	}
+	if missedReviewDue(now, false, 60, time.Time{}, false, start, 50) {
+		t.Fatal("non-running task must not fire")
+	}
+	// 89-minute hunt shape: fires once at ~60m, not at 30m.
+	if missedReviewDue(now, true, 90, time.Time{}, false, start, 50) {
+		t.Fatal("90m interval must not fire at 61m")
 	}
 }

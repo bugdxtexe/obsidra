@@ -2061,6 +2061,34 @@ ORDER BY f.created_at ASC LIMIT 5`, s.expID)
 	return h, srows.Err()
 }
 
+// MissedReviewState backs the scheduler's auto-review due check: the last
+// reviewer activity time, the exploration's first activity time, and how
+// many graph nodes were created since that review (or since the start when
+// never reviewed). One small query set per running task per sweep minute.
+func (s *ExplorationStore) MissedReviewState() (lastReview time.Time, hasReview bool, firstActivity time.Time, nodesSince int, err error) {
+	var last sql.NullTime
+	var first sql.NullTime
+	if err := s.db.QueryRow(`SELECT max(created_at) FROM activity
+WHERE exploration_id=$1 AND worker='reviewer' AND summary LIKE 'Missed-opportunities review%'`, s.expID).Scan(&last); err != nil {
+		return time.Time{}, false, time.Time{}, 0, err
+	}
+	if err := s.db.QueryRow(`SELECT min(created_at) FROM activity WHERE exploration_id=$1`, s.expID).Scan(&first); err != nil {
+		return time.Time{}, false, time.Time{}, 0, err
+	}
+	if last.Valid {
+		hasReview = true
+		lastReview = last.Time
+	}
+	if first.Valid {
+		firstActivity = first.Time
+	}
+	since := lastReview
+	if err := s.db.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND created_at > $2`, s.expID, since).Scan(&nodesSince); err != nil {
+		return lastReview, hasReview, firstActivity, 0, err
+	}
+	return lastReview, hasReview, firstActivity, nodesSince, nil
+}
+
 // scanTrace reads the summary-only column set shared by the worker-trace tools
 // (ActivityTrace / ActivityTraceSearch). Detail is never selected here — it is
 // pulled separately, on demand, via ActivityByIDs.

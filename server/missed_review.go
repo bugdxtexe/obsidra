@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -28,11 +30,14 @@ import (
 
 const missedReviewSystemPrompt = `You are an independent post-hunt reviewer for an authorized security-testing engagement. You did not run this hunt. Your only job: answer "what did we miss?"
 
-Review the evidence pack (computed facts with numeric IDs). Identify:
-- discovered assets/endpoints/parameters that were never investigated,
-- vulnerability classes skipped or insufficiently tested for this target,
-- incomplete investigations, tool failures, ignored evidence, premature conclusions,
-- assumptions the hunt treated as settled that the evidence does not support.
+Review the evidence pack (computed facts with numeric IDs). Judge every dimension the pack supports:
+1. Coverage: discovered assets/endpoints/parameters never investigated; open intents abandoned; exhausted-intent churn.
+2. Vulnerability classes skipped or insufficiently tested FOR THIS TARGET (observed routes/params/auth flows), not generic checklists.
+3. Identity coverage: roles/accounts/endpoints likely tested under only one identity when the pack shows multi-role surfaces.
+4. Evidence quality: confirmed findings are gated, but check the unresolved pile, unbound traffic, and premature closures (blocked hypotheses treated as disproven, single doubtful negatives settled).
+5. Tooling & cost: stall-block storms, concentrated tool failures, trap-host burn — name the tool/route and the workaround or fix needed.
+6. Triage quality: quarantined highs, duplicate clusters suggesting class confusion, needs-evidence aging.
+7. Goal/deadline risk: scoped-vs-anchored coverage vs the task goal; a wide scope barely touched is a coverage verdict, not a detail.
 
 Rules:
 - Every claim must cite evidence IDs from the pack in the form #123. Never invent findings, hosts, counts, or IDs. Never exceed the authorized scope implied by the pack.
@@ -43,7 +48,7 @@ Rules:
 Output exactly:
 1) A concise markdown report with sections: ## Missed Opportunities, ## Untested Areas, ## Suspicious Evidence, ## Recommended Actions (P1/P2/P3 lines), ## Final Verdict (coverage good|incomplete, meaningful gaps yes|no, follow-up count).
 2) A final fenced code block tagged json containing exactly: {"verdict":"good|incomplete","actions":[{"priority":"P1","summary":"one concrete follow-up task","evidence_ids":[123]}]}
-Include ONLY P1/P2 actions you would actually create as follow-up tasks, each with the evidence IDs that justify it. No other text after the JSON block.`
+Include ONLY P1/P2 actions you would actually create as follow-up tasks, each with the evidence IDs that justify it. Prefix each action summary with its dimension tag: [coverage], [class], [identity], [evidence], [tooling], [triage], or [goal]. No other text after the JSON block.`
 
 type missedAction struct {
 	Priority    string  `json:"priority"`
@@ -314,39 +319,45 @@ func validateMissedActions(actions []missedAction, ids map[int64]bool, existing 
 	return create, skipped
 }
 
-// missedReview runs the Tier-2 reviewer for one task and writes validated
-// P1/P2 follow-ups back as hint nodes.
-func (s *Server) missedReview(w http.ResponseWriter, r *http.Request) {
-	t, ok := s.m.Task(r.PathValue("id"))
-	if !ok || t == nil {
-		writeErr(w, 404, "task not found")
-		return
-	}
+// missedReviewOutcome is the shared result of one reviewer run, whether
+// triggered by the endpoint or by the scheduler's periodic auto-fire.
+type missedReviewOutcome struct {
+	Verdict string
+	Report  string
+	Created []missedAction
+	Skipped []missedSkipped
+}
+
+var (
+	errMissedReviewNoProvider  = fmt.Errorf("no LLM provider configured")
+	errMissedReviewEmpty       = fmt.Errorf("the reviewer model returned no review")
+	errMissedReviewUnparseable = fmt.Errorf("the reviewer model returned an unparseable review")
+)
+
+// runMissedReviewCore executes one review for a task: build pack, call the
+// reviewer model, validate + de-dupe actions, write hints, store the report
+// activity. The stored activity timestamp is the auto-fire cadence anchor,
+// so manual and automatic runs share one clock.
+func (s *Server) runMissedReviewCore(ctx context.Context, t *Task) (missedReviewOutcome, error) {
 	prov, _, ok := s.globalProvider()
 	if !ok {
-		writeErr(w, 503, "no LLM provider configured")
-		return
+		return missedReviewOutcome{}, errMissedReviewNoProvider
 	}
 	taskID, err := parseTaskID(t.ID)
 	if err != nil {
-		writeErr(w, 500, "task id: "+err.Error())
-		return
+		return missedReviewOutcome{}, err
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 240*time.Second)
-	defer cancel()
 	ctx = transcript.WithSessionID(ctx, "missed-review-"+transcript.NewSessionID())
 	ctx = llmrec.WithWorker(ctx, "reviewer")
 
 	pack := s.buildMissedReviewPack(t, taskID)
 	text := completeJSON(ctx, prov, missedReviewSystemPrompt, "Evidence pack:\n"+pack.text)
 	if strings.TrimSpace(text) == "" {
-		writeErr(w, 502, "the reviewer model returned no review")
-		return
+		return missedReviewOutcome{}, errMissedReviewEmpty
 	}
 	report, verdict, actions, parsed := parseMissedReview(text)
 	if !parsed {
-		writeErr(w, 502, "the reviewer model returned an unparseable review")
-		return
+		return missedReviewOutcome{}, errMissedReviewUnparseable
 	}
 	create, skipped := validateMissedActions(actions, pack.ids, pack.existing)
 	created := make([]missedAction, 0, len(create))
@@ -374,10 +385,135 @@ func (s *Server) missedReview(w http.ResponseWriter, r *http.Request) {
 		Summary: "Missed-opportunities review: " + verdict,
 		Detail:  detail,
 	})
-	writeJSON(w, 200, map[string]any{
-		"verdict":         verdict,
-		"report":          report,
-		"actions_created": created,
-		"actions_skipped": skipped,
-	})
+	return missedReviewOutcome{Verdict: verdict, Report: report, Created: created, Skipped: skipped}, nil
+}
+
+// missedReview runs the Tier-2 reviewer for one task via the HTTP endpoint
+// (kept for API/script callers; the scheduler auto-fires the same core).
+func (s *Server) missedReview(w http.ResponseWriter, r *http.Request) {
+	t, ok := s.m.Task(r.PathValue("id"))
+	if !ok || t == nil {
+		writeErr(w, 404, "task not found")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 240*time.Second)
+	defer cancel()
+	out, err := s.runMissedReviewCore(ctx, t)
+	switch {
+	case err == errMissedReviewNoProvider:
+		writeErr(w, 503, err.Error())
+	case err == errMissedReviewEmpty || err == errMissedReviewUnparseable:
+		writeErr(w, 502, err.Error())
+	case err != nil:
+		writeErr(w, 500, err.Error())
+	default:
+		writeJSON(w, 200, map[string]any{
+			"verdict":         out.Verdict,
+			"report":          out.Report,
+			"actions_created": out.Created,
+			"actions_skipped": out.Skipped,
+		})
+	}
+}
+
+// missedReviewIntervalMin reads the auto-fire cadence setting
+// (missed_review_interval_min, minutes; 0 = off). Absent/invalid → 60.
+func (s *Server) missedReviewIntervalMin() int {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return 60
+	}
+	raw, ok, err := s.m.pg.GetSetting(settingMissedReviewIntervalMin)
+	if err != nil || !ok {
+		return 60
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n < 0 {
+		return 60
+	}
+	if n > 1440 {
+		return 1440
+	}
+	return n
+}
+
+const settingMissedReviewIntervalMin = "missed_review_interval_min"
+
+// missedReviewDue is the pure auto-fire decision: task running (non-terminal
+// snapshot membership is the caller's running check, passed in), interval
+// elapsed since the anchor (last review, else first activity), and at least
+// 5 new graph nodes since that anchor so idle hunts do not re-pay.
+func missedReviewDue(now time.Time, running bool, intervalMin int, lastReview time.Time, hasReview bool, firstActivity time.Time, nodesSince int) bool {
+	if !running || intervalMin <= 0 {
+		return false
+	}
+	anchor := firstActivity
+	if hasReview {
+		anchor = lastReview
+	}
+	if anchor.IsZero() {
+		return false
+	}
+	if now.Sub(anchor) < time.Duration(intervalMin)*time.Minute {
+		return false
+	}
+	return nodesSince >= 5
+}
+
+// missedReviewSweep is the scheduler's periodic auto-fire evaluation. It runs
+// at most once a minute (the scheduler tick is 5s), considers only
+// non-terminal tasks, and launches due reviews asynchronously so a slow
+// model call never stalls the tick. The reviewer activity timestamp written
+// by runMissedReviewCore is the cadence anchor, so manual endpoint runs and
+// auto runs share one clock and never double-pay.
+func (sc *Scheduler) missedReviewSweep() {
+	now := time.Now()
+	sc.missedMu.Lock()
+	if now.Sub(sc.missedLastCheck) < time.Minute {
+		sc.missedMu.Unlock()
+		return
+	}
+	sc.missedLastCheck = now
+	sc.missedMu.Unlock()
+
+	interval := sc.s.missedReviewIntervalMin()
+	if interval <= 0 {
+		return
+	}
+	for _, t := range sc.s.m.RunningTasks() {
+		if t == nil || t.Store == nil {
+			continue
+		}
+		last, hasReview, first, nodesSince, err := t.Store.MissedReviewState()
+		if err != nil {
+			continue
+		}
+		if !missedReviewDue(now, true, interval, last, hasReview, first, nodesSince) {
+			continue
+		}
+		sc.missedMu.Lock()
+		if sc.missedInFlight == nil {
+			sc.missedInFlight = map[string]bool{}
+		}
+		if sc.missedInFlight[t.ID] {
+			sc.missedMu.Unlock()
+			continue
+		}
+		sc.missedInFlight[t.ID] = true
+		sc.missedMu.Unlock()
+		go func(task *Task) {
+			defer func() {
+				sc.missedMu.Lock()
+				delete(sc.missedInFlight, task.ID)
+				sc.missedMu.Unlock()
+			}()
+			ctx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+			defer cancel()
+			out, err := sc.s.runMissedReviewCore(ctx, task)
+			if err != nil {
+				log.Printf("[missed-review] auto-fire task %s failed: %v", task.ID, err)
+				return
+			}
+			log.Printf("[missed-review] auto-fire task %s verdict=%s created=%d skipped=%d", task.ID, out.Verdict, len(out.Created), len(out.Skipped))
+		}(t)
+	}
 }
