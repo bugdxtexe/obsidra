@@ -111,6 +111,29 @@ func TestTerminalTextAbortedPreservesPartialOutput(t *testing.T) {
 	}
 }
 
+// TestTerminalTextModelErrorSummaryCarriesCause: activity summaries are the
+// aggregation surface (GROUP BY summary in every error audit). A model_error
+// summary must carry the underlying provider cause snippet, not only the
+// generic hint — otherwise a provider-side 403 user_blocked burst collapses
+// into one indistinguishable bucket (observed live: 993 identical summaries).
+func TestTerminalTextModelErrorSummaryCarriesCause(t *testing.T) {
+	trace := &runTrace{startedAt: time.Now()}
+	term := &harness.Terminal{
+		Reason: harness.ReasonModelError,
+		Err:    errors.New(`openai: status 403: {"error":{"code":"user_blocked","message":"access restricted"}}`),
+	}
+	summary, detail := terminalText(context.Background(), term, trace)
+	if !strings.Contains(summary, "403") || !strings.Contains(summary, "user_blocked") {
+		t.Fatalf("model_error summary must carry the cause snippet, got %q", summary)
+	}
+	if !strings.Contains(detail, "Underlying error") || !strings.Contains(detail, "user_blocked") {
+		t.Fatalf("detail must retain the full underlying error:\n%s", detail)
+	}
+	if strings.Contains(summary, "\n") {
+		t.Fatalf("summary must stay one line: %q", summary)
+	}
+}
+
 func TestTerminalTextCompletedToolNotBlamed(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cancel(AbortShutdown)

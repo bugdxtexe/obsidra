@@ -74,6 +74,13 @@ func terminalText(ctx context.Context, term *harness.Terminal, tr *runTrace) (st
 	} else {
 		hint := terminalReasonHint(reason)
 		sum = "(no text summary, terminal state " + terminalReasonLabel(reason) + ": " + firstLine(hint, 80) + ")"
+		if term.Err != nil {
+			// Aggregation surfaces group by summary: carry the actual cause
+			// there (e.g. "openai: status 403 … user_blocked"), not only in
+			// the detail block — otherwise every model_error collapses into
+			// one indistinguishable bucket during error audits.
+			sum = "(no text summary, terminal state " + terminalReasonLabel(reason) + ": " + firstLine(term.Err.Error(), 110) + ")"
+		}
 	}
 
 	var b strings.Builder
