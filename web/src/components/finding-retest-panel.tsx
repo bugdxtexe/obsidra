@@ -117,7 +117,7 @@ export function FindingRetestPanel({
         ) : null}
         {!error && items === null ? <Skeleton className="h-16 w-full" /> : null}
         {!error && items?.length === 0 ? (
-          <Empty>
+          <Empty className="p-4">
             <EmptyHeader>
               <EmptyTitle>No retest records yet</EmptyTitle>
               <EmptyDescription>
