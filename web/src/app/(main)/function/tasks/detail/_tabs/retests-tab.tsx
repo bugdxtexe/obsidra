@@ -4,8 +4,16 @@ import * as React from "react";
 
 import Link from "next/link";
 
-import { ArrowUpRightIcon, ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
+import {
+  ArrowUpRightIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
+  FlaskConicalIcon,
+  TrendingUpIcon,
+  XIcon,
+} from "lucide-react";
 
+import { FindingDeepenDialog, type FindingFollowUpMode } from "@/components/finding-deepen-dialog";
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
 import { StatusBadge } from "@/components/status-badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -15,7 +23,7 @@ import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/u
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
 import { api } from "@/lib/api";
-import type { Finding, FindingsPage } from "@/lib/types";
+import type { Finding, FindingDeepenResponse, FindingsPage } from "@/lib/types";
 
 const PAGE_SIZE = 20;
 
@@ -28,6 +36,12 @@ export function RetestsTab({ taskId }: { taskId: string }) {
   const [data, setData] = React.useState<FindingsPage | null>(null);
   const [selectedId, setSelectedId] = React.useState("");
   const [error, setError] = React.useState("");
+  const [followUpMode, setFollowUpMode] = React.useState<FindingFollowUpMode | null>(null);
+  const [followUpNote, setFollowUpNote] = React.useState<{
+    findingKey: string;
+    mode: FindingFollowUpMode;
+    result: FindingDeepenResponse;
+  } | null>(null);
   const [refreshVersion, setRefreshVersion] = React.useState(0);
   const refresh = React.useCallback(() => setRefreshVersion((version) => version + 1), []);
 
@@ -67,6 +81,13 @@ export function RetestsTab({ taskId }: { taskId: string }) {
   const loaded = data?.page === page;
   const findings = loaded ? data.items : [];
   const selected = findings.find((finding) => finding.id === selectedId);
+  const selectedFindingId = selected?.finding_id || selected?.id || "";
+  const canFollowUp = Boolean(selected?.finding_id);
+
+  function selectFinding(id: string) {
+    setSelectedId(id);
+    setFollowUpNote(null);
+  }
 
   return (
     <div className="flex flex-col gap-4">
@@ -84,7 +105,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
         <Card className="min-w-0">
           <CardHeader>
             <CardTitle>Select a finding{data ? ` · ${data.total}` : ""}</CardTitle>
-            <CardDescription>Review retest history for this task findings, or start a new retest.</CardDescription>
+            <CardDescription>Review retest history for this task findings, start a retest, or deepen / escalate one.</CardDescription>
           </CardHeader>
           <CardContent className="flex max-h-[32rem] flex-col overflow-y-auto">
             {!loaded && !error ? <Skeleton className="h-24 w-full" /> : null}
@@ -96,7 +117,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
                   className="h-auto w-full shrink-0 flex-col items-start gap-2 whitespace-normal py-3 text-left"
                   aria-label={`Select finding: ${findingLabel(finding)}`}
                   aria-pressed={finding.id === selectedId}
-                  onClick={() => setSelectedId(finding.id)}
+                  onClick={() => selectFinding(finding.id)}
                 >
                   <span className="line-clamp-2 break-words">{findingLabel(finding)}</span>
                   <span className="flex flex-wrap items-center gap-2">
@@ -146,14 +167,72 @@ export function RetestsTab({ taskId }: { taskId: string }) {
             <div className="flex flex-col gap-2">
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <h2 className="min-w-0 flex-1 break-words font-medium">{findingLabel(selected)}</h2>
-                <Button asChild variant="ghost" size="sm">
-                  <Link href={`/function/findings/detail?id=${selected.finding_id || selected.id}`}>
-                    Finding details <ArrowUpRightIcon data-icon="inline-end" />
-                  </Link>
-                </Button>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!canFollowUp}
+                    title={canFollowUp ? "Create a priority-10 deepen intent for this finding" : "Deepen needs a standalone finding record"}
+                    onClick={() => setFollowUpMode("deepen")}
+                  >
+                    <FlaskConicalIcon data-icon="inline-start" /> Deepen
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!canFollowUp}
+                    title={
+                      canFollowUp
+                        ? "Create a priority-10 escalation intent for this finding"
+                        : "Escalate needs a standalone finding record"
+                    }
+                    onClick={() => setFollowUpMode("escalate")}
+                  >
+                    <TrendingUpIcon data-icon="inline-start" /> Escalate
+                  </Button>
+                  <Button asChild variant="ghost" size="sm">
+                    <Link href={`/function/findings/detail?id=${selectedFindingId}`}>
+                      Finding details <ArrowUpRightIcon data-icon="inline-end" />
+                    </Link>
+                  </Button>
+                </div>
               </div>
               <p className="line-clamp-3 break-words text-muted-foreground text-sm">{selected.summary}</p>
+              {followUpNote?.findingKey === selected.id ? (
+                <Alert>
+                  <AlertDescription className="flex items-start justify-between gap-3">
+                    <span>
+                      {followUpNote.mode === "escalate" ? "Escalation" : "Deepen"} intent #{followUpNote.result.intent_id}{" "}
+                      {followUpNote.result.queued ? "queued" : "created"} in task #{followUpNote.result.task_id} as{" "}
+                      {followUpNote.result.state} — track it in the Sessions tab. The finding itself is unchanged
+                      {followUpNote.mode === "escalate" ? " until the triager confirms the escalation proposal" : ""}.
+                    </span>
+                    <Button
+                      variant="ghost"
+                      size="icon-sm"
+                      className="shrink-0"
+                      aria-label="Dismiss follow-up confirmation"
+                      onClick={() => setFollowUpNote(null)}
+                    >
+                      <XIcon />
+                    </Button>
+                  </AlertDescription>
+                </Alert>
+              ) : null}
             </div>
+            {followUpMode && selected.finding_id ? (
+              <FindingDeepenDialog
+                findingId={selected.finding_id}
+                findingName={findingLabel(selected)}
+                taskId={selected.task_id || taskId}
+                mode={followUpMode}
+                onClose={() => setFollowUpMode(null)}
+                onCreated={(result, mode) => {
+                  setFollowUpNote({ findingKey: selected.id, mode, result });
+                  refresh();
+                }}
+              />
+            ) : null}
             <FindingRetestPanel
               key={selected.id}
               findingId={selected.finding_id || selected.id}

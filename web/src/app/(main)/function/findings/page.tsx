@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { FindingDeepenDialog } from "@/components/finding-deepen-dialog";
 import { FindingRetestDialog } from "@/components/finding-retest-dialog";
 import { CountUp } from "@/components/fx/count-up";
 import { Reveal } from "@/components/fx/reveal";
@@ -34,12 +35,10 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { Field, FieldDescription, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "@/components/ui/input-group";
 import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
-import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
@@ -175,8 +174,6 @@ export default function FindingsPage() {
     .map((item) => item.id)
     .join(",");
   const retestRefreshVersion = React.useRef(0);
-  const [deepenDescription, setDeepenDescription] = React.useState("");
-  const [deepening, setDeepening] = React.useState(false);
   const filterFingerprint = JSON.stringify([severity, status, vulnclass, task, sort, query, hideDuplicates]);
   const activeFilterFingerprint = React.useRef(filterFingerprint);
   activeFilterFingerprint.current = filterFingerprint;
@@ -746,28 +743,7 @@ export default function FindingsPage() {
 
   const openDeepen = React.useCallback((f: Finding) => {
     setDeepenFinding(f);
-    setDeepenDescription("");
   }, []);
-
-  async function submitDeepen() {
-    if (!deepenFinding?.finding_id || !deepenDescription.trim() || deepening) return;
-    setDeepening(true);
-    try {
-      const result = await api.deepenFinding(deepenFinding.finding_id, deepenDescription.trim());
-      toast.success(
-        result.queued
-          ? `Deepen intent #${result.intent_id} queued`
-          : `Created high-priority Worker intent #${result.intent_id}`,
-      );
-      refreshAfterMutation(deepenFinding);
-      setDeepenFinding(null);
-      setDeepenDescription("");
-    } catch (error) {
-      toast.error(`Submit failed: ${(error as Error).message}`);
-    } finally {
-      setDeepening(false);
-    }
-  }
 
   // Tone pairs mirror lib/status.ts so a severity reads the same here as in the list.
   const statCards = [
@@ -1360,57 +1336,15 @@ export default function FindingsPage() {
         />
       ) : null}
 
-      <Dialog
-        open={deepenFinding !== null}
-        onOpenChange={(open) => {
-          if (open || deepening) return;
-          setDeepenFinding(null);
-          setDeepenDescription("");
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Deepen finding</DialogTitle>
-            <DialogDescription className="break-words">
-              Creates a priority-10 Worker intent in task #{deepenFinding?.task_id} to re-verify this finding:
-              {deepenFinding?.name || deepenFinding?.vulnclass || deepenFinding?.summary}
-            </DialogDescription>
-          </DialogHeader>
-          <FieldGroup>
-            <Field>
-              <FieldLabel htmlFor="finding-deepen-description">Exploit description</FieldLabel>
-              <Textarea
-                id="finding-deepen-description"
-                value={deepenDescription}
-                onChange={(event) => setDeepenDescription(event.target.value)}
-                maxLength={4000}
-                placeholder="Describe the exploit path to verify, edge cases, target, or expected evidence"
-                disabled={deepening}
-              />
-              <FieldDescription className="flex justify-between gap-3">
-                <span>The new intent inherits this finding's asset anchor.</span>
-                <span className="shrink-0 tabular-nums">{deepenDescription.length} / 4000</span>
-              </FieldDescription>
-            </Field>
-          </FieldGroup>
-          <DialogFooter>
-            <Button
-              variant="outline"
-              onClick={() => {
-                setDeepenFinding(null);
-                setDeepenDescription("");
-              }}
-              disabled={deepening}
-            >
-              Cancel
-            </Button>
-            <Button onClick={submitDeepen} disabled={deepening || !deepenDescription.trim()}>
-              {deepening && <Spinner data-icon="inline-start" />}
-              Create deepen intent
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      {deepenFinding?.finding_id ? (
+        <FindingDeepenDialog
+          findingId={deepenFinding.finding_id}
+          findingName={deepenFinding.name || deepenFinding.vulnclass || deepenFinding.summary}
+          taskId={deepenFinding.task_id}
+          onClose={() => setDeepenFinding(null)}
+          onCreated={() => refreshAfterMutation(deepenFinding)}
+        />
+      ) : null}
 
       <Dialog open={exportOpen} onOpenChange={setExportOpen}>
         <DialogContent>
