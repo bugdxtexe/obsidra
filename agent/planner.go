@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -394,12 +396,175 @@ func renderPlannerHandoff(handoff string) string {
 }
 
 func renderGraphOverview(data map[string]any) string {
-	b, err := json.Marshal(data)
+	trimmed, names := trimOverviewForRender(data)
+	b, err := json.Marshal(trimmed)
 	if err != nil {
 		return "" // fall back to the model calling graph_overview itself
 	}
+	if len(names) > 0 {
+		log.Printf("[planner-overview] trimmed %v final_bytes=%d", names, len(b))
+	}
 	env := newDataEnvelope()
-	return "\n\n" + env.intro() + "\n\n[This round's situation (graph_overview prefetched; identical to what calling that tool returns - query node_detail/list_facts etc. on demand for details)]:\n" + env.wrap("graph_overview", string(b))
+	return "\n\n" + env.intro() + "\n\n[This round's situation (graph_overview prefetched, trimmed to a size budget — _overview_trimmed lists any cuts; call graph_overview/node_detail/list_facts etc. for full data on demand)]:\n" + env.wrap("graph_overview", string(b))
+}
+
+// overviewRenderBudgetBytes caps the prefetched graph_overview JSON embedded
+// in every planner round. Measured on real transcripts: late-hunt rounds
+// reached 165KB (~45k tokens) of situation re-read per round, dominated by
+// hints (42%), cold-digest bodies, and the task text — state-understanding
+// cost eclipsing exploration cost. The graph_overview TOOL keeps the full
+// data; only this prefetched render is trimmed, and every cut is named in
+// _overview_trimmed so the planner can fetch details on demand.
+const overviewRenderBudgetBytes = 64000
+
+var overviewListCaps = map[string]int{
+	"hints": 12, "open_intents": 20, "running_intents": 20,
+	"recent_done_intents": 10, "open_hypotheses": 15, "closed_hypotheses": 10,
+	"capabilities_held": 15, "recent_facts": 20, "finding_list": 10,
+	"escalation_candidates": 10, "surface_verdicts": 20,
+	"seeded_principals": 10, "our_identities": 10, "goals": 20,
+}
+
+// overviewDropOrder is the order sections are sacrificed when caps alone do
+// not meet the budget: reference/detail sections first (re-fetchable via
+// tools), decision-critical sections (goals, class_coverage, finding_health,
+// wide_scope counts) last/never.
+var overviewDropOrder = []string{
+	"related_tasks", "task_scope", "surface_verdicts", "wildcard_host_triage",
+	"canonical_surface_backlog", "chain_opportunities", "transfer_opportunities",
+	"cold_digests", "capabilities_held", "auth_matrix_summary",
+	"seeded_principals", "our_identities", "coverage_ledger",
+}
+
+var overviewClipFields = map[string]bool{
+	"summary": true, "detail": true, "body": true, "text": true, "description": true,
+}
+
+func trimOverviewForRender(data map[string]any) (map[string]any, []string) {
+	out := make(map[string]any, len(data))
+	for k, v := range data {
+		out[k] = v
+	}
+	var trimmed []string
+
+	for key, capN := range overviewListCaps {
+		v, ok := out[key]
+		if !ok {
+			continue
+		}
+		rv := reflect.ValueOf(v)
+		if rv.Kind() == reflect.Slice && rv.Len() > capN {
+			out[key] = rv.Slice(0, capN).Interface()
+			trimmed = append(trimmed, key)
+		}
+	}
+	// Cold-digest bodies are expandable on demand (expand_digest); inline
+	// bodies were ~13% of a late-hunt overview. Keep id + member_count.
+	if v, ok := out["cold_digests"]; ok {
+		if stripped, changed := stripDigestBodies(v); changed {
+			out["cold_digests"] = stripped
+			trimmed = append(trimmed, "cold_digests.body")
+		}
+	}
+	// Clip long text fields inside capped list sections (copies; the
+	// caller's slices/maps — shared with the graph_overview tool — are
+	// never mutated).
+	for key := range overviewListCaps {
+		if v, ok := out[key]; ok {
+			out[key] = clipOverviewValue(v, 0)
+		}
+	}
+	// Task title/goal text repeats every round (the goal also rides the
+	// system prompt); cap each at 1200 runes.
+	if taskMap, ok := out["task"].(map[string]any); ok {
+		copied := make(map[string]any, len(taskMap))
+		for k, v := range taskMap {
+			copied[k] = v
+		}
+		for _, f := range []string{"description", "goal"} {
+			if s, ok := copied[f].(string); ok && len([]rune(s)) > 1200 {
+				copied[f] = string([]rune(s)[:1200]) + "…"
+			}
+		}
+		out["task"] = copied
+		trimmed = append(trimmed, "task.text")
+	}
+
+	b, _ := json.Marshal(out)
+	for len(b) > overviewRenderBudgetBytes {
+		droppedAny := false
+		for _, key := range overviewDropOrder {
+			if _, ok := out[key]; ok {
+				delete(out, key)
+				trimmed = append(trimmed, "dropped:"+key)
+				droppedAny = true
+				break
+			}
+		}
+		if !droppedAny {
+			break
+		}
+		b, _ = json.Marshal(out)
+	}
+	if len(trimmed) > 0 {
+		out["_overview_trimmed"] = trimmed
+	}
+	return out, trimmed
+}
+
+func stripDigestBodies(v any) (any, bool) {
+	list, ok := v.([]map[string]any)
+	if !ok {
+		return v, false
+	}
+	out := make([]map[string]any, len(list))
+	changed := false
+	for i, item := range list {
+		cp := make(map[string]any, len(item))
+		for k, val := range item {
+			if k == "body" {
+				changed = true
+				continue
+			}
+			cp[k] = val
+		}
+		out[i] = cp
+	}
+	return out, changed
+}
+
+// clipOverviewValue deep-copies maps/slices, clipping long text fields to
+// 400 runes. Depth-bounded; unknown shapes pass through unchanged.
+func clipOverviewValue(v any, depth int) any {
+	if depth > 4 {
+		return v
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(t))
+		for k, val := range t {
+			if s, ok := val.(string); ok && overviewClipFields[k] && len([]rune(s)) > 400 {
+				out[k] = string([]rune(s)[:400]) + "…"
+				continue
+			}
+			out[k] = clipOverviewValue(val, depth+1)
+		}
+		return out
+	case []map[string]any:
+		out := make([]map[string]any, len(t))
+		for i, item := range t {
+			out[i] = clipOverviewValue(item, depth+1).(map[string]any)
+		}
+		return out
+	case []any:
+		out := make([]any, len(t))
+		for i, item := range t {
+			out[i] = clipOverviewValue(item, depth+1)
+		}
+		return out
+	default:
+		return v
+	}
 }
 
 // plannerDefaultTmpl is the built-in EDITABLE body (section [A]) of the planner prompt,
