@@ -129,11 +129,32 @@ func completionBlockReason(openIntents int, coverage *db.Coverage, coverageDisab
 }
 
 func completionBlockReasonWithRunning(openIntents, runningIntents int, coverage *db.Coverage, coverageDisabled bool) string {
+	return completionBlockReasonFull(openIntents, runningIntents, coverage, coverageDisabled, nil)
+}
+
+// completionBlockReasonFull is the full completion gate: open/running
+// intents, incomplete coverage (unless the task disabled coverage), and
+// high/critical findings still parked in quarantined/needs-evidence. The
+// stuck-high leg applies regardless of coverageDisabled — evidence quality
+// is not the coverage feature. Ending a task with a critical finding parked
+// in quarantine silently buries it (observed live on finished tasks).
+func completionBlockReasonFull(openIntents, runningIntents int, coverage *db.Coverage, coverageDisabled bool, stuckHigh []db.StuckFinding) string {
 	if openIntents > 0 {
 		return fmt.Sprintf("%d open intent(s) are still pending; dispatch or close them before ending the task", openIntents)
 	}
 	if runningIntents > 0 {
 		return fmt.Sprintf("%d running intent(s) are still executing; wait for active workers to finish before ending the task", runningIntents)
+	}
+	if len(stuckHigh) > 0 {
+		parts := make([]string, 0, len(stuckHigh))
+		for i, sf := range stuckHigh {
+			if i >= 5 {
+				parts = append(parts, fmt.Sprintf("…and %d more", len(stuckHigh)-5))
+				break
+			}
+			parts = append(parts, fmt.Sprintf("finding #%d (node #%d, %s, %s, %dd parked)", sf.FindingID, sf.NodeID, sf.Severity, sf.Status, sf.AgeDays))
+		}
+		return fmt.Sprintf("%d high/critical finding(s) are still parked: %s; release or revive them (deepen intent with new evidence, or operator release) before ending the task", len(stuckHigh), strings.Join(parts, "; "))
 	}
 	if !coverageDisabled && coverage != nil && coverage.Denominator > 0 && coverage.Tested < coverage.Denominator {
 		return fmt.Sprintf("coverage is open: %d of %d in-scope assets are untested; test them (list_untested_assets) or record why they are unreachable before ending the task", coverage.Denominator-coverage.Tested, coverage.Denominator)

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"strings"
 	"testing"
 
 	"obsidra/db"
@@ -40,5 +41,30 @@ func TestCompletionBlockReasonBlocksWhileRunningIntentsRemain(t *testing.T) {
 	}
 	if got := completionBlockReasonWithRunning(0, 0, done, false); got != "" {
 		t.Fatalf("0 open and 0 running intents with full coverage should allow completion, got %q", got)
+	}
+}
+
+func TestCompletionBlockReasonFullStuckHigh(t *testing.T) {
+	done := &db.Coverage{Denominator: 10, Tested: 10, Pct: gatePct(1)}
+	stuck := []db.StuckFinding{{FindingID: 77, NodeID: 5, Status: db.FindingQuarantined, Severity: "critical", AgeDays: 3}}
+	if got := completionBlockReasonFull(0, 0, done, false, stuck); got == "" {
+		t.Fatal("stuck high finding must block completion")
+	} else if !strings.Contains(got, "finding #77") {
+		t.Fatalf("block message should name the stuck finding, got %q", got)
+	}
+	if got := completionBlockReasonFull(0, 0, done, false, nil); got != "" {
+		t.Fatalf("no stuck findings should allow completion, got %q", got)
+	}
+	// Coverage-disabled does not disable the evidence-quality leg.
+	openCov := &db.Coverage{Denominator: 10, Tested: 2}
+	if got := completionBlockReasonFull(0, 0, openCov, true, stuck); got == "" {
+		t.Fatal("stuck high must block even when coverage is disabled")
+	}
+	if got := completionBlockReasonFull(0, 0, openCov, true, nil); got != "" {
+		t.Fatalf("coverage-disabled with no stuck highs should allow completion, got %q", got)
+	}
+	// Open intents still outrank the stuck-high leg.
+	if got := completionBlockReasonFull(2, 0, done, false, stuck); got == "" {
+		t.Fatal("open intents must block completion")
 	}
 }

@@ -1570,16 +1570,16 @@ type intentItem struct {
 	// Optional expected-value inputs. The store scores every intent from these (or from the
 	// class prior when omitted) and orders the frontier by the score, so the cheap
 	// high-payout direction is claimed first.
-	VulnClass            string  `json:"vuln_class"`
-	PayoutUSD            float64 `json:"expected_payout_usd"`
-	Likelihood           float64 `json:"likelihood"`
-	CostUnits            float64 `json:"cost_units"`
-	Grounded             bool    `json:"grounded"`
-	EscalationFindingID      int64  `json:"escalation_finding_id"`
-	EscalationHypothesis     string `json:"escalation_hypothesis"`
-	ExpectedImpact           string `json:"expected_impact"`
-	Tier                     string `json:"tier"`
-	ContinuationCheckpointID int64  `json:"continuation_checkpoint_id"`
+	VulnClass                string  `json:"vuln_class"`
+	PayoutUSD                float64 `json:"expected_payout_usd"`
+	Likelihood               float64 `json:"likelihood"`
+	CostUnits                float64 `json:"cost_units"`
+	Grounded                 bool    `json:"grounded"`
+	EscalationFindingID      int64   `json:"escalation_finding_id"`
+	EscalationHypothesis     string  `json:"escalation_hypothesis"`
+	ExpectedImpact           string  `json:"expected_impact"`
+	Tier                     string  `json:"tier"`
+	ContinuationCheckpointID int64   `json:"continuation_checkpoint_id"`
 	// Hypothesis linkage: a closed hypothesis blocks variants of itself unless both
 	// new_evidence and reopen_reason are supplied, which reopens it. Variants are
 	// matched by shared coordinates (hypotheses.id, canonical route or input), not text.
@@ -1762,26 +1762,26 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 		"★Prefer batches: put the multiple new directions you screened out this round into the intents array and submit them at once (fewer round trips than calling one by one). Returns an ids array the same length and order as intents (failed items have id=0, details in errors). For a single one, omit intents and give the top-level summary directly.\n"+
 		"★The frontier is ordered by [expected value] = expected payout x likelihood / cost, not by submission order. Give vuln_class (and expected_payout_usd when you know the program's bounty table) on every intent so the cheap high-payout direction is claimed first; priority is only the tie-breaker between equal scores.",
 		obj(map[string]any{
-			"intents":               map[string]any{"type": "array", "description": "[Prefer this] Array of exploration directions to add, processed in order. Each element has the same fields as the top-level fields below (summary/asset_ids/parent_ids/priority/vuln_class/expected_payout_usd/likelihood/cost_units/grounded). The returned ids have the same length and order as this array.", "items": map[string]any{"type": "object"}},
-			"vuln_class":            str("★Which vulnerability class this direction hunts (idor, ssrf, xss, sqli, auth-bypass, open-redirect, info-disclosure, csrf, path-traversal, race-condition, business-logic, subdomain-takeover, jwt-weakness, graphql). The frontier is ordered by expected value = payout x likelihood / cost, and the class supplies the payout and likelihood priors. Naming the class is what makes the direction comparable with the others."),
-			"expected_payout_usd":   map[string]any{"type": "number", "description": "Optional: the payout a hit would earn. Supply it when the program's bounty table is known (highest matching row); otherwise the class prior is used."},
-			"likelihood":            map[string]any{"type": "number", "description": "Optional 0..1: your own estimate that this direction yields a valid report (raise it for an authenticated surface or a hunch backed by a fact; keep it honest)."},
-			"cost_units":            map[string]any{"type": "number", "description": "Optional relative effort: 1 = one probe round, 2 = a multi-step chain, 0.5 = a single cheap request. Higher cost lowers the score."},
-			"grounded":              map[string]any{"type": "boolean", "description": "Set true when the direction is anchored on a confirmed fact/finding (not a guess from the goal): grounded directions get a modest likelihood boost."},
-			"summary":               str("[single] One sentence describing this exploration direction: what to do + why. Make the direction clear; it does not depend on asset ids."),
-			"asset_ids":             map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "The [target asset ids] this direction will test/attack (**prefer to pass them**; 0/1/several; these are asset ids returned by list_assets, not exploration node ids): which assets (site/endpoint/parameter/host etc.) this direction targets. Whenever the direction revolves around specific assets, do pass them - it is the structured marker of \"which targets this exploration hits\", used for coverage dedup and for linking the intent into the asset chain. Leave it empty only for pure global reconnaissance where there really is no specific target asset."},
-			"parent_ids":            map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Upstream anchor ids (optional; 0/1/several): which [confirmed facts/findings] this direction was synthesized from. **Only existing fact/finding node ids; not intents/goals/hints** - an intent must anchor on confirmed knowledge, discovery-driven rather than invented. Pass several when several facts jointly produce one new intent; for a brand-new top-level recon direction leave it empty (it is attached to the task's origin fact automatically)."},
-			"priority":              intp("Priority 0-10, default 5"),
-			"escalation_finding_id": map[string]any{"type": "integer", "description": "escalation intent only: standalone finding id from escalation_candidates"},
-			"escalation_hypothesis": str("escalation intent only: the concrete chain hypothesis to prove"),
-			"expected_impact":       str("escalation intent only: expected impact after the chain, e.g. account takeover / mass data / RCE"),
-			"tier":                  map[string]any{"type": "string", "enum": []string{"scout", "standard", "chain_lead", "alt_vendor", "candidate_prereq"}, "description": "optional execution tier: scout (4m fast read-only host/foothold profiling), standard (default), chain_lead (35m extended context + sub-probe offload for multi-stage chains), alt_vendor (alternate model family for doubtful-negative re-checks), candidate_prereq (focused prerequisite-first hunt for a needs_evidence finding)"},
+			"intents":                    map[string]any{"type": "array", "description": "[Prefer this] Array of exploration directions to add, processed in order. Each element has the same fields as the top-level fields below (summary/asset_ids/parent_ids/priority/vuln_class/expected_payout_usd/likelihood/cost_units/grounded). The returned ids have the same length and order as this array.", "items": map[string]any{"type": "object"}},
+			"vuln_class":                 str("★Which vulnerability class this direction hunts (idor, ssrf, xss, sqli, auth-bypass, open-redirect, info-disclosure, csrf, path-traversal, race-condition, business-logic, subdomain-takeover, jwt-weakness, graphql). The frontier is ordered by expected value = payout x likelihood / cost, and the class supplies the payout and likelihood priors. Naming the class is what makes the direction comparable with the others."),
+			"expected_payout_usd":        map[string]any{"type": "number", "description": "Optional: the payout a hit would earn. Supply it when the program's bounty table is known (highest matching row); otherwise the class prior is used."},
+			"likelihood":                 map[string]any{"type": "number", "description": "Optional 0..1: your own estimate that this direction yields a valid report (raise it for an authenticated surface or a hunch backed by a fact; keep it honest)."},
+			"cost_units":                 map[string]any{"type": "number", "description": "Optional relative effort: 1 = one probe round, 2 = a multi-step chain, 0.5 = a single cheap request. Higher cost lowers the score."},
+			"grounded":                   map[string]any{"type": "boolean", "description": "Set true when the direction is anchored on a confirmed fact/finding (not a guess from the goal): grounded directions get a modest likelihood boost."},
+			"summary":                    str("[single] One sentence describing this exploration direction: what to do + why. Make the direction clear; it does not depend on asset ids."),
+			"asset_ids":                  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "The [target asset ids] this direction will test/attack (**prefer to pass them**; 0/1/several; these are asset ids returned by list_assets, not exploration node ids): which assets (site/endpoint/parameter/host etc.) this direction targets. Whenever the direction revolves around specific assets, do pass them - it is the structured marker of \"which targets this exploration hits\", used for coverage dedup and for linking the intent into the asset chain. Leave it empty only for pure global reconnaissance where there really is no specific target asset."},
+			"parent_ids":                 map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Upstream anchor ids (optional; 0/1/several): which [confirmed facts/findings] this direction was synthesized from. **Only existing fact/finding node ids; not intents/goals/hints** - an intent must anchor on confirmed knowledge, discovery-driven rather than invented. Pass several when several facts jointly produce one new intent; for a brand-new top-level recon direction leave it empty (it is attached to the task's origin fact automatically)."},
+			"priority":                   intp("Priority 0-10, default 5"),
+			"escalation_finding_id":      map[string]any{"type": "integer", "description": "escalation intent only: standalone finding id from escalation_candidates"},
+			"escalation_hypothesis":      str("escalation intent only: the concrete chain hypothesis to prove"),
+			"expected_impact":            str("escalation intent only: expected impact after the chain, e.g. account takeover / mass data / RCE"),
+			"tier":                       map[string]any{"type": "string", "enum": []string{"scout", "standard", "chain_lead", "alt_vendor", "candidate_prereq"}, "description": "optional execution tier: scout (4m fast read-only host/foothold profiling), standard (default), chain_lead (35m extended context + sub-probe offload for multi-stage chains), alt_vendor (alternate model family for doubtful-negative re-checks), candidate_prereq (focused prerequisite-first hunt for a needs_evidence finding)"},
 			"continuation_checkpoint_id": map[string]any{"type": "integer", "description": "optional node id of a prior ChainCheckpoint fact so a continuation worker resumes directly at the next hop"},
-			"hypothesis_id":         idp("optional: the hypotheses.id (from upsert_hypothesis/propose_hypothesis) this direction is a variant of. A direction whose hypothesis is CLOSED (refuted/blocked) is refused unless both new_evidence and reopen_reason are given (which reopens it)."),
-			"route_id":              intp("optional canonical_routes.id this intent exercises; combined with vuln_class it ties the intent to the hypothesis guard and the tested-classes backlog."),
-			"input_id":              intp("optional canonical_inputs.id this intent exercises; same guard/backlog linkage as route_id."),
-			"new_evidence":          str("optional: new fact/finding summary that invalidates a closed hypothesis' close_reason"),
-			"reopen_reason":         str("optional: why the closed hypothesis' close_reason no longer holds"),
+			"hypothesis_id":              idp("optional: the hypotheses.id (from upsert_hypothesis/propose_hypothesis) this direction is a variant of. A direction whose hypothesis is CLOSED (refuted/blocked) is refused unless both new_evidence and reopen_reason are given (which reopens it)."),
+			"route_id":                   intp("optional canonical_routes.id this intent exercises; combined with vuln_class it ties the intent to the hypothesis guard and the tested-classes backlog."),
+			"input_id":                   intp("optional canonical_inputs.id this intent exercises; same guard/backlog linkage as route_id."),
+			"new_evidence":               str("optional: new fact/finding summary that invalidates a closed hypothesis' close_reason"),
+			"reopen_reason":              str("optional: why the closed hypothesis' close_reason no longer holds"),
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -1858,7 +1858,16 @@ func (t *ToolSet) completionBlock() string {
 			cov = c
 		}
 	}
-	return completionBlockReasonWithRunning(open, running, cov, t.coverageDisabled)
+	// Evidence-quality leg: high/critical findings parked in
+	// quarantined/needs-evidence block completion even on coverage-off
+	// tasks (FindingHealthDigest counts them per exploration).
+	var stuckHigh []db.StuckFinding
+	if t.ts != nil {
+		if fh, err := t.ts.FindingHealthDigest(); err == nil {
+			stuckHigh = fh.StuckHigh
+		}
+	}
+	return completionBlockReasonFull(open, running, cov, t.coverageDisabled, stuckHigh)
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
