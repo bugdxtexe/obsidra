@@ -28,9 +28,15 @@ import { api } from "@/lib/api";
 import type { Activity, InterceptPending } from "@/lib/types";
 
 // ---- per-agent lane color (planner + work#1/#2/#3 …) ---------------------------
-const workerColors = ["bg-sky-600", "bg-violet-600", "bg-teal-600", "bg-pink-600", "bg-orange-600"];
+const workerColors = [
+  "bg-cyan-400 shadow-[0_0_8px_rgb(34_211_238/0.8)]",
+  "bg-violet-500 shadow-[0_0_8px_rgb(168_85_247/0.8)]",
+  "bg-teal-300 shadow-[0_0_8px_rgb(45_212_191/0.8)]",
+  "bg-fuchsia-500 shadow-[0_0_8px_rgb(255_77_255/0.8)]",
+  "bg-orange-400 shadow-[0_0_8px_rgb(255_154_61/0.8)]",
+];
 function workerColor(name: string): string {
-  if (name === "planner") return "bg-amber-600"; // the intent generator, distinct
+  if (name === "planner") return "bg-amber-500 shadow-[0_0_8px_rgb(255_176_32/0.85)]"; // the intent generator, distinct
   if (name === "mainagent") return "bg-primary";
   const m = /#(\d+)/.exec(name);
   const i = m ? (parseInt(m[1], 10) - 1) % workerColors.length : 0;
@@ -485,7 +491,7 @@ function ToolBlock({
     <section
       ref={targetRef}
       aria-label={focused ? `Focused tool call #${use?.seq}` : undefined}
-      className={focused ? "rounded-lg border-2 border-primary bg-primary/5 p-3 text-xs" : "text-xs"}
+      className={focused ? "rounded-lg border-2 border-primary bg-primary/5 p-3 text-xs shadow-[0_0_18px_-6px_rgb(168_85_247/0.7)]" : "text-xs"}
     >
       <button type="button" onClick={toggle} className="flex w-full items-start gap-2 py-1 text-left hover:bg-muted/40">
         <span className="mt-0.5 text-muted-foreground">
@@ -664,7 +670,7 @@ function UserRow({
           </div>
         )}
         {text && (
-          <div className="min-w-0 max-w-full whitespace-pre-wrap rounded-lg rounded-tr-sm bg-primary px-3 py-1.5 text-sm text-primary-foreground [overflow-wrap:anywhere]">
+          <div className="min-w-0 max-w-full whitespace-pre-wrap rounded-lg rounded-tr-sm bg-[linear-gradient(135deg,var(--primary),var(--signal-2))] px-3 py-1.5 text-sm text-primary-foreground shadow-[0_0_16px_-4px_rgb(168_85_247/0.65)] [overflow-wrap:anywhere]">
             {text}
           </div>
         )}

@@ -46,10 +46,10 @@ function KindBadge({ kind }: { kind: AssetInterceptKind }) {
       variant="outline"
       className={
         cidr
-          ? "border-sky-400 text-sky-600"
+          ? "border-sky-400/80 text-sky-600 shadow-[0_0_12px_-2px_rgb(56_189_248/0.55)] dark:text-sky-300"
           : fuzzy
-            ? "border-amber-400 text-amber-600"
-            : "border-emerald-400 text-emerald-600"
+            ? "border-amber-400/80 text-amber-600 shadow-[0_0_12px_-2px_rgb(255_154_61/0.55)] dark:text-amber-300"
+            : "border-emerald-400/80 text-emerald-600 shadow-[0_0_12px_-2px_rgb(0_255_163/0.5)] dark:text-emerald-300"
       }
     >
       {KIND_LABEL[kind]}

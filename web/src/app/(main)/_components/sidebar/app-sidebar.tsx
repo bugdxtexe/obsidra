@@ -42,7 +42,7 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
           <SidebarMenuItem>
             <SidebarMenuButton asChild size="lg" className="h-auto py-1.5 hover:bg-transparent">
               <Link prefetch={false} href="/function/tasks" className="group/brand">
-                <span className="relative flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-[linear-gradient(145deg,#1b1826,#08080b)] p-1 ring-1 ring-white/10 transition-[box-shadow,border-color] duration-200 group-hover/brand:ring-[var(--signal-line)]">
+                <span className="relative flex size-9 shrink-0 items-center justify-center rounded-[10px] bg-[linear-gradient(145deg,#241536,#0a0618)] p-1 shadow-[0_0_16px_-4px_rgb(168_85_247/0.65)] ring-1 ring-white/10 transition-[box-shadow,border-color] duration-300 group-hover/brand:shadow-[0_0_24px_-4px_rgb(255_77_255/0.7)] group-hover/brand:ring-[var(--signal-line)]">
                   <ObsidraLogo size={29} interactive={false} />
                 </span>
                 <span className="grid min-w-0 flex-1 text-left leading-none group-data-[collapsible=icon]:hidden">

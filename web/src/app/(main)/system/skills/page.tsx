@@ -652,7 +652,7 @@ export default function SkillsPage() {
     return (
       <div key="__inline_create__" className="flex items-center gap-1 py-0.5 pr-2" style={{ paddingLeft: indent }}>
         {creating?.kind === "dir" ? (
-          <FolderIcon className="size-3.5 shrink-0 text-amber-500" />
+          <FolderIcon className="size-3.5 shrink-0 text-amber-400 [filter:drop-shadow(0_0_5px_rgb(255_176_32/0.7))]" />
         ) : (
           <FileTextIcon className="size-3.5 shrink-0 text-muted-foreground" />
         )}
@@ -695,9 +695,9 @@ export default function SkillsPage() {
             >
               <ChevronRightIcon className={cn("size-3.5 shrink-0 transition-transform", open && "rotate-90")} />
               {open ? (
-                <FolderOpenIcon className="size-3.5 shrink-0 text-amber-500" />
+                <FolderOpenIcon className="size-3.5 shrink-0 text-amber-400 [filter:drop-shadow(0_0_5px_rgb(255_176_32/0.7))]" />
               ) : (
-                <FolderIcon className="size-3.5 shrink-0 text-amber-500" />
+                <FolderIcon className="size-3.5 shrink-0 text-amber-400 [filter:drop-shadow(0_0_5px_rgb(255_176_32/0.7))]" />
               )}
               <span className="min-w-0 flex-1 truncate" title={node.path}>
                 {node.name}
@@ -809,7 +809,7 @@ export default function SkillsPage() {
           <Popover>
             <PopoverTrigger asChild>
               <Button size="sm" variant="outline" className="ml-auto">
-                <AlertTriangleIcon className="size-3.5 text-amber-500" />
+                <AlertTriangleIcon className="size-3.5 text-amber-400 [filter:drop-shadow(0_0_6px_rgb(255_154_61/0.8))]" />
                 {missing.length} missed calls
               </Button>
             </PopoverTrigger>

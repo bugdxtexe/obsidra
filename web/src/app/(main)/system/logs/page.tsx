@@ -60,13 +60,13 @@ const MOCK_LOGS: LogLine[] = [
 
 const levelTone: Record<LogLine["level"], string> = {
   info: "text-foreground/80",
-  warn: "text-amber-600 dark:text-amber-400",
-  error: "text-red-600 dark:text-red-400",
+  warn: "text-amber-600 [text-shadow:0_0_10px_rgb(255_154_61/0.4)] dark:text-amber-300",
+  error: "text-red-600 [text-shadow:0_0_10px_rgb(255_56_96/0.45)] dark:text-rose-300",
 };
 const levelDot: Record<LogLine["level"], string> = {
   info: "bg-muted-foreground/40",
-  warn: "bg-amber-500",
-  error: "bg-red-500",
+  warn: "bg-amber-400 shadow-[0_0_6px_rgb(255_176_32/0.85)]",
+  error: "bg-rose-500 shadow-[0_0_6px_rgb(255_56_96/0.9)]",
 };
 
 function fmtTime(ts: string) {
@@ -237,8 +237,8 @@ export default function LogsPage() {
             Clear
           </Button>
           <span className="ml-auto text-xs text-muted-foreground">
-            {counts.total} lines · <span className="text-amber-600 dark:text-amber-400">{counts.warn} warnings</span> ·{" "}
-            <span className="text-red-600 dark:text-red-400">{counts.error} errors</span>
+            {counts.total} lines · <span className="text-amber-600 [text-shadow:0_0_10px_rgb(255_154_61/0.4)] dark:text-amber-300">{counts.warn} warnings</span> ·{" "}
+            <span className="text-red-600 [text-shadow:0_0_10px_rgb(255_56_96/0.45)] dark:text-rose-300">{counts.error} errors</span>
           </span>
         </div>
 

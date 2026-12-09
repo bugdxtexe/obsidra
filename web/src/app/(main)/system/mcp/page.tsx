@@ -537,7 +537,7 @@ export default function MCPPage() {
           </div>
 
           {freshToken ? (
-            <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3">
+            <div className="rounded-md border border-amber-400/50 bg-amber-500/10 p-3 shadow-[0_0_18px_-6px_rgb(255_154_61/0.5)]">
               <p className="font-medium text-xs">Copy this token now. It is not shown again.</p>
               <div className="mt-2 flex items-center gap-2">
                 <code className="min-w-0 flex-1 truncate rounded bg-background/70 px-2 py-1 font-mono text-xs">

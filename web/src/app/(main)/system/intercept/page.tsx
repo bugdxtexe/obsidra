@@ -60,7 +60,7 @@ function JudgeSparkbars({ daily }: { daily: JudgeDayUsage[] }) {
           <div
             key={d.date}
             title={`${d.date} · ${d.calls} calls · ${fmtTokens(total)} tokens`}
-            className="min-w-[2px] flex-1 rounded-sm bg-violet-500/60 hover:bg-violet-500"
+            className="min-w-[2px] flex-1 rounded-sm bg-gradient-to-b from-violet-400 to-fuchsia-500/70 shadow-[0_0_6px_rgb(168_85_247/0.55)] transition-all hover:from-violet-300 hover:to-fuchsia-400"
             style={{ height: `${h}%` }}
           />
         );
@@ -149,7 +149,7 @@ function ActionBadge({ action }: { action: InterceptAction }) {
   if (action === "allow") return <Badge variant="secondary">Allow</Badge>;
   if (action === "deny") return <Badge variant="destructive">Deny</Badge>;
   return (
-    <Badge variant="outline" className="border-amber-400 text-amber-600">
+    <Badge variant="outline" className="border-amber-400/70 text-amber-600 shadow-[0_0_12px_-2px_rgb(255_154_61/0.55)] dark:text-amber-300">
       Ask
     </Badge>
   );
@@ -254,11 +254,11 @@ function JudgeCard() {
       {/* Enable switch - its own highlighted bar */}
       <div
         className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-3 ${
-          cfg.enabled ? "border-violet-400/50 bg-violet-50/40 dark:bg-violet-950/20" : "bg-muted/40"
+          cfg.enabled ? "border-violet-400/60 bg-violet-50/40 shadow-[0_0_20px_-6px_rgb(168_85_247/0.55)] dark:bg-violet-950/20" : "bg-muted/40"
         }`}
       >
         <div className="flex items-center gap-2.5">
-          <BotIcon className={`h-5 w-5 shrink-0 ${cfg.enabled ? "text-violet-600" : "text-muted-foreground"}`} />
+          <BotIcon className={`h-5 w-5 shrink-0 ${cfg.enabled ? "text-violet-500 [filter:drop-shadow(0_0_6px_rgb(168_85_247/0.7))]" : "text-muted-foreground"}`} />
           <div>
             <p className="text-sm font-semibold leading-tight">Model fallback approval</p>
             <p className="text-xs text-muted-foreground mt-0.5">
@@ -642,14 +642,14 @@ export default function InterceptPage() {
              are touched by neither) ---- */}
       <div
         className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 ${
-          scopeTools.length === 0 ? "border-amber-400/60 bg-amber-50/50 dark:bg-amber-950/20" : "bg-muted/40"
+          scopeTools.length === 0 ? "border-amber-400/60 bg-amber-50/50 shadow-[0_0_18px_-6px_rgb(255_154_61/0.5)] dark:bg-amber-950/20" : "bg-muted/40"
         }`}
       >
         <div className="flex min-w-0 items-center gap-2 text-sm">
           <ListFilterIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
           <span className="shrink-0 font-medium">Intercept scope</span>
           {scopeTools.length === 0 ? (
-            <span className="text-amber-700 dark:text-amber-500">
+            <span className="text-amber-700 [text-shadow:0_0_10px_rgb(255_154_61/0.4)] dark:text-amber-400">
               No tools enabled - neither the rules nor the model fallback will run
             </span>
           ) : (
@@ -849,7 +849,7 @@ export default function InterceptPage() {
               />
               {regexErr && <p className="text-xs text-destructive mt-1">{regexErr}</p>}
               {regexWarn && (
-                <p className="text-xs text-amber-600 mt-1">
+                <p className="text-xs text-amber-600 mt-1 [text-shadow:0_0_10px_rgb(255_154_61/0.35)]">
                   Uses Go RE2 extensions (e.g. <code className="font-mono">(?i)</code>) that the browser cannot preview;
                   the server validates it on submit
                 </p>

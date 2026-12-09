@@ -190,7 +190,7 @@ export function VerificationMailCard() {
     body = (
       <div className="flex flex-col gap-4">
         {settings?.warning && (
-          <p className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-amber-700 text-xs dark:text-amber-300">
+          <p className="flex items-start gap-2 rounded-lg border border-amber-400/50 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 shadow-[0_0_18px_-6px_rgb(255_154_61/0.5)] dark:text-amber-300">
             <TriangleAlertIcon className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
             <span>{settings.warning}</span>
           </p>

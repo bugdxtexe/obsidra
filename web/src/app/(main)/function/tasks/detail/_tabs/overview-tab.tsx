@@ -781,8 +781,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                     <span
                       className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${
                         c.kind === "allow"
-                          ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                          : "bg-red-500/15 text-red-600 dark:text-red-400"
+                          ? "bg-emerald-500/15 text-emerald-600 shadow-[0_0_10px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300"
+                          : "bg-rose-500/15 text-rose-600 shadow-[0_0_10px_-2px_rgb(255_56_96/0.55)] dark:text-rose-300"
                       }`}
                     >
                       {c.kind === "allow" ? "Allow" : "Deny"}
@@ -1414,8 +1414,8 @@ function TaskInterceptRulesCard({ taskId }: { taskId: string }) {
                   <span
                     className={`shrink-0 rounded px-1.5 py-0.5 text-xs ${
                       r.action === "allow"
-                        ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                        : "bg-red-500/15 text-red-600 dark:text-red-400"
+                        ? "bg-emerald-500/15 text-emerald-600 shadow-[0_0_10px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300"
+                        : "bg-rose-500/15 text-rose-600 shadow-[0_0_10px_-2px_rgb(255_56_96/0.55)] dark:text-rose-300"
                     }`}
                   >
                     {r.action === "allow" ? "Allow" : "Intercept"}

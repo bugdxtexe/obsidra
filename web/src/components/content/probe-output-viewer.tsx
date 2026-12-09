@@ -14,10 +14,10 @@ import { ScrollableJson } from "./json-value";
 import { TextBlock } from "./text-block";
 
 const BADGE_TONE: Record<ProbeBadge["tone"], string> = {
-  ok: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
-  info: "border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300",
-  warn: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400",
-  error: "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-400",
+  ok: "border-emerald-400/45 bg-emerald-500/12 text-emerald-700 shadow-[0_0_10px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
+  info: "border-cyan-400/45 bg-cyan-500/12 text-cyan-700 shadow-[0_0_10px_-2px_rgb(34_211_238/0.5)] dark:text-cyan-300",
+  warn: "border-amber-400/45 bg-amber-500/12 text-amber-700 shadow-[0_0_10px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300",
+  error: "border-rose-400/45 bg-rose-500/12 text-rose-700 shadow-[0_0_10px_-2px_rgb(255_56_96/0.55)] dark:text-rose-300",
   neutral: "border-border bg-muted text-muted-foreground",
 };
 
