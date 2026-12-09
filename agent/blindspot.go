@@ -8,18 +8,44 @@ import (
 	"obsidra/db"
 )
 
+// blindspotSignals is the deterministic Tier-0 audit result: rendered text
+// for the planner, the fired trigger names, a compact evidence pack for the
+// optional Tier-1 LLM synthesis, and the evidence IDs the pack cites (the
+// LLM validator only accepts directives citing one of these).
+type blindspotSignals struct {
+	text     string
+	triggers []string
+	evidence string
+	ids      map[int64]bool
+}
+
+func BuildPlannerBlindspotAudit(overview map[string]any, roundCount int) string {
+	return computeBlindspot(overview, roundCount).text
+}
+
+// BuildPlannerBlindspotAuditEx is BuildPlannerBlindspotAudit plus the fired
+// trigger names, so the planner can log the firing and gate Tier-1 LLM
+// synthesis on real triggers (periodic-only fires stay deterministic-only).
+func BuildPlannerBlindspotAuditEx(overview map[string]any, roundCount int) (string, []string) {
+	s := computeBlindspot(overview, roundCount)
+	return s.text, s.triggers
+}
+
 // BuildPlannerBlindspotAudit inspects graph_overview deterministically and emits
 // a read-only metacognitive Blindspot & Divergence audit block whenever:
 //   - class monoculture is detected (top 2 classes >= 65% of >= 8 intents while
 //     target-matched classes remain untested), OR
 //   - a zero-finding plateau occurs (>= 6 completed intents / facts with 0 findings), OR
+//   - the triage pile is stuck (quarantined/needs-evidence findings, esp. high
+//     severity), workers are stall-blocked, or one tool concentrates failures, OR
 //   - every 8th planner round.
 //
-// Zero LLM calls; forces the planner to audit unvalidated assumptions and diverge
-// onto orthogonal surfaces/classes instead of repeating local probes.
-func BuildPlannerBlindspotAudit(overview map[string]any, roundCount int) string {
+// Tier 0 is zero-LLM: forces the planner to audit unvalidated assumptions and
+// diverge onto orthogonal surfaces/classes instead of repeating local probes.
+// Tier 1 (blindspot_llm.go) may add evidence-cited directives on real triggers.
+func computeBlindspot(overview map[string]any, roundCount int) blindspotSignals {
 	if len(overview) == 0 {
-		return ""
+		return blindspotSignals{}
 	}
 
 	findingsTotal := intFromAny(overview["findings_total"])
@@ -132,16 +158,58 @@ func BuildPlannerBlindspotAudit(overview map[string]any, roundCount int) string 
 		}
 	}
 
-	if !monoculture && !plateau && !periodic && !hostFixation && !trapBurn && !scoutUnderuse {
-		return ""
+	// Triage-pile and worker-failure diagnostics (finding_health /
+	// activity_health overview blocks): the promotion gate keeps confirmed
+	// findings clean, but quarantined/needs-evidence findings otherwise rot
+	// unaggregated, and stall-blocked workers / concentrated tool failures
+	// were invisible to planning. Thresholds are per-exploration counts.
+	fh, hasFH := parseFindingHealth(overview["finding_health"])
+	unresolved := fh.Counts[db.FindingQuarantined] + fh.Counts[db.FindingNeedsEvidence]
+	quarantinePile := hasFH && (unresolved >= 5 || len(fh.StuckHigh) >= 2)
+	stallBlocks, topTools := parseActivityHealth(overview["activity_health"])
+	stallStorm := stallBlocks >= 10
+	toolFailure := len(topTools) > 0 && topTools[0].Errors >= 25
+
+	if !monoculture && !plateau && !periodic && !hostFixation && !trapBurn && !scoutUnderuse && !quarantinePile && !stallStorm && !toolFailure {
+		return blindspotSignals{}
+	}
+	var triggers []string
+	if monoculture {
+		triggers = append(triggers, "monoculture")
+	}
+	if plateau {
+		triggers = append(triggers, "plateau")
+	}
+	if hostFixation {
+		triggers = append(triggers, "host_fixation")
+	}
+	if trapBurn {
+		triggers = append(triggers, "trap_burn")
+	}
+	if scoutUnderuse {
+		triggers = append(triggers, "scout_underuse")
+	}
+	if quarantinePile {
+		triggers = append(triggers, "quarantine_pile")
+	}
+	if stallStorm {
+		triggers = append(triggers, "stall_storm")
+	}
+	if toolFailure {
+		triggers = append(triggers, "tool_failure")
+	}
+	if periodic {
+		triggers = append(triggers, "periodic")
 	}
 
 	// Collect blocked hypotheses (candidates for reopening when blockers clear).
 	var blockedHyps []string
+	var blockedIDs []int64
 	if ch, ok := overview["closed_hypotheses"].([]map[string]any); ok {
 		for _, h := range ch {
 			if fmt.Sprint(h["state"]) == "blocked" {
 				blockedHyps = append(blockedHyps, fmt.Sprintf("#%v (%v: %s)", h["id"], h["vuln_class"], clipChainStr(fmt.Sprint(h["close_reason"]), 90)))
+				blockedIDs = append(blockedIDs, int64(intFromAny(h["id"])))
 			}
 		}
 	}
@@ -183,6 +251,22 @@ func BuildPlannerBlindspotAudit(overview map[string]any, roundCount int) string 
 		}
 		b.WriteString(fmt.Sprintf("- **Scout funnel unused**: %d unprobed hosts remain with 0 `tier=\"scout\"` intents dispatched. Run `wide_scope_triage` or dispatch cheap 4-minute `tier=\"scout\"` intents before spending heavy `standard` workers.%s\n", unprobedHosts, extra))
 	}
+	if quarantinePile {
+		var stuck []string
+		for _, sf := range fh.StuckHigh {
+			stuck = append(stuck, fmt.Sprintf("finding #%d (node #%d, %s, %s, %dd old)", sf.FindingID, sf.NodeID, sf.Severity, sf.Status, sf.AgeDays))
+		}
+		b.WriteString(fmt.Sprintf("- **Triage pile stuck**: %d unresolved findings (%d quarantined, %d needs-evidence%s). High/critical parked: %s. Revive stuck highs with a deepen intent (new evidence or account) or record why each stays parked — quarantined findings otherwise never resurface.\n",
+			unresolved, fh.Counts[db.FindingQuarantined], fh.Counts[db.FindingNeedsEvidence], oldestSuffix(fh.OldestUnresolvedDays), strings.Join(stuck, "; ")))
+	}
+	if stallStorm {
+		b.WriteString(fmt.Sprintf("- **Worker stall blocks (%d)**: workers executed many probes without persisting a fact/capability/hypothesis and were hook-blocked. Direct workers on affected routes to bank observations with record_fact first, then probe — repeated probing without banking is burned turns, not coverage.\n", stallBlocks))
+	}
+	if toolFailure {
+		t := topTools[0]
+		b.WriteString(fmt.Sprintf("- **Tool failure concentration**: %s failed %d times in this exploration (latest activity #%d: %s). Fix the route/tool (or steer workers around it) before dispatching more work that depends on it.\n",
+			t.Tool, t.Errors, t.SampleID, clipChainStr(t.Sample, 140)))
+	}
 	if len(saturatedNames) > 0 {
 		b.WriteString("- **Saturated hosts (do NOT add more intents without a brand-new credential/foothold)**: " + strings.Join(saturatedNames, ", ") + ".\n")
 	}
@@ -198,8 +282,149 @@ func BuildPlannerBlindspotAudit(overview map[string]any, roundCount int) string 
 		}
 		b.WriteString("- **Unprofiled hosts without endpoints**: " + strings.Join(unprofiled, ", ") + ". Dispatch cheap 4-minute `tier=\"scout\"` intents before committing deep workers.\n")
 	}
+	b.WriteString("- **Accountability**: act on at least one directive above this round (dispatch), or record_fact with summary \"blindspot-waiver: <reason>\" stating why divergence does not apply. A waiver repeated without new evidence is itself a blindspot — change approach (alt_vendor second opinion, different class/host, or revive a stuck finding).\n")
 	b.WriteString("- **Required divergence check**: Question 3 assumptions before dispatching: (1) did a 403/404 come from edge/CDN normalization rather than backend auth? (2) did you test alternate HTTP verbs/content-types (PUT/PATCH/JSON/GraphQL/multipart) and cross-tenant/multi-role state transitions? (3) for any single doubtful negative on a high-value route, dispatch one `tier=\"alt_vendor\"` second-opinion intent instead of repeating the same phrasing.\n")
+
+	sig := blindspotSignals{text: b.String(), triggers: triggers, ids: map[int64]bool{}}
+	for _, id := range blockedIDs {
+		if id > 0 {
+			sig.ids[id] = true
+		}
+	}
+	for _, sf := range fh.StuckHigh {
+		if sf.FindingID > 0 {
+			sig.ids[sf.FindingID] = true
+		}
+		if sf.NodeID > 0 {
+			sig.ids[sf.NodeID] = true
+		}
+	}
+	for _, t := range topTools {
+		if t.SampleID > 0 {
+			sig.ids[t.SampleID] = true
+		}
+	}
+	sig.evidence = blindspotEvidencePack(sig, overview, fh, stallBlocks, topTools, topLabels, starved, totalDispatched, saturatedNames, unprobedHosts, blockedHyps, unprofiled)
+	return sig
+}
+
+func oldestSuffix(days int) string {
+	if days <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(", oldest %dd", days)
+}
+
+// blindspotEvidencePack renders the compact, citation-ready fact set handed
+// to Tier-1 LLM synthesis. Every numeric ID in it is registered in sig.ids
+// except blocked-hypothesis/activity IDs already added by the caller paths.
+func blindspotEvidencePack(sig blindspotSignals, overview map[string]any, fh db.FindingHealth, stallBlocks int, topTools []db.ToolErrorCount, topLabels, starved []string, totalDispatched int, saturatedNames []string, unprobedHosts int, blockedHyps, unprofiled []string) string {
+	var b strings.Builder
+	b.WriteString("triggers: " + strings.Join(sig.triggers, ",") + "\n")
+	if len(topLabels) > 0 {
+		b.WriteString(fmt.Sprintf("top_classes: %s of %d dispatched intents\n", strings.Join(topLabels, " + "), totalDispatched))
+	}
+	if len(starved) > 0 {
+		b.WriteString("starved_classes: " + strings.Join(starved, ", ") + "\n")
+	}
+	if len(saturatedNames) > 0 {
+		b.WriteString("saturated_hosts: " + strings.Join(saturatedNames, ", ") + "\n")
+	}
+	if unprobedHosts > 0 {
+		b.WriteString(fmt.Sprintf("unprobed_hosts: %d\n", unprobedHosts))
+	}
+	if len(blockedHyps) > 0 {
+		b.WriteString("blocked_hypotheses: " + strings.Join(blockedHyps, "; ") + "\n")
+	}
+	if len(unprofiled) > 0 {
+		if len(unprofiled) > 5 {
+			unprofiled = unprofiled[:5]
+		}
+		b.WriteString("unprofiled_hosts: " + strings.Join(unprofiled, ", ") + "\n")
+	}
+	if len(fh.Counts) > 0 {
+		b.WriteString(fmt.Sprintf("finding_counts: quarantined=%d needs_evidence=%d confirmed=%d duplicate=%d oldest_unresolved_days=%d\n",
+			fh.Counts[db.FindingQuarantined], fh.Counts[db.FindingNeedsEvidence], fh.Counts[db.FindingConfirmed], fh.Counts[db.FindingDuplicate], fh.OldestUnresolvedDays))
+	}
+	for _, sf := range fh.StuckHigh {
+		b.WriteString(fmt.Sprintf("stuck_finding #%d node #%d %s %s age=%dd\n", sf.FindingID, sf.NodeID, sf.Severity, sf.Status, sf.AgeDays))
+	}
+	if stallBlocks > 0 {
+		b.WriteString(fmt.Sprintf("stall_blocks: %d\n", stallBlocks))
+	}
+	for _, t := range topTools {
+		b.WriteString(fmt.Sprintf("tool_errors: %s=%d latest_activity #%d\n", t.Tool, t.Errors, t.SampleID))
+	}
 	return b.String()
+}
+
+// parseFindingHealth accepts the in-process db.FindingHealth value placed by
+// graphOverviewData, plus the plain map shape used in tests.
+func parseFindingHealth(v any) (db.FindingHealth, bool) {
+	switch fh := v.(type) {
+	case db.FindingHealth:
+		return fh, true
+	case *db.FindingHealth:
+		if fh != nil {
+			return *fh, true
+		}
+	case map[string]any:
+		out := db.FindingHealth{Counts: map[string]int{}}
+		switch c := fh["counts"].(type) {
+		case map[string]int:
+			out.Counts = c
+		case map[string]any:
+			for k, cv := range c {
+				out.Counts[k] = intFromAny(cv)
+			}
+		}
+		out.OldestUnresolvedDays = intFromAny(fh["oldest_unresolved_days"])
+		switch stuck := fh["stuck_high"].(type) {
+		case []db.StuckFinding:
+			out.StuckHigh = stuck
+		case []any:
+			for _, raw := range stuck {
+				if m, ok := raw.(map[string]any); ok {
+					out.StuckHigh = append(out.StuckHigh, db.StuckFinding{
+						FindingID: int64(intFromAny(m["finding_id"])),
+						NodeID:    int64(intFromAny(m["node_id"])),
+						Status:    fmt.Sprint(m["status"]),
+						Severity:  fmt.Sprint(m["severity"]),
+						AgeDays:   intFromAny(m["age_days"]),
+					})
+				}
+			}
+		}
+		return out, true
+	}
+	return db.FindingHealth{}, false
+}
+
+// parseActivityHealth extracts stall_blocks and top tool errors from the
+// activity_health overview block (in-process Go values or test map shapes).
+func parseActivityHealth(v any) (int, []db.ToolErrorCount) {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return 0, nil
+	}
+	stall := intFromAny(m["stall_blocks"])
+	var tools []db.ToolErrorCount
+	switch list := m["top_tool_errors"].(type) {
+	case []db.ToolErrorCount:
+		tools = list
+	case []any:
+		for _, raw := range list {
+			if mm, ok := raw.(map[string]any); ok {
+				tools = append(tools, db.ToolErrorCount{
+					Tool:     fmt.Sprint(mm["tool"]),
+					Errors:   intFromAny(mm["errors"]),
+					Sample:   fmt.Sprint(mm["sample"]),
+					SampleID: int64(intFromAny(mm["sample_id"])),
+				})
+			}
+		}
+	}
+	return stall, tools
 }
 
 func intFromAny(v any) int {

@@ -1942,6 +1942,125 @@ func (s *ExplorationStore) ActivityDetail(id int64) (string, error) {
 	return d.String, err
 }
 
+// ToolErrorCount is one tool's error total in an exploration digest.
+type ToolErrorCount struct {
+	Tool     string `json:"tool"`
+	Errors   int    `json:"errors"`
+	Sample   string `json:"sample,omitempty"`
+	SampleID int64  `json:"sample_id,omitempty"`
+}
+
+// ActivityDigest aggregates failure evidence for the planner blindspot audit:
+// stall-check hook blocks (workers probing without persisting facts) and the
+// top erroring tools with a representative error summary each. Counts are
+// per-exploration and all-time; the sample is the newest error for that tool.
+func (s *ExplorationStore) ActivityDigest() (stallBlocks int, topTools []ToolErrorCount, err error) {
+	if err := s.db.QueryRow(`SELECT count(*) FROM activity
+WHERE exploration_id=$1 AND is_error AND summary LIKE '%stall check%'`, s.expID).Scan(&stallBlocks); err != nil {
+		return 0, nil, err
+	}
+	rows, err := s.db.Query(`SELECT tool, count(*) AS errs FROM activity
+WHERE exploration_id=$1 AND kind='tool_result' AND is_error AND tool <> ''
+GROUP BY tool ORDER BY errs DESC LIMIT 5`, s.expID)
+	if err != nil {
+		return stallBlocks, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var tc ToolErrorCount
+		if err := rows.Scan(&tc.Tool, &tc.Errors); err != nil {
+			return stallBlocks, nil, err
+		}
+		topTools = append(topTools, tc)
+	}
+	if err := rows.Err(); err != nil {
+		return stallBlocks, nil, err
+	}
+	for i := range topTools {
+		var sample sql.NullString
+		var sampleID int64
+		err := s.db.QueryRow(`SELECT id, summary FROM activity
+WHERE exploration_id=$1 AND kind='tool_result' AND is_error AND tool=$2 ORDER BY id DESC LIMIT 1`,
+			s.expID, topTools[i].Tool).Scan(&sampleID, &sample)
+		if err == nil {
+			topTools[i].SampleID = sampleID
+			topTools[i].Sample = sample.String
+		}
+	}
+	return stallBlocks, topTools, nil
+}
+
+// StuckFinding is one high/critical finding parked in quarantined/needs_evidence.
+type StuckFinding struct {
+	FindingID int64  `json:"finding_id"`
+	NodeID    int64  `json:"node_id"`
+	Status    string `json:"status"`
+	Severity  string `json:"severity"`
+	AgeDays   int    `json:"age_days"`
+}
+
+// FindingHealth is the per-exploration triage-health digest for the planner
+// blindspot audit: status counts, the oldest unresolved (quarantined /
+// needs-evidence) age, and the oldest high/critical stuck findings. The
+// promotion gate keeps confirmed findings clean; this surfaces the pile the
+// gate leaves behind, which nothing else aggregates for the planner.
+type FindingHealth struct {
+	Counts               map[string]int `json:"counts"`
+	OldestUnresolvedDays int            `json:"oldest_unresolved_days,omitempty"`
+	StuckHigh            []StuckFinding `json:"stuck_high,omitempty"`
+}
+
+// FindingHealthDigest computes FindingHealth for this exploration.
+func (s *ExplorationStore) FindingHealthDigest() (FindingHealth, error) {
+	h := FindingHealth{Counts: map[string]int{}}
+	rows, err := s.db.Query(`SELECT f.status, count(*) FROM findings f
+JOIN exploration_nodes n ON n.id = f.node_id
+WHERE n.exploration_id = $1 GROUP BY f.status`, s.expID)
+	if err != nil {
+		return h, err
+	}
+	for rows.Next() {
+		var st string
+		var c int
+		if err := rows.Scan(&st, &c); err != nil {
+			rows.Close()
+			return h, err
+		}
+		h.Counts[st] = c
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return h, err
+	}
+	var oldest sql.NullTime
+	if err := s.db.QueryRow(`SELECT min(f.created_at) FROM findings f
+JOIN exploration_nodes n ON n.id = f.node_id
+WHERE n.exploration_id = $1 AND f.status IN ('quarantined', 'needs_evidence')`, s.expID).Scan(&oldest); err != nil {
+		return h, err
+	}
+	if oldest.Valid {
+		h.OldestUnresolvedDays = int(time.Since(oldest.Time).Hours() / 24)
+	}
+	srows, err := s.db.Query(`SELECT f.id, f.node_id, f.status, f.severity, f.created_at FROM findings f
+JOIN exploration_nodes n ON n.id = f.node_id
+WHERE n.exploration_id = $1 AND f.status IN ('quarantined', 'needs_evidence') AND f.severity IN ('high', 'critical')
+ORDER BY f.created_at ASC LIMIT 5`, s.expID)
+	if err != nil {
+		return h, err
+	}
+	defer srows.Close()
+	for srows.Next() {
+		var sf StuckFinding
+		var created time.Time
+		if err := srows.Scan(&sf.FindingID, &sf.NodeID, &sf.Status, &sf.Severity, &created); err != nil {
+			return h, err
+		}
+		sf.AgeDays = int(time.Since(created).Hours() / 24)
+		h.StuckHigh = append(h.StuckHigh, sf)
+	}
+	return h, srows.Err()
+}
+
 // scanTrace reads the summary-only column set shared by the worker-trace tools
 // (ActivityTrace / ActivityTraceSearch). Detail is never selected here — it is
 // pulled separately, on demand, via ActivityByIDs.

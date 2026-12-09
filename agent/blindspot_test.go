@@ -54,3 +54,77 @@ func TestBuildPlannerBlindspotAuditDetectsClassMonocultureAndBlockedHypotheses(t
 		t.Fatalf("expected quiet audit on balanced non-periodic round, got:\n%s", quiet)
 	}
 }
+
+func TestBlindspotQuarantinePileAndStallStorm(t *testing.T) {
+	overview := map[string]any{
+		"findings_total": 4,
+		"finding_health": map[string]any{
+			"counts":                 map[string]any{"quarantined": 5, "needs_evidence": 2, "confirmed": 4},
+			"oldest_unresolved_days": 9,
+			"stuck_high": []any{
+				map[string]any{"finding_id": 2231, "node_id": 901, "status": "quarantined", "severity": "critical", "age_days": 9},
+				map[string]any{"finding_id": 2232, "node_id": 902, "status": "needs_evidence", "severity": "high", "age_days": 4},
+			},
+		},
+		"activity_health": map[string]any{
+			"stall_blocks": 14,
+			"top_tool_errors": []any{
+				map[string]any{"tool": "ExecuteExtraTool", "errors": 40, "sample_id": 777, "sample": "CDP timeout"},
+			},
+		},
+	}
+
+	sig := computeBlindspot(overview, 3)
+	if sig.text == "" {
+		t.Fatal("expected audit to fire on quarantine pile + stall storm")
+	}
+	for _, want := range []string{"Triage pile stuck", "finding #2231", "Worker stall blocks (14)", "ExecuteExtraTool", "blindspot-waiver"} {
+		if !strings.Contains(sig.text, want) {
+			t.Errorf("audit missing %q:\n%s", want, sig.text)
+		}
+	}
+	for _, trig := range []string{"quarantine_pile", "stall_storm", "tool_failure"} {
+		found := false
+		for _, got := range sig.triggers {
+			if got == trig {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("expected trigger %q in %v", trig, sig.triggers)
+		}
+	}
+	for _, id := range []int64{2231, 901, 777} {
+		if !sig.ids[id] {
+			t.Errorf("expected evidence id %d registered for LLM citation validation", id)
+		}
+	}
+	if !strings.Contains(sig.evidence, "stuck_finding #2231") {
+		t.Errorf("evidence pack missing stuck finding line:\n%s", sig.evidence)
+	}
+
+	// Ex wrapper must surface the same triggers for the planner firing log.
+	text, triggers := BuildPlannerBlindspotAuditEx(overview, 3)
+	if text == "" || len(triggers) == 0 {
+		t.Fatalf("Ex wrapper returned empty text/triggers")
+	}
+}
+
+func TestValidateBlindspotLLM(t *testing.T) {
+	ids := map[int64]bool{2231: true, 777: true}
+	if _, ok := validateBlindspotLLM("- Revive finding #2231 with a deepen intent", ids); !ok {
+		t.Fatal("cited output should validate")
+	}
+	if _, ok := validateBlindspotLLM("- Try other vulnerability classes", ids); ok {
+		t.Fatal("uncited output must be rejected")
+	}
+	if _, ok := validateBlindspotLLM("- Revive finding #9999", ids); ok {
+		t.Fatal("output citing an unknown id must be rejected")
+	}
+	if _, ok := validateBlindspotLLM("", ids); ok {
+		t.Fatal("empty output must be rejected")
+	}
+	if _, ok := validateBlindspotLLM("- #2231 "+strings.Repeat("x", blindspotLLMMaxRunes), ids); ok {
+		t.Fatal("overlong output must be rejected")
+	}
+}

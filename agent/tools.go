@@ -855,6 +855,21 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		findingList = append(findingList, m)
 	}
 	out["finding_list"] = findingList
+	// finding_health / activity_health: triage-pile and worker-failure digests
+	// for the blindspot audit. finding_list above is a newest-10 window that
+	// skips quarantined rows; these blocks aggregate the whole pile (status
+	// counts, oldest unresolved age, stuck high/critical findings) and the
+	// exploration's stall-block / tool-error totals. Errors degrade silently:
+	// the blocks are simply absent, matching other overview sections.
+	if fh, herr := t.ts.FindingHealthDigest(); herr == nil && len(fh.Counts) > 0 {
+		out["finding_health"] = fh
+	}
+	if stallBlocks, topTools, derr := t.ts.ActivityDigest(); derr == nil && (stallBlocks > 0 || len(topTools) > 0) {
+		out["activity_health"] = map[string]any{
+			"stall_blocks":    stallBlocks,
+			"top_tool_errors": topTools,
+		}
+	}
 	// recent_facts: the newest window of non-folded facts (≤N; factNodes is ordered by id descending, i.e. newest first). Ones already folded into a
 	// digest and still cold (hidden) go to cold_digests and are not repeated here. Each is {id, summary, from_intent?,
 	// confidence?}; use node_detail(id) for details such as evidence. Page further back with list_facts.
