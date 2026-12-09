@@ -1,0 +1,75 @@
+package server
+
+import (
+	"strings"
+	"testing"
+)
+
+const missedReviewSample = "# What Did We Miss?\n\n## Final Verdict\n- Hunt coverage: Incomplete\n\n```json\n{\"verdict\":\"incomplete\",\"actions\":[{\"priority\":\"P1\",\"summary\":\"Revive quarantined critical finding with deepen intent\",\"evidence_ids\":[2231]},{\"priority\":\"P2\",\"summary\":\"Probe untested scoped assets from list_untested_assets\",\"evidence_ids\":[901]},{\"priority\":\"P3\",\"summary\":\"Low value cleanup task that must not be created\",\"evidence_ids\":[901]}]}\n```\n"
+
+func TestParseMissedReviewExtractsReportAndActions(t *testing.T) {
+	report, verdict, actions, ok := parseMissedReview(missedReviewSample)
+	if !ok {
+		t.Fatal("expected parse to succeed")
+	}
+	if verdict != "incomplete" {
+		t.Fatalf("verdict = %q, want incomplete", verdict)
+	}
+	if strings.Contains(report, "\"verdict\"") {
+		t.Fatalf("report still contains the JSON block:\n%s", report)
+	}
+	if len(actions) != 3 {
+		t.Fatalf("actions = %d, want 3", len(actions))
+	}
+}
+
+func TestParseMissedReviewRejectsGarbage(t *testing.T) {
+	if _, _, _, ok := parseMissedReview("no json here at all"); ok {
+		t.Fatal("garbage reply must not parse")
+	}
+}
+
+func TestValidateMissedActionsFiltersAndDedupes(t *testing.T) {
+	_, _, actions, ok := parseMissedReview(missedReviewSample)
+	if !ok {
+		t.Fatal("sample must parse")
+	}
+	ids := map[int64]bool{2231: true, 901: true}
+	existing := []string{normalizeMissedSummary("Probe untested scoped assets from list_untested_assets")}
+	create, skipped := validateMissedActions(actions, ids, existing)
+	if len(create) != 1 || create[0].Priority != "P1" {
+		t.Fatalf("create = %+v, want exactly the P1", create)
+	}
+	reasons := map[string]bool{}
+	for _, sk := range skipped {
+		reasons[sk.Reason] = true
+	}
+	if !reasons["duplicate"] || !reasons["unsupported_priority"] {
+		t.Fatalf("skipped = %+v, want duplicate + unsupported_priority", skipped)
+	}
+}
+
+func TestValidateMissedActionsRejectsUnknownEvidence(t *testing.T) {
+	actions := []missedAction{
+		{Priority: "P1", Summary: "A perfectly concrete follow-up task here", EvidenceIDs: []int64{99999}},
+		{Priority: "P1", Summary: "Another concrete follow-up task with no evidence", EvidenceIDs: nil},
+		{Priority: "p2", Summary: "Lowercase priority should normalize and pass", EvidenceIDs: []int64{7}},
+	}
+	create, skipped := validateMissedActions(actions, map[int64]bool{7: true}, nil)
+	if len(create) != 1 || create[0].Priority != "P2" {
+		t.Fatalf("create = %+v, want normalized P2 only", create)
+	}
+	if len(skipped) != 2 {
+		t.Fatalf("skipped = %+v, want 2", skipped)
+	}
+}
+
+func TestMissedDuplicateContainment(t *testing.T) {
+	existing := []string{normalizeMissedSummary("Revive quarantined critical finding #2231 via deepen intent")}
+	if !missedDuplicate("Revive quarantined critical finding #2231 via deepen intent now please", existing) {
+		t.Fatal("contained duplicate not detected")
+	}
+	if missedDuplicate("Probe entirely unrelated surface with credentials", existing) {
+		t.Fatal("false positive duplicate")
+	}
+}

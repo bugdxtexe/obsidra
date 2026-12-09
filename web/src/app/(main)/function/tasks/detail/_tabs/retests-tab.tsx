@@ -9,21 +9,32 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   FlaskConicalIcon,
+  ScanSearchIcon,
   TrendingUpIcon,
   XIcon,
 } from "lucide-react";
+import { toast } from "sonner";
 
 import { FindingDeepenDialog, type FindingFollowUpMode } from "@/components/finding-deepen-dialog";
 import { FindingRetestPanel } from "@/components/finding-retest-panel";
+import { Markdown } from "@/components/markdown";
 import { StatusBadge } from "@/components/status-badge";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
-import type { Finding, FindingDeepenResponse, FindingsPage } from "@/lib/types";
+import type { Finding, FindingDeepenResponse, FindingsPage, MissedReviewResponse } from "@/lib/types";
 
 const PAGE_SIZE = 20;
 
@@ -44,6 +55,24 @@ export function RetestsTab({ taskId }: { taskId: string }) {
   } | null>(null);
   const [refreshVersion, setRefreshVersion] = React.useState(0);
   const refresh = React.useCallback(() => setRefreshVersion((version) => version + 1), []);
+  const [review, setReview] = React.useState<MissedReviewResponse | null>(null);
+  const [reviewOpen, setReviewOpen] = React.useState(false);
+  const [reviewLoading, setReviewLoading] = React.useState(false);
+
+  async function runMissedReview() {
+    if (reviewLoading) return;
+    setReviewLoading(true);
+    try {
+      const result = await api.missedReview(taskId);
+      setReview(result);
+      setReviewOpen(true);
+      if (result.actions_created.length > 0) refresh();
+    } catch (e) {
+      toast.error(`Missed-opportunities review failed: ${(e as Error).message}`);
+    } finally {
+      setReviewLoading(false);
+    }
+  }
 
   // Only this task's own findings, including those without graph nodes.
   // Fetch history only for the selection, and wait for each poll to finish.
@@ -101,6 +130,12 @@ export function RetestsTab({ taskId }: { taskId: string }) {
           </AlertDescription>
         </Alert>
       ) : null}
+      <div className="flex justify-end">
+        <Button variant="outline" size="sm" onClick={() => void runMissedReview()} disabled={reviewLoading}>
+          {reviewLoading ? <Spinner data-icon="inline-start" /> : <ScanSearchIcon data-icon="inline-start" />}
+          {reviewLoading ? "Reviewing hunt evidence…" : "Run missed-opportunities review"}
+        </Button>
+      </div>
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(16rem,22rem)_minmax(0,1fr)]">
         <Card className="min-w-0">
           <CardHeader>
@@ -242,6 +277,47 @@ export function RetestsTab({ taskId }: { taskId: string }) {
           </div>
         ) : null}
       </div>
+      <Dialog open={reviewOpen} onOpenChange={setReviewOpen}>
+        <DialogContent className="max-w-3xl">
+          <DialogHeader>
+            <DialogTitle>
+              Missed-opportunities review{review ? ` — verdict: ${review.verdict}` : ""}
+            </DialogTitle>
+            <DialogDescription>
+              Independent post-hunt review of this task’s evidence. Validated P1/P2 follow-ups were written back as
+              hints for the planner.
+            </DialogDescription>
+          </DialogHeader>
+          {review ? (
+            <div className="flex max-h-[65vh] flex-col gap-4 overflow-y-auto pr-1">
+              <Markdown text={review.report} />
+              {review.actions_created.length > 0 ? (
+                <div className="flex flex-col gap-1.5">
+                  <span className="text-sm font-medium">Follow-ups created</span>
+                  {review.actions_created.map((action) => (
+                    <Alert key={action.hint_id ?? action.summary}>
+                      <AlertDescription>
+                        <span className="font-medium">{action.priority}</span> — {action.summary}
+                        {action.hint_id ? <span className="text-muted-foreground"> (hint #{action.hint_id})</span> : null}
+                      </AlertDescription>
+                    </Alert>
+                  ))}
+                </div>
+              ) : null}
+              {review.actions_skipped.length > 0 ? (
+                <div className="flex flex-col gap-1">
+                  <span className="text-muted-foreground text-sm">Skipped by validation</span>
+                  {review.actions_skipped.map((skipped) => (
+                    <p key={skipped.summary} className="text-muted-foreground text-xs">
+                      {skipped.summary} <span className="italic">({skipped.reason})</span>
+                    </p>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

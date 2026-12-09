@@ -53,6 +53,7 @@ import type {
   FindingRetest,
   FindingStats,
   FindingStatus,
+  MissedReviewResponse,
   FindingsPage,
   FindingTraffic,
   FindingTrafficDetail,
@@ -928,6 +929,8 @@ export const api = {
     }),
   deepenFinding: (id: string, description: string) =>
     post<FindingDeepenResponse>(`/exploration/findings/${id}/deepen`, { description }),
+  missedReview: (taskId: string) =>
+    post<MissedReviewResponse>(`/tasks/${encodeURIComponent(taskId)}/missed-review`, {}),
   intents: (task?: string) => get<TaskNode[]>(`/exploration/intents${tq(task)}`).then(arr),
   tokenStats: (task?: string) =>
     get<{ workers: TokenUsage[]; sessions: SessionTokenUsage[]; total: TokenTotal }>(

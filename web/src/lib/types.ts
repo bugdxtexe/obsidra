@@ -694,6 +694,20 @@ export interface FindingDeepenResponse {
   queued: boolean;
 }
 
+export interface MissedReviewAction {
+  priority: string;
+  summary: string;
+  evidence_ids: number[];
+  hint_id?: number;
+}
+
+export interface MissedReviewResponse {
+  verdict: string;
+  report: string;
+  actions_created: MissedReviewAction[];
+  actions_skipped: { summary: string; reason: string }[];
+}
+
 // FindingStats aggregates the whole findings table (stat cards + vulnclass dropdown); computed server-side, unaffected by pagination.
 export interface FindingStats {
   total: number;

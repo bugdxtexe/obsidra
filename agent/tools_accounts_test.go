@@ -736,6 +736,41 @@ func TestObsidraTestAccountSensitiveActionsNeedIndependentAuthorization(t *testi
 	}
 }
 
+func TestObsidraTestAccountDenialIsCachedAgainstRetryLoops(t *testing.T) {
+	priorAuthorization := AuthorizeAccountAction
+	t.Cleanup(func() { AuthorizeAccountAction = priorAuthorization })
+	vault := newFakeAccountVault(account.Account{
+		ID: "denial-cache-probe", Host: "target.example", Provider: "mailtm", Email: "account@example.test",
+		Password: accountTestPassword, ProviderToken: accountTestToken,
+	})
+	coreTool := newProductionAccountToolForTest(vault, &fakeAccountMailbox{})
+	approvals := 0
+	AuthorizeAccountAction = func(_ context.Context, _ string, _ json.RawMessage) acperm.Decision {
+		approvals++
+		return acperm.Denied("engagement authorization was not granted")
+	}
+	raw := `{"action":"get","id":"denial-cache-probe","reveal":true}`
+	first := callAccountTool(t, coreTool, raw)
+	if !first.IsError || approvals != 1 {
+		t.Fatalf("first denied call: approvals=%d result=%+v", approvals, first)
+	}
+	if !strings.Contains(first.Flatten(), "engagement authorization was not granted") {
+		t.Fatalf("denial reason not surfaced to the model: %q", first.Flatten())
+	}
+	second := callAccountTool(t, coreTool, raw)
+	if !second.IsError || approvals != 1 {
+		t.Fatalf("identical retry must short-circuit on the cached denial: approvals=%d result=%+v", approvals, second)
+	}
+	if !strings.Contains(second.Flatten(), "do not retry") {
+		t.Fatalf("cached denial missing do-not-retry guidance: %q", second.Flatten())
+	}
+	// A different account id is a different call and must still ask.
+	third := callAccountTool(t, coreTool, `{"action":"get","id":"denial-cache-other","reveal":true}`)
+	if !third.IsError || approvals != 2 {
+		t.Fatalf("different id should reach the authorizer again: approvals=%d result=%+v", approvals, third)
+	}
+}
+
 func TestObsidraTestAccountCanonicalTargetsShareLimitsAcrossInstances(t *testing.T) {
 	resetAccountRegistrationCoordinatorForTest()
 	for _, variant := range []struct{ input, want string }{

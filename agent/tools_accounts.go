@@ -181,6 +181,46 @@ var accountRegistrationCoordinator = struct {
 	lastAttempt map[string]time.Time
 }{lastAttempt: map[string]time.Time{}}
 
+// accountDenialCache remembers recent authorization denials for sensitive
+// account actions process-wide (ToolSets are rebuilt per worker run). Without
+// it, an unattended task whose reveal/verify asks time out retries the exact
+// call hundreds of times (602 such errors observed on one deployment),
+// re-asking the operator every time. A fresh denial short-circuits with the
+// original reason and explicit do-not-retry guidance.
+var accountDenialCache = struct {
+	sync.Mutex
+	denied map[string]accountDenial
+}{denied: map[string]accountDenial{}}
+
+type accountDenial struct {
+	at     time.Time
+	reason string
+}
+
+const accountDenialTTL = 3 * time.Minute
+
+func accountDenialKey(ctx context.Context, in accountToolInput) string {
+	return strings.Join([]string{
+		in.Action, in.ID, accountToolOwner(ctx, ""), strconv.FormatBool(in.Reveal),
+	}, "\x00")
+}
+
+func accountDenialFresh(ctx context.Context, in accountToolInput) string {
+	accountDenialCache.Lock()
+	defer accountDenialCache.Unlock()
+	d, ok := accountDenialCache.denied[accountDenialKey(ctx, in)]
+	if !ok || time.Since(d.at) > accountDenialTTL {
+		return ""
+	}
+	return fmt.Sprintf("%s (denied moments ago for this exact call — do not retry it in a loop; proceed without reveal if the task allows it, or continue other work while the operator decides in the UI)", d.reason)
+}
+
+func accountDenialStore(ctx context.Context, in accountToolInput, reason string) {
+	accountDenialCache.Lock()
+	defer accountDenialCache.Unlock()
+	accountDenialCache.denied[accountDenialKey(ctx, in)] = accountDenial{at: time.Now(), reason: reason}
+}
+
 type accountToolInput struct {
 	Action                string          `json:"action"`
 	ID                    string          `json:"id"`
@@ -386,10 +426,27 @@ func newObsidraTestAccountTool(deps accountToolDependencies) actool.CoreTool {
 				return accountToolError("invalid JSON input")
 			}
 			if accountToolInputSensitive(input) {
+				// The denial cache only applies when a real authorizer is
+				// installed: "not configured" is a wiring state, not a
+				// denial, and caching it would block a later legitimate
+				// approval (or an operator flipping auto-approve on).
+				denialCacheOn := AuthorizeAccountAction != nil
+				if denialCacheOn {
+					if msg := accountDenialFresh(ctx, input); msg != "" {
+						return accountToolError(msg)
+					}
+				}
 				metadata := accountToolAuthorizationMetadata(input)
 				decision := runtime.deps.authorize(ctx, input.Action, metadata)
 				if decision.Behavior != acperm.Allow {
-					return accountToolError("explicit engagement authorization denied or unavailable")
+					reason := strings.TrimSpace(decision.Message)
+					if reason == "" {
+						reason = "engagement authorization was not granted"
+					}
+					if denialCacheOn {
+						accountDenialStore(ctx, input, reason)
+					}
+					return accountToolError(reason + " — do not retry this exact call in a loop; proceed without reveal if the task allows it, or continue other work while the operator decides in the UI")
 				}
 			}
 			runtime.mu.Lock()
