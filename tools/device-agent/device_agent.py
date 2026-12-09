@@ -43,6 +43,14 @@ _USER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
 _REMOTE_RE = re.compile(r"^([A-Za-z0-9._-]+):(\d{1,5})$")
 _VSPHONE_API_BASE = "https://api.vsphone.com/vsphone/api"
+# A pad whose VSPhone padAdb permission check keeps failing (e.g. code=1210
+# "Permission verification failed") will not heal by being retried on every
+# lease: live evidence showed the same dead pad retried 40 times. After
+# PAD_ADB_FAILURE_THRESHOLD consecutive padAdb failures the pad is skipped
+# for PAD_ADB_COOLDOWN_SECONDS; a successful connect clears the strikes.
+PAD_ADB_FAILURE_THRESHOLD = 3
+PAD_ADB_COOLDOWN_SECONDS = 600
+_PAD_ADB_FAILURE_MARKERS = ("padadb", "vs api adb")
 
 
 def find_tool(name, env_var=None, optional=False):
@@ -324,6 +332,8 @@ class Provisioner:
         self.cloud_procs = {}     # id -> subprocess.Popen
         self.leases = {}          # serial -> {"task_id", "leased_at", "lease_seconds", "device_id", ...}
         self.pending_leases = {}  # dev_id -> task_id (in-flight reservation while connecting/installing)
+        self.pad_adb_failures = {}  # dev_id -> consecutive padAdb failure count
+        self.pad_cooldown_until = {}  # dev_id -> epoch time until which the pad is skipped
         # A lease must not outlive the run that took it: without a TTL a crashed/cancelled
         # task wedges a paid cloud device (and its SSH tunnel) until the agent restarts, and
         # starves every later task. Live evidence: two of 19 pads stayed leased to dead tasks.
@@ -1198,6 +1208,9 @@ class Provisioner:
                 "meta": prev.get("meta") or {},
                 "last_connected_at": prev.get("last_connected_at", 0),
             }
+            # Fresh registration is the operator's explicit retry signal: clear any padAdb cooldown.
+            self.pad_adb_failures.pop(dev_id, None)
+            self.pad_cooldown_until.pop(dev_id, None)
             self._save_cloud_devices()
             if connect_now:
                 self._connect_cloud_locked(dev_id)
@@ -1217,13 +1230,18 @@ class Provisioner:
                 if dev_id not in self.cloud_devices:
                     raise RuntimeError("unknown cloud device %r" % (dev_id,))
                 self._check_lease_conflict_locked(dev_id, task_id, force=force)
+                self._raise_if_pad_cooling_down_locked(dev_id)
                 self.pending_leases[dev_id] = task_id or "__connect__"
             try:
                 with self._device_lock(dev_id):
                     self._connect_cloud_locked(dev_id)
+                self._note_cloud_connect_success(dev_id)
                 with self.lock:
                     rec = self._sanitize_cloud_record(dev_id, self.cloud_devices[dev_id])
                     return {"ok": True, "device": rec}
+            except Exception as exc:
+                self._note_cloud_connect_failure(dev_id, exc)
+                raise
             finally:
                 with self.lock:
                     self.pending_leases.pop(dev_id, None)
@@ -1233,8 +1251,11 @@ class Provisioner:
                 raise RuntimeError("no cloud devices registered")
             candidates = self._pick_cloud_candidate_locked(task_id, android_version=android_version, region=region)
         if not candidates:
-            raise RuntimeError("no available cloud device matching android_version=%r region=%r"
-                               % (android_version, region))
+            with self.lock:
+                cooldown = self._pad_cooldown_summary_locked()
+            suffix = ("; padAdb cooldown: " + cooldown) if cooldown else ""
+            raise RuntimeError("no available cloud device matching android_version=%r region=%r%s"
+                               % (android_version, region, suffix))
         errors = []
         chosen = ""
         for cand in candidates:
@@ -1247,9 +1268,11 @@ class Provisioner:
             try:
                 with self._device_lock(cand):
                     self._connect_cloud_locked(cand)
+                self._note_cloud_connect_success(cand)
                 chosen = cand
                 break
             except Exception as exc:
+                self._note_cloud_connect_failure(cand, exc)
                 errors.append("%s: %s" % (cand, exc))
             finally:
                 with self.lock:
@@ -1414,6 +1437,60 @@ class Provisioner:
             self._run([self.xcrun, "simctl", "boot", chosen_udid], timeout=60, check=True)
         return {"ok": True, "serial": chosen_udid, "platform": "ios", "package": (req.get("package") or "")}
 
+    def _is_pad_adb_failure(self, exc):
+        msg = str(exc).lower()
+        return any(m in msg for m in _PAD_ADB_FAILURE_MARKERS)
+
+    def _note_cloud_connect_failure(self, dev_id, exc):
+        """Count consecutive padAdb failures; cool the pad down at the threshold.
+
+        Only padAdb-shaped failures count: transient SSH/ADB transport errors
+        are already retried by the connect loops and must not sideline a pad.
+        """
+        if not dev_id or not self._is_pad_adb_failure(exc):
+            return
+        with self.lock:
+            n = self.pad_adb_failures.get(dev_id, 0) + 1
+            self.pad_adb_failures[dev_id] = n
+            if n >= PAD_ADB_FAILURE_THRESHOLD and not self._pad_in_cooldown_locked(dev_id):
+                self.pad_cooldown_until[dev_id] = time.time() + PAD_ADB_COOLDOWN_SECONDS
+                self.log("pad %s entered padAdb cooldown after %d consecutive failures (+%ds): %s"
+                         % (dev_id, n, PAD_ADB_COOLDOWN_SECONDS, exc))
+
+    def _note_cloud_connect_success(self, dev_id):
+        if not dev_id:
+            return
+        with self.lock:
+            self.pad_adb_failures.pop(dev_id, None)
+            self.pad_cooldown_until.pop(dev_id, None)
+
+    def _pad_in_cooldown_locked(self, dev_id, now=None):
+        until = self.pad_cooldown_until.get(dev_id)
+        if not until:
+            return False
+        if (now or time.time()) >= until:
+            # Expired: eligible again with a clean strike slate.
+            self.pad_cooldown_until.pop(dev_id, None)
+            self.pad_adb_failures.pop(dev_id, None)
+            return False
+        return True
+
+    def _pad_cooldown_summary_locked(self, now=None):
+        now = now or time.time()
+        parts = []
+        for dev_id in sorted(self.pad_cooldown_until):
+            if self._pad_in_cooldown_locked(dev_id, now):
+                parts.append("%s (~%ds left)" % (dev_id, int(self.pad_cooldown_until[dev_id] - now)))
+        return ", ".join(parts)
+
+    def _raise_if_pad_cooling_down_locked(self, dev_id):
+        if self._pad_in_cooldown_locked(dev_id):
+            left = int(self.pad_cooldown_until[dev_id] - time.time())
+            raise RuntimeError(
+                "cloud device %s is in padAdb cooldown (~%ds left) after repeated VSPhone "
+                "permission failures; it will be skipped until then — register fresh "
+                "credentials via POST /api/mobile/cloud/register to retry sooner" % (dev_id, max(left, 0)))
+
     def _pick_cloud_candidate_locked(self, task_id, android_version="", region="", connected=None):
         """Rank unleased (or same-task-leased) cloud devices matching requested capabilities."""
         candidates = []
@@ -1429,6 +1506,8 @@ class Provisioner:
                 continue
             pending_owner = self.pending_leases.get(dev_id)
             if pending_owner and (not task_id or pending_owner != task_id):
+                continue
+            if self._pad_in_cooldown_locked(dev_id):
                 continue
             ser = self._cloud_serial(dev)
             lease = self.leases.get(ser) if ser else None
@@ -1563,11 +1642,17 @@ class Provisioner:
                 if device_id not in self.cloud_devices:
                     raise RuntimeError("unknown cloud device %r" % (device_id,))
                 self._check_lease_conflict_locked(device_id, task_id, force=force)
+                self._raise_if_pad_cooling_down_locked(device_id)
                 self.pending_leases[device_id] = task_id or "__ensure__"
             try:
                 with self._device_lock(device_id):
                     serial, meta = self._connect_cloud_locked(device_id)
-                    return self._prepare_and_install_device(serial, "cloud_real", device_id, meta, req, cloud_errors)
+                    result = self._prepare_and_install_device(serial, "cloud_real", device_id, meta, req, cloud_errors)
+                    self._note_cloud_connect_success(device_id)
+                    return result
+            except Exception as exc:
+                self._note_cloud_connect_failure(device_id, exc)
+                raise
             finally:
                 with self.lock:
                     self.pending_leases.pop(device_id, None)
@@ -1592,15 +1677,21 @@ class Provisioner:
                     with self._device_lock(cand_id):
                         serial, meta = self._connect_cloud_locked(cand_id)
                         self.log("selected cloud device id=%s serial=%s" % (cand_id, serial))
-                        return self._prepare_and_install_device(serial, "cloud_real", cand_id, meta, req, cloud_errors)
+                        result = self._prepare_and_install_device(serial, "cloud_real", cand_id, meta, req, cloud_errors)
+                        self._note_cloud_connect_success(cand_id)
+                        return result
                 except Exception as exc:
+                    self._note_cloud_connect_failure(cand_id, exc)
                     cloud_errors.append("%s: %s" % (cand_id, exc))
                 finally:
                     with self.lock:
                         self.pending_leases.pop(cand_id, None)
             if prefer == "cloud":
                 if not cands and not cloud_errors:
-                    raise RuntimeError("no available cloud device matching android_version=%r region=%r" % (android_version, region))
+                    with self.lock:
+                        cooldown = self._pad_cooldown_summary_locked()
+                    suffix = ("; padAdb cooldown: " + cooldown) if cooldown else ""
+                    raise RuntimeError("no available cloud device matching android_version=%r region=%r%s" % (android_version, region, suffix))
                 raise RuntimeError("cloud device provisioning failed: %s" % "; ".join(cloud_errors[:3]))
 
         # 3. Local emulator / USB fallback (serialized only on __local__, never blocking cloud or /health)

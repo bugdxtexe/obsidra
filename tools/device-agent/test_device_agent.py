@@ -379,6 +379,64 @@ class TestLeaseLifecycleAndFailures(unittest.TestCase):
         self.assertEqual(out["code"], 200)
         self.assertEqual(calls["n"], 2, "the busy response must be retried once")
 
+    def test_pad_adb_failures_cool_down_dead_pad(self):
+        p = self._prov()
+        p.register_cloud_device({"id": "pad-bad", "pad_code": "ACPBAD",
+                                 "ssh_command": "ssh s@1.2.3.4 -p 1824 -L 45011:localhost:1 -Nf", "ssh_key": "K"})
+        p.register_cloud_device({"id": "pad-good", "pad_code": "ACPGOOD",
+                                 "ssh_command": "ssh s@1.2.3.4 -p 1824 -L 45012:localhost:1 -Nf", "ssh_key": "K"})
+        attempts = []
+
+        def fake_connect(dev_id):
+            attempts.append(dev_id)
+            if dev_id == "pad-bad":
+                raise RuntimeError("vsphone padAdb failed for ACPBAD (code=1210 msg=Permission verification failed)")
+            return ("localhost:45012", {})
+
+        with patch.object(p, "_connect_cloud_locked", side_effect=fake_connect), \
+             patch.object(p, "_devices", return_value=[]), \
+             patch.object(p, "_prepare_and_install_device",
+                          return_value={"ok": True, "serial": "localhost:45012", "device_type": "cloud_real"}):
+            for i in range(device_agent.PAD_ADB_FAILURE_THRESHOLD):
+                out = p.ensure({"prefer": "cloud", "task_id": "t%d" % i})
+                self.assertTrue(out["ok"], "good pad must serve while bad pad keeps failing")
+            attempts.clear()
+            out = p.ensure({"prefer": "cloud", "task_id": "t9"})
+            self.assertTrue(out["ok"])
+            self.assertEqual(attempts, ["pad-good"], "cooled-down pad must be skipped entirely, not retried")
+            # Explicit targeting of a cooled-down pad fails fast with the reason, no VSPhone call.
+            attempts.clear()
+            with self.assertRaisesRegex(RuntimeError, "cooldown"):
+                p.ensure({"prefer": "cloud", "device_id": "pad-bad", "task_id": "tx"})
+            self.assertEqual(attempts, [])
+
+        # Cooldown expiry restores eligibility (and clears the strike count).
+        p.pad_cooldown_until["pad-bad"] = time.time() - 1
+        with p.lock:
+            cands = p._pick_cloud_candidate_locked("t10", connected=set())
+        self.assertIn("pad-bad", cands)
+
+    def test_non_padadb_failures_do_not_cool_down(self):
+        p = self._prov()
+        p.register_cloud_device({"id": "pad-1", "ssh_command": "ssh s@1.2.3.4 -p 1824 -L 45013:localhost:1 -Nf", "ssh_key": "K"})
+        for _ in range(device_agent.PAD_ADB_FAILURE_THRESHOLD + 1):
+            p._note_cloud_connect_failure("pad-1", RuntimeError("ssh tunnel timeout"))
+        with p.lock:
+            self.assertFalse(p._pad_in_cooldown_locked("pad-1"))
+        err = RuntimeError("vsphone padAdb failed for X (code=1210 msg=Permission verification failed)")
+        for _ in range(device_agent.PAD_ADB_FAILURE_THRESHOLD - 1):
+            p._note_cloud_connect_failure("pad-1", err)
+        with p.lock:
+            self.assertFalse(p._pad_in_cooldown_locked("pad-1"), "below threshold must not cool down")
+        p._note_cloud_connect_failure("pad-1", err)
+        with p.lock:
+            self.assertTrue(p._pad_in_cooldown_locked("pad-1"))
+        # A successful connect clears both the strikes and the cooldown.
+        p._note_cloud_connect_success("pad-1")
+        with p.lock:
+            self.assertFalse(p._pad_in_cooldown_locked("pad-1"))
+        self.assertNotIn("pad-1", p.pad_adb_failures)
+
 
 class TestCloudDeviceHardeningFixes(unittest.TestCase):
     """TDD regression tests for all 5 remaining cloud-device weaknesses."""
