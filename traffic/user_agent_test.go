@@ -128,12 +128,19 @@ func TestMITMUserAgent(t *testing.T) {
 			if got.value != test.want {
 				t.Fatalf("target received User-Agent %q, want %q", got.value, test.want)
 			}
+			// Recording is queued behind the async recorder goroutine;
+			// poll until this exchange lands in the index.
 			var stored string
-			if err := tr.DB().QueryRow(`SELECT req_ua FROM exchanges ORDER BY rowid DESC LIMIT 1`).Scan(&stored); err != nil {
-				t.Fatalf("read captured request UA: %v", err)
-			}
-			if stored != test.want {
-				t.Fatalf("indexed req_ua = %q, want %q", stored, test.want)
+			deadline := time.Now().Add(3 * time.Second)
+			for {
+				err := tr.DB().QueryRow(`SELECT req_ua FROM exchanges ORDER BY rowid DESC LIMIT 1`).Scan(&stored)
+				if err == nil && stored == test.want {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("indexed req_ua = %q (err=%v), want %q", stored, err, test.want)
+				}
+				time.Sleep(10 * time.Millisecond)
 			}
 		})
 	}
@@ -141,9 +148,18 @@ func TestMITMUserAgent(t *testing.T) {
 
 func assertMITMRecordedBlankUserAgent(t *testing.T, tr *Traffic) {
 	t.Helper()
+	// Poll: the exchange lands via the async recorder queue.
 	var requestHead string
-	if err := tr.DB().QueryRow(`SELECT req_head FROM exchange_bodies ORDER BY rowid DESC LIMIT 1`).Scan(&requestHead); err != nil {
-		t.Fatalf("read captured blank User-Agent request: %v", err)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		err := tr.DB().QueryRow(`SELECT req_head FROM exchange_bodies ORDER BY rowid DESC LIMIT 1`).Scan(&requestHead)
+		if err == nil && strings.Contains(requestHead, "\nUser-Agent: \n") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("read captured blank User-Agent request: %v (head=%q)", err, requestHead)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 	if !strings.Contains(requestHead, "\nUser-Agent: \n") {
 		t.Fatalf("captured request did not preserve explicit blank User-Agent:\n%s", requestHead)

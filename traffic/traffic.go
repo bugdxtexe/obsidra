@@ -188,6 +188,11 @@ type Traffic struct {
 	// degrades to unsupported rather than erroring.
 	fts  bool
 	ftsq *ftsQueue
+	// recordQueue/recorderDone: the async recorder goroutine's input and
+	// completion signal (see enqueueRecord/recorderLoop). Nil queue on
+	// zero-value Traffic falls back to synchronous recording.
+	recordQueue  chan *mproxy.Flow
+	recorderDone chan struct{}
 	// reaping tracks background reclamation of legacy trees and index space, so
 	// shutdown and tests can wait for it instead of racing it.
 	reaping sync.WaitGroup
@@ -301,7 +306,7 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), wafBreaker: newWAFBreaker(), skipFTSIntegrity: opts.SkipFTSIntegrityCheck || opts.SecondaryInstance, ftsPendingOnly: opts.SecondaryInstance}
+	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), wafBreaker: newWAFBreaker(), skipFTSIntegrity: opts.SkipFTSIntegrityCheck || opts.SecondaryInstance, ftsPendingOnly: opts.SecondaryInstance, recordQueue: make(chan *mproxy.Flow, recordQueueCap), recorderDone: make(chan struct{})}
 	t.hostRPS = envFloat("OBSIDRA_HOST_RATE_RPS", 0)
 	t.hostBurst = envFloat("OBSIDRA_HOST_RATE_BURST", 10)
 	if t.hostBurst < 1 {
@@ -362,6 +367,7 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 	if !t.ftsPendingOnly {
 		go t.walCheckpointLoop()
 	}
+	go t.recorderLoop()
 	return t, nil
 }
 
@@ -842,7 +848,15 @@ func (t *Traffic) Stop() error {
 
 func (t *Traffic) Close() error {
 	if t.closed != nil {
-		t.closeOnce.Do(func() { close(t.closed) })
+		t.closeOnce.Do(func() {
+			close(t.closed)
+			if t.recordQueue != nil {
+				close(t.recordQueue)
+			}
+		})
+	}
+	if t.recorderDone != nil {
+		<-t.recorderDone
 	}
 	if t.ftsq != nil {
 		t.ftsq.close()
@@ -1181,9 +1195,10 @@ func (s *sink) Response(f *mproxy.Flow) {
 			}
 		}
 	}
-	// Bounded: record() runs before go-mitmproxy replies to the client, so
-	// a busy writer must drop the recording instead of stalling the response.
-	s.t.recordBounded(f)
+	// Queued: recording runs before go-mitmproxy replies to the client, so
+	// the sink must never wait on the writer — enqueue and let the recorder
+	// goroutine serialize writes behind FTS/checkpoint stalls instead.
+	s.t.enqueueRecord(f)
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If
@@ -1772,57 +1787,54 @@ func pathExt(path string) string {
 
 // record persists one exchange under the writer lock. Direct callers
 // (tests, imports) keep the blocking semantics; the proxy sink uses
-// recordBounded so recording can never stall a proxied response.
+// enqueueRecord so recording can never stall a proxied response.
 func (t *Traffic) record(f *mproxy.Flow) {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	t.recordLocked(f)
 }
 
-// errRecordSkippedBusy marks a recording dropped because the writer lock
-// was held (a long write elsewhere). Recording is observability; it is
-// never worth stalling a proxied response behind index contention.
-var errRecordSkippedBusy = errors.New("traffic recording skipped: writer busy")
+// errRecordQueueFull marks a recording dropped because the recorder
+// queue was full (sustained writer overload). Recording is
+// observability; it is never worth stalling a proxied response behind
+// index contention.
+var errRecordQueueFull = errors.New("traffic recording dropped: recorder queue full")
 
-// recordBoundTimeout caps how long sink.Response may wait for the writer
-// lock before dropping the recording. Normal contenders (the FTS queue
-// worker, reclaim chunks) hold it for milliseconds; anything beyond this
-// is a wedged/long-running write (e.g. an unbounded integrity scan) and
-// must not stall the proxied response. Recording visibility stays
-// synchronous within the bound — callers may read the index immediately
-// after the response, as before.
-const recordBoundTimeout = 2500 * time.Millisecond
+// recordQueueCap bounds queued-but-unrecorded exchanges per Traffic
+// instance. At burst rates (~50/s) this absorbs ~40s of writer stalls
+// (checkpoint copies, FTS backlogs) before dropping.
+const recordQueueCap = 2048
 
-// recordBounded records f once the writer lock is acquired within
-// recordBoundTimeout; otherwise it drops the recording, counts the
-// failure, and returns so the proxied response is never held hostage by
-// the index (live evidence 2026-12-09: a locked index made every proxied
-// request exceed its client timeout while direct dials answered instantly).
-// The acquire runs in its own goroutine because sync.Mutex has no timed
-// lock; on timeout that goroutine stays queued on the mutex (starvation
-// mode hands it the lock next, and it then exits) — a bounded leak of one
-// goroutine per dropped recording while the writer is wedged.
-func (t *Traffic) recordBounded(f *mproxy.Flow) {
-	acquired := make(chan struct{})
-	go func() {
-		t.wmu.Lock()
-		// Hand ownership to the caller if it is still waiting; if it timed
-		// out and left, release immediately so the lock never leaks.
-		select {
-		case acquired <- struct{}{}:
-		default:
-			t.wmu.Unlock()
-		}
-	}()
+// enqueueRecord hands f to the recorder goroutine without ever blocking
+// the proxied response. The recorder serializes all writes (records and,
+// via the FTS queue, indexing) so a multi-second writer transaction —
+// measured FTS commits of 1.4–38s on the production index — delays
+// recording visibility instead of stalling traffic. Only a full queue
+// (sustained overload beyond writer throughput) drops, counted via
+// noteRecordFailure. A nil queue (zero-value Traffic) falls back to
+// synchronous recording.
+func (t *Traffic) enqueueRecord(f *mproxy.Flow) {
+	if t.recordQueue == nil {
+		t.record(f)
+		return
+	}
 	select {
-	case <-acquired:
-		defer t.wmu.Unlock()
-		t.recordLocked(f)
-	case <-time.After(recordBoundTimeout):
-		t.noteRecordFailure(errRecordSkippedBusy)
+	case t.recordQueue <- f:
+	default:
+		t.noteRecordFailure(errRecordQueueFull)
 		if f != nil && f.Request != nil {
-			log.Printf("[traffic] recording dropped (writer busy >%s): %s %s", recordBoundTimeout, f.Request.Method, f.Request.URL)
+			log.Printf("[traffic] recording dropped (queue full): %s %s", f.Request.Method, f.Request.URL)
 		}
+	}
+}
+
+// recorderLoop is the single consumer of recordQueue: it owns all
+// recording writes for this instance, so FTS indexing and checkpoint
+// stalls delay queued recordings instead of proxied responses.
+func (t *Traffic) recorderLoop() {
+	defer close(t.recorderDone)
+	for f := range t.recordQueue {
+		t.record(f)
 	}
 }
 

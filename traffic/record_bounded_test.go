@@ -96,46 +96,71 @@ func TestSecondaryInstancePendingOnlySweep(t *testing.T) {
 	}
 }
 
-// TestSinkResponseDropsRecordWhenWriterBusy pins the data-plane contract:
-// recording is best-effort observability and must never stall a proxied
-// response behind a busy index writer. Live evidence (2026-12-09): the
-// recording proxy hung every request because record() blocked on the
-// writer lock / a locked SQLite index while holding the response hostage
-// in sink.Response.
-func TestSinkResponseDropsRecordWhenWriterBusy(t *testing.T) {
+// TestSinkResponseQueuesRecordWhenWriterBusy pins the data-plane contract:
+// recording is best-effort observability queued behind the writer, never
+// stalling a proxied response. Live evidence (2026-12-09): the recording
+// proxy hung every request because record() blocked on the writer lock /
+// a locked SQLite index while holding the response hostage in
+// sink.Response; multi-second FTS commits then starved even bounded
+// waits into drops. The sink now enqueues and returns immediately; the
+// recorder goroutine records once the writer frees up.
+func TestSinkResponseQueuesRecordWhenWriterBusy(t *testing.T) {
 	tr, _ := openTraffic(t)
 	s := &sink{t: tr}
 	f := newFlow("example.com", "GET", "/hello", nil, []byte("ok"))
 
 	tr.wmu.Lock()
-	done := make(chan struct{})
-	go func() {
-		s.Response(f)
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(5 * time.Second):
+	start := time.Now()
+	s.Response(f)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		tr.wmu.Unlock()
-		t.Fatal("sink.Response blocked on busy traffic writer for >5s (bound is recordBoundTimeout)")
+		t.Fatalf("sink.Response blocked on busy traffic writer for %v (must enqueue and return)", elapsed)
 	}
-	tr.wmu.Unlock()
-
 	var c int
 	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&c); err != nil {
+		tr.wmu.Unlock()
 		t.Fatal(err)
 	}
 	if c != 0 {
-		t.Fatalf("exchange recorded while writer was busy (dropped recording expected 0 rows), got %d", c)
+		tr.wmu.Unlock()
+		t.Fatalf("exchange recorded while writer held (recorder must still be queued), rows=%d", c)
 	}
+	tr.wmu.Unlock()
 
-	// Once the writer frees up, recording resumes synchronously.
-	s.Response(f)
-	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&c); err != nil {
-		t.Fatal(err)
+	// Once the writer frees up, the recorder drains the queue.
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&c); err != nil {
+			t.Fatal(err)
+		}
+		if c == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("queued exchange never recorded after writer released, rows=%d", c)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if c != 1 {
-		t.Fatalf("exchange not recorded after writer released, rows=%d", c)
+}
+
+// TestSinkEnqueueDropsWhenQueueFull: sustained writer overload beyond
+// queue capacity drops recordings (counted) instead of ever blocking
+// the proxied response path.
+func TestSinkEnqueueDropsWhenQueueFull(t *testing.T) {
+	tr, _ := openTraffic(t)
+	s := &sink{t: tr}
+	tr.wmu.Lock()
+	start := time.Now()
+	for i := 0; i < recordQueueCap+16; i++ {
+		s.Response(newFlow("example.com", "GET", "/hello", nil, []byte("ok")))
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		tr.wmu.Unlock()
+		t.Fatalf("enqueue blocked for %v with full queue", elapsed)
+	}
+	tr.wmu.Unlock()
+	if got := tr.recordFailures.Load(); got == 0 {
+		t.Fatal("queue-full drops must be counted via noteRecordFailure")
 	}
 }
 
