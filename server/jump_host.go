@@ -161,11 +161,12 @@ func (m *Manager) StartTaskJump(taskID int64, raw, password string) error {
 	_ = probe.Close()
 	addr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 
-	// Shared index with the main recording instance: skip the boot-time FTS
-	// integrity scan here — its write statement holds the SQLite RESERVED
-	// lock for the whole scan (minutes on a multi-GB index), starving every
-	// record() on the main instance. The owning instance runs the check.
-	tr, err := traffic.OpenWithOptions(filepath.Join(m.dir, "traffic"), addr, traffic.OpenOptions{SkipFTSIntegrityCheck: true})
+	// Shared index with the main recording instance: secondary instance —
+	// no integrity scan, no FTS worker, no checkpoint loop of its own
+	// (each of those held the shared writer lock for seconds-minutes and
+	// starved record() process-wide). The owning instance indexes this
+	// capture proxy's pending rows via its sweep.
+	tr, err := traffic.OpenWithOptions(filepath.Join(m.dir, "traffic"), addr, traffic.OpenOptions{SecondaryInstance: true})
 	if err != nil {
 		if sshClient != nil {
 			sshClient.Close()

@@ -80,10 +80,10 @@ func (m *Manager) StartTaskEgressPool(taskID int64, proxies []string) error {
 	_ = probe.Close()
 	addr := net.JoinHostPort("0.0.0.0", strconv.Itoa(port))
 
-	// Shared index with the main recording instance: skip the boot-time FTS
-	// integrity scan here (see jump_host.go) — it would hold the SQLite
-	// write lock for minutes on a multi-GB index and starve record().
-	tr, err := traffic.OpenWithOptions(filepath.Join(m.dir, "traffic"), addr, traffic.OpenOptions{SkipFTSIntegrityCheck: true})
+	// Shared index with the main recording instance: secondary instance
+	// (see jump_host.go) — no integrity scan, FTS worker, or checkpoint
+	// loop of its own; the owning instance indexes its pending rows.
+	tr, err := traffic.OpenWithOptions(filepath.Join(m.dir, "traffic"), addr, traffic.OpenOptions{SecondaryInstance: true})
 	if err != nil {
 		return fmt.Errorf("egress pool capture proxy: %w", err)
 	}

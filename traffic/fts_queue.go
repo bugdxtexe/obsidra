@@ -16,34 +16,53 @@ const ftsPendingSchema = `CREATE TABLE IF NOT EXISTS ex_fts_pending (
 
 const ftsWaitLimit = 30 * time.Second
 
+// pendingSweepInterval bounds how long a pending row written by a
+// secondary shared-index instance (or left by a crash) waits before the
+// owning instance's worker picks it up.
+const pendingSweepInterval = 30 * time.Second
+
 type ftsJob struct {
 	rowid int64
 	id    string
 }
 
 type ftsQueue struct {
-	t      *Traffic
-	mu     sync.Mutex
-	cond   *sync.Cond
-	jobs   []ftsJob
-	queued int64
-	done   int64
-	closed bool
-	exited chan struct{}
+	t         *Traffic
+	mu        sync.Mutex
+	cond      *sync.Cond
+	jobs      []ftsJob
+	inflight  map[int64]bool
+	queued    int64
+	done      int64
+	closed    bool
+	exited    chan struct{}
+	stopSweep chan struct{}
 }
 
 func newFTSQueue(t *Traffic) *ftsQueue {
-	q := &ftsQueue{t: t, exited: make(chan struct{})}
+	q := &ftsQueue{t: t, exited: make(chan struct{}), stopSweep: make(chan struct{}), inflight: make(map[int64]bool)}
 	q.cond = sync.NewCond(&q.mu)
 	go q.run()
+	go q.sweepLoop()
 	return q
 }
 
 func (q *ftsQueue) resume() {
+	if n := q.sweepPending(); n > 0 {
+		slog.Info("[traffic] indexing exchanges left unindexed by the last run", "count", n)
+	}
+}
+
+// sweepPending enqueues every pending row not already queued or in
+// flight. Secondary shared-index instances write pending rows without
+// running a worker; this sweep (at resume and every
+// pendingSweepInterval) is how the owning instance picks them up —
+// exactly one FTS worker process-wide per index file.
+func (q *ftsQueue) sweepPending() int {
 	rows, err := q.t.db.Query(`SELECT rowid, id FROM ex_fts_pending ORDER BY rowid`)
 	if err != nil {
 		slog.Error("[traffic] failed to read pending full-text entries", "err", err)
-		return
+		return 0
 	}
 	var jobs []ftsJob
 	for rows.Next() {
@@ -53,23 +72,42 @@ func (q *ftsQueue) resume() {
 		}
 	}
 	rows.Close()
-	if len(jobs) > 0 {
-		slog.Info("[traffic] indexing exchanges left unindexed by the last run", "count", len(jobs))
-	}
+	n := 0
 	for _, j := range jobs {
-		q.add(j)
+		if q.add(j) {
+			n++
+		}
+	}
+	return n
+}
+
+func (q *ftsQueue) sweepLoop() {
+	ticker := time.NewTicker(pendingSweepInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-q.stopSweep:
+			return
+		case <-ticker.C:
+			q.sweepPending()
+		}
 	}
 }
 
-func (q *ftsQueue) add(j ftsJob) {
+// add enqueues j unless its rowid is already queued/in flight (the sweep
+// and per-record enqueue race for the same rows). Reports whether the
+// job was newly queued.
+func (q *ftsQueue) add(j ftsJob) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.closed {
-		return
+	if q.closed || q.inflight[j.rowid] {
+		return false
 	}
+	q.inflight[j.rowid] = true
 	q.jobs = append(q.jobs, j)
 	q.queued++
 	q.cond.Broadcast()
+	return true
 }
 
 func (q *ftsQueue) wait() {
@@ -97,7 +135,10 @@ func (q *ftsQueue) wait() {
 
 func (q *ftsQueue) close() {
 	q.mu.Lock()
-	q.closed = true
+	if !q.closed {
+		q.closed = true
+		close(q.stopSweep)
+	}
 	q.cond.Broadcast()
 	q.mu.Unlock()
 	<-q.exited
@@ -125,6 +166,7 @@ func (q *ftsQueue) run() {
 		q.index(j)
 
 		q.mu.Lock()
+		delete(q.inflight, j.rowid)
 		q.done++
 		q.cond.Broadcast()
 		q.mu.Unlock()

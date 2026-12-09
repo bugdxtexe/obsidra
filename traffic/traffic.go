@@ -161,11 +161,15 @@ type Traffic struct {
 	// running it holds the SQLite write lock for the whole scan on a
 	// multi-GB index and starves every record() on the main instance.
 	skipFTSIntegrity bool
-	dir              string
-	addr             string
-	db               *sql.DB
-	wmu              sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
-	proxy            *mproxy.Proxy
+	// ftsPendingOnly is set on secondary shared-index instances: record()
+	// persists pending FTS text but enqueues no local index job (there is
+	// no local worker); the owning instance's sweep indexes the rows.
+	ftsPendingOnly bool
+	dir            string
+	addr           string
+	db             *sql.DB
+	wmu            sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
+	proxy          *mproxy.Proxy
 	// Capture integrity observability. Recording must never fail silently: the
 	// health endpoint surfaces these and agents can warn before trusting empty
 	// traffic, instead of only finding a log line after the evidence is gone.
@@ -253,6 +257,15 @@ type OpenOptions struct {
 	// which on a multi-GB index is minutes and starves record() on the
 	// owning instance. The owning instance still runs the check.
 	SkipFTSIntegrityCheck bool
+	// SecondaryInstance marks a Traffic instance sharing the owning
+	// instance's index file (per-task jump / egress-pool capture proxies
+	// on the same data dir). Secondaries skip the integrity scan, run no
+	// FTS worker and no WAL checkpoint loop, and record pending-only:
+	// their exchanges' pending rows are indexed by the owning instance's
+	// single FTS worker via its periodic sweep. Running a second FTS
+	// worker + checkpoint loop per secondary made multi-second index
+	// commits from every instance contend for the same writer lock.
+	SecondaryInstance bool
 }
 
 // Open initializes the traffic tree, blob store and SQLite index under dir.
@@ -288,7 +301,7 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), wafBreaker: newWAFBreaker(), skipFTSIntegrity: opts.SkipFTSIntegrityCheck}
+	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), wafBreaker: newWAFBreaker(), skipFTSIntegrity: opts.SkipFTSIntegrityCheck || opts.SecondaryInstance, ftsPendingOnly: opts.SecondaryInstance}
 	t.hostRPS = envFloat("OBSIDRA_HOST_RATE_RPS", 0)
 	t.hostBurst = envFloat("OBSIDRA_HOST_RATE_BURST", 10)
 	if t.hostBurst < 1 {
@@ -304,7 +317,7 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 		db.Close()
 		return nil, err
 	}
-	if t.fts {
+	if t.fts && !t.ftsPendingOnly {
 		t.ftsq = newFTSQueue(t)
 		t.ftsq.resume()
 	}
@@ -346,7 +359,9 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 	t.proxy = p
 	t.logIndexHealth("startup")
 	go t.healthLoop()
-	go t.walCheckpointLoop()
+	if !t.ftsPendingOnly {
+		go t.walCheckpointLoop()
+	}
 	return t, nil
 }
 
@@ -1909,6 +1924,14 @@ VALUES(?,?,?,?,?,?,?)`,
 				t.noteRecordFailure(err)
 			} else {
 				job = &ftsJob{rowid: rowid, id: id}
+			}
+		} else if t.ftsPendingOnly {
+			// Secondary shared-index instance: persist the pending text
+			// only; the owning instance's FTS worker indexes it via its
+			// periodic sweep. Never insert into ex_fts here.
+			if _, err := tx.Exec(`INSERT OR REPLACE INTO ex_fts_pending(rowid,id,content) VALUES(?,?,?)`, rowid, id, idx); err != nil {
+				log.Printf("[traffic] full-text pending write failed; recording the exchange without it: %v", err)
+				t.noteRecordFailure(err)
 			}
 		} else {
 			if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {

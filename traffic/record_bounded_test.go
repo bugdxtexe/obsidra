@@ -44,6 +44,58 @@ func TestOpenUsesWALJournalMode(t *testing.T) {
 	}
 }
 
+// TestSecondaryInstancePendingOnlySweep: per-task jump/egress-pool capture
+// proxies open secondary Traffic instances on the main instance's index
+// file. A secondary must not run its own FTS worker or integrity scan
+// (two workers racing the same pending table with multi-second commits
+// starved record() process-wide); it records pending text only, and the
+// owning instance's worker indexes it via the pending sweep.
+func TestSecondaryInstancePendingOnlySweep(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := Open(dir, "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { tr.Close() })
+
+	sec, err := OpenWithOptions(dir, "127.0.0.1:0", OpenOptions{SecondaryInstance: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sec.Close() })
+	if !sec.skipFTSIntegrity {
+		t.Fatal("secondary instance must skip the FTS integrity scan")
+	}
+	if sec.ftsq != nil {
+		t.Fatal("secondary instance must not run an FTS worker")
+	}
+
+	sec.record(newFlow("peer.example.com", "GET", "/hello", nil, []byte("peer-body-token-xyz")))
+	var pending int
+	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM ex_fts_pending`).Scan(&pending); err != nil {
+		t.Fatal(err)
+	}
+	if pending != 1 {
+		t.Fatalf("secondary record must leave exactly one pending row, got %d", pending)
+	}
+	var indexed int
+	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM ex_fts WHERE ex_fts MATCH '"peer-body-token-xyz"'`).Scan(&indexed); err != nil {
+		t.Fatal(err)
+	}
+	if indexed != 0 {
+		t.Fatalf("secondary must not index directly, FTS matches=%d", indexed)
+	}
+
+	tr.ftsq.sweepPending()
+	tr.ftsq.wait()
+	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM ex_fts WHERE ex_fts MATCH '"peer-body-token-xyz"'`).Scan(&indexed); err != nil {
+		t.Fatal(err)
+	}
+	if indexed != 1 {
+		t.Fatalf("owning instance sweep must index secondary pending row, matches=%d", indexed)
+	}
+}
+
 // TestSinkResponseDropsRecordWhenWriterBusy pins the data-plane contract:
 // recording is best-effort observability and must never stall a proxied
 // response behind a busy index writer. Live evidence (2026-12-09): the
