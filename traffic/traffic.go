@@ -277,7 +277,7 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 	index := filepath.Join(dir, "_index", "index.sqlite")
 	dsn := index
 	if !strings.ContainsRune(index, '?') {
-		dsn = "file:" + index + "?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-65536)&_pragma=wal_autocheckpoint(10000)"
+		dsn = "file:" + index + "?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-65536)&_pragma=wal_autocheckpoint(0)"
 	}
 	// Crash forensics: if a WAL was left behind by a previous process, record its
 	// size before SQLite recovers it. This is the first question after any crash.
@@ -346,7 +346,41 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 	t.proxy = p
 	t.logIndexHealth("startup")
 	go t.healthLoop()
+	go t.walCheckpointLoop()
 	return t, nil
+}
+
+// walCheckpointLoop passively checkpoints the WAL every 30s from a
+// background goroutine. Autocheckpoint is disabled (see the DSN/initIndex
+// pragmas): a commit crossing the threshold paid the whole checkpoint
+// inside the writer transaction — measured 1.4–22.7s commits holding wmu
+// on the production index — starving recordBounded into drops. A passive
+// checkpoint copies WAL frames without blocking writers; a long-lived
+// reader only delays truncation past its read mark, which the periodic
+// logIndexHealth WAL size makes visible.
+func (t *Traffic) walCheckpointLoop() {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-t.closed:
+			return
+		case <-ticker.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			if conn, err := t.db.Conn(ctx); err == nil {
+				var busy, logFrames, checkpointed int
+				start := time.Now()
+				err = conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logFrames, &checkpointed)
+				_ = conn.Close()
+				if err != nil {
+					log.Printf("[traffic] wal checkpoint failed: %v", err)
+				} else if d := time.Since(start); d > 2*time.Second {
+					log.Printf("[traffic] slow wal checkpoint (%s): busy=%d log=%d checkpointed=%d", d, busy, logFrames, checkpointed)
+				}
+			}
+			cancel()
+		}
+	}
 }
 
 // cleanShutdownMarkerName lives in _index beside the database. It is written by
@@ -444,7 +478,10 @@ func (t *Traffic) initIndex() error {
 	// traffic index is a search cache over evidence snapshots+blobs in
 	// Postgres/filesystem, so NORMAL's last-transactions rollback on OS
 	// crash is an acceptable trade for killing commit latency.
-	for _, p := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=30000`, `PRAGMA synchronous=NORMAL`, `PRAGMA cache_size=-65536`, `PRAGMA wal_autocheckpoint=10000`} {
+	// Autocheckpoint is disabled for the same reason: a commit crossing
+	// the WAL threshold pays the whole checkpoint inside the writer
+	// transaction (measured seconds), so walCheckpointLoop owns it.
+	for _, p := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=30000`, `PRAGMA synchronous=NORMAL`, `PRAGMA cache_size=-65536`, `PRAGMA wal_autocheckpoint=0`} {
 		if _, err := conn.ExecContext(ctx, p); err != nil {
 			return err
 		}

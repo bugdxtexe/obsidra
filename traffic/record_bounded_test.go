@@ -31,6 +31,17 @@ func TestOpenUsesWALJournalMode(t *testing.T) {
 	if sync != 1 {
 		t.Fatalf("synchronous = %d, want NORMAL(1)", sync)
 	}
+	// Autocheckpoint must be off: a commit that crosses the WAL threshold
+	// pays a full checkpoint (seconds on a multi-GB index) inside the
+	// writer transaction. checkpointLoop checkpoints passively in the
+	// background instead.
+	var ac int
+	if err := tr.DB().QueryRow(`PRAGMA wal_autocheckpoint`).Scan(&ac); err != nil {
+		t.Fatal(err)
+	}
+	if ac != 0 {
+		t.Fatalf("wal_autocheckpoint = %d, want 0 (disabled; background loop owns checkpointing)", ac)
+	}
 }
 
 // TestSinkResponseDropsRecordWhenWriterBusy pins the data-plane contract:
