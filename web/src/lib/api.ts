@@ -297,6 +297,7 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
 export const api = {
   // Backend app version (injected via ldflags at release time, defaults to "dev").
   health: () => get<{ ok: boolean; service: string; version: string }>("/health"),
+  systemMetrics: () => get<import("@/lib/types").SystemMetrics>("/system/metrics"),
 
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),

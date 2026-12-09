@@ -2559,3 +2559,42 @@ export interface MailSettingsPatch {
   researcher_alias?: string; // empty clears the override
   researcher_alias_bugcrowd?: string; // empty clears the override
 }
+
+// ---- system monitor (GET /api/system/metrics) ----
+export interface SystemMetrics {
+  sampled_at: number;
+  cpu_percent: number;
+  cpu_logical_cores: number;
+  cpu: {
+    model?: string;
+    logical_cores: number;
+    physical_cores?: number;
+    load1: number;
+    load5: number;
+    load15: number;
+  };
+  memory: {
+    total_bytes: number;
+    used_bytes: number;
+    free_bytes: number;
+    available_bytes: number;
+    used_percent: number;
+    swap_total_bytes: number;
+    swap_used_bytes: number;
+  };
+  disk: { path: string; total_bytes: number; used_bytes: number; free_bytes: number; used_percent: number };
+  disks?: { path: string; total_bytes: number; used_bytes: number; free_bytes: number; used_percent: number }[];
+  process: { pid: number; rss_bytes: number; open_fds: number; uptime_seconds: number };
+  go: {
+    version: string;
+    goroutines: number;
+    heap_alloc_bytes: number;
+    heap_sys_bytes: number;
+    heap_objects: number;
+    next_gc_bytes: number;
+    num_gc: number;
+    pause_total_ms: number;
+  };
+  host: { hostname?: string; os?: string; platform?: string; kernel?: string; uptime_seconds: number };
+  app: { version: string; db_size_bytes: number; task_count: number; finding_count: number };
+}
