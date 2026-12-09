@@ -102,8 +102,8 @@ function TimelineStep({ step, index, model }: { step: EvidenceStep; index: numbe
           <ActorBadge actor={step.actor} />
           {step.time && <time className="font-mono text-[9px] text-muted-foreground tabular-nums">{step.time}</time>}
         </div>
-        <h4 className="mt-1.5 text-[13px] leading-snug font-medium text-foreground">{step.title}</h4>
-        <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{step.summary}</p>
+        <h4 className="mt-1.5 text-[13px] leading-snug font-medium text-foreground [overflow-wrap:anywhere]">{step.title}</h4>
+        <p className="mt-1 text-[11px] leading-relaxed text-muted-foreground [overflow-wrap:anywhere]">{step.summary}</p>
 
         {(step.request ?? step.response) && (
           <div className="mt-2.5 flex flex-col gap-1.5 rounded-lg border border-border/70 bg-muted/20 p-2.5">

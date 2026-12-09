@@ -209,7 +209,7 @@ function FindingDetailInner() {
                   <CardTitle className="text-sm">Summary</CardTitle>
                 </CardHeader>
                 <CardContent>
-                  <p className="text-sm leading-relaxed whitespace-pre-wrap">
+                  <p className="text-sm leading-relaxed whitespace-pre-wrap [overflow-wrap:anywhere]">
                     {finding.summary ? finding.summary : "(no summary)"}
                   </p>
                 </CardContent>
