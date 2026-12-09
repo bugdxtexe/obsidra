@@ -224,7 +224,7 @@ export default function SystemMonitorPage() {
 
       {error && (
         <Reveal>
-          <div className="mb-4 rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-300" role="alert">
+          <div className="mb-4 rounded-lg border border-rose-400/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-300 shadow-[0_0_20px_-6px_rgb(255_56_96/0.55)]" role="alert">
             Metrics unavailable: {error}
             {!m && " — the sampler may be warming up; retrying automatically while live."}
           </div>
