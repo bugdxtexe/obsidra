@@ -9,6 +9,30 @@ import (
 	"time"
 )
 
+// TestOpenUsesWALJournalMode: the traffic index must run in WAL mode with
+// synchronous=NORMAL. Under DELETE+FULL, commits on a multi-GB index took
+// 1.4–21s (stage-timed 2026-12-09: FTS insert ~30ms, commit ~6–13s), each
+// hold starving recordBounded into drops and stalling proxied responses.
+// WAL+NORMAL makes commits append-only without per-commit fsync of the
+// main file; readers never block the writer's commit.
+func TestOpenUsesWALJournalMode(t *testing.T) {
+	tr, _ := openTraffic(t)
+	var mode string
+	if err := tr.DB().QueryRow(`PRAGMA journal_mode`).Scan(&mode); err != nil {
+		t.Fatal(err)
+	}
+	if mode != "wal" {
+		t.Fatalf("journal_mode = %q, want wal", mode)
+	}
+	var sync int
+	if err := tr.DB().QueryRow(`PRAGMA synchronous`).Scan(&sync); err != nil {
+		t.Fatal(err)
+	}
+	if sync != 1 {
+		t.Fatalf("synchronous = %d, want NORMAL(1)", sync)
+	}
+}
+
 // TestSinkResponseDropsRecordWhenWriterBusy pins the data-plane contract:
 // recording is best-effort observability and must never stall a proxied
 // response behind a busy index writer. Live evidence (2026-12-09): the

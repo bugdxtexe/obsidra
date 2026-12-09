@@ -132,25 +132,45 @@ func (q *ftsQueue) run() {
 }
 
 func (q *ftsQueue) index(j ftsJob) {
+	lockStart := time.Now()
 	q.t.wmu.Lock()
 	defer q.t.wmu.Unlock()
+	// Stage timings distinguish lock wait (recordBounded contention) from
+	// the FTS insert/delete/commit work itself (hold duration stalls record()).
+	var lockWait, insertDur, deleteDur, commitDur time.Duration
+	lockWait = time.Since(lockStart)
+	started := time.Now()
+	defer func() {
+		if d := time.Since(started); d > time.Second {
+			slog.Warn("[traffic] slow fts index", "exchange", j.id, "dur", d, "lockwait", lockWait, "insert", insertDur, "delete", deleteDur, "commit", commitDur)
+		}
+	}()
 	tx, err := q.t.db.Begin()
 	if err != nil {
 		slog.Error("[traffic] failed to write full-text index", "exchange", j.id, "err", err)
 		return
 	}
 	defer tx.Rollback() //nolint:errcheck
-	if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content)
+	t0 := time.Now()
+	_, err = tx.Exec(`INSERT INTO ex_fts(rowid,content)
 SELECT p.rowid, p.content FROM ex_fts_pending p JOIN exchanges e ON e.rowid=p.rowid AND e.id=p.id
-WHERE p.rowid=? AND p.id=?`, j.rowid, j.id); err != nil {
+WHERE p.rowid=? AND p.id=?`, j.rowid, j.id)
+	insertDur = time.Since(t0)
+	if err != nil {
 		slog.Error("[traffic] failed to write full-text index", "exchange", j.id, "err", err)
 		return
 	}
-	if _, err := tx.Exec(`DELETE FROM ex_fts_pending WHERE rowid=? AND id=?`, j.rowid, j.id); err != nil {
+	t0 = time.Now()
+	_, err = tx.Exec(`DELETE FROM ex_fts_pending WHERE rowid=? AND id=?`, j.rowid, j.id)
+	deleteDur = time.Since(t0)
+	if err != nil {
 		slog.Error("[traffic] failed to clear pending full-text entry", "exchange", j.id, "err", err)
 		return
 	}
-	if err := tx.Commit(); err != nil {
+	t0 = time.Now()
+	err = tx.Commit()
+	commitDur = time.Since(t0)
+	if err != nil {
 		slog.Error("[traffic] failed to write full-text index", "exchange", j.id, "err", err)
 	}
 }

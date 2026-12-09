@@ -277,7 +277,7 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 	index := filepath.Join(dir, "_index", "index.sqlite")
 	dsn := index
 	if !strings.ContainsRune(index, '?') {
-		dsn = "file:" + index + "?_pragma=busy_timeout(30000)&_pragma=journal_mode(DELETE)"
+		dsn = "file:" + index + "?_pragma=busy_timeout(30000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=cache_size(-65536)&_pragma=wal_autocheckpoint(10000)"
 	}
 	// Crash forensics: if a WAL was left behind by a previous process, record its
 	// size before SQLite recovers it. This is the first question after any crash.
@@ -437,8 +437,14 @@ func (t *Traffic) initIndex() error {
 	defer conn.Close()
 	// Re-applied rather than left to the DSN so the bare-DSN fallback in Open is
 	// still correct: journal_mode persists in the file header, which is what every
-	// later connection reads.
-	for _, p := range []string{`PRAGMA journal_mode=DELETE`, `PRAGMA busy_timeout=30000`} {
+	// later connection reads. WAL+NORMAL: commits append to the WAL without
+	// fsyncing the main file and readers never block the writer's commit —
+	// under DELETE+FULL, commits on a multi-GB index measured 1.4–15s
+	// (stage-timed), each hold starving recordBounded into drops. The
+	// traffic index is a search cache over evidence snapshots+blobs in
+	// Postgres/filesystem, so NORMAL's last-transactions rollback on OS
+	// crash is an acceptable trade for killing commit latency.
+	for _, p := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=30000`, `PRAGMA synchronous=NORMAL`, `PRAGMA cache_size=-65536`, `PRAGMA wal_autocheckpoint=10000`} {
 		if _, err := conn.ExecContext(ctx, p); err != nil {
 			return err
 		}
@@ -1773,6 +1779,13 @@ func (t *Traffic) recordBounded(f *mproxy.Flow) {
 // above maxInlineBody spill to the content-addressed blob store.
 // Callers must hold t.wmu.
 func (t *Traffic) recordLocked(f *mproxy.Flow) {
+	started := time.Now()
+	var spillDur, commitDur time.Duration
+	defer func() {
+		if d := time.Since(started); d > time.Second {
+			log.Printf("[traffic] slow record (%s) spill=%s commit=%s: %s %s", d, spillDur, commitDur, f.Request.Method, f.Request.URL)
+		}
+	}()
 	reqIdx, reqDecoded := indexBody(f.Request.Header, f.Request.Body)
 	respIdx, respDecoded := indexBody(f.Response.Header, f.Response.Body)
 	var job *ftsJob
@@ -1795,8 +1808,10 @@ func (t *Traffic) recordLocked(f *mproxy.Flow) {
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.
+	spillStart := time.Now()
 	reqB := t.spill(f.Request.Body, f.Request.Header.Get("Content-Type"))
 	respB := t.spill(f.Response.Body, ct)
+	spillDur = time.Since(spillStart)
 	if reqDecoded {
 		reqB.index = reqIdx
 	}
@@ -1866,9 +1881,12 @@ VALUES(?,?,?,?,?,?,?)`,
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		log.Printf("[traffic] failed to record %s (commit): %v", url, err)
-		t.noteRecordFailure(err)
+	commitStart := time.Now()
+	commitErr := tx.Commit()
+	commitDur = time.Since(commitStart)
+	if commitErr != nil {
+		log.Printf("[traffic] failed to record %s (commit): %v", url, commitErr)
+		t.noteRecordFailure(commitErr)
 		return
 	}
 	t.noteRecordSuccess()
