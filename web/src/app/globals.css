@@ -74,7 +74,7 @@
   --card-foreground: #16141c;
   --popover: #ffffff;
   --popover-foreground: #16141c;
-  --primary: #8b2ff0;
+  --primary: #6d28d9;
   --primary-foreground: #ffffff;
   --secondary: #edeaf4;
   --secondary-foreground: #2a2633;
@@ -82,127 +82,125 @@
   --muted-foreground: #5f5a6d;
   --accent: #ede9f8;
   --accent-foreground: #2a2633;
-  --destructive: #e11d48;
-  --border: #e9e2fb;
-  --input: #ded2f8;
-  --ring: #9333ea;
-  --chart-1: #9333ea;
-  --chart-2: #0891b2;
-  --chart-3: #d946ef;
+  --destructive: #d92d4b;
+  --border: #e2dfea;
+  --input: #d8d4e4;
+  --ring: #7c3aed;
+  --chart-1: #7c3aed;
+  --chart-2: #0e7490;
+  --chart-3: #a21caf;
   --chart-4: #475569;
   --chart-5: #b45309;
   --sidebar: #fbfafd;
   --sidebar-foreground: #16141c;
-  --sidebar-primary: #8b2ff0;
+  --sidebar-primary: #6d28d9;
   --sidebar-primary-foreground: #ffffff;
   --sidebar-accent: #efecf7;
   --sidebar-accent-foreground: #2a2633;
   --sidebar-border: #e4e1ec;
-  --sidebar-ring: #9333ea;
+  --sidebar-ring: #7c3aed;
 
   /* brand signal */
-  --signal: #9333ea;
-  --signal-2: #d946ef;
-  --ion: #0891b2;
+  --signal: #7c3aed;
+  --signal-2: #c026d3;
+  --ion: #0e7490;
   --chrome: #16141c;
   --chrome-dim: #5f5a6d;
-  --signal-soft: rgb(147 51 234 / 0.1);
-  --signal-line: rgb(147 51 234 / 0.3);
-  --chart-input: #9333ea;
-  --chart-output: #d946ef;
-  --chart-cache: #0891b2;
-  --neon-pink: #d946ef;
-  --neon-cyan: #06b6d4;
-  --sunset: #f97316;
-  --gradient-sunset: linear-gradient(90deg, #f97316, #d946ef 45%, #9333ea 75%, #06b6d4);
+  --signal-soft: rgb(124 58 237 / 0.09);
+  --signal-line: rgb(124 58 237 / 0.22);
+  --chart-input: #7c3aed;
+  --chart-output: #c026d3;
+  --chart-cache: #4b7c86;
 
   /* Plasma gradient: dark chroma on light surfaces so every stop clears AA. */
   --gradient-plasma: linear-gradient(
     102deg,
-    #1b102e 0%,
-    #581c87 8%,
-    #9333ea 22%,
-    #d946ef 36%,
-    #f97316 43%,
-    #0891b2 54%,
-    #581c87 68%,
-    #9333ea 84%,
-    #d946ef 100%
+    #1b1725 0%,
+    #4c1d95 8%,
+    #7c3aed 22%,
+    #a21caf 36%,
+    #0e7490 50%,
+    #4c1d95 66%,
+    #7c3aed 82%,
+    #a21caf 100%
   );
-  --gradient-signal: linear-gradient(135deg, #8b2ff0, #d946ef);
-  --gradient-plasma-strong: linear-gradient(100deg, #8b2ff0 0%, #d946ef 55%, #9333ea 100%);
-  --gradient-rule: linear-gradient(90deg, rgb(147 51 234 / 0.75), rgb(217 70 239 / 0.4), transparent);
+  --gradient-signal: linear-gradient(135deg, #6d28d9, #c026d3);
+  --gradient-plasma-strong: linear-gradient(100deg, #6d28d9 0%, #c026d3 55%, #7c3aed 100%);
+  --gradient-rule: linear-gradient(90deg, rgb(124 58 237 / 0.65), rgb(192 38 211 / 0.35), transparent);
 
   /* fonts */
-  --background: #faf8ff;
+  --background: #f7f6fa;
   --foreground: #16141c;
+  --neon-pink: #d946ef;
+  --neon-cyan: #06b6d4;
+  --sunset: #f97316;
+  --gradient-sunset: linear-gradient(90deg, #f97316, #d946ef 45%, #9333ea 75%, #06b6d4);
 }
 
 .dark {
-  --background: #060310;
+  --background: #08080b;
   --foreground: #f2f1f6;
-  --card: #0f0b1e;
+  --card: #0e0e13;
   --card-foreground: #f2f1f6;
-  --popover: #160f2a;
+  --popover: #121218;
   --popover-foreground: #f2f1f6;
-  --primary: #a855f7;
-  --primary-foreground: #ffffff;
-  --secondary: #1e1533;
+  --primary: #a78bfa;
+  --primary-foreground: #0b0a0e;
+  --secondary: #1a1922;
   --secondary-foreground: #e9e7f0;
-  --muted: #181128;
-  --muted-foreground: #bdb0e3;
-  --accent: #271747;
+  --muted: #17161e;
+  --muted-foreground: #a6a2b3;
+  --accent: #201e2a;
   --accent-foreground: #f2f1f6;
-  --destructive: #ff3860;
-  --border: rgb(196 181 253 / 0.15);
-  --input: rgb(196 181 253 / 0.22);
-  --ring: #c084fc;
-  --chart-1: #a855f7;
-  --chart-2: #22d3ee;
-  --chart-3: #ff4dff;
-  --chart-4: #fb7185;
-  --chart-5: #ff9a3d;
-  --sidebar: #080512;
+  --destructive: #f0526a;
+  --border: rgb(255 255 255 / 0.09);
+  --input: rgb(255 255 255 / 0.13);
+  --ring: #a78bfa;
+  --chart-1: #a78bfa;
+  --chart-2: #67e8f9;
+  --chart-3: #f0abfc;
+  --chart-4: #7c8b96;
+  --chart-5: #fbbf24;
+  --sidebar: #0a0a0f;
   --sidebar-foreground: #e9e7f0;
-  --sidebar-primary: #a855f7;
-  --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: rgb(168 85 247 / 0.14);
+  --sidebar-primary: #a78bfa;
+  --sidebar-primary-foreground: #0a0a0f;
+  --sidebar-accent: rgb(255 255 255 / 0.055);
   --sidebar-accent-foreground: #f2f1f6;
-  --sidebar-border: rgb(196 181 253 / 0.13);
-  --sidebar-ring: #c084fc;
+  --sidebar-border: rgb(255 255 255 / 0.075);
+  --sidebar-ring: #a78bfa;
 
   /* brand signal */
-  --signal: #a855f7;
-  --signal-2: #ff4dff;
-  --ion: #22d3ee;
+  --signal: #a78bfa;
+  --signal-2: #f0abfc;
+  --ion: #67e8f9;
   --chrome: #f2f1f6;
-  --chrome-dim: #bdb0e3;
-  --signal-soft: rgb(168 85 247 / 0.16);
-  --signal-line: rgb(192 132 252 / 0.45);
-  --chart-input: #a855f7;
-  --chart-output: #ff4dff;
-  --chart-cache: #22d3ee;
-  --neon-pink: #ff4dff;
-  --neon-cyan: #22d3ee;
-  --sunset: #ff9a3d;
-  --gradient-sunset: linear-gradient(90deg, #ff9a3d, #ff4dff 45%, #a855f7 75%, #22d3ee);
+  --chrome-dim: #a6a2b3;
+  --signal-soft: rgb(167 139 250 / 0.12);
+  --signal-line: rgb(167 139 250 / 0.3);
+  --chart-input: #a78bfa;
+  --chart-output: #f0abfc;
+  --chart-cache: #6d8a94;
 
   /* Plasma gradient: chrome into violet into magenta, like the mark. */
   --gradient-plasma: linear-gradient(
     102deg,
-    #ffffff 0%,
-    #d8b4fe 7%,
+    #f8f7ff 0%,
+    #c4b5fd 7%,
     #a855f7 20%,
-    #ff4dff 33%,
-    #ff9a3d 41%,
-    #22d3ee 53%,
-    #a855f7 68%,
-    #ff4dff 84%,
-    #ffffff 100%
+    #f0abfc 33%,
+    #67e8f9 47%,
+    #c4b5fd 64%,
+    #a855f7 82%,
+    #f0abfc 100%
   );
-  --gradient-signal: linear-gradient(135deg, #a855f7, #ff4dff);
-  --gradient-plasma-strong: linear-gradient(100deg, #a855f7 0%, #ff4dff 55%, #22d3ee 100%);
-  --gradient-rule: linear-gradient(90deg, rgb(168 85 247 / 0.9), rgb(255 77 255 / 0.45), transparent);
+  --gradient-signal: linear-gradient(135deg, #a855f7, #f0abfc);
+  --gradient-plasma-strong: linear-gradient(100deg, #a78bfa 0%, #f0abfc 55%, #a855f7 100%);
+  --gradient-rule: linear-gradient(90deg, rgb(168 85 247 / 0.8), rgb(240 171 252 / 0.35), transparent);
+  --neon-pink: #ff4dff;
+  --neon-cyan: #22d3ee;
+  --sunset: #ff9a3d;
+  --gradient-sunset: linear-gradient(90deg, #ff9a3d, #ff4dff 45%, #a855f7 75%, #22d3ee);
 }
 
 @layer base {
