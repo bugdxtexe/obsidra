@@ -201,6 +201,12 @@ func (b *adbAbstractBridge) serve(ctx context.Context) {
 
 // --- Playwright CDP runner on real Android Chrome ---------------------------
 
+// androidStealthRunTimeout bounds one CDP runner subprocess. The JS phase
+// budgets sum to ~135s worst case (2x25s connect attempts + 35s goto + 25s
+// wait + 6s interstitial settle + 15s screenshot); the previous 75s cap
+// SIGKILLed slow-but-healthy browses mid-flight, discarding partial results.
+const androidStealthRunTimeout = 150 * time.Second
+
 const androidStealthCDPJS = `
 let pw;
 for (const p of ["/usr/lib/node_modules/playwright", "/usr/local/lib/node_modules/playwright", "playwright"]) {
@@ -211,21 +217,42 @@ if (!pw) { console.error("playwright module not found"); process.exit(2); }
 const cfg = JSON.parse(process.argv[2]);
 
 (async () => {
-  const browser = await pw.chromium.connectOverCDP(cfg.cdp_url, { timeout: 25000 });
   const networkUrls = new Set();
+  let browser = null;
+  let context = null;
+  let client = null;
   let page = null;
   let createdPage = false;
+  // One retry on a fresh CDP connection: transient attach failures (newPage
+  // on a dropped context, connect timeouts on a wedged socket) otherwise
+  // fail the whole browse even though Chrome itself is healthy.
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2 && page === null; attempt++) {
+    try {
+      browser = await pw.chromium.connectOverCDP(cfg.cdp_url, { timeout: 25000 });
+      context = browser.contexts()[0];
+      if (!context) {
+        throw new Error("no default browser context exposed by Android Chrome CDP");
+      }
+      if (cfg.clear_cookies) {
+        try { await context.clearCookies(); } catch {}
+      }
+      page = await context.newPage();
+      createdPage = true;
+      client = await context.newCDPSession(page);
+    } catch (e) {
+      lastErr = e;
+      try { if (browser) await browser.close(); } catch {}
+      browser = null;
+      context = null;
+      client = null;
+      page = null;
+      createdPage = false;
+      if (attempt === 0) await new Promise(r => setTimeout(r, 700));
+    }
+  }
+  if (page === null) throw lastErr || new Error("android chrome CDP connect failed");
   try {
-    let context = browser.contexts()[0];
-    if (!context) {
-      throw new Error("no default browser context exposed by Android Chrome CDP");
-    }
-    if (cfg.clear_cookies) {
-      try { await context.clearCookies(); } catch {}
-    }
-    page = await context.newPage();
-    createdPage = true;
-    const client = await context.newCDPSession(page);
     if (cfg.desktop_mode) {
       try {
         await client.send("Emulation.setDeviceMetricsOverride", {
@@ -913,7 +940,7 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 		"clear_cookies":   req.ClearCookies,
 		"screenshot_path": shotPath,
 	})
-	runCtx, cancel := context.WithTimeout(ctx, 75*time.Second)
+	runCtx, cancel := context.WithTimeout(ctx, androidStealthRunTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(runCtx, nodeBin, scriptPath, string(cfgPayload))
 	var stdout, stderr bytes.Buffer

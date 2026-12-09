@@ -218,6 +218,34 @@ func TestFetchCloudDeviceLeaseMatchesSameTaskAndSerializesLock(t *testing.T) {
 	unlock2()
 }
 
+// TestAndroidStealthCDPJSRetriesConnectAndNewPage: live VPS evidence showed
+// transient CDP failures (browserContext.newPage: Cannot read properties of
+// undefined (reading '_page'), connectOverCDP timeouts) failing the whole
+// browse in one shot. The runner must retry the connect->newPage sequence
+// once on a fresh connection before surfacing the error.
+func TestAndroidStealthCDPJSRetriesConnectAndNewPage(t *testing.T) {
+	js := androidStealthCDPJS
+	if !strings.Contains(js, "attempt < 2") {
+		t.Fatal("CDP runner JS must retry the connect/newPage sequence (attempt loop missing)")
+	}
+	if n := strings.Count(js, "connectOverCDP"); n != 1 {
+		t.Fatalf("connectOverCDP must appear exactly once (inside the retry loop), got %d", n)
+	}
+	if n := strings.Count(js, "await browser.close()"); n < 2 {
+		t.Fatalf("browser must be closed both between retries and in finally, got %d close sites", n)
+	}
+	if !strings.Contains(js, "throw lastErr") {
+		t.Fatal("runner must rethrow the last CDP error after retries are exhausted")
+	}
+	// The JS phase budgets sum to ~135s worst case (2x25s connect + 35s goto
+	// + 25s wait + 6s interstitial settle + 15s screenshot). A 75s runner
+	// cap SIGKILLed slow-but-healthy browses mid-flight ("runner failed
+	// (signal: killed)"), discarding all partial results.
+	if androidStealthRunTimeout < 140*time.Second {
+		t.Fatalf("androidStealthRunTimeout=%v must cover the JS worst-case phase sum (>=140s)", androidStealthRunTimeout)
+	}
+}
+
 func TestMobileEnsureDeviceSchemaMakesTaskIDOptional(t *testing.T) {
 	tool := (&Server{}).toolMobileEnsureDevice()
 	schema := tool.InputSchema()
