@@ -82,8 +82,8 @@ const fmtPct0 = (v: number) => `${Math.round(v)}%`;
 
 function levelColor(pct: number | null | undefined): string | undefined {
   if (pct == null) return undefined;
-  if (pct >= 90) return "#f43f5e";
-  if (pct >= 75) return "#f59e0b";
+  if (pct >= 90) return "var(--destructive)";
+  if (pct >= 75) return "var(--sunset)";
   return undefined;
 }
 
@@ -376,7 +376,7 @@ export default function SystemMonitorPage() {
                       {fmtBytes(m.memory.swap_used_bytes)} / {fmtBytes(m.memory.swap_total_bytes)}
                     </span>
                   </div>
-                  <AnimBar pct={(m.memory.swap_used_bytes / m.memory.swap_total_bytes) * 100} className="bg-amber-400" title="Swap used" />
+                  <AnimBar pct={(m.memory.swap_used_bytes / m.memory.swap_total_bytes) * 100} className="bg-[var(--sunset)] shadow-[0_0_10px_-2px_rgb(255_154_61/0.7)]" title="Swap used" />
                 </div>
               )}
             </CardContent>
@@ -405,7 +405,7 @@ export default function SystemMonitorPage() {
                         <span className="text-muted-foreground">Load {b.label}</span>
                         <span className="font-mono tabular-nums">{b.value.toFixed(2)}</span>
                       </div>
-                      <AnimBar pct={pct} className={pct >= 90 ? "bg-rose-500" : pct >= 60 ? "bg-amber-400" : "bg-gradient-to-r from-[var(--signal)] to-[var(--ion)]"} title={`Load ${b.label}`} />
+                      <AnimBar pct={pct} className={pct >= 90 ? "bg-[var(--destructive)] shadow-[0_0_10px_-2px_rgb(255_56_96/0.7)]" : pct >= 60 ? "bg-[var(--sunset)] shadow-[0_0_10px_-2px_rgb(255_154_61/0.65)]" : "bg-gradient-to-r from-[var(--signal)] via-[var(--signal-2)] to-[var(--ion)] shadow-[0_0_10px_-2px_rgb(168_85_247/0.5)]"} title={`Load ${b.label}`} />
                     </div>
                   );
                 })}
@@ -433,7 +433,7 @@ export default function SystemMonitorPage() {
                   </div>
                   <AnimBar
                     pct={d.used_percent}
-                    className={d.used_percent >= 90 ? "bg-rose-500" : d.used_percent >= 75 ? "bg-amber-400" : "bg-gradient-to-r from-[var(--signal)] to-[var(--ion)]"}
+                    className={d.used_percent >= 90 ? "bg-[var(--destructive)] shadow-[0_0_10px_-2px_rgb(255_56_96/0.7)]" : d.used_percent >= 75 ? "bg-[var(--sunset)] shadow-[0_0_10px_-2px_rgb(255_154_61/0.65)]" : "bg-gradient-to-r from-[var(--signal)] via-[var(--signal-2)] to-[var(--ion)] shadow-[0_0_10px_-2px_rgb(168_85_247/0.5)]"}
                     title={`${d.path} used`}
                   />
                   <p className="text-[11px] text-muted-foreground">{fmtBytes(d.free_bytes)} free</p>
