@@ -79,32 +79,48 @@ func TestMissedReviewDue(t *testing.T) {
 	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
 	start := now.Add(-61 * time.Minute)
 	last := now.Add(-30 * time.Minute)
+	recentNode := now.Add(-2 * time.Minute)
+	bootLongAgo := now.Add(-3 * time.Hour)
+	bootRecent := now.Add(-10 * time.Minute)
 
-	// Never reviewed, hunt older than interval, enough new nodes → due.
-	if !missedReviewDue(now, true, 60, time.Time{}, false, start, 6) {
+	// Never reviewed, hunt older than interval, recent node, enough new nodes → due.
+	if !missedReviewDue(now, true, 60, time.Time{}, false, start, recentNode, bootLongAgo, 6) {
 		t.Fatal("first review should be due at 61m with 6 new nodes")
 	}
 	// Too soon after first activity.
-	if missedReviewDue(now, true, 60, time.Time{}, false, now.Add(-30*time.Minute), 50) {
+	if missedReviewDue(now, true, 60, time.Time{}, false, now.Add(-30*time.Minute), recentNode, bootLongAgo, 50) {
 		t.Fatal("must not fire before the interval from first activity")
 	}
 	// Reviewed 30m ago → not due even with many new nodes.
-	if missedReviewDue(now, true, 60, last, true, start, 50) {
+	if missedReviewDue(now, true, 60, last, true, start, recentNode, bootLongAgo, 50) {
 		t.Fatal("must respect interval since last review")
 	}
 	// Idle hunt: interval elapsed but <5 new nodes → skip.
-	if missedReviewDue(now, true, 60, last.Add(-time.Hour), true, start, 4) {
+	if missedReviewDue(now, true, 60, last.Add(-time.Hour), true, start, recentNode, bootLongAgo, 4) {
 		t.Fatal("must skip when fewer than 5 new nodes since last review")
 	}
 	// Off switch and non-running tasks never fire.
-	if missedReviewDue(now, true, 0, time.Time{}, false, start, 50) {
+	if missedReviewDue(now, true, 0, time.Time{}, false, start, recentNode, bootLongAgo, 50) {
 		t.Fatal("interval 0 must disable auto-fire")
 	}
-	if missedReviewDue(now, false, 60, time.Time{}, false, start, 50) {
+	if missedReviewDue(now, false, 60, time.Time{}, false, start, recentNode, bootLongAgo, 50) {
 		t.Fatal("non-running task must not fire")
 	}
-	// 89-minute hunt shape: fires once at ~60m, not at 30m.
-	if missedReviewDue(now, true, 90, time.Time{}, false, start, 50) {
+	// 89-minute hunt shape: 90m interval must not fire at 61m.
+	if missedReviewDue(now, true, 90, time.Time{}, false, start, recentNode, bootLongAgo, 50) {
 		t.Fatal("90m interval must not fire at 61m")
+	}
+	// Dormant task: no node for 2h → never due, however old its first activity.
+	if missedReviewDue(now, true, 60, time.Time{}, false, now.Add(-30*24*time.Hour), now.Add(-2*time.Hour), bootLongAgo, 500) {
+		t.Fatal("dormant task (no recent node) must not fire")
+	}
+	// Boot grace: never-reviewed task with ancient first activity but a
+	// recently-booted process must wait one interval from boot.
+	if missedReviewDue(now, true, 60, time.Time{}, false, now.Add(-30*24*time.Hour), recentNode, bootRecent, 500) {
+		t.Fatal("first review must wait one interval from process boot (no boot burst)")
+	}
+	// Boot grace elapsed + recent activity → due (the genuinely-running case).
+	if !missedReviewDue(now, true, 60, time.Time{}, false, now.Add(-30*24*time.Hour), recentNode, bootLongAgo, 500) {
+		t.Fatal("active old task should fire once boot grace has elapsed")
 	}
 }

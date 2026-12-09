@@ -32,6 +32,8 @@ type Scheduler struct {
 	missedMu        sync.Mutex
 	missedLastCheck time.Time
 	missedInFlight  map[string]bool
+	missedSem       chan struct{}
+	startedAt       time.Time
 }
 
 const (
@@ -55,6 +57,7 @@ func (sc *Scheduler) Run(ctx context.Context) {
 	if sc.pg == nil {
 		return
 	}
+	sc.startedAt = time.Now()
 	sc.init()
 	t := time.NewTicker(sc.tick)
 	defer t.Stop()

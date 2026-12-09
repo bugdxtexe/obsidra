@@ -442,13 +442,25 @@ const settingMissedReviewIntervalMin = "missed_review_interval_min"
 // snapshot membership is the caller's running check, passed in), interval
 // elapsed since the anchor (last review, else first activity), and at least
 // 5 new graph nodes since that anchor so idle hunts do not re-pay.
-func missedReviewDue(now time.Time, running bool, intervalMin int, lastReview time.Time, hasReview bool, firstActivity time.Time, nodesSince int) bool {
+func missedReviewDue(now time.Time, running bool, intervalMin int, lastReview time.Time, hasReview bool, firstActivity, lastNodeAt, bootAnchor time.Time, nodesSince int) bool {
 	if !running || intervalMin <= 0 {
+		return false
+	}
+	// Recency gate: a dormant task (no graph node in the last 15m) is not a
+	// running hunt, whatever its persisted status — reviewing it burns an
+	// LLM call to produce hints nobody will read this session.
+	if lastNodeAt.IsZero() || now.Sub(lastNodeAt) > 15*time.Minute {
 		return false
 	}
 	anchor := firstActivity
 	if hasReview {
 		anchor = lastReview
+	} else if bootAnchor.After(anchor) {
+		// First-ever review: cadence counts from process boot, not from the
+		// task's ancient first activity. Without this, every pre-existing
+		// task is instantly due at the first sweep after a restart (the
+		// observed 13-review boot burst).
+		anchor = bootAnchor
 	}
 	if anchor.IsZero() {
 		return false
@@ -483,18 +495,30 @@ func (sc *Scheduler) missedReviewSweep() {
 		if t == nil || t.Store == nil {
 			continue
 		}
-		last, hasReview, first, nodesSince, err := t.Store.MissedReviewState()
+		last, hasReview, first, lastNodeAt, nodesSince, err := t.Store.MissedReviewState()
 		if err != nil {
 			continue
 		}
-		if !missedReviewDue(now, true, interval, last, hasReview, first, nodesSince) {
+		if !missedReviewDue(now, true, interval, last, hasReview, first, lastNodeAt, sc.startedAt, nodesSince) {
 			continue
 		}
 		sc.missedMu.Lock()
 		if sc.missedInFlight == nil {
 			sc.missedInFlight = map[string]bool{}
 		}
+		if sc.missedSem == nil {
+			sc.missedSem = make(chan struct{}, 2)
+		}
 		if sc.missedInFlight[t.ID] {
+			sc.missedMu.Unlock()
+			continue
+		}
+		// Fleet-wide concurrency cap: at most 2 auto reviews in flight.
+		// A full semaphore defers this task to a later sweep instead of
+		// bursting one LLM call per due task at process boot.
+		select {
+		case sc.missedSem <- struct{}{}:
+		default:
 			sc.missedMu.Unlock()
 			continue
 		}
@@ -502,6 +526,7 @@ func (sc *Scheduler) missedReviewSweep() {
 		sc.missedMu.Unlock()
 		go func(task *Task) {
 			defer func() {
+				<-sc.missedSem
 				sc.missedMu.Lock()
 				delete(sc.missedInFlight, task.ID)
 				sc.missedMu.Unlock()
