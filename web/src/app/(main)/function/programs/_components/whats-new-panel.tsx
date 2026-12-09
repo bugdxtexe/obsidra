@@ -301,7 +301,7 @@ export function WhatsNewPanel({ platform, refreshKey, now }: WhatsNewPanelProps)
         {error && (
           <div
             role="alert"
-            className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-amber-800 text-xs dark:text-amber-300"
+            className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-amber-400/45 bg-amber-500/10 px-3 py-2 text-xs text-amber-800 shadow-[0_0_18px_-6px_rgb(255_154_61/0.5)] dark:text-amber-300"
           >
             <span>Showing the last result. The refresh failed: {error}</span>
             <Button size="xs" variant="outline" onClick={() => void load()} disabled={loading}>

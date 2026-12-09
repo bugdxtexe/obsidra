@@ -30,25 +30,25 @@ import { BountyDiffTable } from "./bounty-diff-table";
 import { AssetTypeChip, BountyMark, CHANGE_TEXT, ChangePill, type ChangeTone, SeverityChip } from "./scope-chips";
 
 const EVENT_KIND_META: Record<string, { label: string; tone: string }> = {
-  first_seen: { label: "first seen", tone: "border-cyan-500/25 bg-cyan-500/10 text-cyan-800 dark:text-cyan-300" },
+  first_seen: { label: "first seen", tone: "border-cyan-400/45 bg-cyan-500/12 text-cyan-800 shadow-[0_0_10px_-2px_rgb(34_211_238/0.45)] dark:text-cyan-300" },
   scope_baselined: {
     label: "baseline",
     tone: "border-slate-500/25 bg-slate-500/10 text-slate-700 dark:text-slate-300",
   },
   launched: {
     label: "launched",
-    tone: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+    tone: "border-emerald-400/45 bg-emerald-500/12 text-emerald-700 shadow-[0_0_10px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
   },
-  paused: { label: "paused", tone: "border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-400" },
-  reopened: { label: "reopened", tone: "border-cyan-500/25 bg-cyan-500/10 text-cyan-800 dark:text-cyan-300" },
+  paused: { label: "paused", tone: "border-amber-400/45 bg-amber-500/12 text-amber-800 shadow-[0_0_10px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300" },
+  reopened: { label: "reopened", tone: "border-cyan-400/45 bg-cyan-500/12 text-cyan-800 shadow-[0_0_10px_-2px_rgb(34_211_238/0.45)] dark:text-cyan-300" },
   scope_changed: { label: "scope", tone: "border-[var(--signal-line)] bg-[var(--signal-soft)] text-[var(--signal)]" },
   policy_changed: {
     label: "policy",
-    tone: "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-300",
+    tone: "border-violet-400/45 bg-violet-500/12 text-violet-700 shadow-[0_0_10px_-2px_rgb(168_85_247/0.5)] dark:text-violet-300",
   },
   bounty_changed: {
     label: "bounty",
-    tone: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+    tone: "border-emerald-400/45 bg-emerald-500/12 text-emerald-700 shadow-[0_0_10px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
   },
   invited: { label: "invited", tone: "border-slate-500/25 bg-slate-500/10 text-slate-700 dark:text-slate-300" },
 };

@@ -36,7 +36,7 @@ const workerColors = [
   "bg-orange-400 shadow-[0_0_8px_rgb(255_154_61/0.8)]",
 ];
 function workerColor(name: string): string {
-  if (name === "planner") return "bg-amber-600"; // the intent generator, distinct
+  if (name === "planner") return "bg-amber-500 shadow-[0_0_8px_rgb(255_176_32/0.85)]"; // the intent generator, distinct
   if (name === "mainagent") return "bg-primary";
   const m = /#(\d+)/.exec(name);
   const i = m ? (parseInt(m[1], 10) - 1) % workerColors.length : 0;

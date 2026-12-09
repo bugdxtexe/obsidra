@@ -128,7 +128,7 @@ export function BoardRowItem({
             <dd className="mt-1.5">
               <span aria-hidden="true" className="flex h-1 gap-0.5 overflow-hidden rounded-full bg-muted">
                 <span
-                  className="bar-fill-x h-full rounded-full bg-emerald-500/70"
+                  className="bar-fill-x progress-shimmer h-full rounded-full bg-gradient-to-r from-emerald-400 to-teal-300 shadow-[0_0_8px_rgb(0_255_163/0.5)]"
                   style={{ "--bar-w": `${freshBountyPct}%` } as React.CSSProperties}
                 />
                 <span

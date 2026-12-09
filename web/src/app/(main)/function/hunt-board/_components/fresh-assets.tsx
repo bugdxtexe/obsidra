@@ -7,7 +7,7 @@ import { cn } from "@/lib/utils";
 // Severity dot colors follow the palette the findings and program pages use. The
 // severity word always prints next to the dot, so color is never the only signal.
 const DOT: Record<SeverityTone, string> = {
-  critical: "bg-rose-500",
+  critical: "bg-rose-500 shadow-[0_0_7px_rgb(255_56_96/0.9)]",
   high: "bg-orange-500",
   medium: "bg-amber-400",
   low: "bg-slate-400",

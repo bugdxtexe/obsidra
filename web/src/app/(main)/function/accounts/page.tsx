@@ -55,14 +55,14 @@ function StatusCell({ row }: { row: VaultAccount }) {
         {row.status || "unknown"}
       </Badge>
       {row.verification_error && (
-        <span className="inline-flex text-amber-600 dark:text-amber-400" title={row.verification_error}>
+        <span className="inline-flex text-amber-500 [filter:drop-shadow(0_0_5px_rgb(255_154_61/0.7))] dark:text-amber-300" title={row.verification_error}>
           <TriangleAlertIcon className="size-3.5" aria-hidden="true" />
         </span>
       )}
       {hasLiveLease(row) && (
         <Badge
           variant="outline"
-          className="border-amber-500/40 font-normal text-amber-700 dark:text-amber-300"
+          className="border-amber-400/50 font-normal text-amber-700 shadow-[0_0_12px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300"
           title={`Leased by ${row.lease_owner} until ${fmtDate(row.lease_expires_at)}`}
         >
           leased
