@@ -88,7 +88,7 @@ export function PageHeader({
       <header className={cn("group flex flex-wrap items-end justify-between gap-4", className)}>
         <div className="flex min-w-0 items-start gap-3">
           {resolvedIcon && (
-            <span className="mt-1 hidden size-9 shrink-0 items-center justify-center rounded-xl border border-border/80 bg-[linear-gradient(145deg,color-mix(in_oklab,var(--card)_86%,var(--signal)_14%),var(--card))] text-signal transition-colors duration-200 group-hover:border-[var(--signal-line)] sm:flex">
+            <span className="mt-1 hidden size-9 shrink-0 items-center justify-center rounded-xl border border-border/80 bg-[linear-gradient(145deg,color-mix(in_oklab,var(--card)_78%,var(--signal)_22%),var(--card))] text-signal shadow-[0_0_16px_-4px_rgb(168_85_247/0.6)] transition-all duration-300 group-hover:border-[var(--signal-line)] group-hover:shadow-[0_0_22px_-4px_rgb(168_85_247/0.8)] sm:flex">
               <NavAnimatedIcon id={resolvedIcon} active className="size-[18px]" />
             </span>
           )}
@@ -130,7 +130,7 @@ export function PageHeader({
     <header
       onPointerMove={handleSpotlight}
       className={cn(
-        "group hero-atmosphere hero-shear spotlight-surface rounded-2xl border px-5 py-5 md:px-7 md:py-6",
+        "group hero-atmosphere hero-shear spotlight-surface rounded-2xl border px-5 py-5 shadow-[0_0_44px_-18px_rgb(168_85_247/0.55)] md:px-7 md:py-6",
         className,
       )}
     >
@@ -138,7 +138,7 @@ export function PageHeader({
       <div className="relative flex flex-wrap items-start justify-between gap-5">
         <div className="flex min-w-0 items-start gap-3.5">
           {resolvedIcon && (
-            <span className="mt-1 hidden size-11 shrink-0 items-center justify-center rounded-xl border border-border/80 bg-[linear-gradient(145deg,color-mix(in_oklab,var(--card)_84%,var(--signal)_16%),var(--card))] text-signal transition-colors duration-200 group-hover:border-[var(--signal-line)] sm:flex">
+            <span className="mt-1 hidden size-11 shrink-0 items-center justify-center rounded-xl border border-border/80 bg-[linear-gradient(145deg,color-mix(in_oklab,var(--card)_72%,var(--signal)_28%),var(--card))] text-signal shadow-[0_0_22px_-4px_rgb(168_85_247/0.65)] transition-all duration-300 group-hover:border-[var(--signal-line)] group-hover:shadow-[0_0_30px_-4px_rgb(255_77_255/0.6)] sm:flex">
               <NavAnimatedIcon id={resolvedIcon} active className="size-5" />
             </span>
           )}

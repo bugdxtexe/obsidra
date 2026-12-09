@@ -51,6 +51,9 @@
   --color-signal: var(--signal);
   --color-signal-2: var(--signal-2);
   --color-ion: var(--ion);
+  --color-neon-pink: var(--neon-pink);
+  --color-neon-cyan: var(--neon-cyan);
+  --color-sunset: var(--sunset);
   --color-chrome: var(--chrome);
   --color-chrome-dim: var(--chrome-dim);
   --color-chart-input: var(--chart-input);
@@ -71,7 +74,7 @@
   --card-foreground: #16141c;
   --popover: #ffffff;
   --popover-foreground: #16141c;
-  --primary: #6d28d9;
+  --primary: #8b2ff0;
   --primary-foreground: #ffffff;
   --secondary: #edeaf4;
   --secondary-foreground: #2a2633;
@@ -79,124 +82,134 @@
   --muted-foreground: #5f5a6d;
   --accent: #ede9f8;
   --accent-foreground: #2a2633;
-  --destructive: #d92d4b;
-  --border: #e2dfea;
-  --input: #d8d4e4;
-  --ring: #7c3aed;
-  --chart-1: #7c3aed;
-  --chart-2: #0e7490;
-  --chart-3: #a21caf;
+  --destructive: #e11d48;
+  --border: #e9e2fb;
+  --input: #ded2f8;
+  --ring: #9333ea;
+  --chart-1: #9333ea;
+  --chart-2: #0891b2;
+  --chart-3: #d946ef;
   --chart-4: #475569;
   --chart-5: #b45309;
   --sidebar: #fbfafd;
   --sidebar-foreground: #16141c;
-  --sidebar-primary: #6d28d9;
+  --sidebar-primary: #8b2ff0;
   --sidebar-primary-foreground: #ffffff;
   --sidebar-accent: #efecf7;
   --sidebar-accent-foreground: #2a2633;
   --sidebar-border: #e4e1ec;
-  --sidebar-ring: #7c3aed;
+  --sidebar-ring: #9333ea;
 
   /* brand signal */
-  --signal: #7c3aed;
-  --signal-2: #c026d3;
-  --ion: #0e7490;
+  --signal: #9333ea;
+  --signal-2: #d946ef;
+  --ion: #0891b2;
   --chrome: #16141c;
   --chrome-dim: #5f5a6d;
-  --signal-soft: rgb(124 58 237 / 0.09);
-  --signal-line: rgb(124 58 237 / 0.22);
-  --chart-input: #7c3aed;
-  --chart-output: #c026d3;
-  --chart-cache: #4b7c86;
+  --signal-soft: rgb(147 51 234 / 0.1);
+  --signal-line: rgb(147 51 234 / 0.3);
+  --chart-input: #9333ea;
+  --chart-output: #d946ef;
+  --chart-cache: #0891b2;
+  --neon-pink: #d946ef;
+  --neon-cyan: #06b6d4;
+  --sunset: #f97316;
+  --gradient-sunset: linear-gradient(90deg, #f97316, #d946ef 45%, #9333ea 75%, #06b6d4);
 
   /* Plasma gradient: dark chroma on light surfaces so every stop clears AA. */
   --gradient-plasma: linear-gradient(
     102deg,
-    #1b1725 0%,
-    #4c1d95 8%,
-    #7c3aed 22%,
-    #a21caf 36%,
-    #0e7490 50%,
-    #4c1d95 66%,
-    #7c3aed 82%,
-    #a21caf 100%
+    #1b102e 0%,
+    #581c87 8%,
+    #9333ea 22%,
+    #d946ef 36%,
+    #f97316 43%,
+    #0891b2 54%,
+    #581c87 68%,
+    #9333ea 84%,
+    #d946ef 100%
   );
-  --gradient-signal: linear-gradient(135deg, #6d28d9, #c026d3);
-  --gradient-plasma-strong: linear-gradient(100deg, #6d28d9 0%, #c026d3 55%, #7c3aed 100%);
-  --gradient-rule: linear-gradient(90deg, rgb(124 58 237 / 0.65), rgb(192 38 211 / 0.35), transparent);
+  --gradient-signal: linear-gradient(135deg, #8b2ff0, #d946ef);
+  --gradient-plasma-strong: linear-gradient(100deg, #8b2ff0 0%, #d946ef 55%, #9333ea 100%);
+  --gradient-rule: linear-gradient(90deg, rgb(147 51 234 / 0.75), rgb(217 70 239 / 0.4), transparent);
 
   /* fonts */
-  --background: #f7f6fa;
+  --background: #faf8ff;
   --foreground: #16141c;
 }
 
 .dark {
-  --background: #08080b;
+  --background: #060310;
   --foreground: #f2f1f6;
-  --card: #0e0e13;
+  --card: #0f0b1e;
   --card-foreground: #f2f1f6;
-  --popover: #121218;
+  --popover: #160f2a;
   --popover-foreground: #f2f1f6;
-  --primary: #a78bfa;
-  --primary-foreground: #0b0a0e;
-  --secondary: #1a1922;
+  --primary: #a855f7;
+  --primary-foreground: #ffffff;
+  --secondary: #1e1533;
   --secondary-foreground: #e9e7f0;
-  --muted: #17161e;
-  --muted-foreground: #a6a2b3;
-  --accent: #201e2a;
+  --muted: #181128;
+  --muted-foreground: #bdb0e3;
+  --accent: #271747;
   --accent-foreground: #f2f1f6;
-  --destructive: #f0526a;
-  --border: rgb(255 255 255 / 0.09);
-  --input: rgb(255 255 255 / 0.13);
-  --ring: #a78bfa;
-  --chart-1: #a78bfa;
-  --chart-2: #67e8f9;
-  --chart-3: #f0abfc;
-  --chart-4: #7c8b96;
-  --chart-5: #fbbf24;
-  --sidebar: #0a0a0f;
+  --destructive: #ff3860;
+  --border: rgb(196 181 253 / 0.15);
+  --input: rgb(196 181 253 / 0.22);
+  --ring: #c084fc;
+  --chart-1: #a855f7;
+  --chart-2: #22d3ee;
+  --chart-3: #ff4dff;
+  --chart-4: #fb7185;
+  --chart-5: #ff9a3d;
+  --sidebar: #080512;
   --sidebar-foreground: #e9e7f0;
-  --sidebar-primary: #a78bfa;
-  --sidebar-primary-foreground: #0a0a0f;
-  --sidebar-accent: rgb(255 255 255 / 0.055);
+  --sidebar-primary: #a855f7;
+  --sidebar-primary-foreground: #ffffff;
+  --sidebar-accent: rgb(168 85 247 / 0.14);
   --sidebar-accent-foreground: #f2f1f6;
-  --sidebar-border: rgb(255 255 255 / 0.075);
-  --sidebar-ring: #a78bfa;
+  --sidebar-border: rgb(196 181 253 / 0.13);
+  --sidebar-ring: #c084fc;
 
   /* brand signal */
-  --signal: #a78bfa;
-  --signal-2: #f0abfc;
-  --ion: #67e8f9;
+  --signal: #a855f7;
+  --signal-2: #ff4dff;
+  --ion: #22d3ee;
   --chrome: #f2f1f6;
-  --chrome-dim: #a6a2b3;
-  --signal-soft: rgb(167 139 250 / 0.12);
-  --signal-line: rgb(167 139 250 / 0.3);
-  --chart-input: #a78bfa;
-  --chart-output: #f0abfc;
-  --chart-cache: #6d8a94;
+  --chrome-dim: #bdb0e3;
+  --signal-soft: rgb(168 85 247 / 0.16);
+  --signal-line: rgb(192 132 252 / 0.45);
+  --chart-input: #a855f7;
+  --chart-output: #ff4dff;
+  --chart-cache: #22d3ee;
+  --neon-pink: #ff4dff;
+  --neon-cyan: #22d3ee;
+  --sunset: #ff9a3d;
+  --gradient-sunset: linear-gradient(90deg, #ff9a3d, #ff4dff 45%, #a855f7 75%, #22d3ee);
 
   /* Plasma gradient: chrome into violet into magenta, like the mark. */
   --gradient-plasma: linear-gradient(
     102deg,
-    #f8f7ff 0%,
-    #c4b5fd 7%,
+    #ffffff 0%,
+    #d8b4fe 7%,
     #a855f7 20%,
-    #f0abfc 33%,
-    #67e8f9 47%,
-    #c4b5fd 64%,
-    #a855f7 82%,
-    #f0abfc 100%
+    #ff4dff 33%,
+    #ff9a3d 41%,
+    #22d3ee 53%,
+    #a855f7 68%,
+    #ff4dff 84%,
+    #ffffff 100%
   );
-  --gradient-signal: linear-gradient(135deg, #a855f7, #f0abfc);
-  --gradient-plasma-strong: linear-gradient(100deg, #a78bfa 0%, #f0abfc 55%, #a855f7 100%);
-  --gradient-rule: linear-gradient(90deg, rgb(168 85 247 / 0.8), rgb(240 171 252 / 0.35), transparent);
+  --gradient-signal: linear-gradient(135deg, #a855f7, #ff4dff);
+  --gradient-plasma-strong: linear-gradient(100deg, #a855f7 0%, #ff4dff 55%, #22d3ee 100%);
+  --gradient-rule: linear-gradient(90deg, rgb(168 85 247 / 0.9), rgb(255 77 255 / 0.45), transparent);
 }
 
 @layer base {
   * {
     @apply border-border outline-ring/50;
     scrollbar-width: thin;
-    scrollbar-color: color-mix(in oklab, var(--foreground) 18%, transparent) transparent;
+    scrollbar-color: color-mix(in oklab, var(--signal) 45%, transparent) transparent;
   }
 
   body {
@@ -380,6 +393,7 @@
   color: transparent;
   -webkit-text-fill-color: transparent;
   animation: plasma-pan 4s ease-in-out infinite alternate;
+  filter: drop-shadow(0 0 10px color-mix(in oklab, var(--signal) 32%, transparent));
 }
 
 /* One sweep on first paint, then it settles. Repeats only on hover on
@@ -442,6 +456,8 @@
   height: 1px;
   flex: none;
   background: var(--gradient-rule);
+  background-size: 200% 100%;
+  animation: plasma-pan 5s ease-in-out infinite alternate;
 }
 
 .eyebrow-plain::before {
@@ -495,6 +511,7 @@
   flex: none;
   border-radius: 999px;
   background: currentColor;
+  box-shadow: 0 0 8px currentColor;
 }
 
 .live-dot::after {
@@ -535,7 +552,8 @@
 .glow-signal {
   box-shadow:
     0 0 0 1px var(--signal-line),
-    0 8px 30px -12px rgb(168 85 247 / 0.55);
+    0 8px 30px -12px rgb(168 85 247 / 0.55),
+    0 0 34px -8px rgb(255 77 255 / 0.3);
 }
 
 .card-lift {
@@ -557,9 +575,11 @@
 /* Sidebar shell: the current route gets a shape marker, not only a tint. */
 [data-sidebar="menu-button"][data-active="true"] {
   background:
-    linear-gradient(90deg, color-mix(in oklab, var(--signal) 16%, transparent), transparent 78%), var(--sidebar-accent);
+    linear-gradient(90deg, color-mix(in oklab, var(--signal) 26%, transparent), transparent 82%), var(--sidebar-accent);
   color: var(--sidebar-accent-foreground);
-  box-shadow: inset 2px 0 0 var(--signal);
+  box-shadow:
+    inset 2px 0 0 var(--signal),
+    0 0 18px -4px rgb(168 85 247 / 0.55);
 }
 
 [data-sidebar="menu-button"][data-active="true"] svg {
@@ -611,11 +631,9 @@
 
 /* App canvas: one very low plasma wash at the top of the workspace. */
 .app-canvas {
-  background-image: radial-gradient(
-    90rem 30rem at 50% -16rem,
-    color-mix(in oklab, var(--signal) 9%, transparent),
-    transparent 72%
-  );
+  background-image:
+    radial-gradient(90rem 30rem at 50% -16rem, color-mix(in oklab, var(--signal) 15%, transparent), transparent 72%),
+    radial-gradient(60rem 24rem at 88% -8rem, color-mix(in oklab, var(--ion) 8%, transparent), transparent 70%);
   background-repeat: no-repeat;
   background-size: 100% 440px;
 }
@@ -671,7 +689,7 @@
   height: 22rem;
   left: -8rem;
   top: -10rem;
-  background: radial-gradient(circle, rgb(168 85 247 / 0.34), transparent 68%);
+  background: radial-gradient(circle, rgb(168 85 247 / 0.42), transparent 68%);
   animation: aurora-a 16s ease-in-out infinite alternate;
 }
 
@@ -680,8 +698,17 @@
   height: 20rem;
   right: -8rem;
   bottom: -12rem;
-  background: radial-gradient(circle, rgb(240 171 252 / 0.22), transparent 70%);
+  background: radial-gradient(circle, rgb(255 77 255 / 0.28), transparent 70%);
   animation: aurora-b 19s ease-in-out infinite alternate;
+}
+
+.aurora-blob-c {
+  width: 24rem;
+  height: 18rem;
+  left: 22%;
+  bottom: -14rem;
+  background: radial-gradient(circle, rgb(34 211 238 / 0.24), transparent 70%);
+  animation: aurora-a 23s ease-in-out infinite alternate-reverse;
 }
 
 /* A single bright scan passes across the hero every 7 seconds. */
@@ -691,7 +718,7 @@
   bottom: 0;
   width: 22%;
   pointer-events: none;
-  background: linear-gradient(90deg, transparent, rgb(196 181 253 / 0.14), transparent);
+  background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--signal) 22%, transparent), transparent);
   transform: skewX(-14deg) translateX(-160%);
   animation: hero-scan 7s cubic-bezier(0.45, 0, 0.55, 1) 1.2s infinite;
 }
@@ -1433,6 +1460,135 @@ html {
   }
 }
 
+/* ---- Synthwave layer: neon selection, gradient-border cards, synth grid ---- */
+
+::selection {
+  background: color-mix(in oklab, var(--signal) 55%, transparent);
+  color: #ffffff;
+}
+
+/* Every card gains a plasma hairline along its top edge and a neon rim +
+   violet aura on hover. The hairline is painted inside the existing
+   overflow-hidden card, so dropdowns/menus anchored inside are unaffected. */
+[data-slot="card"] {
+  position: relative;
+  transition:
+    box-shadow 300ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 300ms ease;
+}
+
+[data-slot="card"]::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 10%;
+  right: 10%;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, var(--signal-line), transparent);
+  opacity: 0.55;
+  transition: opacity 300ms ease;
+}
+
+[data-slot="card"]:hover::before {
+  opacity: 1;
+}
+
+[data-slot="card"]:hover {
+  box-shadow:
+    inset 0 1px 0 0 rgb(255 255 255 / 0.06),
+    0 0 0 1px var(--signal-line),
+    0 18px 44px -18px color-mix(in oklab, var(--signal) 55%, transparent);
+}
+
+/* Table rows sweep a neon wash + signal edge on hover. */
+[data-slot="table"] tbody [data-slot="table-row"] {
+  transition: background-color 150ms ease, box-shadow 150ms ease;
+}
+
+[data-slot="table"] tbody [data-slot="table-row"]:hover {
+  background-color: color-mix(in oklab, var(--signal) 8%, transparent);
+  box-shadow: inset 3px 0 0 var(--signal);
+}
+
+/* Active tabs get a plasma gradient fill with a neon rim. */
+[data-slot="tabs-trigger"][data-state="active"] {
+  background: linear-gradient(
+    135deg,
+    color-mix(in oklab, var(--signal) 26%, transparent),
+    color-mix(in oklab, var(--signal-2) 16%, transparent)
+  );
+  box-shadow:
+    inset 0 0 0 1px var(--signal-line),
+    0 0 14px -4px color-mix(in oklab, var(--signal) 70%, transparent);
+}
+
+/* Synthwave perspective grid (hero/auth surfaces). Static fade mask keeps
+   text contrast; the -move variant scrolls the grid toward the viewer. */
+.synth-grid {
+  background-image:
+    linear-gradient(color-mix(in oklab, var(--signal) 26%, transparent) 1px, transparent 1px),
+    linear-gradient(90deg, color-mix(in oklab, var(--signal) 26%, transparent) 1px, transparent 1px);
+  background-size: 44px 44px;
+  -webkit-mask-image: linear-gradient(to bottom, black 30%, transparent 92%);
+  mask-image: linear-gradient(to bottom, black 30%, transparent 92%);
+}
+
+.synth-grid-move {
+  animation: grid-scroll 2.8s linear infinite;
+}
+
+@keyframes grid-scroll {
+  from {
+    background-position: 0 0, 0 0;
+  }
+  to {
+    background-position: 0 44px, 0 44px;
+  }
+}
+
+.neon-text {
+  text-shadow:
+    0 0 6px color-mix(in oklab, var(--signal) 65%, transparent),
+    0 0 18px color-mix(in oklab, var(--signal) 40%, transparent),
+    0 0 42px color-mix(in oklab, var(--signal-2) 30%, transparent);
+}
+
+@keyframes float-y {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-8px);
+  }
+}
+
+.float-slow {
+  animation: float-y 5s ease-in-out infinite;
+}
+
+/* Shimmering skeleton (replaces flat pulse): a plasma wash sweeps across. */
+.skeleton-shimmer {
+  background: linear-gradient(
+    100deg,
+    var(--muted) 38%,
+    color-mix(in oklab, var(--signal) 18%, var(--muted)) 50%,
+    var(--muted) 62%
+  );
+  background-size: 220% 100%;
+  animation: skeleton-pan 1.7s linear infinite;
+}
+
+@keyframes skeleton-pan {
+  from {
+    background-position: 180% 0;
+  }
+  to {
+    background-position: -80% 0;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
@@ -1487,7 +1643,10 @@ html {
   .obsidra-blade-sheen,
   .page-enter,
   .animate-tab-in,
-  .progress-shimmer::after {
+  .progress-shimmer::after,
+  .synth-grid-move,
+  .skeleton-shimmer,
+  .float-slow {
     animation: none;
   }
 
