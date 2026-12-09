@@ -285,10 +285,10 @@ function VSPhoneWebRTCPlayer({
 }
 
 function statusTone(code: number): string {
-  if (code >= 500) return "text-rose-400 border-rose-500/30 bg-rose-500/10";
-  if (code >= 400) return "text-amber-400 border-amber-500/30 bg-amber-500/10";
-  if (code >= 300) return "text-sky-400 border-sky-500/30 bg-sky-500/10";
-  return "text-emerald-400 border-emerald-500/30 bg-emerald-500/10";
+  if (code >= 500) return "text-rose-300 border-rose-400/40 bg-rose-500/15 shadow-[0_0_10px_-2px_rgb(255_56_96/0.6)]";
+  if (code >= 400) return "text-amber-300 border-amber-400/40 bg-amber-500/15 shadow-[0_0_10px_-2px_rgb(255_154_61/0.55)]";
+  if (code >= 300) return "text-sky-300 border-sky-400/40 bg-sky-500/15 shadow-[0_0_10px_-2px_rgb(56_189_248/0.55)]";
+  return "text-emerald-300 border-emerald-400/40 bg-emerald-500/15 shadow-[0_0_10px_-2px_rgb(0_255_163/0.5)]";
 }
 
 function shortTime(ts: string): string {
@@ -1490,11 +1490,11 @@ export function DeviceTab({
           <span
             className={`inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px] ${
               activeSerial
-                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-400"
+                ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-300 shadow-[0_0_12px_-2px_rgb(0_255_163/0.5)]"
                 : "border-border bg-muted/40 text-muted-foreground"
             }`}
           >
-            <span className={`size-1.5 rounded-full ${activeSerial ? "bg-emerald-400" : "bg-muted-foreground/60"}`} />
+            <span className={`size-1.5 rounded-full ${activeSerial ? "bg-emerald-400 shadow-[0_0_8px_rgb(0_255_163/0.9)]" : "bg-muted-foreground/60"}`} />
             {activeSerial || "Disconnected"}
           </span>
 
@@ -1539,7 +1539,7 @@ export function DeviceTab({
                 size="sm"
                 variant={takeControl ? "default" : "outline"}
                 className={`h-8 gap-1.5 ${
-                  takeControl ? "border-amber-500/50 bg-amber-500 text-zinc-950 hover:bg-amber-400" : ""
+                  takeControl ? "border-amber-400/60 bg-gradient-to-r from-amber-400 to-orange-500 text-zinc-950 shadow-[0_0_16px_-2px_rgb(255_154_61/0.7)] hover:from-amber-300 hover:to-orange-400" : ""
                 }`}
                 onClick={handleToggleControl}
               >

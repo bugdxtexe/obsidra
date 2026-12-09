@@ -23,11 +23,11 @@ import type { CanonicalHypothesis, CanonicalInput, CanonicalRoute, CanonicalSurf
 import { cn } from "@/lib/utils";
 
 const METHOD_STYLES: Record<string, string> = {
-  GET: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30",
-  POST: "bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/30",
-  PUT: "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30",
-  PATCH: "bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30",
-  DELETE: "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30",
+  GET: "bg-emerald-500/15 text-emerald-700 shadow-[0_0_10px_-2px_rgb(0_255_163/0.5)] dark:text-emerald-300 border-emerald-400/40",
+  POST: "bg-blue-500/15 text-blue-700 shadow-[0_0_10px_-2px_rgb(59_130_246/0.55)] dark:text-blue-300 border-blue-400/40",
+  PUT: "bg-amber-500/15 text-amber-700 shadow-[0_0_10px_-2px_rgb(255_154_61/0.55)] dark:text-amber-300 border-amber-400/40",
+  PATCH: "bg-violet-500/15 text-violet-700 shadow-[0_0_10px_-2px_rgb(168_85_247/0.55)] dark:text-violet-300 border-violet-400/40",
+  DELETE: "bg-rose-500/15 text-rose-700 shadow-[0_0_10px_-2px_rgb(255_56_96/0.6)] dark:text-rose-300 border-rose-400/40",
   OPTIONS: "bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30",
 };
 
@@ -35,42 +35,42 @@ const LOCATION_META: Record<string, { label: string; color: string; bar: string 
   path: {
     label: "Path",
     color: "bg-violet-500/15 text-violet-700 dark:text-violet-300 border-violet-500/30",
-    bar: "bg-violet-500",
+    bar: "bg-gradient-to-r from-violet-500 to-fuchsia-400 shadow-[0_0_8px_rgb(168_85_247/0.55)]",
   },
   query: {
     label: "Query",
     color: "bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/30",
-    bar: "bg-cyan-500",
+    bar: "bg-gradient-to-r from-cyan-400 to-sky-500 shadow-[0_0_8px_rgb(34_211_238/0.55)]",
   },
   json_path: {
     label: "JSON body",
     color: "bg-blue-500/15 text-blue-700 dark:text-blue-300 border-blue-500/30",
-    bar: "bg-blue-500",
+    bar: "bg-gradient-to-r from-blue-500 to-violet-400 shadow-[0_0_8px_rgb(59_130_246/0.55)]",
   },
   form: {
     label: "Form",
     color: "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30",
-    bar: "bg-emerald-500",
+    bar: "bg-gradient-to-r from-emerald-400 to-teal-300 shadow-[0_0_8px_rgb(0_255_163/0.5)]",
   },
   header: {
     label: "Header",
     color: "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30",
-    bar: "bg-amber-500",
+    bar: "bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_8px_rgb(255_176_32/0.55)]",
   },
   cookie: {
     label: "Cookie",
     color: "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30",
-    bar: "bg-rose-500",
+    bar: "bg-gradient-to-r from-rose-500 to-orange-400 shadow-[0_0_8px_rgb(255_56_96/0.6)]",
   },
   multipart: {
     label: "Multipart",
     color: "bg-teal-500/15 text-teal-700 dark:text-teal-300 border-teal-500/30",
-    bar: "bg-teal-500",
+    bar: "bg-gradient-to-r from-teal-300 to-cyan-400 shadow-[0_0_8px_rgb(45_212_191/0.55)]",
   },
   graphql_arg: {
     label: "GraphQL",
     color: "bg-fuchsia-500/15 text-fuchsia-700 dark:text-fuchsia-300 border-fuchsia-500/30",
-    bar: "bg-fuchsia-500",
+    bar: "bg-gradient-to-r from-fuchsia-500 to-pink-400 shadow-[0_0_8px_rgb(255_77_255/0.55)]",
   },
   xml_path: {
     label: "XML",
