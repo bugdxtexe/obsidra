@@ -3,6 +3,7 @@ package server
 import (
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -352,17 +353,73 @@ func (s *Server) getCompanyProgramDetail(w http.ResponseWriter, r *http.Request)
 }
 
 // scopeFillLine renders one program-scope asset as a line of the task description.
-// A URL or wildcard IS the host, so it renders bare. Every other asset type is an
-// ARTIFACT identifier, and several of them look exactly like hostnames: the Android
-// package "ai.x.grok.bot" reads like a host, and a planner given it bare derived
-// grok.bot / www.grok.bot / api.grok.bot, all out of scope, burning an intent on
-// hosts the egress gate then (correctly) refused. Naming the type prevents that.
+// Classification is type-first for the unambiguous sets, shape-based for the
+// rest — program data uses coarse types ("website", "api") for BOTH real
+// hosts (e.g. "*.myfitnesspal.com", "https://api…/v1/…", which must stay
+// bare) and named properties ("Blog"), so type alone mislabels real hosts
+// as artifacts. A URL or wildcard IS the host, so it renders bare. Store /
+// package / downloadable types are ARTIFACT identifiers even when they look
+// like hosts or URLs (the Android package "ai.x.grok.bot" reads like a host,
+// and a planner given it bare derived grok.bot / www.grok.bot / api.grok.bot,
+// all out of scope, burning an intent on hosts the egress gate then
+// (correctly) refused). Naming the type prevents that.
 func scopeFillLine(assetType, identifier string) string {
-	switch strings.ToUpper(strings.TrimSpace(assetType)) {
+	typ := strings.ToUpper(strings.TrimSpace(assetType))
+	switch typ {
 	case "URL", "WILDCARD", "DOMAIN", "HOST":
 		return identifier
+	case "ANDROID", "IOS", "APPLE_STORE_APP_ID", "GOOGLE_PLAY_APP_ID",
+		"TESTFLIGHT", "DOWNLOADABLE_EXECUTABLES", "OTHER":
+		return scopeArtifactLine(assetType, identifier)
 	case "":
+		// Unknown type: identifier shape decides (below).
+	default:
+		// Ambiguous types (website, api, …): shape decides.
+	}
+	if scopeIdentifierLooksLikeHost(identifier) {
 		return identifier
 	}
+	return scopeArtifactLine(assetType, identifier)
+}
+
+func scopeArtifactLine(assetType, identifier string) string {
 	return fmt.Sprintf("%s [%s — artifact identifier, NOT a hostname: do not derive hosts from it]", identifier, assetType)
+}
+
+// scopeIdentifierLooksLikeHost reports whether an identifier is shaped like
+// a URL, a (possibly wildcard) hostname, or an IP literal. Package IDs such
+// as "ai.x.grok.bot" also match the hostname shape — that ambiguity is
+// exactly why store/package types never reach this fallback.
+func scopeIdentifierLooksLikeHost(identifier string) bool {
+	s := strings.TrimSpace(identifier)
+	if s == "" || strings.ContainsAny(s, " \t\n") {
+		return false
+	}
+	lower := strings.ToLower(s)
+	if strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://") {
+		return true
+	}
+	host := strings.TrimPrefix(s, "*.")
+	if ip := net.ParseIP(host); ip != nil {
+		return true
+	}
+	labels := strings.Split(host, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if label == "" || len(label) > 63 {
+			return false
+		}
+		for _, r := range label {
+			if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-') {
+				return false
+			}
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+	}
+	tld := labels[len(labels)-1]
+	return len(tld) >= 2
 }

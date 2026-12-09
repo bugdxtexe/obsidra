@@ -30,3 +30,39 @@ func TestScopeFillLineMarksArtifactIdentifiers(t *testing.T) {
 		t.Fatalf("executable line lost its type: %q", exe)
 	}
 }
+
+// The MyFitnessPal fill (screenshot report): rows typed "website" carried
+// both a real wildcard host and named properties (Blog/News), and "api"
+// rows mostly carry real API URLs/hosts. Type alone mislabels all of them
+// "NOT a hostname". Ambiguous types must fall back to identifier shape:
+// hostname/URL-shaped identifiers stay bare; names without a dot stay warned.
+func TestScopeFillLineAmbiguousTypesFallBackToShape(t *testing.T) {
+	bare := []struct{ typ, id string }{
+		{"website", "*.myfitnesspal.com"},
+		{"website", "https://mybupa-perf.np.bupa.com.au/"},
+		{"api", "https://api.np.bupa.com.au/ext/blua/at20/api/v1/membership/:memberNo"},
+		{"API", "api.portal.vippreferred.com"},
+		{"", "example.com"},
+		{"", "https://example.com/path"},
+	}
+	for _, tc := range bare {
+		if got := scopeFillLine(tc.typ, tc.id); got != tc.id {
+			t.Errorf("scopeFillLine(%q, %q) = %q, want bare", tc.typ, tc.id, got)
+		}
+	}
+	artifact := []struct{ typ, id string }{
+		{"website", "Blog"},
+		{"website", "News"},
+		{"android", "https://play.google.com/store/apps/details?id=com.ecwid.android&pli=1"},
+		{"ios", "https://apps.apple.com/us/app/ecwid-ecommerce/id626731456"},
+		{"android", "Blua Android App"},
+		{"OTHER", "X Pixel Helper (Chrome Extension)"},
+		{"", "Some Named Property"},
+	}
+	for _, tc := range artifact {
+		got := scopeFillLine(tc.typ, tc.id)
+		if !strings.Contains(got, "NOT a hostname") {
+			t.Errorf("scopeFillLine(%q, %q) = %q, want artifact warning", tc.typ, tc.id, got)
+		}
+	}
+}
