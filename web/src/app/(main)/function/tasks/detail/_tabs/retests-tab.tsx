@@ -130,8 +130,8 @@ export function RetestsTab({ taskId }: { taskId: string }) {
             {loaded && findings.length === 0 ? (
               <Empty>
                 <EmptyHeader>
-                  <EmptyTitle>No findings to retest</EmptyTitle>
-                  <EmptyDescription>Once this task finds something, start a retest here by hand.</EmptyDescription>
+                  <EmptyTitle>No findings to follow up on</EmptyTitle>
+                  <EmptyDescription>Once this task finds something, retest, deepen, or escalate it here.</EmptyDescription>
                 </EmptyHeader>
               </Empty>
             ) : null}

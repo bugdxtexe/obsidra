@@ -69,7 +69,7 @@ const TABS = [
   { value: "graph", label: "Exploration" },
   { value: "broadcast", label: "Broadcast" },
   { value: "findings", label: "Findings" },
-  { value: "retests", label: "Retests" },
+  { value: "retests", label: "Follow-ups" },
   { value: "assets", label: "Assets" },
   { value: "coverage", label: "Coverage" },
   { value: "intercept", label: "Intercepts" },
