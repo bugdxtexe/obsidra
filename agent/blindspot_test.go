@@ -3,6 +3,8 @@ package agent
 import (
 	"strings"
 	"testing"
+
+	"obsidra/db"
 )
 
 func TestBuildPlannerBlindspotAuditDetectsClassMonocultureAndBlockedHypotheses(t *testing.T) {
@@ -68,6 +70,10 @@ func TestBlindspotQuarantinePileAndStallStorm(t *testing.T) {
 		},
 		"activity_health": map[string]any{
 			"stall_blocks": 14,
+			"stall_by_worker": []any{
+				map[string]any{"worker": "work#6", "count": 9},
+				map[string]any{"worker": "work#5", "count": 5},
+			},
 			"top_tool_errors": []any{
 				map[string]any{"tool": "ExecuteExtraTool", "errors": 40, "sample_id": 777, "sample": "CDP timeout"},
 			},
@@ -78,7 +84,7 @@ func TestBlindspotQuarantinePileAndStallStorm(t *testing.T) {
 	if sig.text == "" {
 		t.Fatal("expected audit to fire on quarantine pile + stall storm")
 	}
-	for _, want := range []string{"Triage pile stuck", "finding #2231", "Worker stall blocks (14)", "ExecuteExtraTool", "blindspot-waiver"} {
+	for _, want := range []string{"Triage pile stuck", "finding #2231", "Worker stall blocks (14)", "work#6=9", "ExecuteExtraTool", "blindspot-waiver"} {
 		if !strings.Contains(sig.text, want) {
 			t.Errorf("audit missing %q:\n%s", want, sig.text)
 		}
@@ -102,11 +108,38 @@ func TestBlindspotQuarantinePileAndStallStorm(t *testing.T) {
 	if !strings.Contains(sig.evidence, "stuck_finding #2231") {
 		t.Errorf("evidence pack missing stuck finding line:\n%s", sig.evidence)
 	}
+	for _, want := range []string{"stall_by_worker: work#6=9", "stall_by_worker: work#5=5"} {
+		if !strings.Contains(sig.evidence, want) {
+			t.Errorf("evidence pack missing %q:\n%s", want, sig.evidence)
+		}
+	}
 
 	// Ex wrapper must surface the same triggers for the planner firing log.
 	text, triggers := BuildPlannerBlindspotAuditEx(overview, 3)
 	if text == "" || len(triggers) == 0 {
 		t.Fatalf("Ex wrapper returned empty text/triggers")
+	}
+}
+
+func TestParseActivityHealthStallByWorker(t *testing.T) {
+	// In-process typed shape placed by graphOverviewData.
+	stall, _, byWorker := parseActivityHealth(map[string]any{
+		"stall_blocks":    14,
+		"stall_by_worker": []db.WorkerStall{{Worker: "work#6", Count: 9}, {Worker: "work#5", Count: 5}},
+	})
+	if stall != 14 || len(byWorker) != 2 || byWorker[0].Worker != "work#6" || byWorker[0].Count != 9 {
+		t.Fatalf("typed stall_by_worker not parsed: stall=%d byWorker=%+v", stall, byWorker)
+	}
+	// Map shape (tests / JSON round-trip), empty worker normalised.
+	_, _, byWorker = parseActivityHealth(map[string]any{
+		"stall_by_worker": []any{map[string]any{"worker": "", "count": 3}},
+	})
+	if len(byWorker) != 1 || byWorker[0].Worker != "(unknown)" || byWorker[0].Count != 3 {
+		t.Fatalf("map stall_by_worker not parsed/normalised: %+v", byWorker)
+	}
+	// Absent key stays nil (older overview shapes).
+	if _, _, byWorker = parseActivityHealth(map[string]any{"stall_blocks": 1}); byWorker != nil {
+		t.Fatalf("absent stall_by_worker must stay nil, got %+v", byWorker)
 	}
 }
 

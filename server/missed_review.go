@@ -108,9 +108,12 @@ func (s *Server) buildMissedReviewPack(t *Task, taskID int64) missedReviewPack {
 			b.WriteString(fmt.Sprintf("stuck_finding #%d node #%d %s %s age=%dd\n", sf.FindingID, sf.NodeID, sf.Severity, sf.Status, sf.AgeDays))
 		}
 	}
-	if stall, topTools, err := store.ActivityDigest(); err == nil {
+	if stall, topTools, stallByWorker, err := store.ActivityDigest(); err == nil {
 		if stall > 0 {
 			b.WriteString(fmt.Sprintf("stall_blocks: %d (workers probed without persisting facts until hook-blocked)\n", stall))
+		}
+		for _, ws := range stallByWorker {
+			b.WriteString(fmt.Sprintf("stall_by_worker: %s=%d\n", ws.Worker, ws.Count))
 		}
 		for _, tc := range topTools {
 			pack.ids[tc.SampleID] = true

@@ -166,7 +166,7 @@ func computeBlindspot(overview map[string]any, roundCount int) blindspotSignals 
 	fh, hasFH := parseFindingHealth(overview["finding_health"])
 	unresolved := fh.Counts[db.FindingQuarantined] + fh.Counts[db.FindingNeedsEvidence]
 	quarantinePile := hasFH && (unresolved >= 5 || len(fh.StuckHigh) >= 2)
-	stallBlocks, topTools := parseActivityHealth(overview["activity_health"])
+	stallBlocks, topTools, stallByWorker := parseActivityHealth(overview["activity_health"])
 	stallStorm := stallBlocks >= 10
 	toolFailure := len(topTools) > 0 && topTools[0].Errors >= 25
 
@@ -260,7 +260,15 @@ func computeBlindspot(overview map[string]any, roundCount int) blindspotSignals 
 			unresolved, fh.Counts[db.FindingQuarantined], fh.Counts[db.FindingNeedsEvidence], oldestSuffix(fh.OldestUnresolvedDays), strings.Join(stuck, "; ")))
 	}
 	if stallStorm {
-		b.WriteString(fmt.Sprintf("- **Worker stall blocks (%d)**: workers executed many probes without persisting a fact/capability/hypothesis and were hook-blocked. Direct workers on affected routes to bank observations with record_fact first, then probe — repeated probing without banking is burned turns, not coverage.\n", stallBlocks))
+		byWorker := ""
+		if len(stallByWorker) > 0 {
+			var parts []string
+			for _, ws := range stallByWorker {
+				parts = append(parts, fmt.Sprintf("%s=%d", ws.Worker, ws.Count))
+			}
+			byWorker = " By worker: " + strings.Join(parts, ", ") + "."
+		}
+		b.WriteString(fmt.Sprintf("- **Worker stall blocks (%d)**: workers executed many probes without persisting a fact/capability/hypothesis and were hook-blocked.%s Direct workers on affected routes to bank observations with record_fact first, then probe — repeated probing without banking is burned turns, not coverage.\n", stallBlocks, byWorker))
 	}
 	if toolFailure {
 		t := topTools[0]
@@ -304,7 +312,7 @@ func computeBlindspot(overview map[string]any, roundCount int) blindspotSignals 
 			sig.ids[t.SampleID] = true
 		}
 	}
-	sig.evidence = blindspotEvidencePack(sig, overview, fh, stallBlocks, topTools, topLabels, starved, totalDispatched, saturatedNames, unprobedHosts, blockedHyps, unprofiled)
+	sig.evidence = blindspotEvidencePack(sig, overview, fh, stallBlocks, stallByWorker, topTools, topLabels, starved, totalDispatched, saturatedNames, unprobedHosts, blockedHyps, unprofiled)
 	return sig
 }
 
@@ -318,7 +326,7 @@ func oldestSuffix(days int) string {
 // blindspotEvidencePack renders the compact, citation-ready fact set handed
 // to Tier-1 LLM synthesis. Every numeric ID in it is registered in sig.ids
 // except blocked-hypothesis/activity IDs already added by the caller paths.
-func blindspotEvidencePack(sig blindspotSignals, overview map[string]any, fh db.FindingHealth, stallBlocks int, topTools []db.ToolErrorCount, topLabels, starved []string, totalDispatched int, saturatedNames []string, unprobedHosts int, blockedHyps, unprofiled []string) string {
+func blindspotEvidencePack(sig blindspotSignals, overview map[string]any, fh db.FindingHealth, stallBlocks int, stallByWorker []db.WorkerStall, topTools []db.ToolErrorCount, topLabels, starved []string, totalDispatched int, saturatedNames []string, unprobedHosts int, blockedHyps, unprofiled []string) string {
 	var b strings.Builder
 	b.WriteString("triggers: " + strings.Join(sig.triggers, ",") + "\n")
 	if len(topLabels) > 0 {
@@ -351,6 +359,9 @@ func blindspotEvidencePack(sig blindspotSignals, overview map[string]any, fh db.
 	}
 	if stallBlocks > 0 {
 		b.WriteString(fmt.Sprintf("stall_blocks: %d\n", stallBlocks))
+	}
+	for _, ws := range stallByWorker {
+		b.WriteString(fmt.Sprintf("stall_by_worker: %s=%d\n", ws.Worker, ws.Count))
 	}
 	for _, t := range topTools {
 		b.WriteString(fmt.Sprintf("tool_errors: %s=%d latest_activity #%d\n", t.Tool, t.Errors, t.SampleID))
@@ -400,14 +411,30 @@ func parseFindingHealth(v any) (db.FindingHealth, bool) {
 	return db.FindingHealth{}, false
 }
 
-// parseActivityHealth extracts stall_blocks and top tool errors from the
-// activity_health overview block (in-process Go values or test map shapes).
-func parseActivityHealth(v any) (int, []db.ToolErrorCount) {
+// parseActivityHealth extracts stall_blocks, the per-worker stall breakdown
+// and top tool errors from the activity_health overview block (in-process Go
+// values or test map shapes).
+func parseActivityHealth(v any) (int, []db.ToolErrorCount, []db.WorkerStall) {
 	m, ok := v.(map[string]any)
 	if !ok {
-		return 0, nil
+		return 0, nil, nil
 	}
 	stall := intFromAny(m["stall_blocks"])
+	var byWorker []db.WorkerStall
+	switch list := m["stall_by_worker"].(type) {
+	case []db.WorkerStall:
+		byWorker = list
+	case []any:
+		for _, raw := range list {
+			if mm, ok := raw.(map[string]any); ok {
+				ws := db.WorkerStall{Worker: fmt.Sprint(mm["worker"]), Count: intFromAny(mm["count"])}
+				if ws.Worker == "" || ws.Worker == "<nil>" {
+					ws.Worker = "(unknown)"
+				}
+				byWorker = append(byWorker, ws)
+			}
+		}
+	}
 	var tools []db.ToolErrorCount
 	switch list := m["top_tool_errors"].(type) {
 	case []db.ToolErrorCount:
@@ -424,7 +451,7 @@ func parseActivityHealth(v any) (int, []db.ToolErrorCount) {
 			}
 		}
 	}
-	return stall, tools
+	return stall, tools, byWorker
 }
 
 func intFromAny(v any) int {

@@ -1950,31 +1950,57 @@ type ToolErrorCount struct {
 	SampleID int64  `json:"sample_id,omitempty"`
 }
 
+// WorkerStall is one worker slot's stall-check block total.
+type WorkerStall struct {
+	Worker string `json:"worker"`
+	Count  int    `json:"count"`
+}
+
 // ActivityDigest aggregates failure evidence for the planner blindspot audit:
 // stall-check hook blocks (workers probing without persisting facts) and the
 // top erroring tools with a representative error summary each. Counts are
 // per-exploration and all-time; the sample is the newest error for that tool.
-func (s *ExplorationStore) ActivityDigest() (stallBlocks int, topTools []ToolErrorCount, err error) {
+// stallByWorker breaks the stall total down by worker slot (descending) so
+// concentration on one slot is visible instead of an anonymous total.
+func (s *ExplorationStore) ActivityDigest() (stallBlocks int, topTools []ToolErrorCount, stallByWorker []WorkerStall, err error) {
 	if err := s.db.QueryRow(`SELECT count(*) FROM activity
 WHERE exploration_id=$1 AND is_error AND summary LIKE '%stall check%'`, s.expID).Scan(&stallBlocks); err != nil {
-		return 0, nil, err
+		return 0, nil, nil, err
+	}
+	wrows, werr := s.db.Query(`SELECT COALESCE(worker,'(unknown)'), count(*) AS c FROM activity
+WHERE exploration_id=$1 AND is_error AND summary LIKE '%stall check%'
+GROUP BY worker ORDER BY c DESC LIMIT 5`, s.expID)
+	if werr != nil {
+		return stallBlocks, nil, nil, werr
+	}
+	for wrows.Next() {
+		var ws WorkerStall
+		if err := wrows.Scan(&ws.Worker, &ws.Count); err != nil {
+			wrows.Close()
+			return stallBlocks, nil, nil, err
+		}
+		stallByWorker = append(stallByWorker, ws)
+	}
+	wrows.Close()
+	if err := wrows.Err(); err != nil {
+		return stallBlocks, nil, nil, err
 	}
 	rows, err := s.db.Query(`SELECT tool, count(*) AS errs FROM activity
 WHERE exploration_id=$1 AND kind='tool_result' AND is_error AND tool <> ''
 GROUP BY tool ORDER BY errs DESC LIMIT 5`, s.expID)
 	if err != nil {
-		return stallBlocks, nil, err
+		return stallBlocks, nil, stallByWorker, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var tc ToolErrorCount
 		if err := rows.Scan(&tc.Tool, &tc.Errors); err != nil {
-			return stallBlocks, nil, err
+			return stallBlocks, nil, stallByWorker, err
 		}
 		topTools = append(topTools, tc)
 	}
 	if err := rows.Err(); err != nil {
-		return stallBlocks, nil, err
+		return stallBlocks, nil, stallByWorker, err
 	}
 	for i := range topTools {
 		var sample sql.NullString
@@ -1987,7 +2013,7 @@ WHERE exploration_id=$1 AND kind='tool_result' AND is_error AND tool=$2 ORDER BY
 			topTools[i].Sample = sample.String
 		}
 	}
-	return stallBlocks, topTools, nil
+	return stallBlocks, topTools, stallByWorker, nil
 }
 
 // StuckFinding is one high/critical finding parked in quarantined/needs_evidence.

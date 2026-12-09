@@ -864,9 +864,10 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	if fh, herr := t.ts.FindingHealthDigest(); herr == nil && len(fh.Counts) > 0 {
 		out["finding_health"] = fh
 	}
-	if stallBlocks, topTools, derr := t.ts.ActivityDigest(); derr == nil && (stallBlocks > 0 || len(topTools) > 0) {
+	if stallBlocks, topTools, stallByWorker, derr := t.ts.ActivityDigest(); derr == nil && (stallBlocks > 0 || len(topTools) > 0) {
 		out["activity_health"] = map[string]any{
 			"stall_blocks":    stallBlocks,
+			"stall_by_worker": stallByWorker,
 			"top_tool_errors": topTools,
 		}
 	}
