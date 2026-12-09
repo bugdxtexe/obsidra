@@ -2,9 +2,17 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
+	"compress/zlib"
+	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/andybalholm/brotli"
+
+	"obsidra/db"
 )
 
 func TestParseScreenshotOptionsGETAndPOST(t *testing.T) {
@@ -33,5 +41,101 @@ func TestParseScreenshotOptionsGETAndPOST(t *testing.T) {
 	head, body := splitRawHTTPMessage("GET /v1/me HTTP/1.1\r\nHost: api.test\r\n\r\n{\"id\":1}")
 	if head != "GET /v1/me HTTP/1.1\r\nHost: api.test" || body != `{"id":1}` {
 		t.Fatalf("splitRawHTTPMessage = (%q, %q)", head, body)
+	}
+}
+
+// Evidence blobs store wire bytes, Content-Encoding included. A gzipped
+// JSON body must render as decoded text in screenshots (Caido parity):
+// live evidence 2026-12-09 showed "[binary body, 503 bytes]" for a keys
+// response whose blob is gzip magic 1f8b.
+func TestSafeScreenshotBodyTextDecodesContentEncodings(t *testing.T) {
+	const jsonBody = `{"keys": [{"kid": "fm-partner-d", "pem": "-----BEGIN PUBLIC KEY-----"}]}`
+
+	var gz bytes.Buffer
+	gw := gzip.NewWriter(&gz)
+	_, _ = gw.Write([]byte(jsonBody))
+	_ = gw.Close()
+
+	var zl bytes.Buffer
+	zw := zlib.NewWriter(&zl)
+	_, _ = zw.Write([]byte(jsonBody))
+	_ = zw.Close()
+
+	var br bytes.Buffer
+	bw := brotli.NewWriter(&br)
+	_, _ = bw.Write([]byte(jsonBody))
+	_ = bw.Close()
+
+	cases := []struct {
+		name string
+		raw  []byte
+		head string
+		want string
+	}{
+		{"gzip", gz.Bytes(), "HTTP/1.1 200 OK\r\nContent-Encoding: gzip", jsonBody},
+		{"deflate", zl.Bytes(), "HTTP/1.1 200 OK\r\nContent-Encoding: deflate", jsonBody},
+		{"br", br.Bytes(), "HTTP/1.1 200 OK\r\nContent-Encoding: br", jsonBody},
+		{"plain", []byte(jsonBody), "HTTP/1.1 200 OK\r\nContent-Type: application/json", jsonBody},
+		{"corrupt gzip falls back to binary placeholder", []byte("not-gzip-at-all"), "HTTP/1.1 200 OK\r\nContent-Encoding: gzip", "[binary body, 15 bytes]"},
+		{"binary plain stays binary", []byte{0x1, 0x0, 0x2}, "HTTP/1.1 200 OK", "[binary body, 3 bytes]"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := safeScreenshotBodyText(tc.raw, int64(len(tc.raw)), tc.head)
+			if got != tc.want {
+				t.Fatalf("safeScreenshotBodyText = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestReadEvidencePreviewDecodesGzipBody: the traffic panel preview reads
+// the same wire blob and must serve decoded text (paged over decoded
+// bytes), not the binary placeholder.
+func TestReadEvidencePreviewDecodesGzipBody(t *testing.T) {
+	s, f, _ := trafficEvidenceServer(t)
+	const jsonBody = `{"partner":"PA-4H62KCRX","signing":"fm-partner-d"}`
+	var gz bytes.Buffer
+	gw := gzip.NewWriter(&gz)
+	_, _ = gw.Write([]byte(jsonBody))
+	_ = gw.Close()
+	wire := gz.Bytes()
+
+	_, err := s.m.traffic.DB().Exec(`INSERT INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path) VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
+		"gzkeys", 1, "evidence.local", "GET", "/api/partner/v1/keys", "http://evidence.local/api/partner/v1/keys", 200, "application/json", 0, len(wire), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.m.traffic.DB().Exec(`INSERT INTO exchange_bodies(id,req_head,resp_head,req_body,resp_body) VALUES(?,?,?,?,?)`,
+		"gzkeys", "GET /api/partner/v1/keys HTTP/1.1", "HTTP/1.1 200 OK\nContent-Type: application/json\nContent-Encoding: gzip", []byte{}, wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	list, err := s.evidenceStore().Bind(ctx, f.FindingID, []db.TrafficRef{{TrafficID: "gzkeys"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var preview evidencePreview
+	err = s.evidenceStore().WithBinding(ctx, f.FindingID, list.Bindings[0].ID, func(b db.FindingTrafficBinding) error {
+		var e error
+		preview, e = readEvidencePreview(s.evidenceStore(), b.Snapshot, "response", 0, 8192)
+		return e
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if preview.Binary {
+		t.Fatalf("gzipped JSON preview classified binary (content=%q)", preview.Content)
+	}
+	if preview.Content != jsonBody {
+		t.Fatalf("preview content = %q, want decoded %q", preview.Content, jsonBody)
+	}
+	if preview.Total != int64(len(jsonBody)) {
+		t.Fatalf("preview total = %d, want decoded length %d", preview.Total, len(jsonBody))
+	}
+	if !strings.Contains(jsonBody, "fm-partner-d") {
+		t.Fatal("fixture sanity")
 	}
 }

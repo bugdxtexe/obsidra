@@ -275,6 +275,45 @@ func readEvidencePreview(store *evidence.Store, snapshot db.TrafficEvidenceSnaps
 		return out, err
 	}
 	defer f.Close()
+	// Evidence blobs store wire bytes. When the head carries a decodable
+	// Content-Encoding (gzip/deflate/br), preview the DECODED body paged
+	// in decoded space (deterministic per request); undecodable or
+	// over-cap bodies fall through to the raw path below.
+	head := snapshot.ReqHead
+	if side == "response" {
+		head = snapshot.RespHead
+	}
+	if enc := contentEncodingOf(head); enc != "" && enc != "identity" && total <= maxDecodedEvidenceBodyBytes {
+		if wire, rerr := io.ReadAll(io.LimitReader(f, total)); rerr == nil {
+			if decoded, truncated, derr := decodeEvidenceBody(head, wire, maxDecodedEvidenceBodyBytes); derr == nil && !truncated {
+				if offset > int64(len(decoded)) {
+					return out, errors.New("offset is beyond the body length")
+				}
+				end := offset + length
+				if end > int64(len(decoded)) {
+					end = int64(len(decoded))
+				}
+				chunk := decoded[offset:end]
+				if offset+int64(len(chunk)) < int64(len(decoded)) && len(chunk) >= utf8.UTFMax {
+					start := len(chunk) - 1
+					for start > 0 && chunk[start]&0xc0 == 0x80 {
+						start--
+					}
+					if !utf8.FullRune(chunk[start:]) {
+						chunk = chunk[:start]
+					}
+				}
+				out = evidencePreview{Offset: offset, Total: int64(len(decoded)), NextOffset: offset + int64(len(chunk)), Truncated: offset+int64(len(chunk)) < int64(len(decoded)),
+					Binary: bytes.IndexByte(chunk, 0) >= 0 || (offset == 0 && !utf8.Valid(chunk))}
+				if out.Binary {
+					out.Content = fmt.Sprintf("[binary body, %d bytes; download it to view]", total)
+				} else {
+					out.Content = string(bytes.ToValidUTF8(chunk, []byte("�")))
+				}
+				return out, nil
+			}
+		}
+	}
 	if offset > total {
 		return out, errors.New("offset is beyond the body length")
 	}

@@ -128,14 +128,46 @@ func screenshotOptionsFromRequest(req mcpserver.EvidenceScreenshotRequest) evide
 	})
 }
 
-func safeScreenshotBodyText(raw []byte, total int64) string {
-	if len(raw) == 0 {
+// maxDecodedEvidenceBodyBytes caps decompression of evidence bodies for
+// text display (screenshot/preview). Evidence blobs store wire bytes
+// including Content-Encoding; a compression bomb must not expand without
+// limit. Mirrors report/raw.go's replay cap.
+const maxDecodedEvidenceBodyBytes = 1 << 20
+
+// contentEncodingOf extracts the Content-Encoding header value (lower-cased)
+// from a stored head, or "" when absent.
+func contentEncodingOf(head string) string {
+	for _, line := range strings.Split(head, "\n") {
+		name, val, ok := strings.Cut(line, ":")
+		if ok && strings.EqualFold(strings.TrimSpace(name), "Content-Encoding") {
+			return strings.ToLower(strings.TrimSpace(val))
+		}
+	}
+	return ""
+}
+
+// safeScreenshotBodyText renders a body for screenshot evidence: wire
+// bytes are decompressed per the head's Content-Encoding first (evidence
+// blobs store wire bytes, gzip included), then the usual binary check
+// decides between text and the placeholder. Decode failures and
+// over-cap decodes fall back to checking the raw bytes, which for
+// compressed data correctly yields the placeholder.
+func safeScreenshotBodyText(raw []byte, total int64, head string) string {
+	body := raw
+	if enc := contentEncodingOf(head); enc != "" && enc != "identity" {
+		decoded, truncated, err := decodeEvidenceBody(head, raw, maxDecodedEvidenceBodyBytes)
+		if err != nil || truncated {
+			return fmt.Sprintf("[binary body, %d bytes]", total)
+		}
+		body = decoded
+	}
+	if len(body) == 0 {
 		return ""
 	}
-	if bytes.IndexByte(raw, 0) >= 0 || !utf8.Valid(raw) {
+	if bytes.IndexByte(body, 0) >= 0 || !utf8.Valid(body) {
 		return fmt.Sprintf("[binary body, %d bytes]", total)
 	}
-	return string(raw)
+	return string(body)
 }
 
 func (s *Server) buildFindingBindingScreenshotInput(ctx context.Context, findingID, bindingID int64) (evidence.ScreenshotInput, int64, error) {
@@ -177,9 +209,9 @@ func (s *Server) buildFindingBindingScreenshotInput(ctx context.Context, finding
 			Status:        b.Snapshot.Status,
 			CapturedAt:    b.Snapshot.CapturedAt,
 			ReqHead:       b.Snapshot.ReqHead,
-			ReqBody:       safeScreenshotBodyText(reqRaw, b.Snapshot.ReqLen),
+			ReqBody:       safeScreenshotBodyText(reqRaw, b.Snapshot.ReqLen, b.Snapshot.ReqHead),
 			RespHead:      b.Snapshot.RespHead,
-			RespBody:      safeScreenshotBodyText(respRaw, b.Snapshot.RespLen),
+			RespBody:      safeScreenshotBodyText(respRaw, b.Snapshot.RespLen, b.Snapshot.RespHead),
 			ReqTruncated:  reqCut,
 			RespTruncated: respCut,
 			ReqBytes:      b.Snapshot.ReqLen,
