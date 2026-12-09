@@ -287,6 +287,17 @@ func NewExecuteExtraTool(reg *Registry, unlock *UnlockSet) CoreTool {
 			}
 			params := args.Params
 			if len(params) == 0 {
+				// Params absent entirely: some provider/model stacks drop
+				// the nested params object from wrapped calls (live
+				// evidence: workers retrying the wrapper shape forever
+				// while direct promoted calls with flat args succeed).
+				// Point at the direct call instead of the bare validation
+				// error loop — but only when the inner tool actually
+				// requires arguments; empty params stays legitimate for
+				// tools with no required properties.
+				if req, _ := t.InputSchema()["required"].([]any); len(req) > 0 {
+					return Errorf("Error: invalid params for " + args.ToolName + ": params arrived EMPTY (your wrapped call lost its arguments) — call " + args.ToolName + " directly by name with flat arguments instead of via " + ExecuteExtraToolName), nil
+				}
 				params = json.RawMessage("{}")
 			}
 			if err := ValidateInput(t.InputSchema(), params); err != nil {

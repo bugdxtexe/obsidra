@@ -115,4 +115,12 @@ func TestExecuteExtraTool(t *testing.T) {
 	if !r.IsError || !strings.Contains(r.Content[0].Text, "invalid params") {
 		t.Fatalf("invalid params should error, got %+v", r)
 	}
+
+	// params absent entirely (provider/model emission dropped the nested
+	// object — live evidence: workers retrying the wrapper shape forever)
+	// → error must redirect to a direct call, which carries flat args.
+	r, _ = exec.Call(context.Background(), json.RawMessage(`{"tool_name":"echo"}`), nil)
+	if !r.IsError || !strings.Contains(r.Content[0].Text, "call echo directly") {
+		t.Fatalf("empty params should redirect to a direct call, got %+v", r)
+	}
 }
