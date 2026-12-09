@@ -130,7 +130,7 @@ export function PageHeader({
     <header
       onPointerMove={handleSpotlight}
       className={cn(
-        "group hero-atmosphere hero-shear spotlight-surface rounded-2xl border px-5 py-5 shadow-[0_0_44px_-18px_rgb(168_85_247/0.55)] md:px-7 md:py-6",
+        "group hero-atmosphere hero-shear spotlight-surface rounded-2xl border px-4 py-4 shadow-[0_0_44px_-18px_rgb(168_85_247/0.55)] sm:px-5 sm:py-5 md:px-7 md:py-6",
         className,
       )}
     >
@@ -144,7 +144,7 @@ export function PageHeader({
           )}
           <div className="min-w-0">
             {eyebrow && <div className="eyebrow">{eyebrow}</div>}
-            <h1 className="mt-3 text-[26px] font-semibold leading-[1.05] tracking-[-0.025em] md:text-[32px]">
+            <h1 className="mt-3 text-[22px] font-semibold leading-[1.05] tracking-[-0.025em] sm:text-[26px] md:text-[32px]">
               <AnimatedWords text={title} gradient />
               {accent && (
                 <span className="text-foreground">

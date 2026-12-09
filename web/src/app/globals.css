@@ -1425,6 +1425,14 @@ html {
 /* Touch devices get the 44px target the rest of the layout cannot spare on a
    desktop pointer. This is scoped to coarse pointers only. */
 @media (pointer: coarse) {
+  /* iOS Safari zooms focused inputs under 16px; the dense console sets many
+     controls to text-xs, so enforce a readable floor on touch devices. */
+  input,
+  select,
+  textarea {
+    font-size: 16px !important;
+  }
+
   [data-slot="button"] {
     min-height: 2.75rem;
   }
@@ -1449,6 +1457,13 @@ html {
   [data-slot="input"]:not([type="checkbox"]):not([type="radio"]),
   [data-slot="select-trigger"] {
     min-height: 2.5rem;
+  }
+}
+
+/* Notched phones: keep scrolled content clear of the home indicator. */
+@media (max-width: 767px) {
+  #main-content {
+    padding-bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
   }
 }
 
@@ -1576,6 +1591,16 @@ html {
   );
   background-size: 220% 100%;
   animation: skeleton-pan 1.7s linear infinite;
+}
+
+/* Hide scrollbars on intentionally scrollable rows (tab bars, comboboxes).
+   Used across ui/* and the task-detail tab strip; previously undefined. */
+.no-scrollbar {
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }
 
 @keyframes skeleton-pan {

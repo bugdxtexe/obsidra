@@ -1001,7 +1001,7 @@ export default function SkillsPage() {
                 {/* ── Right: call stats ── */}
                 <div className="space-y-2 lg:w-80 lg:shrink-0">
                   <Label className="text-xs text-muted-foreground">Call stats</Label>
-                  <div className="grid grid-cols-3 gap-2">
+                  <div className="grid grid-cols-1 gap-2 min-[480px]:grid-cols-3">
                     <div className="rounded-md border p-2">
                       <p className="text-lg font-semibold tabular-nums">{selectedSkill.calls}</p>
                       <p className="text-xs text-muted-foreground">Total calls</p>
