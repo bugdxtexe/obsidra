@@ -44,7 +44,7 @@ export function RadialGauge({
       role="img"
       aria-label={label ?? `${Math.round(safe)} percent`}
     >
-      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} className="overflow-visible" style={{ filter: `drop-shadow(0 0 6px ${color})` }} aria-hidden="true">
+      <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} className="overflow-visible" aria-hidden="true">
         <defs>
           <linearGradient id={`gauge-grad-${uid}`} x1="0%" y1="0%" x2="100%" y2="100%">
             <stop offset="0%" stopColor={color} />

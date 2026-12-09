@@ -159,9 +159,9 @@ function StatusChip({
   children: React.ReactNode;
 }) {
   const tones = {
-    ion: "border-cyan-400/35 bg-cyan-400/[0.09] text-ion shadow-[0_0_12px_-2px_rgb(34_211_238/0.5)]",
-    amber: "border-amber-400/35 bg-amber-400/[0.09] text-amber-800 shadow-[0_0_12px_-2px_rgb(255_154_61/0.45)] dark:text-amber-300",
-    signal: "border-[var(--signal-line)] bg-[var(--signal-soft)] text-signal shadow-[0_0_12px_-2px_rgb(168_85_247/0.5)]",
+    ion: "border-cyan-400/25 bg-cyan-400/[0.07] text-ion",
+    amber: "border-amber-400/25 bg-amber-400/[0.07] text-amber-800 dark:text-amber-300",
+    signal: "border-[var(--signal-line)] bg-[var(--signal-soft)] text-signal",
     muted: "border-border bg-muted/40 text-muted-foreground",
   } as const;
   return (
@@ -619,8 +619,6 @@ export default function DashboardPage() {
       <Reveal as="section" className="hero-atmosphere hero-shear rounded-2xl border px-5 py-5 md:px-7 md:py-6">
         <div className="aurora-blob aurora-blob-a" aria-hidden="true" />
         <div className="aurora-blob aurora-blob-b" aria-hidden="true" />
-        <div className="aurora-blob aurora-blob-c" aria-hidden="true" />
-        <div className="synth-grid absolute inset-x-0 bottom-0 h-24 opacity-70" aria-hidden="true" />
         <div className="hero-scan" aria-hidden="true" />
         <div className="grid gap-5 lg:grid-cols-[minmax(0,1fr)_auto_minmax(280px,330px)] lg:items-center">
           <div className="min-w-0">
@@ -1206,23 +1204,9 @@ export default function DashboardPage() {
                           />
                         }
                       />
-                      <defs>
-                        <linearGradient id="dashBarInput" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor="#a855f7" />
-                          <stop offset="100%" stopColor="#7c3aed" stopOpacity={0.55} />
-                        </linearGradient>
-                        <linearGradient id="dashBarOutput" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor="#ff4dff" />
-                          <stop offset="100%" stopColor="#c026d3" stopOpacity={0.55} />
-                        </linearGradient>
-                        <linearGradient id="dashBarCache" x1="0" y1="0" x2="0" y2="1">
-                          <stop offset="0%" stopColor="#22d3ee" />
-                          <stop offset="100%" stopColor="#0891b2" stopOpacity={0.55} />
-                        </linearGradient>
-                      </defs>
-                      <Bar dataKey="input" stackId="1" fill="url(#dashBarInput)" radius={[0, 0, 0, 0]} />
-                      <Bar dataKey="output" stackId="1" fill="url(#dashBarOutput)" radius={[0, 0, 0, 0]} />
-                      <Bar dataKey="cacheRead" stackId="1" fill="url(#dashBarCache)" radius={[4, 4, 0, 0]} />
+                      <Bar dataKey="input" stackId="1" fill="var(--color-input)" radius={[0, 0, 0, 0]} />
+                      <Bar dataKey="output" stackId="1" fill="var(--color-output)" radius={[0, 0, 0, 0]} />
+                      <Bar dataKey="cacheRead" stackId="1" fill="var(--color-cacheRead)" radius={[4, 4, 0, 0]} />
                     </BarChart>
                   </ChartContainer>
                 </div>

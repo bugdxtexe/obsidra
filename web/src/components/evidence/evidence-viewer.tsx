@@ -39,8 +39,8 @@ function MethodBadge({ method }: { method: string }) {
       variant="outline"
       className={cn(
         "min-w-12 justify-center font-mono text-[9px]",
-        method === "WSS" && "border-cyan-400/45 bg-cyan-500/12 text-cyan-800 shadow-[0_0_10px_-2px_rgb(34_211_238/0.5)] dark:text-cyan-300",
-        method === "POST" && "border-violet-400/45 bg-violet-500/12 text-violet-800 shadow-[0_0_10px_-2px_rgb(168_85_247/0.5)] dark:text-violet-300",
+        method === "WSS" && "border-cyan-500/30 bg-cyan-500/10 text-cyan-800 dark:text-cyan-300",
+        method === "POST" && "border-violet-500/30 bg-violet-500/10 text-violet-800 dark:text-violet-300",
         method === "GET" && "border-border bg-muted text-muted-foreground",
       )}
     >
@@ -55,11 +55,11 @@ function ActorBadge({ actor }: { actor: EvidenceStep["actor"] }) {
       className={cn(
         "inline-flex items-center rounded-md border px-1.5 py-0.5 font-mono text-[9px] uppercase tracking-[0.08em]",
         actor === "Attacker" || actor === "Impact"
-          ? "border-rose-400/45 bg-rose-500/12 text-rose-700 shadow-[0_0_10px_-2px_rgb(255_56_96/0.55)] dark:text-rose-300"
+          ? "border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-300"
           : actor === "System"
-            ? "border-cyan-400/45 bg-cyan-500/12 text-cyan-800 shadow-[0_0_10px_-2px_rgb(34_211_238/0.5)] dark:text-cyan-300"
+            ? "border-cyan-500/25 bg-cyan-500/10 text-cyan-800 dark:text-cyan-300"
             : actor === "Victim + attacker"
-              ? "border-amber-400/45 bg-amber-500/12 text-amber-800 shadow-[0_0_10px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300"
+              ? "border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-300"
               : "border-border bg-muted text-muted-foreground",
       )}
     >
@@ -91,7 +91,7 @@ function TimelineStep({ step, index, model }: { step: EvidenceStep; index: numbe
       <span
         className={cn(
           "relative z-10 flex size-7 items-center justify-center rounded-full border bg-card font-mono text-[10px] font-semibold text-muted-foreground",
-          step.actor === "Impact" && "border-rose-400/50 bg-rose-500/12 text-rose-700 shadow-[0_0_12px_-2px_rgb(255_56_96/0.6)] dark:text-rose-300",
+          step.actor === "Impact" && "border-rose-500/40 bg-rose-500/10 text-rose-700 dark:text-rose-300",
         )}
         aria-hidden="true"
       >
@@ -140,7 +140,7 @@ function TimelineStep({ step, index, model }: { step: EvidenceStep; index: numbe
               aria-label={`${model.capacity.used} of ${model.capacity.total} stream slots used`}
             >
               <div
-                className="h-full rounded-full bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_8px_rgb(255_176_32/0.55)]"
+                className="h-full rounded-full bg-amber-500"
                 style={{ width: `${(model.capacity.used / model.capacity.total) * 100}%` }}
               />
             </div>
@@ -165,7 +165,7 @@ function TimelineStep({ step, index, model }: { step: EvidenceStep; index: numbe
         )}
 
         {step.machineUid && (
-          <div className="mt-2.5 flex min-w-0 flex-wrap items-center gap-2 rounded-md border border-cyan-400/35 bg-cyan-500/8 px-2.5 py-2 shadow-[0_0_16px_-6px_rgb(34_211_238/0.45)]">
+          <div className="mt-2.5 flex min-w-0 flex-wrap items-center gap-2 rounded-md border border-cyan-500/20 bg-cyan-500/5 px-2.5 py-2">
             <Link2Icon className="size-3.5 shrink-0 text-cyan-700 dark:text-cyan-300" aria-hidden="true" />
             <code className="min-w-0 flex-1 truncate font-mono text-[10px] text-foreground" title={step.machineUid}>
               {step.machineUid}
@@ -256,7 +256,7 @@ function QueueEvidence({ model, compact }: { model: EvidenceModel; compact: bool
         </ol>
       </section>
 
-      <section className="rounded-lg border border-rose-400/40 bg-rose-500/8 p-3.5 shadow-[0_0_20px_-6px_rgb(255_56_96/0.5)]" aria-labelledby="evidence-impact">
+      <section className="rounded-lg border border-rose-500/25 bg-rose-500/5 p-3.5" aria-labelledby="evidence-impact">
         <div className="flex items-start gap-2.5">
           <ShieldAlertIcon className="mt-0.5 size-4 shrink-0 text-rose-700 dark:text-rose-300" aria-hidden="true" />
           <div>
@@ -509,10 +509,10 @@ function JsonEvidence({ model }: { model: EvidenceModel }) {
 }
 
 function statusPillClass(status: number): string {
-  if (status >= 500) return "border-rose-400/45 bg-rose-500/12 text-rose-700 shadow-[0_0_10px_-2px_rgb(255_56_96/0.55)] dark:text-rose-300";
-  if (status >= 400) return "border-amber-400/45 bg-amber-500/12 text-amber-700 shadow-[0_0_10px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300";
-  if (status >= 300) return "border-cyan-400/45 bg-cyan-500/12 text-cyan-700 shadow-[0_0_10px_-2px_rgb(34_211_238/0.5)] dark:text-cyan-300";
-  if (status >= 200) return "border-emerald-400/45 bg-emerald-500/12 text-emerald-700 shadow-[0_0_10px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300";
+  if (status >= 500) return "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-400";
+  if (status >= 400) return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-400";
+  if (status >= 300) return "border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300";
+  if (status >= 200) return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400";
   return "border-border bg-muted text-muted-foreground";
 }
 

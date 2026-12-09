@@ -26,12 +26,12 @@ type KindMeta = { label: string; icon: LucideIcon; iconBg: string; hex: string; 
 
 const kindMeta: Record<Kind, KindMeta> = {
   company: { label: "Company", icon: Building2, iconBg: "bg-slate-500", hex: "#64748b", size: 46 },
-  root_domain: { label: "Root domain", icon: Globe, iconBg: "bg-indigo-500 shadow-[0_0_10px_rgb(99_102_241/0.75)]", hex: "#818cf8", size: 38 },
-  subdomain: { label: "Subdomain", icon: Waypoints, iconBg: "bg-blue-500 shadow-[0_0_10px_rgb(59_130_246/0.75)]", hex: "#4f8ff7", size: 30 },
-  ip: { label: "IP", icon: Server, iconBg: "bg-cyan-500 shadow-[0_0_10px_rgb(34_211_238/0.75)]", hex: "#22d3ee", size: 28 },
-  service: { label: "Service", icon: Radio, iconBg: "bg-amber-400 shadow-[0_0_10px_rgb(255_154_61/0.8)]", hex: "#ff9a3d", size: 26 },
-  app: { label: "App", icon: AppWindow, iconBg: "bg-fuchsia-500 shadow-[0_0_10px_rgb(255_77_255/0.75)]", hex: "#ff4dff", size: 26 },
-  endpoint: { label: "Endpoint", icon: Link2, iconBg: "bg-rose-500 shadow-[0_0_10px_rgb(255_56_96/0.8)]", hex: "#ff3860", size: 20 },
+  root_domain: { label: "Root domain", icon: Globe, iconBg: "bg-indigo-500", hex: "#6366f1", size: 38 },
+  subdomain: { label: "Subdomain", icon: Waypoints, iconBg: "bg-blue-500", hex: "#3b82f6", size: 30 },
+  ip: { label: "IP", icon: Server, iconBg: "bg-cyan-600", hex: "#0891b2", size: 28 },
+  service: { label: "Service", icon: Radio, iconBg: "bg-amber-500", hex: "#f59e0b", size: 26 },
+  app: { label: "App", icon: AppWindow, iconBg: "bg-fuchsia-500", hex: "#d946ef", size: 26 },
+  endpoint: { label: "Endpoint", icon: Link2, iconBg: "bg-rose-500", hex: "#f43f5e", size: 20 },
 };
 
 // G6 node icons use the same lucide set as the platform: lucide SVG paths (v1.22) rendered as

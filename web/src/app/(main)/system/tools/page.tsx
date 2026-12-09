@@ -186,7 +186,7 @@ function ToolEditor({
     <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-4">
         {trafficGated && (
-          <div className="rounded-md border border-amber-400/50 bg-amber-500/10 px-3 py-2 text-xs text-muted-foreground shadow-[0_0_18px_-6px_rgb(255_154_61/0.5)]">
+          <div className="border-amber-500/40 bg-amber-500/10 text-muted-foreground rounded-md border px-3 py-2 text-xs">
             This tool depends on <b>traffic capture</b>. Enable traffic capture in System settings before you can bind
             it to agents and turn it on.
           </div>

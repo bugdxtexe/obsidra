@@ -66,11 +66,11 @@ import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
 const METHOD_COLOR: Record<string, string> = {
-  GET: "border-emerald-400/40 bg-emerald-500/12 text-emerald-700 shadow-[0_0_10px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
-  POST: "border-cyan-400/40 bg-cyan-500/12 text-cyan-700 shadow-[0_0_10px_-2px_rgb(34_211_238/0.5)] dark:text-cyan-300",
-  PUT: "border-amber-400/45 bg-amber-500/12 text-amber-700 shadow-[0_0_10px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300",
-  PATCH: "border-violet-400/40 bg-violet-500/12 text-violet-700 shadow-[0_0_10px_-2px_rgb(168_85_247/0.5)] dark:text-violet-300",
-  DELETE: "border-rose-400/40 bg-rose-500/12 text-rose-700 shadow-[0_0_10px_-2px_rgb(255_56_96/0.55)] dark:text-rose-300",
+  GET: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+  POST: "border-cyan-500/25 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300",
+  PUT: "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+  PATCH: "border-orange-500/25 bg-orange-500/10 text-orange-700 dark:text-orange-400",
+  DELETE: "border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-400",
   HEAD: "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-400",
   OPTIONS: "border-slate-500/25 bg-slate-500/10 text-slate-700 dark:text-slate-300",
 };

@@ -101,7 +101,6 @@ export function Sparkline({
         height={height}
         preserveAspectRatio="none"
         className={cn("overflow-visible", interactive && "cursor-crosshair")}
-        style={{ filter: `drop-shadow(0 0 5px ${color})` }}
         role={label ? "img" : undefined}
         aria-label={label}
         aria-hidden={label ? undefined : true}

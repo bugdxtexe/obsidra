@@ -165,17 +165,17 @@ function DataSourceCard({
         ) : (
           <>
             {!status.configured && (
-              <p className="text-amber-800 dark:text-amber-400 text-sm [text-shadow:0_0_10px_rgb(255_154_61/0.35)] dark:text-amber-500">
+              <p className="text-amber-800 dark:text-amber-400 text-sm dark:text-amber-500">
                 The data source exists but is unconfigured; fill in the MCP address and API key, then enable it.
               </p>
             )}
             {status.configured && !status.enabled && (
-              <p className="text-amber-800 dark:text-amber-400 text-sm [text-shadow:0_0_10px_rgb(255_154_61/0.35)] dark:text-amber-500">
+              <p className="text-amber-800 dark:text-amber-400 text-sm dark:text-amber-500">
                 Configured but disabled; saving enables it automatically.
               </p>
             )}
             {status.enabled && status.reachable && (status.agent_bindings ?? 0) === 0 && (
-              <p className="text-amber-800 dark:text-amber-400 text-sm [text-shadow:0_0_10px_rgb(255_154_61/0.35)] dark:text-amber-500">
+              <p className="text-amber-800 dark:text-amber-400 text-sm dark:text-amber-500">
                 Reachable, but not bound to any agent: the sync works, while agents cannot call ScopeSentry tools
                 until you enable this MCP in System &rarr; MCP / agent visibility.
               </p>
@@ -217,7 +217,7 @@ function StatusBadge({ status, loading }: { status: SSStatus | null; loading: bo
   if (!status.enabled) return <Badge variant="outline">Disabled</Badge>;
   if (status.reachable)
     return (
-      <Badge className="bg-gradient-to-r from-emerald-500 to-teal-400 shadow-[0_0_14px_-2px_rgb(0_255_163/0.55)] hover:from-emerald-400 hover:to-teal-300">
+      <Badge className="bg-emerald-600 hover:bg-emerald-600">
         <CheckCircle2Icon className="mr-1 size-3" /> Connected
       </Badge>
     );
@@ -493,7 +493,7 @@ function SyncResult({ result }: { result: Awaited<ReturnType<typeof api.ssSync>>
         </ul>
       )}
       {result.warnings && result.warnings.length > 0 && (
-        <ul className="list-inside list-disc text-amber-800 dark:text-amber-400 [text-shadow:0_0_10px_rgb(255_154_61/0.35)] dark:text-amber-500">
+        <ul className="list-inside list-disc text-amber-800 dark:text-amber-400 dark:text-amber-500">
           {result.warnings.map((wm) => (
             <li key={wm}>{wm}</li>
           ))}

@@ -79,10 +79,10 @@ const FINDING_VIEWS: FindingView[] = ["flat", "grouped", "asset"];
 // Compact count chips for the grouped-by-hunt header. A full severity badge per
 // hunt made the header louder than the findings it summarizes.
 const SEVERITY_CHIP: Record<Severity, string> = {
-  critical: "border-rose-400/50 bg-rose-500/15 text-rose-700 shadow-[0_0_10px_-2px_rgb(255_56_96/0.65)] dark:text-rose-200",
-  high: "border-orange-400/45 bg-orange-500/12 text-orange-700 shadow-[0_0_10px_-2px_rgb(255_122_24/0.55)] dark:text-orange-300",
-  medium: "border-amber-400/40 bg-amber-500/12 text-amber-800 shadow-[0_0_10px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300",
-  low: "border-cyan-400/35 bg-cyan-500/10 text-cyan-800 shadow-[0_0_10px_-2px_rgb(34_211_238/0.45)] dark:text-cyan-200",
+  critical: "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300",
+  high: "border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300",
+  medium: "border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-300",
+  low: "border-slate-500/30 bg-slate-500/10 text-slate-700 dark:text-slate-300",
 };
 
 // One-shot snapshot of the asset tree. Unlike the other views it does not poll: it refetches on view entry,
@@ -787,10 +787,10 @@ export default function FindingsPage() {
       label: "Pending",
       value: stats.pending,
       icon: ClockIcon,
-      iconClass: "bg-gradient-to-br from-amber-400/35 to-yellow-500/10 text-amber-700 shadow-[0_0_14px_rgb(255_154_61/0.4)] ring-1 ring-inset ring-amber-300/30 dark:text-amber-300",
+      iconClass: "bg-amber-500/10 text-amber-700 dark:text-amber-400",
       tone: "text-amber-700 dark:text-amber-400",
       share: stats.total ? Math.round((stats.pending / stats.total) * 100) : 0,
-      bar: "bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_10px_rgb(255_176_32/0.55)]",
+      bar: "bg-amber-500",
       severityFilter: "all" as const,
       statusFilter: "pending" as FindingStatus,
     },
@@ -799,10 +799,10 @@ export default function FindingsPage() {
       label: "Critical",
       value: stats.critical,
       icon: ShieldAlertIcon,
-      iconClass: "bg-gradient-to-br from-rose-500/35 to-orange-500/10 text-rose-700 shadow-[0_0_14px_rgb(255_56_96/0.4)] ring-1 ring-inset ring-rose-400/30 dark:text-rose-300",
+      iconClass: "bg-rose-500/10 text-rose-700 dark:text-rose-400",
       tone: "text-rose-700 dark:text-rose-400",
       share: stats.total ? Math.round((stats.critical / stats.total) * 100) : 0,
-      bar: "bg-gradient-to-r from-rose-500 to-orange-400 shadow-[0_0_10px_rgb(255_56_96/0.6)]",
+      bar: "bg-rose-500",
       severityFilter: "critical" as Severity,
       statusFilter: "all" as const,
     },
@@ -811,10 +811,10 @@ export default function FindingsPage() {
       label: "High",
       value: stats.high,
       icon: TriangleAlertIcon,
-      iconClass: "bg-gradient-to-br from-orange-500/35 to-amber-500/10 text-orange-700 shadow-[0_0_14px_rgb(255_122_24/0.4)] ring-1 ring-inset ring-orange-400/30 dark:text-orange-300",
+      iconClass: "bg-red-500/10 text-red-700 dark:text-red-400",
       tone: "text-red-700 dark:text-red-400",
       share: stats.total ? Math.round((stats.high / stats.total) * 100) : 0,
-      bar: "bg-gradient-to-r from-orange-500 to-amber-400 shadow-[0_0_10px_rgb(255_122_24/0.6)]",
+      bar: "bg-red-500",
       severityFilter: "high" as Severity,
       statusFilter: "all" as const,
     },
@@ -823,10 +823,10 @@ export default function FindingsPage() {
       label: "Medium",
       value: stats.medium,
       icon: TriangleAlertIcon,
-      iconClass: "bg-gradient-to-br from-amber-400/35 to-yellow-500/10 text-amber-700 shadow-[0_0_14px_rgb(255_154_61/0.4)] ring-1 ring-inset ring-amber-300/30 dark:text-amber-300",
+      iconClass: "bg-amber-500/10 text-amber-700 dark:text-amber-400",
       tone: "text-amber-700 dark:text-amber-400",
       share: stats.total ? Math.round((stats.medium / stats.total) * 100) : 0,
-      bar: "bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_10px_rgb(255_176_32/0.55)]",
+      bar: "bg-amber-500",
       severityFilter: "medium" as Severity,
       statusFilter: "all" as const,
     },
@@ -835,10 +835,10 @@ export default function FindingsPage() {
       label: "Low",
       value: stats.low,
       icon: InfoIcon,
-      iconClass: "bg-gradient-to-br from-cyan-400/30 to-cyan-500/10 text-cyan-700 shadow-[0_0_14px_rgb(34_211_238/0.35)] ring-1 ring-inset ring-cyan-300/25 dark:text-cyan-200",
+      iconClass: "bg-slate-500/10 text-slate-700 dark:text-slate-300",
       tone: "text-slate-700 dark:text-slate-300",
       share: stats.total ? Math.round((stats.low / stats.total) * 100) : 0,
-      bar: "bg-gradient-to-r from-cyan-400 to-cyan-300 shadow-[0_0_10px_rgb(34_211_238/0.55)]",
+      bar: "bg-slate-400",
       severityFilter: "low" as Severity,
       statusFilter: "all" as const,
     },
@@ -1006,10 +1006,10 @@ export default function FindingsPage() {
                   </span>
                 ) : (
                   <span className="flex h-1 w-full gap-px overflow-hidden rounded-full bg-muted" aria-hidden="true">
-                    {stats.critical > 0 && <span className="bg-gradient-to-r from-rose-500 to-orange-400 shadow-[0_0_8px_rgb(255_56_96/0.6)]" style={{ flexGrow: stats.critical }} />}
-                    {stats.high > 0 && <span className="bg-gradient-to-r from-orange-500 to-amber-400 shadow-[0_0_8px_rgb(255_122_24/0.55)]" style={{ flexGrow: stats.high }} />}
-                    {stats.medium > 0 && <span className="bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_8px_rgb(255_176_32/0.5)]" style={{ flexGrow: stats.medium }} />}
-                    {stats.low > 0 && <span className="bg-gradient-to-r from-cyan-400 to-cyan-300 shadow-[0_0_8px_rgb(34_211_238/0.5)]" style={{ flexGrow: stats.low }} />}
+                    {stats.critical > 0 && <span className="bg-rose-500" style={{ flexGrow: stats.critical }} />}
+                    {stats.high > 0 && <span className="bg-red-500" style={{ flexGrow: stats.high }} />}
+                    {stats.medium > 0 && <span className="bg-amber-500" style={{ flexGrow: stats.medium }} />}
+                    {stats.low > 0 && <span className="bg-slate-400" style={{ flexGrow: stats.low }} />}
                   </span>
                 )}
               </button>

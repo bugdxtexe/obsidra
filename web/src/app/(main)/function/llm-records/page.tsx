@@ -92,7 +92,7 @@ function CopyButton({ text }: { text: string }) {
       title={copied ? "Copied" : "Copy content"}
       onClick={copy}
     >
-      {copied ? <CheckIcon className="size-3 text-emerald-500 [filter:drop-shadow(0_0_4px_rgb(0_255_163/0.7))]" /> : <CopyIcon className="size-3" />}
+      {copied ? <CheckIcon className="size-3 text-emerald-600" /> : <CopyIcon className="size-3" />}
     </Button>
   );
 }
@@ -432,7 +432,7 @@ export default function LLMRecordsPage() {
                         <span className="text-xs font-mono">{rec.model || "-"}</span>
                       </TableCell>
                       <TableCell>
-                        <span className={cn("text-xs", rec.latency_ms > 30000 && "text-amber-500 [text-shadow:0_0_10px_rgb(255_154_61/0.45)]")}>
+                        <span className={cn("text-xs", rec.latency_ms > 30000 && "text-amber-500")}>
                           {fmtLatency(rec.latency_ms)}
                         </span>
                       </TableCell>
@@ -443,7 +443,7 @@ export default function LLMRecordsPage() {
                       </TableCell>
                       <TableCell>
                         {rec.status === "ok" ? (
-                          <Badge variant="secondary" className="text-xs text-emerald-600 shadow-[0_0_10px_-2px_rgb(0_255_163/0.4)] dark:text-emerald-300">
+                          <Badge variant="secondary" className="text-xs text-emerald-600">
                             OK
                           </Badge>
                         ) : (
@@ -480,11 +480,11 @@ export default function LLMRecordsPage() {
                 </Badge>
               )}
               <span className="text-xs text-muted-foreground">{fmtTime(selected.ts)}</span>
-              <span className={cn("text-xs", selected.latency_ms > 30000 && "text-amber-500 [text-shadow:0_0_10px_rgb(255_154_61/0.45)]")}>
+              <span className={cn("text-xs", selected.latency_ms > 30000 && "text-amber-500")}>
                 {fmtLatency(selected.latency_ms)}
               </span>
               {selected.status === "ok" ? (
-                <Badge variant="secondary" className="text-xs text-emerald-600 shadow-[0_0_10px_-2px_rgb(0_255_163/0.4)] dark:text-emerald-300">
+                <Badge variant="secondary" className="text-xs text-emerald-600">
                   OK
                 </Badge>
               ) : (

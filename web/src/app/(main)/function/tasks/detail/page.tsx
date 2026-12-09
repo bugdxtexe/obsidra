@@ -565,7 +565,7 @@ function TaskDetailInner() {
                 title={`Goals achieved: ${goalsMet} of ${goalsTotal} (${goalsPct}%) — click for Overview`}
               >
                 <span
-                  className="pointer-events-none absolute inset-y-0 left-0 bg-gradient-to-r from-emerald-400/20 via-teal-400/12 to-transparent shadow-[0_0_18px_-4px_rgb(0_255_163/0.4)] transition-all duration-500"
+                  className="pointer-events-none absolute inset-y-0 left-0 bg-emerald-500/15 transition-all duration-500"
                   style={{ width: `${goalsPct}%` }}
                 />
                 <GoalRingGlyph met={goalsMet} total={goalsTotal} className="relative text-emerald-500" />
@@ -600,22 +600,22 @@ function TaskDetailInner() {
               {totalFindings > 0 && (
                 <span className="inline-flex items-center gap-1 font-mono text-[10px]">
                   {sev.critical > 0 && (
-                    <span className="rounded bg-rose-500/15 px-1 text-rose-600 shadow-[0_0_8px_-2px_rgb(255_56_96/0.6)] dark:text-rose-300">
+                    <span className="rounded bg-rose-500/15 px-1 text-rose-600 dark:text-rose-400">
                       {sev.critical}C
                     </span>
                   )}
                   {sev.high > 0 && (
-                    <span className="rounded bg-orange-500/15 px-1 text-orange-600 shadow-[0_0_8px_-2px_rgb(255_122_24/0.55)] dark:text-orange-300">
+                    <span className="rounded bg-orange-500/15 px-1 text-orange-600 dark:text-orange-400">
                       {sev.high}H
                     </span>
                   )}
                   {sev.medium > 0 && (
-                    <span className="rounded bg-amber-500/15 px-1 text-amber-600 shadow-[0_0_8px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300">
+                    <span className="rounded bg-amber-500/15 px-1 text-amber-600 dark:text-amber-400">
                       {sev.medium}M
                     </span>
                   )}
                   {sev.low > 0 && (
-                    <span className="rounded bg-cyan-500/15 px-1 text-cyan-700 shadow-[0_0_8px_-2px_rgb(34_211_238/0.45)] dark:text-cyan-300">
+                    <span className="rounded bg-slate-500/15 px-1 text-slate-600 dark:text-slate-400">
                       {sev.low}L
                     </span>
                   )}
@@ -678,12 +678,12 @@ function TaskDetailInner() {
               <TabsTrigger key={t.value} value={t.value}>
                 {t.label}
                 {t.value === "findings" && totalFindings > 0 && (
-                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500/15 px-1.5 font-mono text-[10px] font-semibold leading-none text-rose-600 shadow-[0_0_8px_-2px_rgb(255_56_96/0.65)] dark:text-rose-300">
+                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500/15 px-1.5 font-mono text-[10px] font-semibold leading-none text-rose-600 dark:text-rose-400">
                     {totalFindings > 99 ? "99+" : totalFindings}
                   </span>
                 )}
                 {t.value === "intercept" && interceptPendingCount > 0 && (
-                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-gradient-to-r from-amber-400 to-orange-500 px-1 text-[10px] font-semibold leading-none text-white shadow-[0_0_10px_-2px_rgb(255_154_61/0.7)]">
+                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-amber-500 px-1 text-[10px] font-semibold leading-none text-white">
                     {interceptPendingCount > 99 ? "99+" : interceptPendingCount}
                   </span>
                 )}
@@ -701,10 +701,10 @@ function TaskDetailInner() {
             <div
               className={`h-full transition-all duration-500 ${
                 task.status === "timeout" || (remainingSec !== null && remainingSec < 120)
-                  ? "bg-gradient-to-r from-rose-500 to-orange-400 shadow-[0_0_10px_-2px_rgb(255_56_96/0.7)]"
+                  ? "bg-rose-500"
                   : remainingSec !== null && remainingSec < 600
-                    ? "bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_10px_-2px_rgb(255_176_32/0.65)]"
-                    : "bg-gradient-to-r from-[var(--primary)] to-[var(--signal-2)] shadow-[0_0_10px_-2px_rgb(168_85_247/0.6)]"
+                    ? "bg-amber-500"
+                    : "bg-primary"
               }`}
               style={{ width: `${budgetPctUsed}%` }}
             />

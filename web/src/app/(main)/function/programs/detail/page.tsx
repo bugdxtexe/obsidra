@@ -60,9 +60,9 @@ const NO_SCOPE: ProgramScopeEntry[] = [];
 const BAND_LABEL: Record<string, string> = { prime: "Prime", good: "Good", thin: "Thin", cold: "Cold" };
 
 const BAND_TONES: Record<string, string> = {
-  prime: "border-[var(--signal-line)] bg-[var(--signal-soft)] text-[var(--signal)] shadow-[0_0_14px_-2px_rgb(168_85_247/0.55)]",
-  good: "border-emerald-400/40 bg-emerald-500/12 text-emerald-700 shadow-[0_0_12px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
-  thin: "border-amber-400/45 bg-amber-500/12 text-amber-800 shadow-[0_0_12px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300",
+  prime: "border-[var(--signal-line)] bg-[var(--signal-soft)] text-[var(--signal)]",
+  good: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+  thin: "border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-400",
   cold: "border-slate-500/25 bg-slate-500/10 text-slate-700 dark:text-slate-300",
 };
 
@@ -114,22 +114,22 @@ function factorTone(points: number, maxPoints: number): FactorTone {
 
 const FACTOR_TEXT: Record<FactorTone, string> = {
   high: "text-[var(--signal)]",
-  mid: "text-amber-700 [text-shadow:0_0_10px_rgb(255_154_61/0.4)] dark:text-amber-300",
+  mid: "text-amber-700 dark:text-amber-400",
   low: "text-muted-foreground",
 };
 
 const FACTOR_BAR: Record<FactorTone, string> = {
-  high: "bg-gradient-to-r from-[var(--signal)] to-[var(--signal-2)] shadow-[0_0_8px_rgb(168_85_247/0.6)]",
-  mid: "bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_8px_rgb(255_176_32/0.55)]",
-  low: "bg-gradient-to-r from-cyan-400 to-cyan-300 shadow-[0_0_8px_rgb(34_211_238/0.5)]",
+  high: "bg-[var(--signal)]",
+  mid: "bg-amber-500",
+  low: "bg-slate-400",
 };
 
 // Gauge arc colour follows the band: signal for the top bands, amber for thin,
 // slate for cold.
 function gaugeColor(band: string): string {
   if (band === "prime" || band === "good") return "var(--signal)";
-  if (band === "thin") return "#ff9a3d";
-  return "#22d3ee";
+  if (band === "thin") return "#f59e0b";
+  return "#94a3b8";
 }
 
 // Severity tones for the stats tab bars, matching the severity palette the
@@ -137,16 +137,16 @@ function gaugeColor(band: string): string {
 type SeverityTone = "critical" | "high" | "medium" | "low";
 
 const SEVERITY_TEXT: Record<SeverityTone, string> = {
-  critical: "text-rose-700 [text-shadow:0_0_10px_rgb(255_56_96/0.5)] dark:text-rose-300",
-  high: "text-orange-700 [text-shadow:0_0_10px_rgb(255_122_24/0.5)] dark:text-orange-300",
-  medium: "text-amber-700 [text-shadow:0_0_10px_rgb(255_154_61/0.45)] dark:text-amber-300",
-  low: "text-cyan-700 [text-shadow:0_0_10px_rgb(34_211_238/0.45)] dark:text-cyan-300",
+  critical: "text-rose-700 dark:text-rose-400",
+  high: "text-orange-700 dark:text-orange-400",
+  medium: "text-amber-700 dark:text-amber-400",
+  low: "text-slate-700 dark:text-slate-400",
 };
 
 const SEVERITY_BAR: Record<SeverityTone, string> = {
-  critical: "bg-gradient-to-r from-rose-500 to-orange-400 shadow-[0_0_8px_rgb(255_56_96/0.6)]",
-  high: "bg-gradient-to-r from-orange-500 to-amber-400 shadow-[0_0_8px_rgb(255_122_24/0.55)]",
-  medium: "bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_8px_rgb(255_176_32/0.5)]",
+  critical: "bg-rose-500",
+  high: "bg-orange-400",
+  medium: "bg-amber-400",
   low: "bg-slate-400",
 };
 

@@ -58,11 +58,11 @@ function RunStatusBadge({ failed }: { failed: boolean }) {
       className={cn(
         "inline-flex items-center gap-1.5 rounded-md border px-1.5 py-0.5 text-[10px] font-medium leading-none",
         failed
-          ? "border-rose-400/40 bg-rose-500/12 text-rose-700 shadow-[0_0_12px_-2px_rgb(255_56_96/0.55)] dark:text-rose-300"
-          : "border-emerald-400/40 bg-emerald-500/12 text-emerald-800 shadow-[0_0_12px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
+          ? "border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-400"
+          : "border-emerald-500/25 bg-emerald-500/10 text-emerald-800 dark:text-emerald-400",
       )}
     >
-      <span aria-hidden="true" className={cn("size-1.5 rounded-full", failed ? "bg-rose-500 shadow-[0_0_7px_rgb(255_56_96/0.9)]" : "bg-emerald-400 shadow-[0_0_7px_rgb(0_255_163/0.85)]")} />
+      <span aria-hidden="true" className={cn("size-1.5 rounded-full", failed ? "bg-rose-500" : "bg-emerald-500")} />
       {failed ? "Failed" : "OK"}
     </span>
   );
@@ -202,9 +202,9 @@ export default function CommandsPage() {
           />
           <StripMetric
             label="OK"
-            dot="bg-emerald-400 shadow-[0_0_7px_rgb(0_255_163/0.85)]"
+            dot="bg-emerald-500"
             value={<CountUp value={loading && loaded === 0 ? null : okCount} />}
-            tone={okCount > 0 ? "text-emerald-800 [text-shadow:0_0_10px_rgb(0_255_163/0.4)] dark:text-emerald-300" : undefined}
+            tone={okCount > 0 ? "text-emerald-800 dark:text-emerald-400" : undefined}
           />
           <StripMetric
             label="Failed"

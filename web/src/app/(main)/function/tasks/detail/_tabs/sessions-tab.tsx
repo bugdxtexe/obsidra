@@ -414,20 +414,20 @@ function SessionItem({
         )}
         {hasPending && <ShieldAlertIcon className="size-3.5 shrink-0 text-amber-500" />}
         {!active && unread ? (
-          <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-blue-500/15 px-1 text-[10px] font-medium tabular-nums text-blue-600 shadow-[0_0_8px_-2px_rgb(59_130_246/0.5)] dark:text-blue-300">
+          <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-blue-500/15 px-1 text-[10px] font-medium tabular-nums text-blue-600 dark:text-blue-400">
             {unread > 99 ? "99+" : unread}
           </span>
         ) : null}
         {generating ? (
           // A real in-flight turn: static dot, no pulse (the state is true).
           <span className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-            <span className="size-1 rounded-full bg-blue-400 shadow-[0_0_6px_rgb(59_130_246/0.9)]" />
+            <span className="size-1 rounded-full bg-blue-500" />
             Generating · {generating}
           </span>
         ) : (
           s.live && (
-            <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 shadow-[0_0_10px_-2px_rgb(59_130_246/0.5)] dark:text-blue-300">
-              <span className="size-1 animate-pulse rounded-full bg-blue-400 shadow-[0_0_6px_rgb(59_130_246/0.9)]" />
+            <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">
+              <span className="size-1 animate-pulse rounded-full bg-blue-500" />
               Live
             </span>
           )
@@ -1630,7 +1630,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                       · {activeDisplayTitle}
                     </span>
                     {hiddenUnread > 0 && (
-                      <span className="inline-flex min-w-4 shrink-0 items-center justify-center rounded-full bg-blue-500/15 px-1 text-[10px] font-medium tabular-nums text-blue-600 shadow-[0_0_8px_-2px_rgb(59_130_246/0.5)] lg:hidden dark:text-blue-300">
+                      <span className="inline-flex min-w-4 shrink-0 items-center justify-center rounded-full bg-blue-500/15 px-1 text-[10px] font-medium tabular-nums text-blue-600 lg:hidden dark:text-blue-400">
                         {hiddenUnread > 99 ? "99+" : hiddenUnread}
                       </span>
                     )}
@@ -1649,7 +1649,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 >
                   {sseLive ? (
                     <>
-                      <WorkerWaveGlyph active className="h-2.5 [&_span]:bg-emerald-400" />
+                      <WorkerWaveGlyph active className="h-2.5 [&_span]:bg-emerald-500" />
                       Live
                     </>
                   ) : (
@@ -1844,8 +1844,8 @@ export function SessionsTab({ taskId }: { taskId: string }) {
                 <Badge variant="outline">Source task #{active.source_task_id} · read-only history</Badge>
               )}
               {active.live && (
-                <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 shadow-[0_0_10px_-2px_rgb(59_130_246/0.5)] dark:text-blue-300">
-                  <span className="size-1 animate-pulse rounded-full bg-blue-400 shadow-[0_0_6px_rgb(59_130_246/0.9)]" />
+                <span className="inline-flex items-center gap-1 rounded bg-blue-500/15 px-1.5 py-0.5 text-[10px] font-medium text-blue-600 dark:text-blue-400">
+                  <span className="size-1 animate-pulse rounded-full bg-blue-500" />
                   Live
                 </span>
               )}

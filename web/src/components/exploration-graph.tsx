@@ -56,10 +56,10 @@ export const relLabel: Record<string, string> = {
 };
 
 export const relColor: Record<string, string> = {
-  spawns: "#00ffa3",
-  derived_from: "#a855f7",
-  yields: "#ff9a3d",
-  proves: "#ff3860",
+  spawns: "#10b981",
+  derived_from: "#6366f1",
+  yields: "#f59e0b",
+  proves: "#ef4444",
 };
 
 type TypeMeta = {
@@ -88,44 +88,44 @@ const typeMeta: Record<ExploreKind, TypeMeta> = {
   goal: {
     label: "Goal",
     icon: Target,
-    iconBg: "bg-emerald-400 shadow-[0_0_10px_rgb(0_255_163/0.7)]",
-    chip: "bg-emerald-500/15 text-emerald-600 shadow-[0_0_10px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
-    hex: "#00ffa3",
+    iconBg: "bg-emerald-500",
+    chip: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400",
+    hex: "#10b981",
   },
   hint: {
     label: "Hint",
     icon: Lightbulb,
-    iconBg: "bg-violet-500 shadow-[0_0_10px_rgb(168_85_247/0.7)]",
-    chip: "bg-violet-500/15 text-violet-600 shadow-[0_0_10px_-2px_rgb(168_85_247/0.5)] dark:text-violet-300",
-    hex: "#a855f7",
+    iconBg: "bg-violet-500",
+    chip: "bg-violet-500/15 text-violet-600 dark:text-violet-400",
+    hex: "#8b5cf6",
   },
   intent: {
     label: "Intent",
     icon: Compass,
-    iconBg: "bg-blue-500 shadow-[0_0_10px_rgb(59_130_246/0.7)]",
-    chip: "bg-blue-500/15 text-blue-600 shadow-[0_0_10px_-2px_rgb(59_130_246/0.5)] dark:text-blue-300",
-    hex: "#4f8ff7",
+    iconBg: "bg-blue-500",
+    chip: "bg-blue-500/15 text-blue-600 dark:text-blue-400",
+    hex: "#3b82f6",
   },
   fact: {
     label: "Fact",
     icon: FlaskConical,
-    iconBg: "bg-amber-400 shadow-[0_0_10px_rgb(255_154_61/0.75)]",
-    chip: "bg-amber-500/15 text-amber-600 shadow-[0_0_10px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300",
-    hex: "#ff9a3d",
+    iconBg: "bg-amber-500",
+    chip: "bg-amber-500/15 text-amber-600 dark:text-amber-400",
+    hex: "#f59e0b",
   },
   finding: {
     label: "Finding",
     icon: Bug,
-    iconBg: "bg-rose-500 shadow-[0_0_10px_rgb(255_56_96/0.75)]",
-    chip: "bg-rose-500/15 text-rose-600 shadow-[0_0_10px_-2px_rgb(255_56_96/0.55)] dark:text-rose-300",
-    hex: "#ff3860",
+    iconBg: "bg-rose-500",
+    chip: "bg-rose-500/15 text-rose-600 dark:text-rose-400",
+    hex: "#f43f5e",
   },
   digest: {
     label: "Digest",
     icon: Layers,
-    iconBg: "bg-teal-400 shadow-[0_0_10px_rgb(45_212_191/0.7)]",
-    chip: "bg-teal-500/15 text-teal-600 shadow-[0_0_10px_-2px_rgb(45_212_191/0.45)] dark:text-teal-300",
-    hex: "#2dd4bf",
+    iconBg: "bg-teal-500",
+    chip: "bg-teal-500/15 text-teal-600 dark:text-teal-400",
+    hex: "#14b8a6",
   },
 };
 

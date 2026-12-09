@@ -956,7 +956,7 @@ export default function SystemSettingsPage() {
                     {isConfigured && (
                       <Badge
                         variant="outline"
-                        className="border-emerald-400/40 bg-emerald-500/12 text-[10px] text-emerald-600 shadow-[0_0_12px_-2px_rgb(0_255_163/0.5)] dark:text-emerald-300"
+                        className="border-emerald-500/30 bg-emerald-500/10 text-[10px] text-emerald-600 dark:text-emerald-400"
                       >
                         Configured
                       </Badge>
@@ -1116,7 +1116,7 @@ export default function SystemSettingsPage() {
               <div className="flex flex-col gap-2">
                 <Label htmlFor="brave-key" className="text-sm font-normal text-muted-foreground">
                   Brave Search API Key
-                  {braveKeySet && <span className="ml-2 text-xs font-medium text-emerald-500 [text-shadow:0_0_10px_rgb(0_255_163/0.5)] dark:text-emerald-300">Set</span>}
+                  {braveKeySet && <span className="ml-2 text-xs text-emerald-500">Set</span>}
                 </Label>
                 <div className="flex items-center gap-2">
                   <Input
@@ -1137,7 +1137,7 @@ export default function SystemSettingsPage() {
                   </Button>
                 </div>
                 {braveNeedsKey && (
-                  <p className="text-xs text-amber-500 [text-shadow:0_0_10px_rgb(255_154_61/0.4)]">
+                  <p className="text-xs text-amber-500">
                     Brave is selected but no key is set yet - web search stays off until you save one.
                   </p>
                 )}
@@ -1151,7 +1151,7 @@ export default function SystemSettingsPage() {
               <div className="flex flex-col gap-2">
                 <Label htmlFor="tavily-key" className="text-sm font-normal text-muted-foreground">
                   Tavily Search API Key
-                  {tavilyKeySet && <span className="ml-2 text-xs font-medium text-emerald-500 [text-shadow:0_0_10px_rgb(0_255_163/0.5)] dark:text-emerald-300">Set</span>}
+                  {tavilyKeySet && <span className="ml-2 text-xs text-emerald-500">Set</span>}
                 </Label>
                 <div className="flex items-center gap-2">
                   <Input
@@ -1172,7 +1172,7 @@ export default function SystemSettingsPage() {
                   </Button>
                 </div>
                 {webSearch && backend === "tavily" && !tavilyKeySet && (
-                  <p className="text-xs text-amber-500 [text-shadow:0_0_10px_rgb(255_154_61/0.4)]">
+                  <p className="text-xs text-amber-500">
                     Tavily is selected but no key is set yet - web search stays off until you save one.
                   </p>
                 )}

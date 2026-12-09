@@ -926,13 +926,13 @@ export default function TasksPage() {
             >
               {taskCounts.running > 0 && (
                 <span
-                  className="bar-fill-x progress-shimmer h-full bg-gradient-to-r from-cyan-400 to-sky-500 shadow-[0_0_8px_rgb(34_211_238/0.6)]"
+                  className="bar-fill-x h-full bg-cyan-400"
                   style={{ "--bar-w": `${(taskCounts.running / tasks.length) * 100}%` } as React.CSSProperties}
                 />
               )}
               {taskCounts.paused > 0 && (
                 <span
-                  className="bar-fill-x progress-shimmer h-full bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_8px_rgb(255_176_32/0.55)]"
+                  className="bar-fill-x h-full bg-amber-400/80"
                   style={
                     {
                       "--bar-w": `${(taskCounts.paused / tasks.length) * 100}%`,
@@ -943,7 +943,7 @@ export default function TasksPage() {
               )}
               {taskCounts.done > 0 && (
                 <span
-                  className="bar-fill-x progress-shimmer h-full bg-gradient-to-r from-emerald-400 to-teal-300 shadow-[0_0_8px_rgb(0_255_163/0.5)]"
+                  className="bar-fill-x h-full bg-emerald-500/75"
                   style={
                     {
                       "--bar-w": `${(taskCounts.done / tasks.length) * 100}%`,
@@ -1439,13 +1439,13 @@ const TaskRow = React.memo(function TaskRow({
                   </span>
                   <span className="bg-muted flex h-[3px] w-14 overflow-hidden rounded-full" aria-hidden="true">
                     {findings.critical > 0 && (
-                      <span className="h-full bg-gradient-to-r from-rose-500 to-orange-400 shadow-[0_0_6px_rgb(255_56_96/0.6)]" style={{ flexGrow: findings.critical }} />
+                      <span className="h-full bg-rose-600" style={{ flexGrow: findings.critical }} />
                     )}
-                    {findings.high > 0 && <span className="h-full bg-gradient-to-r from-orange-500 to-amber-400 shadow-[0_0_6px_rgb(255_122_24/0.55)]" style={{ flexGrow: findings.high }} />}
+                    {findings.high > 0 && <span className="h-full bg-red-500" style={{ flexGrow: findings.high }} />}
                     {findings.medium > 0 && (
-                      <span className="h-full bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_6px_rgb(255_176_32/0.5)]" style={{ flexGrow: findings.medium }} />
+                      <span className="h-full bg-amber-500" style={{ flexGrow: findings.medium }} />
                     )}
-                    {findings.low > 0 && <span className="h-full bg-gradient-to-r from-cyan-400 to-cyan-300 shadow-[0_0_6px_rgb(34_211_238/0.5)]" style={{ flexGrow: findings.low }} />}
+                    {findings.low > 0 && <span className="h-full bg-slate-400" style={{ flexGrow: findings.low }} />}
                   </span>
                 </>
               )}
@@ -1522,13 +1522,13 @@ const TaskRow = React.memo(function TaskRow({
             </span>
             <span className="bg-muted flex h-[3px] w-16 overflow-hidden rounded-full" aria-hidden="true">
               {findings.critical > 0 && (
-                <span className="h-full bg-gradient-to-r from-rose-500 to-orange-400 shadow-[0_0_6px_rgb(255_56_96/0.6)]" style={{ flexBasis: 0, flexGrow: findings.critical }} />
+                <span className="h-full bg-rose-600" style={{ flexBasis: 0, flexGrow: findings.critical }} />
               )}
               {findings.high > 0 && (
-                <span className="h-full bg-gradient-to-r from-orange-500 to-amber-400 shadow-[0_0_6px_rgb(255_122_24/0.55)]" style={{ flexBasis: 0, flexGrow: findings.high }} />
+                <span className="h-full bg-red-500" style={{ flexBasis: 0, flexGrow: findings.high }} />
               )}
               {findings.medium > 0 && (
-                <span className="h-full bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_6px_rgb(255_176_32/0.5)]" style={{ flexBasis: 0, flexGrow: findings.medium }} />
+                <span className="h-full bg-amber-500" style={{ flexBasis: 0, flexGrow: findings.medium }} />
               )}
               {findings.low > 0 && (
                 <span className="h-full bg-slate-400" style={{ flexBasis: 0, flexGrow: findings.low }} />

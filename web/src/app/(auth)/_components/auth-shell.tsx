@@ -45,13 +45,11 @@ function BrandPanel() {
         className="pointer-events-none absolute inset-0"
         style={{
           background:
-            "radial-gradient(70rem 34rem at 18% -12%, rgba(168, 85, 247, 0.28), transparent 62%), radial-gradient(48rem 28rem at 112% 112%, rgba(255, 77, 255, 0.16), transparent 60%), radial-gradient(40rem 22rem at 55% 118%, rgba(34, 211, 238, 0.14), transparent 65%)",
+            "radial-gradient(70rem 34rem at 18% -12%, rgba(168, 85, 247, 0.18), transparent 62%), radial-gradient(48rem 28rem at 112% 112%, rgba(240, 171, 252, 0.1), transparent 60%)",
         }}
       />
       <div className="aurora-blob aurora-blob-a" aria-hidden="true" />
       <div className="aurora-blob aurora-blob-b" aria-hidden="true" />
-      <div className="aurora-blob aurora-blob-c" aria-hidden="true" />
-      <div className="synth-grid synth-grid-move absolute inset-x-0 bottom-0 h-[46%]" aria-hidden="true" />
       <div className="hero-scan" aria-hidden="true" />
 
       <div className="relative">

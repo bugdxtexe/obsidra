@@ -113,8 +113,8 @@ function isRecentChange(iso: string, now: number): boolean {
 
 const SCORE_TONES: Record<string, string> = {
   prime: "border-[var(--signal-line)] bg-[var(--signal-soft)] text-[var(--signal)]",
-  good: "border-emerald-400/40 bg-emerald-500/12 text-emerald-700 shadow-[0_0_12px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
-  thin: "border-amber-400/45 bg-amber-500/12 text-amber-800 shadow-[0_0_12px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300",
+  good: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+  thin: "border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-400",
   cold: "border-slate-500/25 bg-slate-500/10 text-slate-700 dark:text-slate-300",
 };
 
@@ -143,7 +143,7 @@ function ScoreBadge({ score }: { score?: HuntScore | null }) {
 // A tint appears only above zero, so colour always means something happened: new things read
 // emerald, recent changes read ion. Zero stays neutral and is still printed.
 const SUMMARY_TONES: Record<SummaryTone, string> = {
-  new: "text-emerald-700 [text-shadow:0_0_10px_rgb(0_255_163/0.45)] dark:text-emerald-300",
+  new: "text-emerald-700 dark:text-emerald-400",
   changed: "text-[var(--ion)]",
 };
 
@@ -256,7 +256,7 @@ function PlatformPollCard({
         </Button>
       </div>
       {poll.last_error && (
-        <p className="-mt-1 pb-3 text-[11px] text-amber-700 leading-relaxed [text-shadow:0_0_10px_rgb(255_154_61/0.35)] dark:text-amber-300">
+        <p className="-mt-1 pb-3 text-[11px] text-amber-700 leading-relaxed dark:text-amber-400">
           Last poll error: {poll.last_error}
         </p>
       )}

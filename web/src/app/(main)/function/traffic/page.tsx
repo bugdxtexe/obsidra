@@ -78,22 +78,22 @@ function fmtBytes(n: number) {
 }
 
 function statusTone(status: number) {
-  if (status >= 500) return "text-rose-700 [text-shadow:0_0_10px_rgb(255_56_96/0.5)] dark:text-rose-300";
-  if (status >= 400) return "text-amber-700 [text-shadow:0_0_10px_rgb(255_154_61/0.45)] dark:text-amber-300";
-  if (status >= 300) return "text-cyan-700 [text-shadow:0_0_10px_rgb(34_211_238/0.45)] dark:text-cyan-300";
-  if (status >= 200) return "text-emerald-700 [text-shadow:0_0_10px_rgb(0_255_163/0.4)] dark:text-emerald-300";
+  if (status >= 500) return "text-rose-700 dark:text-rose-400";
+  if (status >= 400) return "text-amber-700 dark:text-amber-400";
+  if (status >= 300) return "text-cyan-700 dark:text-cyan-300";
+  if (status >= 200) return "text-emerald-700 dark:text-emerald-400";
   return "text-muted-foreground";
 }
 
 // Method chips share one shape and only vary by hue, so a column of them scans
 // as a single instrument rather than a string of unrelated badges.
 const METHOD_TONE: Record<string, string> = {
-  GET: "border-emerald-400/40 bg-emerald-500/12 text-emerald-700 shadow-[0_0_10px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
-  POST: "border-cyan-400/40 bg-cyan-500/12 text-cyan-700 shadow-[0_0_10px_-2px_rgb(34_211_238/0.5)] dark:text-cyan-300",
-  PUT: "border-amber-400/45 bg-amber-500/12 text-amber-700 shadow-[0_0_10px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300",
-  PATCH: "border-violet-400/40 bg-violet-500/12 text-violet-700 shadow-[0_0_10px_-2px_rgb(168_85_247/0.5)] dark:text-violet-300",
-  DELETE: "border-rose-400/40 bg-rose-500/12 text-rose-700 shadow-[0_0_10px_-2px_rgb(255_56_96/0.55)] dark:text-rose-300",
-  HEAD: "border-fuchsia-400/40 bg-fuchsia-500/12 text-fuchsia-700 shadow-[0_0_10px_-2px_rgb(255_77_255/0.45)] dark:text-fuchsia-300",
+  GET: "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400",
+  POST: "border-cyan-500/25 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300",
+  PUT: "border-amber-500/25 bg-amber-500/10 text-amber-700 dark:text-amber-400",
+  PATCH: "border-orange-500/25 bg-orange-500/10 text-orange-700 dark:text-orange-400",
+  DELETE: "border-rose-500/25 bg-rose-500/10 text-rose-700 dark:text-rose-400",
+  HEAD: "border-violet-500/25 bg-violet-500/10 text-violet-700 dark:text-violet-400",
   OPTIONS: "border-slate-500/25 bg-slate-500/10 text-slate-700 dark:text-slate-300",
 };
 
@@ -113,10 +113,10 @@ function MethodBadge({ method }: { method: string }) {
 
 // Status bands drive both the dots and the value colour in the summary strip.
 const STATUS_SUMMARY = [
-  { key: "2xx", dot: "bg-emerald-400 shadow-[0_0_6px_rgb(0_255_163/0.85)]", tone: "text-emerald-700 [text-shadow:0_0_10px_rgb(0_255_163/0.4)] dark:text-emerald-300" },
-  { key: "3xx", dot: "bg-cyan-400 shadow-[0_0_6px_rgb(34_211_238/0.85)]", tone: "text-cyan-700 [text-shadow:0_0_10px_rgb(34_211_238/0.4)] dark:text-cyan-300" },
-  { key: "4xx", dot: "bg-amber-400 shadow-[0_0_6px_rgb(255_154_61/0.85)]", tone: "text-amber-700 [text-shadow:0_0_10px_rgb(255_154_61/0.45)] dark:text-amber-300" },
-  { key: "5xx", dot: "bg-rose-500 shadow-[0_0_6px_rgb(255_56_96/0.9)]", tone: "text-rose-700 [text-shadow:0_0_10px_rgb(255_56_96/0.5)] dark:text-rose-300" },
+  { key: "2xx", dot: "bg-emerald-500", tone: "text-emerald-700 dark:text-emerald-400" },
+  { key: "3xx", dot: "bg-cyan-500", tone: "text-cyan-700 dark:text-cyan-300" },
+  { key: "4xx", dot: "bg-amber-500", tone: "text-amber-700 dark:text-amber-400" },
+  { key: "5xx", dot: "bg-rose-500", tone: "text-rose-700 dark:text-rose-400" },
 ] as const;
 
 function StripMetric({

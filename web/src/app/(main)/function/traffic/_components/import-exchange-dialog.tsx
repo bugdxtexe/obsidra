@@ -251,7 +251,7 @@ export function ImportExchangeDialog({ onImported }: { onImported?: () => void }
 
           {error && <p className="text-destructive text-xs">{error}</p>}
           {result && (
-            <div className="rounded-md border border-emerald-400/50 bg-emerald-500/10 px-3 py-2 text-xs shadow-[0_0_18px_-6px_rgb(0_255_163/0.45)]">
+            <div className="rounded-md border border-emerald-500/40 bg-emerald-500/5 px-3 py-2 text-xs">
               <p>
                 Traffic <code className="font-mono">{result.traffic_id}</code>{" "}
                 {result.new ? "stored" : "already present"}, hint {result.hint_id}

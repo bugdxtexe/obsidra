@@ -5,8 +5,8 @@ import { cn } from "@/lib/utils";
 // slate because a closed program is not a problem to fix.
 function submissionTone(state?: string | null): string {
   const normalized = labelKey(state);
-  if (normalized === "open") return "border-emerald-400/45 bg-emerald-500/12 text-emerald-700 shadow-[0_0_12px_-2px_rgb(0_255_163/0.5)] dark:text-emerald-300";
-  if (normalized === "paused") return "border-amber-400/50 bg-amber-500/12 text-amber-800 shadow-[0_0_12px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300";
+  if (normalized === "open") return "border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-400";
+  if (normalized === "paused") return "border-amber-500/25 bg-amber-500/10 text-amber-800 dark:text-amber-400";
   if (normalized === "closed") return "border-slate-500/25 bg-slate-500/10 text-slate-700 dark:text-slate-300";
   return "border-border bg-muted/40 text-muted-foreground";
 }
