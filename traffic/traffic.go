@@ -130,6 +130,19 @@ const (
 	// reclaimBudget caps one background reclamation. Deleting a busy host can free
 	// gigabytes, and the next deletion resumes wherever this one stopped.
 	reclaimBudget = 5 * time.Minute
+	// ftsIntegrityTimeout bounds the boot-time FTS integrity scan. The check
+	// is a write statement (INSERT ... VALUES('integrity-check')) that holds
+	// the SQLite RESERVED lock for the whole scan — minutes on a multi-GB
+	// index — starving every record(). On timeout it degrades to skipped
+	// (the pre-existing non-corruption path), now deliberate and bounded.
+	// Context deadlines do not reliably interrupt modernc's busy wait, so
+	// this is a backstop behind two deterministic guards in
+	// ensureFTSHealthy: the size cap and busy_timeout=0 fast-fail.
+	ftsIntegrityTimeout = 20 * time.Second
+	// ftsIntegrityMaxBytes caps the index size eligible for a boot-time
+	// integrity scan. Above it the scan's runtime (and lock hold) is
+	// unbounded, so the check is skipped with a log line instead.
+	ftsIntegrityMaxBytes = 2 << 30
 )
 
 // TrafficSearchDescription is persisted into the tool catalog for new and
@@ -142,11 +155,17 @@ type Traffic struct {
 	// cleanShutdown reports that the previous process closed the index cleanly,
 	// which is what allows the whole-index FTS integrity scan to be skipped.
 	cleanShutdown bool
-	dir           string
-	addr          string
-	db            *sql.DB
-	wmu           sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
-	proxy         *mproxy.Proxy
+	// skipFTSIntegrity marks a secondary Traffic instance sharing the main
+	// instance's index file (per-task jump / egress-pool capture proxies).
+	// The owning instance runs the integrity check; a second instance
+	// running it holds the SQLite write lock for the whole scan on a
+	// multi-GB index and starves every record() on the main instance.
+	skipFTSIntegrity bool
+	dir              string
+	addr             string
+	db               *sql.DB
+	wmu              sync.Mutex // serializes record() vs DeleteHost (incl. blob GC)
+	proxy            *mproxy.Proxy
 	// Capture integrity observability. Recording must never fail silently: the
 	// health endpoint surfaces these and agents can warn before trusting empty
 	// traffic, instead of only finding a log line after the evidence is gone.
@@ -225,8 +244,24 @@ type HostTrafficPolicy struct {
 	ForceOverrideIdentityHeaders bool // true ONLY when task explicitly opted into researcher_alias
 }
 
+// OpenOptions tunes Traffic construction.
+type OpenOptions struct {
+	// SkipFTSIntegrityCheck skips the boot-time FTS integrity scan. Set it
+	// on secondary instances that share the main instance's index file
+	// (per-task jump / egress-pool capture proxies): the scan's write
+	// statement holds the SQLite RESERVED lock for its whole duration,
+	// which on a multi-GB index is minutes and starves record() on the
+	// owning instance. The owning instance still runs the check.
+	SkipFTSIntegrityCheck bool
+}
+
 // Open initializes the traffic tree, blob store and SQLite index under dir.
 func Open(dir, addr string) (*Traffic, error) {
+	return OpenWithOptions(dir, addr, OpenOptions{})
+}
+
+// OpenWithOptions is Open with construction options.
+func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 	for _, d := range []string{dir, filepath.Join(dir, "_index"), filepath.Join(dir, "_blobs"), filepath.Join(dir, "_ca")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return nil, err
@@ -253,7 +288,7 @@ func Open(dir, addr string) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), wafBreaker: newWAFBreaker()}
+	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), wafBreaker: newWAFBreaker(), skipFTSIntegrity: opts.SkipFTSIntegrityCheck}
 	t.hostRPS = envFloat("OBSIDRA_HOST_RATE_RPS", 0)
 	t.hostBurst = envFloat("OBSIDRA_HOST_RATE_BURST", 10)
 	if t.hostBurst < 1 {
@@ -458,7 +493,7 @@ func (t *Traffic) initIndex() error {
 		log.Printf("[traffic] full-text pending queue table unavailable: %v", err)
 		return nil
 	}
-	t.fts = ensureFTSHealthy(ctx, conn, t.cleanShutdown)
+	t.fts = t.ensureFTSHealthy(ctx, conn, t.cleanShutdown)
 	if !t.fts {
 		log.Printf("[traffic] full-text search disabled; metadata search remains available")
 	}
@@ -469,7 +504,11 @@ func (t *Traffic) initIndex() error {
 // searches. An unclean shutdown during an FTS merge can leave corrupted shadow
 // pages ("fts5: corruption ..."/"database disk image is malformed"); the index is
 // derived data, so the safe recovery is to rebuild it from exchange_bodies.
-func ensureFTSHealthy(ctx context.Context, conn *sql.Conn, cleanShutdown bool) bool {
+func (t *Traffic) ensureFTSHealthy(ctx context.Context, conn *sql.Conn, cleanShutdown bool) bool {
+	if t.skipFTSIntegrity {
+		log.Printf("[traffic] skipping full-text integrity check (shared-index instance; owning instance checks)")
+		return true
+	}
 	// The check is a full b-tree scan of the FTS index: on a multi-GB capture it
 	// dominates startup I/O, and it exists for the unclean-shutdown case only.
 	// A clean previous shutdown therefore skips it. OBSIDRA_FTS_INTEGRITY_CHECK=always
@@ -478,11 +517,32 @@ func ensureFTSHealthy(ctx context.Context, conn *sql.Conn, cleanShutdown bool) b
 		log.Printf("[traffic] skipping full-text integrity check: previous shutdown was clean")
 		return true
 	}
+	// Size guard: the scan's cost is unbounded on a multi-GB index and it
+	// holds the write lock throughout, so large installs skip it outright
+	// (the check exists for unclean-shutdown corruption, which a busy
+	// error or a later failed query will surface anyway).
+	if fi, err := os.Stat(filepath.Join(t.dir, "_index", "index.sqlite")); err == nil && fi.Size() > ftsIntegrityMaxBytes {
+		log.Printf("[traffic] skipping full-text integrity check: index is %d bytes (scan too costly at this size)", fi.Size())
+		return true
+	}
 	started := time.Now()
 	defer func() {
 		log.Printf("[traffic] full-text integrity check finished in %s", time.Since(started).Round(time.Millisecond))
 	}()
-	if _, err := conn.ExecContext(ctx, `INSERT INTO ex_fts(ex_fts) VALUES('integrity-check')`); err == nil {
+	// Fast-fail when another connection holds the write lock: with the
+	// default busy_timeout=30000 this INSERT would sit in SQLite's busy
+	// handler for the full 30s (context cancellation does not interrupt
+	// the modernc busy wait), delaying boot and then reporting skipped
+	// anyway. busy_timeout=0 makes the locked case immediate; the pinned
+	// conn's timeout is restored for later init use.
+	if _, err := conn.ExecContext(ctx, `PRAGMA busy_timeout=0`); err == nil {
+		defer func() {
+			_, _ = conn.ExecContext(context.Background(), `PRAGMA busy_timeout=30000`)
+		}()
+	}
+	ictx, cancel := context.WithTimeout(ctx, ftsIntegrityTimeout)
+	defer cancel()
+	if _, err := conn.ExecContext(ictx, `INSERT INTO ex_fts(ex_fts) VALUES('integrity-check')`); err == nil {
 		return true
 	} else if !strings.Contains(strings.ToLower(err.Error()), "corrupt") &&
 		!strings.Contains(strings.ToLower(err.Error()), "malformed") {
@@ -1063,7 +1123,9 @@ func (s *sink) Response(f *mproxy.Flow) {
 			}
 		}
 	}
-	s.t.record(f)
+	// Bounded: record() runs before go-mitmproxy replies to the client, so
+	// a busy writer must drop the recording instead of stalling the response.
+	s.t.recordBounded(f)
 }
 
 // RequestError fires when a request through an established MITM tunnel fails. If
@@ -1650,10 +1712,67 @@ func pathExt(path string) string {
 	return path[i:]
 }
 
-// record persists one exchange entirely in SQLite: metadata, bodies and the
+// record persists one exchange under the writer lock. Direct callers
+// (tests, imports) keep the blocking semantics; the proxy sink uses
+// recordBounded so recording can never stall a proxied response.
+func (t *Traffic) record(f *mproxy.Flow) {
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	t.recordLocked(f)
+}
+
+// errRecordSkippedBusy marks a recording dropped because the writer lock
+// was held (a long write elsewhere). Recording is observability; it is
+// never worth stalling a proxied response behind index contention.
+var errRecordSkippedBusy = errors.New("traffic recording skipped: writer busy")
+
+// recordBoundTimeout caps how long sink.Response may wait for the writer
+// lock before dropping the recording. Normal contenders (the FTS queue
+// worker, reclaim chunks) hold it for milliseconds; anything beyond this
+// is a wedged/long-running write (e.g. an unbounded integrity scan) and
+// must not stall the proxied response. Recording visibility stays
+// synchronous within the bound — callers may read the index immediately
+// after the response, as before.
+const recordBoundTimeout = 2500 * time.Millisecond
+
+// recordBounded records f once the writer lock is acquired within
+// recordBoundTimeout; otherwise it drops the recording, counts the
+// failure, and returns so the proxied response is never held hostage by
+// the index (live evidence 2026-12-09: a locked index made every proxied
+// request exceed its client timeout while direct dials answered instantly).
+// The acquire runs in its own goroutine because sync.Mutex has no timed
+// lock; on timeout that goroutine stays queued on the mutex (starvation
+// mode hands it the lock next, and it then exits) — a bounded leak of one
+// goroutine per dropped recording while the writer is wedged.
+func (t *Traffic) recordBounded(f *mproxy.Flow) {
+	acquired := make(chan struct{})
+	go func() {
+		t.wmu.Lock()
+		// Hand ownership to the caller if it is still waiting; if it timed
+		// out and left, release immediately so the lock never leaks.
+		select {
+		case acquired <- struct{}{}:
+		default:
+			t.wmu.Unlock()
+		}
+	}()
+	select {
+	case <-acquired:
+		defer t.wmu.Unlock()
+		t.recordLocked(f)
+	case <-time.After(recordBoundTimeout):
+		t.noteRecordFailure(errRecordSkippedBusy)
+		if f != nil && f.Request != nil {
+			log.Printf("[traffic] recording dropped (writer busy >%s): %s %s", recordBoundTimeout, f.Request.Method, f.Request.URL)
+		}
+	}
+}
+
+// recordLocked persists one exchange entirely in SQLite: metadata, bodies and the
 // full-text index. Nothing is written to a per-request directory — only bodies
 // above maxInlineBody spill to the content-addressed blob store.
-func (t *Traffic) record(f *mproxy.Flow) {
+// Callers must hold t.wmu.
+func (t *Traffic) recordLocked(f *mproxy.Flow) {
 	reqIdx, reqDecoded := indexBody(f.Request.Header, f.Request.Body)
 	respIdx, respDecoded := indexBody(f.Response.Header, f.Response.Body)
 	var job *ftsJob
@@ -1663,9 +1782,7 @@ func (t *Traffic) record(f *mproxy.Flow) {
 		}
 	}()
 	// The write lock covers blob + index writes, so DeleteHost (and its blob GC)
-	// can run under the same lock without racing a concurrent record.
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
+	// can run under the same lock without racing a concurrent record. (Held by caller.)
 	host := f.Request.URL.Hostname()
 	method := f.Request.Method
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())

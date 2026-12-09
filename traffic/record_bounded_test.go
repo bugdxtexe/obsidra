@@ -1,0 +1,156 @@
+package traffic
+
+import (
+	"context"
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+// TestSinkResponseDropsRecordWhenWriterBusy pins the data-plane contract:
+// recording is best-effort observability and must never stall a proxied
+// response behind a busy index writer. Live evidence (2026-12-09): the
+// recording proxy hung every request because record() blocked on the
+// writer lock / a locked SQLite index while holding the response hostage
+// in sink.Response.
+func TestSinkResponseDropsRecordWhenWriterBusy(t *testing.T) {
+	tr, _ := openTraffic(t)
+	s := &sink{t: tr}
+	f := newFlow("example.com", "GET", "/hello", nil, []byte("ok"))
+
+	tr.wmu.Lock()
+	done := make(chan struct{})
+	go func() {
+		s.Response(f)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		tr.wmu.Unlock()
+		t.Fatal("sink.Response blocked on busy traffic writer for >5s (bound is recordBoundTimeout)")
+	}
+	tr.wmu.Unlock()
+
+	var c int
+	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&c); err != nil {
+		t.Fatal(err)
+	}
+	if c != 0 {
+		t.Fatalf("exchange recorded while writer was busy (dropped recording expected 0 rows), got %d", c)
+	}
+
+	// Once the writer frees up, recording resumes synchronously.
+	s.Response(f)
+	if err := tr.DB().QueryRow(`SELECT COUNT(*) FROM exchanges`).Scan(&c); err != nil {
+		t.Fatal(err)
+	}
+	if c != 1 {
+		t.Fatalf("exchange not recorded after writer released, rows=%d", c)
+	}
+}
+
+// lockHoldingConn opens a raw second connection to the same index file and
+// holds a RESERVED write lock on it, simulating a long writer (integrity
+// scan / stuck maintenance transaction) in another pooled connection.
+func lockHoldingConn(t *testing.T, dir string) (*sql.Conn, context.CancelFunc) {
+	t.Helper()
+	raw, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "_index", "index.sqlite")+"?_pragma=busy_timeout(0)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	conn, err := raw.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := conn.ExecContext(ctx, `INSERT INTO ex_fts_pending(rowid,id,content) VALUES(999999,'lock-holder','x')`); err != nil {
+		t.Fatal(err)
+	}
+	cancel := func() {
+		_, _ = conn.ExecContext(context.Background(), `ROLLBACK`)
+		_ = conn.Close()
+		_ = raw.Close()
+	}
+	return conn, cancel
+}
+
+// TestEnsureFTSHealthySkipFlag: shared-index instances (per-task jump /
+// egress-pool capture proxies open a second Traffic on the same dir) must
+// not run the integrity check at all — on a multi-GB index the check's
+// write statement holds the SQLite RESERVED lock for minutes, starving
+// every record() on the main instance.
+func TestEnsureFTSHealthySkipFlag(t *testing.T) {
+	tr, dir := openTraffic(t)
+	_, release := lockHoldingConn(t, dir)
+	defer release()
+
+	conn, err := tr.DB().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	skipper := &Traffic{skipFTSIntegrity: true}
+	start := time.Now()
+	if ok := skipper.ensureFTSHealthy(context.Background(), conn, false); !ok {
+		t.Fatal("skip-flag instance must report FTS healthy")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("skip-flag integrity check took %v under a held write lock (must return immediately)", elapsed)
+	}
+}
+
+// TestEnsureFTSHealthySkipsWhenLockedAndHuge: the integrity-check INSERT
+// scans the whole FTS b-tree while holding the write lock. On a multi-GB
+// index that is unbounded runtime, so the check must skip fast (a) when
+// the DB is locked by another connection (busy_timeout=0 fast-fail, not a
+// 30s busy wait) and (b) when the index exceeds the size guard. A skipped
+// check reports healthy — the pre-existing degradation path.
+func TestEnsureFTSHealthySkipsWhenLockedAndHuge(t *testing.T) {
+	tr, dir := openTraffic(t)
+	_, release := lockHoldingConn(t, dir)
+	defer release()
+
+	conn, err := tr.DB().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	start := time.Now()
+	if ok := tr.ensureFTSHealthy(context.Background(), conn, false); !ok {
+		t.Fatal("locked integrity check must degrade to skipped-healthy, not disable FTS")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("integrity check waited on locked DB: took %v (must fast-fail via busy_timeout=0)", elapsed)
+	}
+
+	// Size guard: a sparse 3GiB index file in t.dir skips the scan even
+	// when the live DB is small and unlocked.
+	bigDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(bigDir, "_index"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Create(filepath.Join(bigDir, "_index", "index.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Truncate(3 << 30); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+	big := &Traffic{dir: bigDir}
+	start = time.Now()
+	if ok := big.ensureFTSHealthy(context.Background(), conn, false); !ok {
+		t.Fatal("huge-index integrity check must skip as healthy")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("huge-index integrity check did not skip fast: took %v", elapsed)
+	}
+}
