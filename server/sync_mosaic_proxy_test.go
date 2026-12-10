@@ -243,6 +243,10 @@ func TestMosaicDiffIngestCreatesProgramEvents(t *testing.T) {
 	if _, _, err := s.m.pg.UpsertBountyProgram(&db.BountyProgram{Platform: "hackerone", Handle: "epicgames", Name: "epicgames.com"}); err != nil {
 		t.Fatal(err)
 	}
+	// Shared test DB: clear prior runs' mosaic events so dedupe keys are fresh.
+	if _, err := s.m.pg.Exec(`DELETE FROM program_events WHERE kind LIKE 'mosaic%' AND program_id = (SELECT id FROM bounty_programs WHERE handle='epicgames')`); err != nil {
+		t.Fatal(err)
+	}
 
 	run := func() (int, string) {
 		rec := httptest.NewRecorder()
