@@ -15,9 +15,37 @@
  * reduced motion (a single still frame is rendered instead).
  */
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 
+import { SPACE_BG_EVENT, SPACE_BG_STORAGE_KEY, spaceBgEnabled } from "@/components/fx/space-bg-toggle";
+
+/**
+ * Opt-in gate for the orbital EVA scene. Nothing is rendered and nothing is
+ * fetched (no canvas, no 16MB model, no textures, no render loop) unless the
+ * user has switched it on — see SpaceBgToggle.
+ */
 export function SpaceBackground() {
+  const [enabled, setEnabled] = useState(false);
+
+  useEffect(() => {
+    setEnabled(spaceBgEnabled());
+    const onToggle = (e: Event) => setEnabled(Boolean((e as CustomEvent<boolean>).detail));
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === SPACE_BG_STORAGE_KEY) setEnabled(e.newValue === "on");
+    };
+    window.addEventListener(SPACE_BG_EVENT, onToggle);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(SPACE_BG_EVENT, onToggle);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
+  if (!enabled) return null;
+  return <SpaceScene />;
+}
+
+function SpaceScene() {
   const hostRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
