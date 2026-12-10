@@ -117,7 +117,10 @@ export default function ReconPage() {
       .msTargets()
       .then((r) => {
         setTargets(r.targets ?? []);
-        if (r.targets?.[0]) setTargetRoot(r.targets[0].root);
+        // Default to epicgames.com when present (the long-running target),
+        // else the first target — avoids landing on an empty seeded target.
+        const preferred = r.targets?.find((t) => t.root === "epicgames.com") ?? r.targets?.[0];
+        if (preferred) setTargetRoot(preferred.root);
       })
       .catch((e) => toast.error(`Failed to load targets: ${e.message}`));
     loadHealth();
