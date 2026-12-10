@@ -301,8 +301,8 @@ export default function ReconPage() {
     `rounded-md px-2 py-1 text-xs ${active ? "bg-primary text-primary-foreground" : "border text-muted-foreground hover:text-foreground"}`;
 
   return (
-    <div className="flex h-full flex-col">
-      <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2">
+    <div className="flex h-full flex-col bg-background">
+      <div className="flex flex-wrap items-center gap-2 border-b bg-background px-4 py-2">
         <span className="font-semibold">Recon</span>
         <span className="text-muted-foreground text-sm">Mosaic verified hosts</span>
         <span className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
@@ -502,7 +502,7 @@ export default function ReconPage() {
                             </button>
                           </TableCell>
                           <TableCell>{statusBadge(h.attrs?.status)}</TableCell>
-                          <TableCell className="font-mono text-xs">{h.ips.slice(0, 2).join(", ")}{h.ips.length > 2 ? ` +${h.ips.length - 2}` : ""}</TableCell>
+                          <TableCell className="max-w-0 truncate font-mono text-xs" title={h.ips.join(", ")}>{h.ips.slice(0, 2).join(", ")}{h.ips.length > 2 ? ` +${h.ips.length - 2}` : ""}</TableCell>
                           <TableCell className="font-mono text-xs">{(h.ports ?? []).join(", ") || "—"}</TableCell>
                           <TableCell className="max-w-48 truncate">{h.attrs?.title ?? "—"}</TableCell>
                           <TableCell className="text-xs">{h.sources.join(", ")}</TableCell>
@@ -567,7 +567,7 @@ export default function ReconPage() {
                           </TableRow>
                         </TableHeader>
                         <TableBody>
-                          {detail.edges_out.map((e, i) => (
+                          {detail.edges_out.slice(0, 20).map((e, i) => (
                             <TableRow key={i}>
                               <TableCell>→ {e.kind}</TableCell>
                               <TableCell className="font-mono text-xs">{e.dst}</TableCell>
@@ -575,7 +575,7 @@ export default function ReconPage() {
                               <TableCell>{e.source}</TableCell>
                             </TableRow>
                           ))}
-                          {detail.edges_in.map((e, i) => (
+                          {detail.edges_in.slice(0, 20).map((e, i) => (
                             <TableRow key={`in-${i}`}>
                               <TableCell>← {e.kind}</TableCell>
                               <TableCell className="font-mono text-xs">{e.src}</TableCell>
@@ -583,6 +583,13 @@ export default function ReconPage() {
                               <TableCell>{e.source}</TableCell>
                             </TableRow>
                           ))}
+                          {detail.edges_out.length + detail.edges_in.length > 40 && (
+                            <TableRow>
+                              <TableCell colSpan={4} className="text-muted-foreground text-xs">
+                                +{detail.edges_out.length + detail.edges_in.length - 40} more edges (truncated)
+                              </TableCell>
+                            </TableRow>
+                          )}
                         </TableBody>
                       </Table>
                     )}
