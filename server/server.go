@@ -1078,11 +1078,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/mcp-server/tokens", s.mcpListTokens)
 	mux.HandleFunc("DELETE /api/mcp-server/tokens/{id}", s.mcpRevokeToken)
 	// asset sync — ScopeSentry data source
-	mux.HandleFunc("GET /api/sync/scopesentry/status", s.syncSSStatus)
-	mux.HandleFunc("POST /api/sync/scopesentry/datasource", s.syncSSDatasource)
-	mux.HandleFunc("GET /api/sync/scopesentry/projects", s.syncSSProjects)
-	mux.HandleFunc("GET /api/sync/scopesentry/tasks", s.syncSSTasks)
-	mux.HandleFunc("POST /api/sync/scopesentry/sync", s.syncSSRun)
 	mux.HandleFunc("GET /api/sync/mosaic/status", s.syncMSStatus)
 	mux.HandleFunc("POST /api/sync/mosaic/datasource", s.syncMSDatasource)
 	mux.HandleFunc("GET /api/sync/mosaic/targets", s.syncMSTargets)

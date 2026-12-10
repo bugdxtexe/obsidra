@@ -6,6 +6,27 @@ import (
 	"time"
 )
 
+// ssTestServer builds a PG-backed Server for tests (relocated from the
+// removed ScopeSentry gate test; shared by all mosaic sync tests).
+func ssTestServer(t *testing.T) *Server {
+	t.Helper()
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable (%v)", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	return &Server{m: m}
+}
+
+func installGlobalBlockRule(t *testing.T, s *Server, kind, pattern string) {
+	t.Helper()
+	rule, err := s.m.pg.CreateAssetInterceptRule(kind, pattern, "mosaic gate test", true)
+	if err != nil {
+		t.Fatalf("create global rule: %v", err)
+	}
+	t.Cleanup(func() { _, _ = s.m.pg.Exec(`DELETE FROM asset_intercept_rules WHERE id=$1`, rule.ID) })
+}
+
 // Mirror of the ScopeSentry gate test: mosaic-synced assets must pass the
 // same shared ingestion gate (global block-list) as every other source.
 

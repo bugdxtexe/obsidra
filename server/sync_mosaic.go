@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,9 +27,45 @@ import (
 
 const (
 	mosaicMCPName      = "Mosaic"
-	mosaicMaxPerTarget = syncMaxPerType
-	mosaicDefaultPage  = syncDefaultPage
+	mosaicMaxPerTarget = 5000 // ingest guard per target per asset type
+	mosaicDefaultPage  = 100
 )
+
+// findMCPByName returns the MCP server row with the given name, or nil.
+// (Relocated here when the ScopeSentry sync was removed; shared with the
+// notify API's queryInt helper below.)
+func (s *Server) findMCPByName(name string) (*db.MCPServer, error) {
+	all, err := s.m.pg.ListMCP()
+	if err != nil {
+		return nil, err
+	}
+	for _, m := range all {
+		if m.Name == name {
+			return m, nil
+		}
+	}
+	return nil, nil
+}
+
+// envHasValue reports whether any value in an MCP env map is non-blank
+// (shared by the program pollers; relocated from the removed ScopeSentry sync).
+func envHasValue(raw json.RawMessage) bool {
+	for _, v := range jsonStrMap(raw) {
+		if strings.TrimSpace(v) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func queryInt(r *http.Request, key string, def int) int {
+	if v := r.URL.Query().Get(key); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return def
+}
 
 // mosaicClient dials the configured Mosaic MCP (http transport). The env
 // map doubles as HTTP headers (X-API-Key). Callers must Close the client.
