@@ -2433,6 +2433,9 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/sync/mosaic/scan") return { id: "demo-job", status: "done", returncode: 0, pid: 0 };
   if (path.startsWith("/sync/mosaic/scan/")) return { id: "demo-job", status: "done", returncode: 0, lines: ["(demo mode)"] };
   if (path.startsWith("/sync/mosaic/scan/") && path.endsWith("/cancel")) return { id: "demo-job", status: "done", returncode: -15 };
+  if (path === "/sync/mosaic/service")
+    return { console: { service: "console", unit: "mosaic-console.service", active: false, state: "inactive" }, mcp: { service: "mcp", unit: "mosaic-mcp.service", active: false, state: "inactive" } };
+  if (path === "/sync/mosaic/targets") return { root: "demo.example.com", rules: 1 };
 
   // ── skills ──
   if (path === "/skills" && m === "GET") return { skills: D.skills };

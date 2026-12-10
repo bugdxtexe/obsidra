@@ -1510,6 +1510,17 @@ export const api = {
       `/sync/mosaic/scan/${encodeURIComponent(jobId)}`,
     ),
 
+  msServiceStatus: () =>
+    get<Record<string, { service: string; unit: string; active: boolean; state: string; pid?: number | null; since?: string }>>(
+      "/sync/mosaic/service",
+    ),
+  msServiceControl: (service: string, action: string) =>
+    post<{ service: string; action: string; scheduled?: boolean }>(`/sync/mosaic/service`, { service, action }),
+  msAddTarget: (body: { root?: string; program?: string; rules?: { kind: string; pattern: string }[] }) =>
+    post<{ root: string; rules: number }>("/sync/mosaic/targets", body),
+  msDeleteTarget: (root: string) =>
+    del<{ deleted: boolean }>(`/sync/mosaic/targets/${encodeURIComponent(root)}`),
+
   ssSync: (body: {
     dimension: "project" | "task";
     targets: string[];

@@ -35,6 +35,9 @@ export default function ReconPage() {
   const [rounds, setRounds] = React.useState(2);
   const [job, setJob] = React.useState<{ id: string; status: string; returncode: number | null; lines: string[] } | null>(null);
   const [syncMsg, setSyncMsg] = React.useState("");
+  const [svcStatus, setSvcStatus] = React.useState<Awaited<ReturnType<typeof api.msServiceStatus>> | null>(null);
+  const [newRoot, setNewRoot] = React.useState("");
+  const [newRules, setNewRules] = React.useState("allow_wildcard *.example.com");
   const pollRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
 
   const ready = !!status && status.exists && status.configured && status.enabled && status.reachable;
@@ -69,9 +72,20 @@ export default function ReconPage() {
       .catch((e) => toast.error(`Failed to load source health: ${e.message}`));
   }, []);
 
+  const loadSvc = React.useCallback(() => {
+    api
+      .msServiceStatus()
+      .then(setSvcStatus)
+      .catch(() => setSvcStatus(null));
+  }, []);
+
   React.useEffect(() => {
     loadStatus();
   }, [loadStatus]);
+
+  React.useEffect(() => {
+    if (ready) loadSvc();
+  }, [ready, loadSvc]);
 
   React.useEffect(() => {
     if (!ready) return;
@@ -131,6 +145,56 @@ export default function ReconPage() {
     }
   };
 
+  const svcControl = async (service: string, action: string) => {
+    try {
+      const r = await api.msServiceControl(service, action);
+      toast.success(`${service} ${action} ${r.scheduled ? "(scheduled)" : ""}`);
+      setTimeout(loadSvc, 1500);
+    } catch (e) {
+      toast.error(`Service control failed: ${(e as Error).message}`);
+    }
+  };
+
+  const addTarget = async () => {
+    const root = newRoot.trim();
+    if (!root) return toast.error("Enter a target root domain");
+    const rules = newRules
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean)
+      .map((l) => {
+        const m = l.match(/^(allow_wildcard|allow_host|deny_host)\s+(\S+)$/);
+        return m ? { kind: m[1], pattern: m[2] } : null;
+      });
+    if (rules.some((r) => r === null)) {
+      return toast.error("Rules must look like: allow_wildcard *.example.com (one per line)");
+    }
+    try {
+      const r = await api.msAddTarget({ root, rules: rules as { kind: string; pattern: string }[] });
+      toast.success(`Target ${r.root} saved (${r.rules} rules)`);
+      setNewRoot("");
+      // refresh target list + select the new root
+      const tl = await api.msTargets();
+      setTargets(tl.targets ?? []);
+      setTargetRoot(r.root);
+      loadSvc();
+    } catch (e) {
+      toast.error(`Add target failed: ${(e as Error).message}`);
+    }
+  };
+
+  const deleteTarget = async (root: string) => {
+    try {
+      await api.msDeleteTarget(root);
+      toast.success(`Target ${root} deleted`);
+      const tl = await api.msTargets();
+      setTargets(tl.targets ?? []);
+      if (targetRoot === root) setTargetRoot(tl.targets?.[0]?.root ?? "");
+    } catch (e) {
+      toast.error(`Delete failed: ${(e as Error).message}`);
+    }
+  };
+
   const launch = async () => {
     if (!targetRoot) return toast.error("Select a target first");
     try {
@@ -181,6 +245,64 @@ export default function ReconPage() {
         </Card>
       ) : (
         <div className="space-y-4">
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between">
+              <CardTitle className="text-base">Mosaic services</CardTitle>
+              <Button variant="ghost" size="sm" onClick={loadSvc}>
+                <RefreshCwIcon className="size-4" /> Refresh
+              </Button>
+            </CardHeader>
+            <CardContent className="space-y-3">
+              {svcStatus ? (
+                Object.values(svcStatus).map((svc) => (
+                  <div key={svc.service} className="flex items-center gap-3 text-sm">
+                    <span className="font-medium">{svc.service}</span>
+                    <Badge variant={svc.active ? "default" : "outline"}>{svc.state}</Badge>
+                    {svc.pid ? <span className="text-muted-foreground">pid {svc.pid}</span> : null}
+                    {svc.since ? <span className="text-muted-foreground">since {svc.since}</span> : null}
+                    <span className="ml-auto flex gap-1">
+                      <Button variant="outline" size="sm" onClick={() => svcControl(svc.service, "start")}>Start</Button>
+                      <Button variant="outline" size="sm" onClick={() => svcControl(svc.service, "restart")}>Restart</Button>
+                      <Button variant="destructive" size="sm" onClick={() => svcControl(svc.service, "stop")}>Stop</Button>
+                    </span>
+                  </div>
+                ))
+              ) : (
+                <p className="text-sm text-muted-foreground">Service status unavailable.</p>
+              )}
+              <div className="space-y-2 border-t pt-3">
+                <p className="text-sm font-medium">Targets</p>
+                {targets.map((t) => (
+                  <div key={t.root} className="flex items-center gap-2 text-sm">
+                    <span>{t.root}</span>
+                    <Button variant="ghost" size="sm" className="text-destructive" onClick={() => deleteTarget(t.root)}>
+                      Delete
+                    </Button>
+                  </div>
+                ))}
+                <div className="flex flex-wrap items-end gap-2">
+                  <div className="space-y-1.5">
+                    <Label>Root domain</Label>
+                    <Input placeholder="example.com" value={newRoot} onChange={(e) => setNewRoot(e.target.value)} />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>Scope rules (one per line)</Label>
+                    <Input
+                      placeholder="allow_wildcard *.example.com"
+                      value={newRules}
+                      onChange={(e) => setNewRules(e.target.value)}
+                      className="w-72"
+                    />
+                  </div>
+                  <Button onClick={addTarget}>Add target</Button>
+                </div>
+                <p className="text-xs text-muted-foreground">
+                  Rule kinds: allow_wildcard, allow_host, deny_host — deny wins. New targets scan from the Recon launch card.
+                </p>
+              </div>
+            </CardContent>
+          </Card>
+
           <Card>
             <CardHeader className="flex flex-row items-center justify-between">
               <CardTitle className="text-base">Verified hosts</CardTitle>

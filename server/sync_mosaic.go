@@ -493,3 +493,43 @@ func (s *Server) syncMSScanStatus(w http.ResponseWriter, r *http.Request) {
 func (s *Server) syncMSCancelScan(w http.ResponseWriter, r *http.Request) {
 	s.msProxyCall(w, r, "cancel_scan", map[string]any{"job_id": r.PathValue("job_id")})
 }
+
+// ---------- Service control + target management proxies ----------
+
+// GET /api/sync/mosaic/service
+func (s *Server) syncMSServiceStatus(w http.ResponseWriter, r *http.Request) {
+	s.msProxyCall(w, r, "service_status", map[string]any{})
+}
+
+// POST /api/sync/mosaic/service {service, action}
+func (s *Server) syncMSServiceControl(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Service string `json:"service"`
+		Action  string `json:"action"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	s.msProxyCall(w, r, "service_control", map[string]any{
+		"service": body.Service, "action": body.Action,
+	})
+}
+
+// POST /api/sync/mosaic/targets {program} | {root, rules:[{kind,pattern}]}
+func (s *Server) syncMSAddTarget(w http.ResponseWriter, r *http.Request) {
+	if s.pg(w) == nil {
+		return
+	}
+	var body map[string]any
+	if err := decode(r, &body); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	s.msProxyCall(w, r, "add_target", body)
+}
+
+// DELETE /api/sync/mosaic/targets/{root}
+func (s *Server) syncMSDeleteTarget(w http.ResponseWriter, r *http.Request) {
+	s.msProxyCall(w, r, "delete_target", map[string]any{"root": r.PathValue("root")})
+}

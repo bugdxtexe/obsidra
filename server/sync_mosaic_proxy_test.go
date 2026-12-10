@@ -49,6 +49,14 @@ func fakeMosaicMCP(t *testing.T) *httptest.Server {
 				text = `{"value":"shop.epicgames.com","kind":"hostname","verified":true,"sources":["bbot"],"attrs":{},"edges_out":[],"edges_in":[],"events":[]}`
 			case "cancel_scan":
 				text = `{"id":"job1","status":"done","returncode":-15}`
+			case "service_status":
+				text = `{"console":{"service":"console","unit":"mosaic-console.service","active":true,"state":"active","pid":4242},"mcp":{"service":"mcp","unit":"mosaic-mcp.service","active":true,"state":"active","pid":4343}}`
+			case "service_control":
+				text = `{"service":"console","unit":"mosaic-console.service","action":"restart","scheduled":false}`
+			case "add_target":
+				text = `{"root":"example.com","rules":2}`
+			case "delete_target":
+				text = `{"deleted":true}`
 			case "source_health":
 				text = `{"bbot":{"events":3,"accepted":2,"deduped":1,"errors":0}}`
 			default:
@@ -119,5 +127,40 @@ func TestMosaicProxyCancelScan(t *testing.T) {
 	s.syncMSCancelScan(rec, req)
 	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"returncode":-15`) {
 		t.Fatalf("cancel proxy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestMosaicProxyServiceAndTargets(t *testing.T) {
+	s := ssTestServer(t)
+	fake := fakeMosaicMCP(t)
+	installMosaicDatasource(t, s, fake.URL+"/mcp")
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/sync/mosaic/service", nil)
+	s.syncMSServiceStatus(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"pid":4242`) {
+		t.Fatalf("service status proxy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodPost, "/api/sync/mosaic/service", strings.NewReader(`{"service":"console","action":"restart"}`))
+	s.syncMSServiceControl(rec2, req2)
+	if rec2.Code != 200 || !strings.Contains(rec2.Body.String(), `"action":"restart"`) {
+		t.Fatalf("service control proxy status=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+
+	rec3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodPost, "/api/sync/mosaic/targets", strings.NewReader(`{"root":"example.com","rules":[{"kind":"allow_wildcard","pattern":"*.example.com"}]}`))
+	s.syncMSAddTarget(rec3, req3)
+	if rec3.Code != 200 || !strings.Contains(rec3.Body.String(), `"root":"example.com"`) {
+		t.Fatalf("add target proxy status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+
+	rec4 := httptest.NewRecorder()
+	req4 := httptest.NewRequest(http.MethodDelete, "/api/sync/mosaic/targets/example.com", nil)
+	req4.SetPathValue("root", "example.com")
+	s.syncMSDeleteTarget(rec4, req4)
+	if rec4.Code != 200 || !strings.Contains(rec4.Body.String(), `"deleted":true`) {
+		t.Fatalf("delete target proxy status=%d body=%s", rec4.Code, rec4.Body.String())
 	}
 }
