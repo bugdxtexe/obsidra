@@ -4,6 +4,7 @@ import type { ReactNode } from "react";
 import * as React from "react";
 
 import { AppSidebar } from "@/app/(main)/_components/sidebar/app-sidebar";
+import { SpaceBackground } from "@/components/fx/space-background";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
 import { auth } from "@/lib/auth";
 import { getClientCookie } from "@/lib/cookie.client";
@@ -69,6 +70,7 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
         } as React.CSSProperties
       }
     >
+      <SpaceBackground />
       <AppSidebar variant={variant} collapsible={collapsible} />
       <SidebarInset
         className={cn(
@@ -78,6 +80,9 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
           "peer-data-[variant=inset]:border",
           "[--dashboard-header-height:--spacing(12)]",
           "min-w-0 min-h-0 overflow-x-clip",
+          // Let the orbital background show through the shell; panels and cards
+          // keep their own surfaces so content stays readable.
+          "bg-transparent",
         )}
       >
         <MainContent>{children}</MainContent>

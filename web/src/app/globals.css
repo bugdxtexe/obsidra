@@ -227,6 +227,17 @@
     scrollbar-gutter: stable;
   }
 
+  /* The orbital EVA background lives behind the app shell. body/html paint the
+     theme background, which would hide it, so both go transparent while it is
+     mounted (scoped with :has so login and other shells are unaffected). */
+  html:has([data-space-bg="on"]) {
+    background-color: #010106;
+  }
+
+  body:has([data-space-bg="on"]) {
+    background-color: transparent;
+  }
+
   ::selection {
     background: color-mix(in oklab, var(--signal) 78%, transparent);
     color: #fff;
