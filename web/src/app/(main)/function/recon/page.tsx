@@ -50,6 +50,18 @@ export default function ReconPage() {
   const [findTotal, setFindTotal] = React.useState(0);
   const [shotBust, setShotBust] = React.useState(0);
   const [shotMissing, setShotMissing] = React.useState(false);
+  const [manageOpen, setManageOpen] = React.useState(false);
+  const [statusFilter, setStatusFilter] = React.useState("all");
+  const [hostQuery, setHostQuery] = React.useState("");
+  const filteredHosts = hosts.filter((h) => {
+    if (statusFilter === "2xx" && !(h.attrs?.status != null && h.attrs.status < 300)) return false;
+    if (statusFilter === "3xx" && !(h.attrs?.status != null && h.attrs.status >= 300 && h.attrs.status < 400)) return false;
+    if (statusFilter === "4xx" && !(h.attrs?.status != null && h.attrs.status >= 400 && h.attrs.status < 500)) return false;
+    if (statusFilter === "5xx" && !(h.attrs?.status != null && h.attrs.status >= 500)) return false;
+    if (statusFilter === "none" && h.attrs?.status != null) return false;
+    if (hostQuery && !h.host.toLowerCase().includes(hostQuery.toLowerCase())) return false;
+    return true;
+  });
   const pollRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
 
   const ready = !!status && status.exists && status.configured && status.enabled && status.reachable;
@@ -284,57 +296,109 @@ export default function ReconPage() {
     }
   };
 
+  const selectCls = "rounded-md border bg-background px-2 py-1.5 text-sm";
+  const chip = (active: boolean) =>
+    `rounded-md px-2 py-1 text-xs ${active ? "bg-primary text-primary-foreground" : "border text-muted-foreground hover:text-foreground"}`;
+
   return (
-    <div className="p-4 md:p-6">
-      <div className="mb-4">
-        <PageHeader
-          size="compact"
-          eyebrow="Functions / Recon"
-          title="Recon"
-          accent="monitor"
-          description="Mosaic-verified hostnames with provenance, probe attrs and scan launch"
-        />
+    <div className="flex h-full flex-col">
+      <div className="flex flex-wrap items-center gap-2 border-b px-4 py-2">
+        <span className="font-semibold">Recon</span>
+        <span className="text-muted-foreground text-sm">Mosaic verified hosts</span>
+        <span className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
+        <select className={selectCls} value={targetRoot} onChange={(e) => setTargetRoot(e.target.value)} aria-label="Target">
+          {targets.map((t) => (
+            <option key={t.root} value={t.root}>
+              {t.root}
+            </option>
+          ))}
+        </select>
+        <select className={selectCls} value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort hosts">
+          <option value="host">Host A–Z</option>
+          <option value="status">Status</option>
+          <option value="title">Title</option>
+          <option value="sources">Most sources</option>
+          <option value="juicy">Juicy first</option>
+        </select>
+        <div className="relative">
+          <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+          <Input
+            placeholder="Filter hosts…"
+            value={hostQuery}
+            onChange={(e) => setHostQuery(e.target.value)}
+            className="h-8 w-44 pl-7"
+            aria-label="Filter hosts by name"
+          />
+        </div>
+        <div className="flex items-center gap-1" role="group" aria-label="Status filter">
+          {[
+            ["all", "All"],
+            ["2xx", "2xx"],
+            ["3xx", "3xx"],
+            ["4xx", "4xx"],
+            ["5xx", "5xx"],
+            ["none", "No response"],
+          ].map(([v, label]) => (
+            <button key={v} type="button" className={chip(statusFilter === v)} onClick={() => setStatusFilter(v)}>
+              {label}
+            </button>
+          ))}
+        </div>
+        <span className="ml-auto flex items-center gap-2">
+          <Button variant="outline" size="sm" onClick={syncNow} disabled={!targetRoot}>
+            Sync to Obsidra
+          </Button>
+          <Button variant="outline" size="sm" onClick={checkChanges} disabled={!targetRoot}>
+            Check changes
+          </Button>
+          <Button
+            variant={manageOpen ? "default" : "outline"}
+            size="sm"
+            onClick={() => setManageOpen((v) => !v)}
+            aria-expanded={manageOpen}
+          >
+            Manage
+          </Button>
+        </span>
       </div>
 
       {!ready ? (
-        <Card>
-          <CardContent className="py-8 text-center text-muted-foreground text-sm">
-            Mosaic data source is not ready. Configure it in{" "}
-            <Link href="/function/sync" className="underline">
-              Asset Sync → Mosaic
-            </Link>
-            .
-          </CardContent>
-        </Card>
-      ) : (
-        <div className="space-y-4">
+        <div className="p-6">
           <Card>
-            <CardHeader className="flex flex-row items-center justify-between">
-              <CardTitle className="text-base">Mosaic services</CardTitle>
-              <Button variant="ghost" size="sm" onClick={loadSvc}>
-                <RefreshCwIcon className="size-4" /> Refresh
-              </Button>
-            </CardHeader>
-            <CardContent className="space-y-3">
-              {svcStatus ? (
-                Object.values(svcStatus).map((svc) => (
-                  <div key={svc.service} className="flex items-center gap-3 text-sm">
-                    <span className="font-medium">{svc.service}</span>
-                    <Badge variant={svc.active ? "default" : "outline"}>{svc.state}</Badge>
-                    {svc.pid ? <span className="text-muted-foreground">pid {svc.pid}</span> : null}
-                    {svc.since ? <span className="text-muted-foreground">since {svc.since}</span> : null}
-                    <span className="ml-auto flex gap-1">
-                      <Button variant="outline" size="sm" onClick={() => svcControl(svc.service, "start")}>Start</Button>
-                      <Button variant="outline" size="sm" onClick={() => svcControl(svc.service, "restart")}>Restart</Button>
-                      <Button variant="destructive" size="sm" onClick={() => svcControl(svc.service, "stop")}>Stop</Button>
-                    </span>
-                  </div>
-                ))
-              ) : (
-                <p className="text-sm text-muted-foreground">Service status unavailable.</p>
-              )}
-              <div className="space-y-2 border-t pt-3">
-                <p className="text-sm font-medium">Targets</p>
+            <CardContent className="py-8 text-center text-muted-foreground text-sm">
+              Mosaic data source is not ready. Configure it in{" "}
+              <Link href="/function/sync" className="underline">
+                Asset Sync → Mosaic
+              </Link>
+              .
+            </CardContent>
+          </Card>
+        </div>
+      ) : (
+        <>
+          {manageOpen && (
+            <div className="grid gap-3 border-b bg-muted/30 px-4 py-3 lg:grid-cols-3">
+              <div className="space-y-2">
+                <p className="font-medium text-sm">Services</p>
+                {svcStatus ? (
+                  Object.values(svcStatus).map((svc) => (
+                    <div key={svc.service} className="flex items-center gap-2 text-sm">
+                      <span className="w-14 font-medium">{svc.service}</span>
+                      <Badge variant={svc.active ? "default" : "outline"}>{svc.state}</Badge>
+                      {svc.pid ? <span className="text-muted-foreground">pid {svc.pid}</span> : null}
+                      <span className="ml-auto flex gap-1">
+                        <Button variant="outline" size="sm" onClick={() => svcControl(svc.service, "start")}>Start</Button>
+                        <Button variant="outline" size="sm" onClick={() => svcControl(svc.service, "restart")}>Restart</Button>
+                        <Button variant="destructive" size="sm" onClick={() => svcControl(svc.service, "stop")}>Stop</Button>
+                      </span>
+                    </div>
+                  ))
+                ) : (
+                  <p className="text-sm text-muted-foreground">Service status unavailable.</p>
+                )}
+              </div>
+              <div className="space-y-2">
+                <p className="font-medium text-sm">Targets</p>
                 {targets.map((t) => (
                   <div key={t.root} className="flex items-center gap-2 text-sm">
                     <span>{t.root}</span>
@@ -343,203 +407,46 @@ export default function ReconPage() {
                     </Button>
                   </div>
                 ))}
-                <div className="flex flex-wrap items-end gap-2">
-                  <div className="space-y-1.5">
+                <div className="flex flex-wrap items-end gap-2 pt-1">
+                  <div className="space-y-1">
                     <Label>Root domain</Label>
-                    <Input placeholder="example.com" value={newRoot} onChange={(e) => setNewRoot(e.target.value)} />
+                    <Input placeholder="example.com" value={newRoot} onChange={(e) => setNewRoot(e.target.value)} className="h-8" />
                   </div>
-                  <div className="space-y-1.5">
-                    <Label>Scope rules (one per line)</Label>
-                    <Input
-                      placeholder="allow_wildcard *.example.com"
-                      value={newRules}
-                      onChange={(e) => setNewRules(e.target.value)}
-                      className="w-72"
-                    />
+                  <div className="space-y-1">
+                    <Label>Scope rules, one per line</Label>
+                    <Input value={newRules} onChange={(e) => setNewRules(e.target.value)} className="h-8 w-64" />
                   </div>
-                  <Button onClick={addTarget}>Add target</Button>
+                  <Button size="sm" onClick={addTarget}>Add target</Button>
                 </div>
-                <p className="text-xs text-muted-foreground">
-                  Rule kinds: allow_wildcard, allow_host, deny_host — deny wins. New targets scan from the Recon launch card.
-                </p>
+                <p className="text-xs text-muted-foreground">allow_wildcard / allow_host / deny_host. Deny wins.</p>
               </div>
-            </CardContent>
-          </Card>
-
-          <Card>
-            <CardHeader className="flex flex-row items-center justify-between">
-              <CardTitle className="text-base">Verified hosts</CardTitle>
-              <div className="flex items-center gap-2">
-                <select
-                  className="rounded-md border bg-background px-2 py-1 text-sm"
-                  value={sort}
-                  onChange={(e) => setSort(e.target.value)}
-                  title="Sort hosts"
-                >
-                  <option value="host">Host A–Z</option>
-                  <option value="status">Status ↑</option>
-                  <option value="title">Title A–Z</option>
-                  <option value="sources">Most sources</option>
-                  <option value="juicy">Juicy first</option>
-                </select>
-                <select
-                  className="rounded-md border bg-background px-2 py-1 text-sm"
-                  value={targetRoot}
-                  onChange={(e) => setTargetRoot(e.target.value)}
-                >
-                  {targets.map((t) => (
-                    <option key={t.root} value={t.root}>
-                      {t.root}
-                    </option>
-                  ))}
-                </select>
-                <Button variant="outline" size="sm" onClick={syncNow} disabled={!targetRoot}>
-                  Sync to Obsidra
-                </Button>
-                <Button variant="outline" size="sm" onClick={checkChanges} disabled={!targetRoot}>
-                  Check changes
-                </Button>
-                <Button variant="ghost" size="sm" onClick={() => loadHosts(offset)} disabled={loadingHosts}>
-                  <RefreshCwIcon className={loadingHosts ? "size-4 animate-spin" : "size-4"} /> Refresh
-                </Button>
-              </div>
-            </CardHeader>
-            <CardContent>
-              {syncMsg && <p className="mb-2 text-sm text-emerald-500">{syncMsg}</p>}
-              <p className="mb-2 text-sm text-muted-foreground">
-                {total.toLocaleString()} verified hosts
-                {total > 0 && ` · showing ${offset + 1}–${Math.min(offset + PAGE_SIZE, total)}`}
-              </p>
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Host</TableHead>
-                    <TableHead>Status</TableHead>
-                    <TableHead>IPs</TableHead>
-                    <TableHead>Ports</TableHead>
-                    <TableHead>Title</TableHead>
-                    <TableHead>Tech</TableHead>
-                    <TableHead>Sources</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {hosts.map((h) => (
-                    <TableRow key={h.host} className="cursor-pointer" onClick={() => openDetail(h.host)}>
-                      <TableCell className="font-medium">{h.host}</TableCell>
-                      <TableCell>{statusBadge(h.attrs?.status)}</TableCell>
-                      <TableCell>{h.ips.slice(0, 2).join(", ")}{h.ips.length > 2 ? ` +${h.ips.length - 2}` : ""}</TableCell>
-                      <TableCell>{(h.ports ?? []).join(", ") || "—"}</TableCell>
-                      <TableCell>{h.attrs?.title ?? "—"}</TableCell>
-                      <TableCell>{(h.attrs?.tech ?? []).join(", ") || "—"}</TableCell>
-                      <TableCell>{h.sources.join(", ")}</TableCell>
-                    </TableRow>
-                  ))}
-                  {hosts.length === 0 && !loadingHosts && (
-                    <TableRow>
-                      <TableCell colSpan={7} className="text-muted-foreground">
-                        No verified hosts for this target yet.
-                      </TableCell>
-                    </TableRow>
-                  )}
-                </TableBody>
-              </Table>
-              <div className="mt-3 flex items-center gap-2">
-                <Button variant="outline" size="sm" disabled={offset === 0 || loadingHosts} onClick={() => loadHosts(Math.max(0, offset - PAGE_SIZE))}>
-                  Previous
-                </Button>
-                <Button variant="outline" size="sm" disabled={offset + PAGE_SIZE >= total || loadingHosts} onClick={() => loadHosts(offset + PAGE_SIZE)}>
-                  Next
-                </Button>
-              </div>
-
-              {detail && (
-                <div className="mt-4 space-y-3 border-t pt-3">
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold">{detail.value}</span>
-                    <Badge variant="secondary">{detail.kind}</Badge>
-                    {detail.verified ? <Badge>verified</Badge> : <Badge variant="outline">unverified</Badge>}
-                    <span className="text-xs text-muted-foreground">sources: {detail.sources.join(", ")}</span>
-                  </div>
-                  <div className="space-y-2">
-                    {!shotMissing ? (
-                      <img
-                        src={`/api/sync/mosaic/shot/${encodeURIComponent(detail.value)}?t=${shotBust}`}
-                        alt={`Screenshot of ${detail.value}`}
-                        className="max-h-72 rounded-md border object-contain"
-                        onError={() => setShotMissing(true)}
-                      />
-                    ) : (
-                      <p className="text-xs text-muted-foreground">No screenshot captured yet.</p>
-                    )}
-                    <Button variant="outline" size="sm" onClick={takeShot}>
-                      {shotMissing ? "Take screenshot" : "Retake screenshot"}
-                    </Button>
-                  </div>
-                  {detail.edges_out.length > 0 && (
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          <TableHead>Kind</TableHead>
-                          <TableHead>Peer</TableHead>
-                          <TableHead>Verified</TableHead>
-                          <TableHead>Source</TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {detail.edges_out.map((e, i) => (
-                          <TableRow key={i}>
-                            <TableCell>→ {e.kind}</TableCell>
-                            <TableCell>{e.dst}</TableCell>
-                            <TableCell>{e.verified ? "yes" : "no"}</TableCell>
-                            <TableCell>{e.source}</TableCell>
-                          </TableRow>
-                        ))}
-                        {detail.edges_in.map((e, i) => (
-                          <TableRow key={`in-${i}`}>
-                            <TableCell>← {e.kind}</TableCell>
-                            <TableCell>{e.src}</TableCell>
-                            <TableCell>{e.verified ? "yes" : "no"}</TableCell>
-                            <TableCell>{e.source}</TableCell>
-                          </TableRow>
-                        ))}
-                      </TableBody>
-                    </Table>
-                  )}
-                  {Object.keys(detail.attrs ?? {}).length > 0 && (
-                    <pre className="overflow-auto rounded-md border bg-muted/40 p-3 text-xs">{JSON.stringify(detail.attrs, null, 2)}</pre>
-                  )}
-                </div>
-              )}
-            </CardContent>
-          </Card>
-
-          <div className="grid gap-4 md:grid-cols-2">
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-base">Launch scan</CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-3">
-                <div className="flex items-end gap-3">
-                  <div className="space-y-1.5">
+              <div className="space-y-2">
+                <p className="font-medium text-sm">Scan</p>
+                <div className="flex items-end gap-2">
+                  <div className="space-y-1">
                     <Label>Mode</Label>
-                    <select className="rounded-md border bg-background px-2 py-1 text-sm" value={mode} onChange={(e) => setMode(e.target.value)}>
+                    <select className={selectCls} value={mode} onChange={(e) => setMode(e.target.value)}>
                       <option value="quick">quick</option>
                       <option value="deep">deep</option>
                     </select>
                   </div>
-                  <div className="space-y-1.5">
+                  <div className="space-y-1">
                     <Label>Rounds</Label>
-                    <Input type="number" min={1} max={5} value={rounds} onChange={(e) => setRounds(Number(e.target.value) || 2)} className="w-20" />
+                    <Input type="number" min={1} max={5} value={rounds} onChange={(e) => setRounds(Number(e.target.value) || 2)} className="h-8 w-16" />
                   </div>
-                  <Button onClick={launch} disabled={!targetRoot}>
-                    <PlayIcon className="mr-2 size-4" /> Launch
+                  <Button size="sm" onClick={launch} disabled={!targetRoot}>
+                    <PlayIcon className="mr-1.5 size-3.5" /> Launch
+                  </Button>
+                  <Button variant="ghost" size="sm" onClick={() => loadHosts(offset)} disabled={loadingHosts}>
+                    <RefreshCwIcon className={loadingHosts ? "size-3.5 animate-spin" : "size-3.5"} /> Hosts
                   </Button>
                 </div>
                 {job && (
-                  <div className="space-y-2">
-                    <p className="text-sm flex items-center gap-2">
+                  <div className="space-y-1.5">
+                    <p className="flex items-center gap-2 text-sm">
                       <span>
-                      Job <span className="font-mono">{job.id}</span> —{" "}
+                        Job <span className="font-mono">{job.id}</span> —{" "}
+                        {job.status === "running" ? <span className="text-amber-500">running</span> : <>done (rc={job.returncode})</>}
                       </span>
                       {job.status === "running" && (
                         <Button variant="destructive" size="sm" onClick={cancelJob}>
@@ -547,105 +454,206 @@ export default function ReconPage() {
                         </Button>
                       )}
                     </p>
-                    <p className="text-sm">
-                      {job.status === "running" ? <span className="text-amber-500">running</span> : <>done (rc={job.returncode})</>}
-                    </p>
-                    <pre className="max-h-64 overflow-auto rounded-md border bg-muted/40 p-3 text-xs">{job.lines.join("\n") || "(no output yet)"}</pre>
+                    <pre className="max-h-40 overflow-auto rounded-md border bg-muted/40 p-2 font-mono text-xs">{job.lines.join("\n") || "(no output yet)"}</pre>
                   </div>
                 )}
-              </CardContent>
-            </Card>
+              </div>
+            </div>
+          )}
 
-            <Card>
-              <CardHeader className="flex flex-row items-center justify-between">
-                <CardTitle className="text-base">Source health</CardTitle>
-                <Button variant="ghost" size="sm" onClick={loadHealth}>
-                  <RefreshCwIcon className="size-4" />
-                </Button>
-              </CardHeader>
-              <CardContent>
-                {health ? (
+          <div className="min-h-0 flex-1 overflow-hidden">
+            <div className="grid h-full lg:grid-cols-[minmax(0,1fr)_400px]">
+              <div className="flex min-h-0 flex-col px-4 py-2">
+                {syncMsg && <p className="pb-1 text-sm text-emerald-500">{syncMsg}</p>}
+                <p className="pb-1.5 text-muted-foreground text-xs">
+                  {total.toLocaleString()} verified hosts · page {total === 0 ? 0 : Math.floor(offset / PAGE_SIZE) + 1} of{" "}
+                  {Math.max(1, Math.ceil(total / PAGE_SIZE))} · showing {filteredHosts.length} here
+                </p>
+                <div className="min-h-0 flex-1 overflow-auto">
                   <Table>
                     <TableHeader>
                       <TableRow>
-                        <TableHead>Source</TableHead>
-                        <TableHead>Accepted</TableHead>
-                        <TableHead>Errors</TableHead>
+                        <TableHead>Host</TableHead>
+                        <TableHead>Status</TableHead>
+                        <TableHead>IPs</TableHead>
+                        <TableHead>Ports</TableHead>
+                        <TableHead>Title</TableHead>
+                        <TableHead>Sources</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {Object.entries(health).map(([name, h]) => (
-                        <TableRow key={name}>
-                          <TableCell>{name}</TableCell>
-                          <TableCell>{h.accepted}</TableCell>
-                          <TableCell className={h.errors > 0 ? "text-destructive" : ""}>{h.errors}</TableCell>
+                      {filteredHosts.map((h) => (
+                        <TableRow
+                          key={h.host}
+                          className={`cursor-pointer ${detail?.value === h.host ? "bg-muted/60" : ""}`}
+                          onClick={() => openDetail(h.host)}
+                        >
+                          <TableCell className="max-w-72 truncate font-mono text-xs font-medium">{h.host}</TableCell>
+                          <TableCell>{statusBadge(h.attrs?.status)}</TableCell>
+                          <TableCell className="font-mono text-xs">{h.ips.slice(0, 2).join(", ")}{h.ips.length > 2 ? ` +${h.ips.length - 2}` : ""}</TableCell>
+                          <TableCell className="font-mono text-xs">{(h.ports ?? []).join(", ") || "—"}</TableCell>
+                          <TableCell className="max-w-48 truncate">{h.attrs?.title ?? "—"}</TableCell>
+                          <TableCell className="text-xs">{h.sources.join(", ")}</TableCell>
                         </TableRow>
                       ))}
+                      {filteredHosts.length === 0 && !loadingHosts && (
+                        <TableRow>
+                          <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
+                            {hosts.length === 0
+                              ? "No verified hosts for this target yet. Run a scan from Manage."
+                              : "No hosts match this filter on this page. Clear the filter or change page."}
+                          </TableCell>
+                        </TableRow>
+                      )}
                     </TableBody>
                   </Table>
-                ) : (
-                  <p className="text-sm text-muted-foreground">Loading…</p>
-                )}
-              </CardContent>
-            </Card>
-          </div>
-
-          <Card>
-            <CardHeader className="flex flex-row items-center justify-between">
-              <CardTitle className="text-base">Findings (JS mining & deep checks)</CardTitle>
-              <div className="flex items-center gap-2">
-                <select
-                  className="rounded-md border bg-background px-2 py-1 text-sm"
-                  value={findType}
-                  onChange={(e) => setFindType(e.target.value)}
-                >
-                  <option value="endpoint">Endpoints (JS crawl)</option>
-                  <option value="open-port">Open ports</option>
-                  <option value="params">Parameters</option>
-                  <option value="email">Emails</option>
-                  <option value="secret-candidate">Secret candidates</option>
-                </select>
-                <Button variant="ghost" size="sm" onClick={loadFindings}>
-                  <RefreshCwIcon className="size-4" /> Refresh
-                </Button>
+                </div>
+                <div className="flex items-center gap-2 pt-2">
+                  <Button variant="outline" size="sm" disabled={offset === 0 || loadingHosts} onClick={() => loadHosts(Math.max(0, offset - PAGE_SIZE))}>
+                    Previous
+                  </Button>
+                  <Button variant="outline" size="sm" disabled={offset + PAGE_SIZE >= total || loadingHosts} onClick={() => loadHosts(offset + PAGE_SIZE)}>
+                    Next
+                  </Button>
+                </div>
               </div>
-            </CardHeader>
-            <CardContent>
-              <p className="mb-2 text-sm text-muted-foreground">
-                {findTotal.toLocaleString()} {findType} finding(s){findTotal > 100 ? " · showing first 100" : ""}
-              </p>
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Finding</TableHead>
-                    <TableHead>Host</TableHead>
-                    <TableHead>Source</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {findings.map((f, i) => (
-                    <TableRow key={`${f.value}-${i}`}>
-                      <TableCell className="max-w-md truncate font-mono text-xs">{f.value}</TableCell>
-                      <TableCell>{f.host}</TableCell>
-                      <TableCell className="text-xs text-muted-foreground">{f.source_url ?? f.pattern ?? ""}</TableCell>
-                    </TableRow>
-                  ))}
-                  {findings.length === 0 && (
-                    <TableRow>
-                      <TableCell colSpan={3} className="text-muted-foreground">
-                        No {findType} findings yet — run a deep scan (crawl stage) first.
-                      </TableCell>
-                    </TableRow>
-                  )}
-                </TableBody>
-              </Table>
-            </CardContent>
-          </Card>
 
-          <p className="flex items-center gap-2 text-xs text-muted-foreground">
-            <SearchIcon className="size-3.5" /> Data comes from the Mosaic MCP data source; configure or re-sync in Asset Sync → Mosaic.
-          </p>
-        </div>
+              <aside className="min-h-0 overflow-auto border-l px-4 py-2" aria-label="Host detail and findings">
+                {detail ? (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono text-sm font-semibold break-all">{detail.value}</span>
+                      <Badge variant="secondary">{detail.kind}</Badge>
+                      {detail.verified ? <Badge>verified</Badge> : <Badge variant="outline">unverified</Badge>}
+                    </div>
+                    <p className="text-muted-foreground text-xs">sources: {detail.sources.join(", ")}</p>
+                    <div className="space-y-1.5">
+                      {!shotMissing ? (
+                        <img
+                          src={`/api/sync/mosaic/shot/${encodeURIComponent(detail.value)}?t=${shotBust}`}
+                          alt={`Screenshot of ${detail.value}`}
+                          width={640}
+                          height={400}
+                          className="w-full rounded-md border object-cover object-top"
+                          onError={() => setShotMissing(true)}
+                        />
+                      ) : (
+                        <p className="text-xs text-muted-foreground">No screenshot captured yet.</p>
+                      )}
+                      <Button variant="outline" size="sm" onClick={takeShot}>
+                        {shotMissing ? "Take screenshot" : "Retake screenshot"}
+                      </Button>
+                    </div>
+                    {detail.edges_out.length + detail.edges_in.length > 0 && (
+                      <Table>
+                        <TableHeader>
+                          <TableRow>
+                            <TableHead>Kind</TableHead>
+                            <TableHead>Peer</TableHead>
+                            <TableHead>Verified</TableHead>
+                            <TableHead>Source</TableHead>
+                          </TableRow>
+                        </TableHeader>
+                        <TableBody>
+                          {detail.edges_out.map((e, i) => (
+                            <TableRow key={i}>
+                              <TableCell>→ {e.kind}</TableCell>
+                              <TableCell className="font-mono text-xs">{e.dst}</TableCell>
+                              <TableCell>{e.verified ? "yes" : "no"}</TableCell>
+                              <TableCell>{e.source}</TableCell>
+                            </TableRow>
+                          ))}
+                          {detail.edges_in.map((e, i) => (
+                            <TableRow key={`in-${i}`}>
+                              <TableCell>← {e.kind}</TableCell>
+                              <TableCell className="font-mono text-xs">{e.src}</TableCell>
+                              <TableCell>{e.verified ? "yes" : "no"}</TableCell>
+                              <TableCell>{e.source}</TableCell>
+                            </TableRow>
+                          ))}
+                        </TableBody>
+                      </Table>
+                    )}
+                    {Object.keys(detail.attrs ?? {}).length > 0 && (
+                      <div className="space-y-1">
+                        <p className="font-medium text-sm">Attributes</p>
+                        <pre className="max-h-64 overflow-auto rounded-md border bg-muted/40 p-2 font-mono text-xs">{JSON.stringify(detail.attrs, null, 2)}</pre>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <p className="py-6 text-center text-sm text-muted-foreground">
+                    Select a host to see its screenshot, edges and attributes.
+                  </p>
+                )}
+
+                <div className="mt-4 space-y-2 border-t pt-3">
+                  <div className="flex items-center justify-between">
+                    <p className="font-medium text-sm">Findings</p>
+                    <select className={selectCls} value={findType} onChange={(e) => setFindType(e.target.value)} aria-label="Finding type">
+                      <option value="endpoint">Endpoints</option>
+                      <option value="open-port">Open ports</option>
+                      <option value="params">Parameters</option>
+                      <option value="email">Emails</option>
+                      <option value="secret-candidate">Secret candidates</option>
+                    </select>
+                  </div>
+                  <p className="text-muted-foreground text-xs">
+                    {findTotal.toLocaleString()} total{findTotal > 100 ? " · showing first 100" : ""}
+                  </p>
+                  <div className="space-y-1">
+                    {findings.map((f, i) => (
+                      <div key={`${f.value}-${i}`} className="rounded-md border px-2 py-1.5">
+                        <p className="truncate font-mono text-xs" title={f.value}>{f.value}</p>
+                        <p className="truncate text-muted-foreground text-xs">
+                          {f.host}
+                          {f.source_url ? ` · ${f.source_url}` : ""}
+                          {f.pattern ? ` · ${f.pattern}` : ""}
+                        </p>
+                      </div>
+                    ))}
+                    {findings.length === 0 && (
+                      <p className="text-sm text-muted-foreground">
+                        No {findType} findings yet. Run a deep scan from Manage to collect them.
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                <div className="mt-4 space-y-2 border-t pt-3">
+                  <div className="flex items-center justify-between">
+                    <p className="font-medium text-sm">Source health</p>
+                    <Button variant="ghost" size="sm" onClick={loadHealth} aria-label="Refresh source health">
+                      <RefreshCwIcon className="size-3.5" />
+                    </Button>
+                  </div>
+                  {health ? (
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Source</TableHead>
+                          <TableHead>Accepted</TableHead>
+                          <TableHead>Errors</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {Object.entries(health).map(([name, h]) => (
+                          <TableRow key={name}>
+                            <TableCell>{name}</TableCell>
+                            <TableCell>{h.accepted}</TableCell>
+                            <TableCell className={h.errors > 0 ? "text-destructive" : ""}>{h.errors}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  ) : (
+                    <p className="text-sm text-muted-foreground">Loading…</p>
+                  )}
+                </div>
+              </aside>
+            </div>
+          </div>
+        </>
       )}
     </div>
   );
