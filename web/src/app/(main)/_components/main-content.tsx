@@ -7,6 +7,7 @@ import { usePathname } from "next/navigation";
 import { NavAnimatedIcon } from "@/components/fx/animated-icons";
 import { LiveFleetIndicator } from "@/components/fx/live-fleet-indicator";
 import { MotionToggle } from "@/components/fx/motion-toggle";
+import { SpaceBgToggle } from "@/components/fx/space-bg-toggle";
 import { Separator } from "@/components/ui/separator";
 import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useCurrentUser } from "@/hooks/use-current-user";
@@ -121,6 +122,7 @@ export function MainContent({ children }: { children: ReactNode }) {
               </span>
             )}
             <MotionToggle />
+            <SpaceBgToggle />
             <LayoutControls />
             <ThemeSwitcher />
             <AccountSwitcher users={[currentUser]} />
