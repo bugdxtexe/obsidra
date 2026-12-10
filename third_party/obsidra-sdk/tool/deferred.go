@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 
+	"obsidra-sdk/llm"
 	"obsidra-sdk/permission"
 )
 
@@ -286,7 +287,8 @@ func NewExecuteExtraTool(reg *Registry, unlock *UnlockSet) CoreTool {
 					" is not unlocked in this session — load the skill that provides it first."), nil
 			}
 			params := args.Params
-			if len(params) == 0 {
+			paramsAbsent := len(params) == 0
+			if paramsAbsent {
 				// Params absent entirely: some provider/model stacks drop
 				// the nested params object from wrapped calls (live
 				// evidence: workers retrying the wrapper shape forever
@@ -303,7 +305,22 @@ func NewExecuteExtraTool(reg *Registry, unlock *UnlockSet) CoreTool {
 			if err := ValidateInput(t.InputSchema(), params); err != nil {
 				return Errorf("Error: invalid params for " + args.ToolName + ": " + err.Error()), nil
 			}
-			return t.Call(ctx, params, tc)
+			result, callErr := t.Call(ctx, params, tc)
+			if paramsAbsent && callErr == nil && result.IsError {
+				// Schema-valid {} that the handler itself rejects (tools
+				// validating arguments manually, e.g. android_stealth_browse's
+				// url check): the wrapped call almost certainly lost its
+				// params object in emission, so append the direct-call
+				// redirect instead of letting the worker loop on a bare
+				// handler error. Bare calls that succeed pass through.
+				hint := " (your wrapped call arrived without params — call " + args.ToolName + " directly by name with flat arguments instead of via " + ExecuteExtraToolName + ")"
+				if len(result.Content) > 0 {
+					result.Content[len(result.Content)-1].Text += hint
+				} else {
+					result.Content = append(result.Content, llm.ContentBlock{Type: "text", Text: strings.TrimSpace(hint)})
+				}
+			}
+			return result, callErr
 		},
 	})
 }
