@@ -1,7 +1,7 @@
 ---
 name: finding-report-writing
 category: methodology
-description: Per-finding report contract - impact-first titles, proven-claim language, platform templates (H1/Bugcrowd/Intigriti/Immunefi), CVSS 3.1 and 4.0, severity, downgrade counters, pre-submit checklist
+description: Per-finding report contract - YesWeHack default shape (Description / Vulnerability discovery / Proof of Concept / Exploitation / Impact), impact-first titles, proven-claim language, alternate platform shapes (H1/Bugcrowd/Intigriti/Immunefi), CVSS 3.1 Base-only, severity, downgrade counters, pre-submit checklist
 depends_on: [triage-validity, evidence-templates]
 ---
 
@@ -18,9 +18,10 @@ for padding a weak finding.
 ## When to Use
 
 - A candidate has a `confirmed` review and is being promoted to a finding
-- Before `list_findings` plus the report gate, because that path requires a
-  report file that passes the close-gate format check
-- Before pasting the report into HackerOne, Bugcrowd, Intigriti, or Immunefi
+- The reporter agent is writing/updating the finding's detailed report
+  (default shape below)
+- Before pasting the report into YesWeHack (default), HackerOne, Bugcrowd,
+  Intigriti, or Immunefi
 
 Do not use it to make an unproven candidate sound stronger. If the evidence does
 not support a sentence, delete the sentence.
@@ -44,49 +45,56 @@ lives in `triage-validity`; this skill is the prose contract.
 
 ## Title Formula
 
-```
-[Bug class] in [exact endpoint or feature] allows [actor] to [proven impact] [scope]
-```
+YesWeHack form title (default): `<vuln class> in <location> via <param/header>`,
+under 100 characters, no marketing words, no CVE/CWE id.
 
-Good:
+Good: `Reflected XSS in /search via q parameter`, `IDOR in /api/v2/records/{id} via id parameter`
 
-- `IDOR in /api/v2/records/{id} allows any authenticated user to read another tenant's record`
-- `Missing authorization on POST /api/admin/users allows an unauthenticated caller to create an admin account`
-- `Stored XSS in the profile bio field executes in the admin review panel`
-- `SSRF through the image-import URL parameter reaches the cloud metadata endpoint`
+Bad: `Critical vulnerability found in user search`, `IDOR vulnerability found`
 
-Bad (no endpoint, no impact, or no actor): `IDOR vulnerability found`,
-`Broken access control`, `XSS in user input`, `Security issue in API`.
+Alternate (HackerOne-style, impact-first):
+`[Bug class] in [exact endpoint or feature] allows [actor] to [proven impact] [scope]`
+— e.g. `IDOR in /api/v2/records/{id} allows any authenticated user to read another tenant's record`.
+Keep under ~120 characters; still no CVE/CWE id.
 
-Keep the title under ~120 characters. Do not put a CVE or CWE id in it.
+## Report Body (YesWeHack default)
 
-## Report Body
+Use exactly these headings, in this order. Platform fields (title, asset,
+severity, CWE) live in the submission form, not the body — see Platform Shapes.
 
-The close gate checks headings. Use exactly these, in this order:
+1. `## Description` - 1-3 sentences: what the bug is and where, factual and
+   specific. No CWE id, no multi-paragraph tutorial on the bug class.
+2. `## Vulnerability discovery` - brief lab-notes narrative: what was tried,
+   what was noticed, what made you dig in. Dead ends are credible signal;
+   keep them. A paragraph is usually enough.
+3. `## Proof of Concept` - the minimal raw request/response pairs that
+   reproduce it. Only the strictly necessary requests, pasted exactly as
+   captured. No wrapper script unless a multi-step chain genuinely needs
+   one — a raw request a triager can replay beats code they must trust.
+4. `## Exploitation` - preconditions first (anonymous or authenticated,
+   which role, victim interaction, browser/environment), then numbered
+   atomic steps with expected versus actual at the manifesting step.
+5. `## Impact` - only what was demonstrated, bottom-up from the PoC.
+   Open with the severity word + CVSS 3.1 **Base** vector (Base metrics
+   only — no Temporal/Environmental) for copy-paste into the form.
+6. `## Remediation` (optional) - only when the fix is concrete and
+   stack-specific. Otherwise omit the section entirely.
+7. `## References` (optional, usually omit) - only genuinely useful
+   external pointers, one line each. Never restate CWE/CVE ids the
+   platform renders itself.
 
-1. `## Summary` - one paragraph: endpoint, method, parameter, required access,
-   data or action reached, and how it was confirmed.
-2. `## Severity and CVSS` - severity word plus the CVSS vector; score optional.
-3. `## Affected Asset` - host, route, component, or repository path. One asset.
-4. `## Technical Details` - the control that failed and why. No tutorial on the
-   bug class; the triager knows what IDOR is.
-5. `## Steps to Reproduce` - numbered, exact, copy-pasteable.
-6. `## Impact` - what was proven to be reachable, for whom, at what scale.
-7. `## Remediation` - one to three sentences with the concrete check or fix.
-8. `## Evidence` - request/response pairs, artifact paths, hashes.
+No Introduction/Background, Executive summary, or Conclusion sections —
+Description covers it, and the report ends at Impact/Remediation.
+One finding is one endpoint plus one parameter; two routes are two reports.
 
-Keep the body under roughly 600 words unless the mechanism genuinely needs more.
-One finding is one endpoint plus one parameter. Two routes are two reports;
-the submission API splits comma-joined routes for this reason.
-
-### Steps to Reproduce Contract
+### Exploitation Contract
 
 - Name the accounts and their roles: `attacker@test.example` (standard user),
   `victim@test.example` (second tenant). Never "user A" with no identity.
-- Give the exact request line, host, and the headers that matter. Replace tokens
-  with placeholders, never live secrets.
-- Show the response that proves the bug, trimmed to the relevant fields.
-- State expected versus actual: `Expected: 403` / `Actual: 200 with victim record`.
+- Each step is one observable action a triager performs verbatim — exact
+  request line, host, and the headers that matter, pasted as captured.
+- State expected versus actual at the manifesting step:
+  `Expected: 403` / `Actual: 200 with victim record`.
 - A triager with no prior context must reproduce it from a fresh session. If a
   step needs a precondition (seed data, a second browser, a feature flag), say so
   and say how it was obtained.
@@ -100,10 +108,15 @@ the submission API splits comma-joined routes for this reason.
 - Separate confirmed reach from plausible reach. "Read one other tenant's record"
   is confirmed; "read every tenant's records" needs the loop and the count.
 - Business framing is one sentence, not a paragraph of speculation.
+- No "could", "may", "potentially" — see The One Rule.
 
 ## CVSS 3.1 Quick Picks
 
-Vector order: `AV/AC/PR/UI/S/C/I/A`.
+Score with **Base metrics only**: give the full Base vector and justify each
+metric by what was actually verified. Leave Temporal and Environmental
+metrics untouched — Environmental reflects the target's own deployment
+context, which is the program's call; setting it yourself inflates the
+score and reads as an overclaim. Vector order: `AV/AC/PR/UI/S/C/I/A`.
 
 | Condition | Metric |
 | --- | --- |
@@ -169,25 +182,30 @@ affected (+1); externally reachable (+baseline High).
 
 ## Pre-Submit Checklist
 
-- [ ] Title follows the formula, names the endpoint, and states the proven impact
-- [ ] First sentence states the impact in plain language
+- [ ] Title follows the YesWeHack formula (<100 chars), names location + via-param
+- [ ] Description is 1-3 factual sentences with no CWE id or tutorial filler
+- [ ] Discovery narrative keeps the dead ends that led to the bug
 - [ ] One endpoint, one method, one parameter
-- [ ] Steps include exact requests, labeled accounts, and the proving response
-- [ ] Expected versus actual is explicit
-- [ ] Impact is bounded by what the PoC actually returned
+- [ ] PoC is the minimal raw request/response set, pasted exactly as captured
+- [ ] Exploitation steps are atomic, with preconditions and expected-vs-actual
+- [ ] Impact is bounded by what the PoC actually returned; no could/may/potentially
+- [ ] Severity + CVSS 3.1 Base vector present (Base only, metrics justified by verification)
 - [ ] No hedge phrase anywhere: run the checklist from `triage-validity`
-- [ ] Severity matches the demonstrated impact, not the hoped-for chain
-- [ ] Remediation is specific and short
+- [ ] Remediation/References present only when genuinely warranted (else omitted)
 - [ ] Evidence paths and digests are recorded, and the files still exist
-- [ ] Secrets, tokens, and personal data are redacted from pasted output
 - [ ] Report is reproducible from a fresh session by someone with no context
 
 ## Platform Shapes
 
-The body above maps to each platform; only the wrapper changes.
+The YesWeHack body above is the default. Platform fields (title, asset,
+severity, CWE, CVSS) are filled via the submission form, not the body:
 
+- **YesWeHack** (default) - Title `<class> in <location> via <param>`; body =
+  Description, Vulnerability discovery, Proof of Concept, Exploitation, Impact
+  (+ optional Remediation/References). Severity/CVSS 3.1 Base in the form.
 - **HackerOne** - Summary, Vulnerability Details (type, CVSS, endpoint), Steps to
-  Reproduce, Impact, Recommended Fix, Supporting Materials.
+  Reproduce, Impact, Recommended Fix, Supporting Materials. Map: Description →
+  Summary; Exploitation → Steps to Reproduce; Impact stays.
 - **Bugcrowd** - VRT category and priority, Description, Steps, Proof of Concept,
   Expected vs Actual, Severity Justification, Remediation.
 - **Intigriti** - `[Class]: [impact] in [endpoint]`, Description, Steps, Impact,
@@ -197,10 +215,9 @@ The body above maps to each platform; only the wrapper changes.
 
 ## Persistence
 
-Every finding leaves a report on disk. `create_vulnerability_report` stores the
-structured finding and the run writes `vulnerabilities/<report-id>.md` with the
-headings above. Pass that path to `list_findings` plus the report gate together with
-the evidence digest; the close gate re-reads the file, checks the sections and
-hedge phrases, and refuses a finding whose report does not match its candidate id
-or evidence hash. Append the pre-submit checklist and any downgrade counters to
+Every finding leaves a report on disk. The reporter agent saves the detailed
+report via `update_finding_report` (with the `evidence_version` it read, so a
+stale report can never silently overwrite newer evidence); the stored report
+is the Markdown body above. Keep evidence paths and digests recorded with the
+finding, and append the pre-submit checklist and any downgrade counters to
 the same finding folder rather than leaving them in terminal scrollback.

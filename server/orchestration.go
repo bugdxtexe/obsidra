@@ -518,7 +518,7 @@ func (s *Server) toolGetTaskNodeDetail() actool.CoreTool {
 // task-agnostic, so this host tool needs no task_id / exploration store.
 func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 	return wrTool("update_finding_report",
-		"Write/update the [detailed report] for an already registered finding (full Markdown text, replacing the old content wholesale). finding_id is the id report_finding returned (the number in \"finding recorded: <id>\"). The report should include: vulnerability overview, impact and harm, reproduction steps, evidence/PoC, remediation advice.",
+		"Write/update the [detailed report] for an already registered finding (full Markdown text, replacing the old content wholesale). finding_id is the id report_finding returned (the number in \"finding recorded: <id>\"). Report shape (YesWeHack default): ## Description, ## Vulnerability discovery, ## Proof of Concept, ## Exploitation, ## Impact, plus ## Remediation / ## References only when genuinely warranted.",
 		objSchema(map[string]any{
 			"finding_id":       map[string]any{"type": "integer", "description": "target finding id (the id returned by report_finding)"},
 			"report":           strParam("full detailed report text, Markdown format"),
@@ -640,6 +640,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedWorkerPrompt()            // worker prompt: add an evidence threshold for negative conclusions (one-shot)
 	s.seedReporterAgent()             // seed the "Report writer" agent + tool bindings + finding trigger (one-shot)
 	s.upgradeReporterTriggerMessage() // old-DB migration: make the reporter pass evidence_version back (one-shot)
+	s.upgradeReporterPromptYWH()      // old-DB migration: reporter prompt gains the YesWeHack default structure (untouched defaults only, one-shot)
 	s.seedFindingTrafficTools()       // add the optional evidence params and read-only evidence tools, preserving user config
 	s.seedFindingWorkflowTools()
 	s.seedTriagerAgent()       // seed the LLM triage reviewer and route findings through it
@@ -886,6 +887,36 @@ func (s *Server) upgradeReporterTriggerMessage() {
 		}
 		log.Printf("[reporter] trigger message upgraded to read and pass evidence_version back")
 	}
+}
+
+// upgradeReporterPromptYWH replaces the reporter agent's seeded default
+// prompt with the YesWeHack-default structure on old DBs. One-shot and
+// conservative: only an untouched seeded default (byte-identical to
+// ReporterDefaultPromptV1) is replaced; a hand-edited prompt is left alone.
+// Fresh DBs seed the current default directly and skip via the equality check.
+func (s *Server) upgradeReporterPromptYWH() {
+	const flag = "reporter_prompt_ywh_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // attempt once only
+	a, err := s.m.pg.GetAgentByKey("reporter")
+	if err != nil || a == nil {
+		return // fresh DB seeds the latest default directly
+	}
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil || cur == "" || cur == agent.ReporterDefaultPrompt {
+		return // unreadable, empty, or already the current default
+	}
+	if cur != agent.ReporterDefaultPromptV1 {
+		log.Printf("[prompts] reporter prompt was customised; leaving it untouched (YWH upgrade skipped)")
+		return
+	}
+	if _, err := s.m.pg.ResetPromptToDefault(a.ID, agent.ReporterDefaultPrompt); err != nil {
+		log.Printf("[prompts] failed to upgrade reporter prompt to the YWH default: %v", err)
+		return
+	}
+	log.Printf("[prompts] reporter prompt upgraded to the YesWeHack default structure (untouched seeded default only)")
 }
 
 // seedReporterAgent seeds a "Report writer" custom agent (builtin=false, editable/deletable in the UI):
