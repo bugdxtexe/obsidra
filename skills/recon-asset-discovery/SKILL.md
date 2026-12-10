@@ -3,7 +3,7 @@ name: recon-asset-discovery
 category: reconnaissance
 description: "Use when an engagement needs the whole external reconnaissance asset discovery pass, not one lane: derive every asset class the scope can yield (organisation, attack surface, apex, subdomain, ASN prefix, certificate, IP, cloud, API) from the pivot each result opens, then close at a fixed point with a completeness ledger so the inventory handed to attack-surface-analysis is proved, not just a finished tool list."
 aliases: [asset-discovery, derivation-graph, asset-closure]
-depends_on: [recon-plan, recon-subdomains, recon-passive-intel, recon-asn-network-mapping, surface-mapping]
+depends_on: [recon-plan, recon-subdomains, recon-passive-intel, recon-asn-network-mapping, surface-mapping, mosaic-recon]
 ---
 
 # Recon Asset Discovery

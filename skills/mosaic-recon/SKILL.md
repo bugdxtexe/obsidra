@@ -43,6 +43,23 @@ using the tools directly as an agent.
   themselves (console/MCP) — use sparingly, never mid-incident without
   operator intent.
 
+## Routing rule (program-wide scopes)
+
+When the engagement scope is program-wide or a wildcard apex (the
+`recon-asset-discovery` trigger), **mosaic is the enumeration engine**
+for the subdomain and passive lanes:
+
+1. `list_targets` — if a saved mosaic target matches the scope root,
+   mosaic-first is mandatory: enumerate via `list_verified_hosts`
+   (DNS-verified, provenance-attributed), triage with `host_detail`
+   and juicy keywords, and read `scan_diff` for continuous deltas.
+2. Shell enumeration (subfinder/amass/assetfinder) is gap-filling
+   only: check `source_health` for dry channels first, and only run
+   shell tools for lanes mosaic shows as empty.
+3. Small or single-host scopes (one asset, already mapped) stay on
+   shell tools — mosaic's value is the program-wide verified graph,
+   and triggering scans there is wasted budget.
+
 ## Workflow
 
 1. **Recon first, hands on later.** `trigger_scan` quick for a fresh
