@@ -461,7 +461,7 @@ export default function ReconPage() {
             </div>
           )}
 
-          <div className="min-h-0 flex-1 overflow-hidden">
+          <div className="min-h-0 flex-1 overflow-auto lg:overflow-hidden">
             <div className="grid h-full lg:grid-cols-[minmax(0,1fr)_400px]">
               <div className="flex min-h-0 flex-col px-4 py-2">
                 {syncMsg && <p className="pb-1 text-sm text-emerald-500">{syncMsg}</p>}
@@ -470,7 +470,15 @@ export default function ReconPage() {
                   {Math.max(1, Math.ceil(total / PAGE_SIZE))} · showing {filteredHosts.length} here
                 </p>
                 <div className="min-h-0 flex-1 overflow-auto">
-                  <Table>
+                  <Table className="table-fixed w-full">
+                    <colgroup>
+                      <col className="w-[34%]" />
+                      <col className="w-16" />
+                      <col className="w-[22%]" />
+                      <col className="w-[12%]" />
+                      <col className="w-[18%]" />
+                      <col className="w-[12%]" />
+                    </colgroup>
                     <TableHeader>
                       <TableRow>
                         <TableHead>Host</TableHead>
@@ -488,7 +496,11 @@ export default function ReconPage() {
                           className={`cursor-pointer ${detail?.value === h.host ? "bg-muted/60" : ""}`}
                           onClick={() => openDetail(h.host)}
                         >
-                          <TableCell className="max-w-72 truncate font-mono text-xs font-medium">{h.host}</TableCell>
+                          <TableCell className="max-w-72 truncate font-mono text-xs font-medium">
+                            <button type="button" className="max-w-full cursor-pointer truncate text-left hover:underline" onClick={() => openDetail(h.host)}>
+                              {h.host}
+                            </button>
+                          </TableCell>
                           <TableCell>{statusBadge(h.attrs?.status)}</TableCell>
                           <TableCell className="font-mono text-xs">{h.ips.slice(0, 2).join(", ")}{h.ips.length > 2 ? ` +${h.ips.length - 2}` : ""}</TableCell>
                           <TableCell className="font-mono text-xs">{(h.ports ?? []).join(", ") || "—"}</TableCell>
