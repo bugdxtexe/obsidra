@@ -1,0 +1,338 @@
+"use client";
+
+import * as React from "react";
+
+import Link from "next/link";
+
+import { PlayIcon, RefreshCwIcon, SearchIcon } from "lucide-react";
+import { toast } from "sonner";
+
+import { PageHeader } from "@/components/page-header";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { api } from "@/lib/api";
+
+type MSHost = Awaited<ReturnType<typeof api.msHosts>>["hosts"][number];
+type MSHostDetail = Awaited<ReturnType<typeof api.msHostDetail>>;
+
+const PAGE_SIZE = 100;
+
+export default function ReconPage() {
+  const [status, setStatus] = React.useState<Awaited<ReturnType<typeof api.msStatus>> | null>(null);
+  const [targets, setTargets] = React.useState<{ root: string }[]>([]);
+  const [targetRoot, setTargetRoot] = React.useState("");
+  const [hosts, setHosts] = React.useState<MSHost[]>([]);
+  const [total, setTotal] = React.useState(0);
+  const [offset, setOffset] = React.useState(0);
+  const [loadingHosts, setLoadingHosts] = React.useState(false);
+  const [detail, setDetail] = React.useState<MSHostDetail | null>(null);
+  const [health, setHealth] = React.useState<Record<string, { events: number; accepted: number; deduped: number; errors: number; last_error?: string }> | null>(null);
+  const [mode, setMode] = React.useState("quick");
+  const [rounds, setRounds] = React.useState(2);
+  const [job, setJob] = React.useState<{ id: string; status: string; returncode: number | null; lines: string[] } | null>(null);
+  const pollRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const ready = !!status && status.exists && status.configured && status.enabled && status.reachable;
+
+  const loadStatus = React.useCallback(() => {
+    api
+      .msStatus()
+      .then(setStatus)
+      .catch((e) => toast.error(`Failed to read source status: ${e.message}`));
+  }, []);
+
+  const loadHosts = React.useCallback(
+    (off: number) => {
+      setLoadingHosts(true);
+      api
+        .msHosts(targetRoot, off, PAGE_SIZE)
+        .then((r) => {
+          setHosts(r.hosts ?? []);
+          setTotal(r.total ?? 0);
+          setOffset(off);
+        })
+        .catch((e) => toast.error(`Failed to load hosts: ${e.message}`))
+        .finally(() => setLoadingHosts(false));
+    },
+    [targetRoot],
+  );
+
+  const loadHealth = React.useCallback(() => {
+    api
+      .msHealth()
+      .then(setHealth)
+      .catch((e) => toast.error(`Failed to load source health: ${e.message}`));
+  }, []);
+
+  React.useEffect(() => {
+    loadStatus();
+  }, [loadStatus]);
+
+  React.useEffect(() => {
+    if (!ready) return;
+    api
+      .msTargets()
+      .then((r) => {
+        setTargets(r.targets ?? []);
+        if (r.targets?.[0]) setTargetRoot(r.targets[0].root);
+      })
+      .catch((e) => toast.error(`Failed to load targets: ${e.message}`));
+    loadHealth();
+  }, [ready, loadHealth]);
+
+  React.useEffect(() => {
+    if (ready && targetRoot) loadHosts(0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ready, targetRoot]);
+
+  React.useEffect(() => () => {
+    if (pollRef.current) clearInterval(pollRef.current);
+  }, []);
+
+  const openDetail = async (host: string) => {
+    try {
+      setDetail(await api.msHostDetail(host));
+    } catch (e) {
+      toast.error(`Failed to load host detail: ${(e as Error).message}`);
+    }
+  };
+
+  const launch = async () => {
+    if (!targetRoot) return toast.error("Select a target first");
+    try {
+      const launched = await api.msTriggerScan({ target: targetRoot, mode, rounds });
+      toast.success(`Scan launched (${launched.id})`);
+      if (pollRef.current) clearInterval(pollRef.current);
+      const tick = async () => {
+        try {
+          const s = await api.msScanStatus(launched.id);
+          setJob(s);
+          if (s.status !== "running") {
+            if (pollRef.current) clearInterval(pollRef.current);
+            loadHosts(offset);
+            loadHealth();
+          }
+        } catch (e) {
+          toast.error(`Status poll failed: ${(e as Error).message}`);
+        }
+      };
+      await tick();
+      pollRef.current = setInterval(tick, 2500);
+    } catch (e) {
+      toast.error(`Launch failed: ${(e as Error).message}`);
+    }
+  };
+
+  return (
+    <div className="p-4 md:p-6">
+      <div className="mb-4">
+        <PageHeader
+          size="compact"
+          eyebrow="Functions / Recon"
+          title="Recon"
+          accent="monitor"
+          description="Mosaic-verified hostnames with provenance, probe attrs and scan launch"
+        />
+      </div>
+
+      {!ready ? (
+        <Card>
+          <CardContent className="py-8 text-center text-muted-foreground text-sm">
+            Mosaic data source is not ready. Configure it in{" "}
+            <Link href="/function/sync" className="underline">
+              Asset Sync → Mosaic
+            </Link>
+            .
+          </CardContent>
+        </Card>
+      ) : (
+        <div className="space-y-4">
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between">
+              <CardTitle className="text-base">Verified hosts</CardTitle>
+              <div className="flex items-center gap-2">
+                <select
+                  className="rounded-md border bg-background px-2 py-1 text-sm"
+                  value={targetRoot}
+                  onChange={(e) => setTargetRoot(e.target.value)}
+                >
+                  {targets.map((t) => (
+                    <option key={t.root} value={t.root}>
+                      {t.root}
+                    </option>
+                  ))}
+                </select>
+                <Button variant="ghost" size="sm" onClick={() => loadHosts(offset)} disabled={loadingHosts}>
+                  <RefreshCwIcon className={loadingHosts ? "size-4 animate-spin" : "size-4"} /> Refresh
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent>
+              <p className="mb-2 text-sm text-muted-foreground">
+                {total.toLocaleString()} verified hosts
+                {total > 0 && ` · showing ${offset + 1}–${Math.min(offset + PAGE_SIZE, total)}`}
+              </p>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Host</TableHead>
+                    <TableHead>IPs</TableHead>
+                    <TableHead>Title</TableHead>
+                    <TableHead>Tech</TableHead>
+                    <TableHead>Sources</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {hosts.map((h) => (
+                    <TableRow key={h.host} className="cursor-pointer" onClick={() => openDetail(h.host)}>
+                      <TableCell className="font-medium">{h.host}</TableCell>
+                      <TableCell>{h.ips.slice(0, 2).join(", ")}{h.ips.length > 2 ? ` +${h.ips.length - 2}` : ""}</TableCell>
+                      <TableCell>{h.attrs?.title ?? "—"}</TableCell>
+                      <TableCell>{(h.attrs?.tech ?? []).join(", ") || "—"}</TableCell>
+                      <TableCell>{h.sources.join(", ")}</TableCell>
+                    </TableRow>
+                  ))}
+                  {hosts.length === 0 && !loadingHosts && (
+                    <TableRow>
+                      <TableCell colSpan={5} className="text-muted-foreground">
+                        No verified hosts for this target yet.
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </TableBody>
+              </Table>
+              <div className="mt-3 flex items-center gap-2">
+                <Button variant="outline" size="sm" disabled={offset === 0 || loadingHosts} onClick={() => loadHosts(Math.max(0, offset - PAGE_SIZE))}>
+                  Previous
+                </Button>
+                <Button variant="outline" size="sm" disabled={offset + PAGE_SIZE >= total || loadingHosts} onClick={() => loadHosts(offset + PAGE_SIZE)}>
+                  Next
+                </Button>
+              </div>
+
+              {detail && (
+                <div className="mt-4 space-y-3 border-t pt-3">
+                  <div className="flex items-center gap-2">
+                    <span className="font-semibold">{detail.value}</span>
+                    <Badge variant="secondary">{detail.kind}</Badge>
+                    {detail.verified ? <Badge>verified</Badge> : <Badge variant="outline">unverified</Badge>}
+                    <span className="text-xs text-muted-foreground">sources: {detail.sources.join(", ")}</span>
+                  </div>
+                  {detail.edges_out.length > 0 && (
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Kind</TableHead>
+                          <TableHead>Peer</TableHead>
+                          <TableHead>Verified</TableHead>
+                          <TableHead>Source</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {detail.edges_out.map((e, i) => (
+                          <TableRow key={i}>
+                            <TableCell>→ {e.kind}</TableCell>
+                            <TableCell>{e.dst}</TableCell>
+                            <TableCell>{e.verified ? "yes" : "no"}</TableCell>
+                            <TableCell>{e.source}</TableCell>
+                          </TableRow>
+                        ))}
+                        {detail.edges_in.map((e, i) => (
+                          <TableRow key={`in-${i}`}>
+                            <TableCell>← {e.kind}</TableCell>
+                            <TableCell>{e.src}</TableCell>
+                            <TableCell>{e.verified ? "yes" : "no"}</TableCell>
+                            <TableCell>{e.source}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  )}
+                  {Object.keys(detail.attrs ?? {}).length > 0 && (
+                    <pre className="overflow-auto rounded-md border bg-muted/40 p-3 text-xs">{JSON.stringify(detail.attrs, null, 2)}</pre>
+                  )}
+                </div>
+              )}
+            </CardContent>
+          </Card>
+
+          <div className="grid gap-4 md:grid-cols-2">
+            <Card>
+              <CardHeader>
+                <CardTitle className="text-base">Launch scan</CardTitle>
+              </CardHeader>
+              <CardContent className="space-y-3">
+                <div className="flex items-end gap-3">
+                  <div className="space-y-1.5">
+                    <Label>Mode</Label>
+                    <select className="rounded-md border bg-background px-2 py-1 text-sm" value={mode} onChange={(e) => setMode(e.target.value)}>
+                      <option value="quick">quick</option>
+                      <option value="deep">deep</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>Rounds</Label>
+                    <Input type="number" min={1} max={5} value={rounds} onChange={(e) => setRounds(Number(e.target.value) || 2)} className="w-20" />
+                  </div>
+                  <Button onClick={launch} disabled={!targetRoot}>
+                    <PlayIcon className="mr-2 size-4" /> Launch
+                  </Button>
+                </div>
+                {job && (
+                  <div className="space-y-2">
+                    <p className="text-sm">
+                      Job <span className="font-mono">{job.id}</span> —{" "}
+                      {job.status === "running" ? <span className="text-amber-500">running</span> : <>done (rc={job.returncode})</>}
+                    </p>
+                    <pre className="max-h-64 overflow-auto rounded-md border bg-muted/40 p-3 text-xs">{job.lines.join("\n") || "(no output yet)"}</pre>
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+
+            <Card>
+              <CardHeader className="flex flex-row items-center justify-between">
+                <CardTitle className="text-base">Source health</CardTitle>
+                <Button variant="ghost" size="sm" onClick={loadHealth}>
+                  <RefreshCwIcon className="size-4" />
+                </Button>
+              </CardHeader>
+              <CardContent>
+                {health ? (
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>Source</TableHead>
+                        <TableHead>Accepted</TableHead>
+                        <TableHead>Errors</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {Object.entries(health).map(([name, h]) => (
+                        <TableRow key={name}>
+                          <TableCell>{name}</TableCell>
+                          <TableCell>{h.accepted}</TableCell>
+                          <TableCell className={h.errors > 0 ? "text-destructive" : ""}>{h.errors}</TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                ) : (
+                  <p className="text-sm text-muted-foreground">Loading…</p>
+                )}
+              </CardContent>
+            </Card>
+          </div>
+
+          <p className="flex items-center gap-2 text-xs text-muted-foreground">
+            <SearchIcon className="size-3.5" /> Data comes from the Mosaic MCP data source; configure or re-sync in Asset Sync → Mosaic.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}

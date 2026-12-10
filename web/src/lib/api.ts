@@ -1471,6 +1471,40 @@ export const api = {
       errors: string[] | null;
     }>("/sync/mosaic/sync", body),
 
+  msHosts: (targetRoot = "", offset = 0, limit = 100) =>
+    get<{
+      hosts: {
+        host: string;
+        ips: string[];
+        sources: string[];
+        attrs: { title?: string | null; status?: number | null; tech?: string[]; url?: string };
+      }[];
+      total: number;
+    }>(
+      `/sync/mosaic/hosts?target_root=${encodeURIComponent(targetRoot)}&offset=${offset}&limit=${limit}`,
+    ),
+  msHostDetail: (host: string) =>
+    get<{
+      value: string;
+      kind: string;
+      verified: boolean;
+      sources: string[];
+      attrs: Record<string, unknown>;
+      edges_out: { dst: string; kind: string; source: string; verified: boolean }[];
+      edges_in: { src: string; kind: string; source: string; verified: boolean }[];
+      events: { source: string; scan_id: string; ts: number; attrs: Record<string, unknown> }[];
+    }>(`/sync/mosaic/hosts/${encodeURIComponent(host)}`),
+  msHealth: () =>
+    get<Record<string, { events: number; accepted: number; deduped: number; errors: number; last_error?: string }>>(
+      "/sync/mosaic/health",
+    ),
+  msTriggerScan: (body: { target: string; mode: string; rounds?: number }) =>
+    post<{ id: string; status: string; pid: number }>("/sync/mosaic/scan", body),
+  msScanStatus: (jobId: string) =>
+    get<{ id: string; status: string; returncode: number | null; lines: string[] }>(
+      `/sync/mosaic/scan/${encodeURIComponent(jobId)}`,
+    ),
+
   ssSync: (body: {
     dimension: "project" | "task";
     targets: string[];

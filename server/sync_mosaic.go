@@ -406,3 +406,85 @@ func (s *Server) msIngest(as *db.AssetStore, h msHost, synced map[string]int) st
 	}
 	return ""
 }
+
+// ---------- Recon console proxy (hosts / health / scan launch) ----------
+//
+// Thin JSON pass-throughs over the Mosaic MCP tools, for the Recon page.
+// The Go server stays the only place holding the MCP row credentials; the
+// browser never talks to mosaic directly.
+
+func (s *Server) msProxyCall(w http.ResponseWriter, r *http.Request, tool string, args map[string]any) {
+	if s.pg(w) == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	defer cancel()
+	cl, err := s.mosaicClient(ctx)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	defer cl.Close()
+	text, err := cl.Call(ctx, tool, args)
+	if err != nil {
+		writeErr(w, 502, tool+" failed: "+err.Error())
+		return
+	}
+	var out any
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		writeErr(w, 502, "parsing "+tool+" result failed: "+err.Error())
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+// GET /api/sync/mosaic/hosts?target_root=&offset=&limit=
+func (s *Server) syncMSHosts(w http.ResponseWriter, r *http.Request) {
+	args := map[string]any{
+		"offset": queryInt(r, "offset", 0),
+		"limit":  queryInt(r, "limit", 100),
+	}
+	if tr := r.URL.Query().Get("target_root"); tr != "" {
+		args["target_root"] = tr
+	}
+	s.msProxyCall(w, r, "list_verified_hosts", args)
+}
+
+// GET /api/sync/mosaic/hosts/{host}
+func (s *Server) syncMSHostDetail(w http.ResponseWriter, r *http.Request) {
+	s.msProxyCall(w, r, "host_detail", map[string]any{"host": r.PathValue("host")})
+}
+
+// GET /api/sync/mosaic/health
+func (s *Server) syncMSHealth(w http.ResponseWriter, r *http.Request) {
+	s.msProxyCall(w, r, "source_health", map[string]any{})
+}
+
+// POST /api/sync/mosaic/scan {target, mode, rounds}
+func (s *Server) syncMSStartScan(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Target string `json:"target"`
+		Mode   string `json:"mode"`
+		Rounds int    `json:"rounds"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	mode := body.Mode
+	if mode == "" {
+		mode = "quick"
+	}
+	rounds := body.Rounds
+	if rounds <= 0 {
+		rounds = 2
+	}
+	s.msProxyCall(w, r, "trigger_scan", map[string]any{
+		"target": body.Target, "mode": mode, "rounds": rounds,
+	})
+}
+
+// GET /api/sync/mosaic/scan/{job_id}
+func (s *Server) syncMSScanStatus(w http.ResponseWriter, r *http.Request) {
+	s.msProxyCall(w, r, "scan_status", map[string]any{"job_id": r.PathValue("job_id")})
+}

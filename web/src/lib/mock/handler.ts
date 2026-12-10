@@ -2426,6 +2426,12 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     return { exists: false, configured: false, enabled: false, reachable: false, tools: [] };
   if (path === "/sync/mosaic/targets") return { targets: [] };
   if (path === "/sync/mosaic/sync") return { synced: {}, companies: null, warnings: null, errors: null };
+  if (path === "/sync/mosaic/hosts") return { hosts: [], total: 0, offset: 0, limit: 100 };
+  if (path.startsWith("/sync/mosaic/hosts/"))
+    return { value: "demo.example.com", kind: "hostname", verified: false, sources: [], attrs: {}, edges_out: [], edges_in: [], events: [] };
+  if (path === "/sync/mosaic/health") return {};
+  if (path === "/sync/mosaic/scan") return { id: "demo-job", status: "done", returncode: 0, pid: 0 };
+  if (path.startsWith("/sync/mosaic/scan/")) return { id: "demo-job", status: "done", returncode: 0, lines: ["(demo mode)"] };
 
   // ── skills ──
   if (path === "/skills" && m === "GET") return { skills: D.skills };
