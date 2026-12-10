@@ -47,6 +47,8 @@ func fakeMosaicMCP(t *testing.T) *httptest.Server {
 				text = `{"hosts":[{"host":"shop.epicgames.com","ips":["1.2.3.4"],"sources":["bbot"],"attrs":{"title":"Shop"}}],"total":1,"offset":0,"limit":100}`
 			case "host_detail":
 				text = `{"value":"shop.epicgames.com","kind":"hostname","verified":true,"sources":["bbot"],"attrs":{},"edges_out":[],"edges_in":[],"events":[]}`
+			case "cancel_scan":
+				text = `{"id":"job1","status":"done","returncode":-15}`
 			case "source_health":
 				text = `{"bbot":{"events":3,"accepted":2,"deduped":1,"errors":0}}`
 			default:
@@ -64,6 +66,11 @@ func fakeMosaicMCP(t *testing.T) *httptest.Server {
 
 func installMosaicDatasource(t *testing.T, s *Server, url string) {
 	t.Helper()
+	// Tests in this package share one database; clear any row a previous
+	// mosaic test installed so SaveMCP's unique name constraint stays happy.
+	if _, err := s.m.pg.Exec(`DELETE FROM mcp_servers WHERE name = $1`, mosaicMCPName); err != nil {
+		t.Fatalf("clear mosaic datasource: %v", err)
+	}
 	m := &db.MCPServer{Name: mosaicMCPName, Transport: "http", URL: url, Enabled: true, Env: json.RawMessage(`{"X-API-Key":""}`)}
 	if _, err := s.m.pg.SaveMCP(m); err != nil {
 		t.Fatalf("save mosaic datasource: %v", err)
@@ -98,5 +105,19 @@ func TestMosaicProxyHostsAndDetail(t *testing.T) {
 	s.syncMSHealth(rec3, req3)
 	if rec3.Code != 200 || !strings.Contains(rec3.Body.String(), `"bbot"`) {
 		t.Fatalf("health proxy status=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+}
+
+func TestMosaicProxyCancelScan(t *testing.T) {
+	s := ssTestServer(t)
+	fake := fakeMosaicMCP(t)
+	installMosaicDatasource(t, s, fake.URL+"/mcp")
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/sync/mosaic/scan/job1/cancel", nil)
+	req.SetPathValue("job_id", "job1")
+	s.syncMSCancelScan(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), `"returncode":-15`) {
+		t.Fatalf("cancel proxy status=%d body=%s", rec.Code, rec.Body.String())
 	}
 }

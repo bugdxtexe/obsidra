@@ -1500,6 +1500,11 @@ export const api = {
     ),
   msTriggerScan: (body: { target: string; mode: string; rounds?: number }) =>
     post<{ id: string; status: string; pid: number }>("/sync/mosaic/scan", body),
+  msCancelScan: (jobId: string) =>
+    post<{ id: string; status: string; returncode: number | null }>(
+      `/sync/mosaic/scan/${encodeURIComponent(jobId)}/cancel`,
+      {},
+    ),
   msScanStatus: (jobId: string) =>
     get<{ id: string; status: string; returncode: number | null; lines: string[] }>(
       `/sync/mosaic/scan/${encodeURIComponent(jobId)}`,

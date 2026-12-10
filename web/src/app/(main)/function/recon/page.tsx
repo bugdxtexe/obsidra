@@ -34,6 +34,7 @@ export default function ReconPage() {
   const [mode, setMode] = React.useState("quick");
   const [rounds, setRounds] = React.useState(2);
   const [job, setJob] = React.useState<{ id: string; status: string; returncode: number | null; lines: string[] } | null>(null);
+  const [syncMsg, setSyncMsg] = React.useState("");
   const pollRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
 
   const ready = !!status && status.exists && status.configured && status.enabled && status.reachable;
@@ -92,6 +93,35 @@ export default function ReconPage() {
   React.useEffect(() => () => {
     if (pollRef.current) clearInterval(pollRef.current);
   }, []);
+
+  const syncNow = async () => {
+    if (!targetRoot) return toast.error("Select a target first");
+    setSyncMsg("syncing…");
+    try {
+      const r = await api.msSync({ targets: [targetRoot], create_company: true });
+      const total = Object.values(r.synced ?? {}).reduce((a, b) => a + b, 0);
+      const msg = `synced ${total} assets` + (r.companies?.length ? ` · companies: ${r.companies.join(", ")}` : "");
+      setSyncMsg(msg);
+      toast.success(msg);
+      if (r.errors?.length) toast.error(`${r.errors.length} sync errors (see Asset Sync → Mosaic)`);
+    } catch (e) {
+      setSyncMsg("");
+      toast.error(`Sync failed: ${(e as Error).message}`);
+    }
+  };
+
+  const cancelJob = async () => {
+    if (!job) return;
+    try {
+      await api.msCancelScan(job.id);
+      const s2 = await api.msScanStatus(job.id);
+      setJob(s2);
+      if (pollRef.current) clearInterval(pollRef.current);
+      toast.success("Job cancelled");
+    } catch (e) {
+      toast.error(`Cancel failed: ${(e as Error).message}`);
+    }
+  };
 
   const openDetail = async (host: string) => {
     try {
@@ -166,12 +196,16 @@ export default function ReconPage() {
                     </option>
                   ))}
                 </select>
+                <Button variant="outline" size="sm" onClick={syncNow} disabled={!targetRoot}>
+                  Sync to Obsidra
+                </Button>
                 <Button variant="ghost" size="sm" onClick={() => loadHosts(offset)} disabled={loadingHosts}>
                   <RefreshCwIcon className={loadingHosts ? "size-4 animate-spin" : "size-4"} /> Refresh
                 </Button>
               </div>
             </CardHeader>
             <CardContent>
+              {syncMsg && <p className="mb-2 text-sm text-emerald-500">{syncMsg}</p>}
               <p className="mb-2 text-sm text-muted-foreground">
                 {total.toLocaleString()} verified hosts
                 {total > 0 && ` · showing ${offset + 1}–${Math.min(offset + PAGE_SIZE, total)}`}
@@ -284,8 +318,17 @@ export default function ReconPage() {
                 </div>
                 {job && (
                   <div className="space-y-2">
-                    <p className="text-sm">
+                    <p className="text-sm flex items-center gap-2">
+                      <span>
                       Job <span className="font-mono">{job.id}</span> —{" "}
+                      </span>
+                      {job.status === "running" && (
+                        <Button variant="destructive" size="sm" onClick={cancelJob}>
+                          Cancel job
+                        </Button>
+                      )}
+                    </p>
+                    <p className="text-sm">
                       {job.status === "running" ? <span className="text-amber-500">running</span> : <>done (rc={job.returncode})</>}
                     </p>
                     <pre className="max-h-64 overflow-auto rounded-md border bg-muted/40 p-3 text-xs">{job.lines.join("\n") || "(no output yet)"}</pre>

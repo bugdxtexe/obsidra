@@ -488,3 +488,8 @@ func (s *Server) syncMSStartScan(w http.ResponseWriter, r *http.Request) {
 func (s *Server) syncMSScanStatus(w http.ResponseWriter, r *http.Request) {
 	s.msProxyCall(w, r, "scan_status", map[string]any{"job_id": r.PathValue("job_id")})
 }
+
+// POST /api/sync/mosaic/scan/{job_id}/cancel
+func (s *Server) syncMSCancelScan(w http.ResponseWriter, r *http.Request) {
+	s.msProxyCall(w, r, "cancel_scan", map[string]any{"job_id": r.PathValue("job_id")})
+}

@@ -1092,6 +1092,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sync/mosaic/health", s.syncMSHealth)
 	mux.HandleFunc("POST /api/sync/mosaic/scan", s.syncMSStartScan)
 	mux.HandleFunc("GET /api/sync/mosaic/scan/{job_id}", s.syncMSScanStatus)
+	mux.HandleFunc("POST /api/sync/mosaic/scan/{job_id}/cancel", s.syncMSCancelScan)
 	// Skill CRUD (filesystem)
 	mux.HandleFunc("GET /api/skills", s.fsListSkills)
 	mux.HandleFunc("POST /api/skills", s.fsCreateSkill)

@@ -2432,6 +2432,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/sync/mosaic/health") return {};
   if (path === "/sync/mosaic/scan") return { id: "demo-job", status: "done", returncode: 0, pid: 0 };
   if (path.startsWith("/sync/mosaic/scan/")) return { id: "demo-job", status: "done", returncode: 0, lines: ["(demo mode)"] };
+  if (path.startsWith("/sync/mosaic/scan/") && path.endsWith("/cancel")) return { id: "demo-job", status: "done", returncode: -15 };
 
   // ── skills ──
   if (path === "/skills" && m === "GET") return { skills: D.skills };
