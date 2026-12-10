@@ -171,3 +171,39 @@ func TestExecuteExtraTool(t *testing.T) {
 		t.Fatalf("bare call that succeeds on {} must pass through untouched, got %+v", r)
 	}
 }
+
+func TestExecuteExtraToolFlexibleParamFormsAndSchema(t *testing.T) {
+	reg := NewRegistry(echoTool())
+	unlock := NewUnlockSet("echo")
+	exec := NewExecuteExtraTool(reg, unlock)
+
+	// Schema must declare additionalProperties: true on params (strict/OpenRouter
+	// gateways strip keys from untyped object schemas without it) and expose a
+	// flat params_json string fallback.
+	props, _ := exec.InputSchema()["properties"].(map[string]any)
+	paramsSchema, _ := props["params"].(map[string]any)
+	if ap, ok := paramsSchema["additionalProperties"].(bool); !ok || !ap {
+		t.Fatalf("params schema must declare additionalProperties: true, got %+v", paramsSchema)
+	}
+	if pj, ok := props["params_json"].(map[string]any); !ok || pj["type"] != "string" {
+		t.Fatalf("schema must declare params_json string fallback, got %+v", props["params_json"])
+	}
+
+	// 1. params passed as a JSON-encoded string (models often stringify nested objects).
+	r, _ := exec.Call(context.Background(), json.RawMessage(`{"tool_name":"echo","params":"{\"msg\":\"from-str\"}"}`), nil)
+	if r.IsError || r.Content[0].Text != "echo:from-str" {
+		t.Fatalf("JSON-string params must unwrap, got %+v", r)
+	}
+
+	// 2. params_json string fallback.
+	r, _ = exec.Call(context.Background(), json.RawMessage(`{"tool_name":"echo","params_json":"{\"msg\":\"from-pj\"}"}`), nil)
+	if r.IsError || r.Content[0].Text != "echo:from-pj" {
+		t.Fatalf("params_json string must work, got %+v", r)
+	}
+
+	// 3. Flat sibling keys alongside tool_name when params is absent.
+	r, _ = exec.Call(context.Background(), json.RawMessage(`{"tool_name":"echo","msg":"from-flat"}`), nil)
+	if r.IsError || r.Content[0].Text != "echo:from-flat" {
+		t.Fatalf("flat sibling args must be recovered when params absent, got %+v", r)
+	}
+}

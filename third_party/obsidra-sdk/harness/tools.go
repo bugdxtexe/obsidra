@@ -25,10 +25,24 @@ func acceptsRawInput(t tool.CoreTool) bool {
 // failures become error results. It is safe to call from the streaming
 // executor's goroutines (read-only access to loop config; permission/hook
 // callbacks are the host's responsibility to make safe).
+func (l *loop) isDeferredTool(name string) bool {
+	for _, d := range l.in.DeferredTools {
+		if d == name {
+			return true
+		}
+	}
+	return false
+}
+
 func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo)) (llm.ContentBlock, []llm.Message) {
 	t, ok := l.in.Tools.Get(use.Name)
 	if !ok {
 		return llm.ToolResultText(use.ID, fmt.Sprintf("Error: unknown tool %q", use.Name), true), nil
+	}
+	// Defense-in-depth for skill-gated deferred tools: a direct call cannot
+	// bypass UnlockSet by guessing the deferred tool's name.
+	if l.in.UnlockSet != nil && l.isDeferredTool(use.Name) && !l.in.UnlockSet.Has(use.Name) {
+		return llm.ToolResultText(use.ID, "Error: tool "+use.Name+" is not unlocked in this session — load the skill that provides it first.", true), nil
 	}
 	input := use.Input
 

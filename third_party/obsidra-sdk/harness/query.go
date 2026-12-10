@@ -26,11 +26,18 @@ type QueryInput struct {
 	SystemReminder string
 	Tools          *tool.Registry
 	// DeferredTools names tools whose schemas are withheld from the model's tool
-	// list (they stay in Tools and are invoked via ExecuteExtraTool). Empty = all
-	// tool schemas sent as usual.
+	// list initially (they stay in Tools and can be discovered via SearchExtraTools).
+	// Empty = all tool schemas sent as usual.
 	DeferredTools []string
-	MaxTokens     int
-	Temperature   *float64
+	// PromotedTools, when non-nil, dynamically promotes discovered deferred tools
+	// by appending their schemas to req.Tools on subsequent turns in insertion
+	// order (preserving the existing tool prefix for KV cache stability).
+	PromotedTools *tool.PromoteSet
+	// UnlockSet, when non-nil, enforces deferred-tool skill gating on direct
+	// calls too (defense-in-depth alongside ExecuteExtraTool).
+	UnlockSet   *tool.UnlockSet
+	MaxTokens   int
+	Temperature *float64
 	// MaxTurns bounds tool-turns (0 = off). MaxDuration bounds wall-clock time,
 	// checked at the turn boundary so a turn is never aborted mid-stream — unlike
 	// cancelling ctx, which cuts an in-flight stream/tool (0 = off).
@@ -373,12 +380,39 @@ func (l *loop) maxTokens() int {
 
 func (l *loop) run() {
 	var schemas []llm.ToolSchema
+	allSchemasByName := map[string]llm.ToolSchema{}
+	inSchemas := map[string]bool{}
 	if l.in.Tools != nil {
-		schemas = l.in.Tools.Schemas()
-		// Deferred tools stay in the registry (callable via ExecuteExtraTool) but
-		// their schemas are withheld from the model to save context tokens.
+		full := l.in.Tools.Schemas()
+		for _, s := range full {
+			allSchemasByName[s.Name] = s
+		}
+		schemas = full
+		// Deferred tools stay in the registry (callable via ExecuteExtraTool, or
+		// directly once promoted via SearchExtraTools) but their schemas are
+		// withheld initially to save context tokens.
 		if len(l.in.DeferredTools) > 0 {
 			schemas = filterToolSchemas(schemas, l.in.DeferredTools)
+		}
+		for _, s := range schemas {
+			inSchemas[s.Name] = true
+		}
+	}
+	syncPromotedSchemas := func() {
+		if l.in.PromotedTools == nil || l.settling {
+			return
+		}
+		for _, name := range l.in.PromotedTools.List() {
+			if inSchemas[name] {
+				continue
+			}
+			if l.in.UnlockSet != nil && !l.in.UnlockSet.Has(name) {
+				continue
+			}
+			if s, ok := allSchemasByName[name]; ok {
+				schemas = append(schemas, s)
+				inSchemas[name] = true
+			}
 		}
 	}
 	l.turnCount = 1 // the first model call is turn 1
@@ -415,6 +449,7 @@ func (l *loop) run() {
 			l.recordNewBoundary()
 		}
 
+		syncPromotedSchemas()
 		usageBefore := l.usage
 		asst, exec, stopReason, streamErr, consumerStopped, aborted := l.streamAndExecute(schemas)
 		if consumerStopped {

@@ -258,7 +258,8 @@ type Session struct {
 	store     *transcript.Store
 	writer    *transcript.Writer
 	tasks     *tool.Manager
-	unlock    *tool.UnlockSet // deferred-tool call gate (nil when no deferred tools)
+	unlock    *tool.UnlockSet  // deferred-tool call gate (nil when no deferred tools)
+	promoted  *tool.PromoteSet // deferred tools promoted to direct schemas after discovery
 }
 
 // NewSession builds a Session, applying defaults.
@@ -363,8 +364,9 @@ func NewSession(opts Options) *Session {
 				}
 			}
 		}
-		s.registry.Add(tool.NewSearchExtraTools(s.registry, opts.DeferredTools))
-		s.registry.Add(tool.NewExecuteExtraTool(s.registry, s.unlock))
+		s.promoted = tool.NewPromoteSet()
+		s.registry.Add(tool.NewSearchExtraToolsWithPromote(s.registry, opts.DeferredTools, s.unlock, s.promoted))
+		s.registry.Add(tool.NewExecuteExtraToolWithPromote(s.registry, s.unlock, s.promoted))
 	}
 	if opts.Transcript != nil {
 		s.store = opts.Transcript
@@ -532,6 +534,8 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		SystemReminder:          buildSystemReminder(reminderExtra),
 		Tools:                   s.registry,
 		DeferredTools:           s.opts.DeferredTools,
+		PromotedTools:           s.promoted,
+		UnlockSet:               s.unlock,
 		MaxTokens:               s.opts.MaxTokens,
 		Temperature:             s.opts.Temperature,
 		MaxTurns:                s.opts.MaxTurns,
