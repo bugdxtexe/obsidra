@@ -1,0 +1,408 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"obsidra/db"
+	"obsidra/ingest"
+	"obsidra/mcphttp"
+)
+
+// Asset sync (Mosaic data source).
+//
+// Mosaic is a recon engine (Python, SQLite graph) exposed as an MCP http
+// transport server: verified-host enumeration with provenance, probe attrs
+// and scan triggering. Like ScopeSentry it maps into Obsidra's company +
+// asset model through the shared ingest path. The data source is an http
+// transport MCP row named "Mosaic" (url + optional X-API-Key in mcp_servers);
+// unlike ScopeSentry the key is optional because mosaic deploys localhost /
+// tunnel-only by default.
+
+const (
+	mosaicMCPName      = "Mosaic"
+	mosaicMaxPerTarget = syncMaxPerType
+	mosaicDefaultPage  = syncDefaultPage
+)
+
+// mosaicClient dials the configured Mosaic MCP (http transport). The env
+// map doubles as HTTP headers (X-API-Key). Callers must Close the client.
+func (s *Server) mosaicClient(ctx context.Context) (*mcphttp.Client, error) {
+	m, err := s.findMCPByName(mosaicMCPName)
+	if err != nil {
+		return nil, err
+	}
+	if m == nil {
+		return nil, fmt.Errorf("data source %s does not exist, create it first", mosaicMCPName)
+	}
+	if m.URL == "" {
+		return nil, fmt.Errorf("data source %s has no URL configured, configure it first", mosaicMCPName)
+	}
+	return mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure)
+}
+
+// ---------- GET /api/sync/mosaic/status ----------
+
+func (s *Server) syncMSStatus(w http.ResponseWriter, r *http.Request) {
+	if s.pg(w) == nil {
+		return
+	}
+	m, err := s.findMCPByName(mosaicMCPName)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	resp := map[string]any{
+		"exists":         m != nil,
+		"configured":     false,
+		"enabled":        false,
+		"reachable":      false,
+		"agent_bindings": 0,
+		"tools":          []string{},
+	}
+	if m == nil {
+		writeJSON(w, 200, resp)
+		return
+	}
+	// Key optional (localhost deployments run without a token): configured
+	// means an address is set.
+	resp["configured"] = m.URL != ""
+	resp["enabled"] = m.Enabled
+	resp["url"] = m.URL
+	if n, err := s.m.pg.MCPAgentBindingCount(m.ID); err == nil {
+		resp["agent_bindings"] = n
+	}
+	if m.Tools != nil {
+		resp["tools"] = m.Tools
+	}
+	if m.URL != "" && m.Enabled {
+		ctx, cancel := context.WithTimeout(r.Context(), 12*time.Second)
+		defer cancel()
+		if cl, cerr := mcphttp.New(ctx, m.Name, m.URL, jsonStrMap(m.Env), m.Insecure); cerr == nil {
+			if _, terr := cl.Tools(ctx); terr == nil {
+				resp["reachable"] = true
+			}
+			_ = cl.Close()
+		}
+	}
+	writeJSON(w, 200, resp)
+}
+
+// ---------- POST /api/sync/mosaic/datasource ----------
+
+func (s *Server) syncMSDatasource(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	var body struct {
+		URL    string `json:"url"`
+		APIKey string `json:"api_key"`
+	}
+	_ = decode(r, &body)
+	body.URL = strings.TrimSpace(body.URL)
+	body.APIKey = strings.TrimSpace(body.APIKey)
+
+	m, err := s.findMCPByName(mosaicMCPName)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if m == nil {
+		m = &db.MCPServer{Name: mosaicMCPName, Transport: "http", Env: json.RawMessage(`{"X-API-Key":""}`)}
+	}
+	if body.URL != "" {
+		m.URL = body.URL
+	}
+	if body.APIKey != "" {
+		env, _ := json.Marshal(map[string]string{"X-API-Key": body.APIKey})
+		m.Env = env
+	}
+	m.Enabled = m.URL != ""
+
+	id, err := pg.SaveMCP(m)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	m.ID = id
+	if m.Enabled {
+		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		_ = s.discoverAndCacheMCP(ctx, m)
+		cancel()
+	}
+	writeJSON(w, 200, map[string]any{"id": id, "enabled": m.Enabled})
+}
+
+// ---------- GET /api/sync/mosaic/targets ----------
+
+func (s *Server) syncMSTargets(w http.ResponseWriter, r *http.Request) {
+	if s.pg(w) == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	cl, err := s.mosaicClient(ctx)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	defer cl.Close()
+
+	text, err := cl.Call(ctx, "list_targets", map[string]any{})
+	if err != nil {
+		writeErr(w, 502, "list_targets failed: "+err.Error())
+		return
+	}
+	var targets []json.RawMessage
+	if err := json.Unmarshal([]byte(text), &targets); err != nil {
+		writeErr(w, 502, "parsing the target list failed: "+err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"targets": targets})
+}
+
+// ---------- POST /api/sync/mosaic/sync ----------
+
+type msSyncReq struct {
+	Targets       []string `json:"targets"`
+	CreateCompany bool     `json:"create_company"`
+	PageSize      int      `json:"page_size"`
+}
+
+type msHost struct {
+	Host    string   `json:"host"`
+	IPs     []string `json:"ips"`
+	Sources []string `json:"sources"`
+	Attrs   struct {
+		Title  *string  `json:"title"`
+		Status *int     `json:"status"`
+		Tech   []string `json:"tech"`
+		URL    string   `json:"url"`
+	} `json:"attrs"`
+}
+
+func (s *Server) syncMSRun(w http.ResponseWriter, r *http.Request) {
+	if s.pg(w) == nil {
+		return
+	}
+	as := s.assetStore()
+	cs := s.companyStore()
+	if as == nil || cs == nil {
+		writeErr(w, 503, "database unavailable")
+		return
+	}
+	var req msSyncReq
+	if err := decode(r, &req); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	if len(req.Targets) == 0 {
+		writeErr(w, 400, "targets must not be empty")
+		return
+	}
+	pageSize := req.PageSize
+	if pageSize <= 0 || pageSize > 500 {
+		pageSize = mosaicDefaultPage
+	}
+
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Minute)
+	defer cancel()
+	cl, err := s.mosaicClient(ctx)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	defer cl.Close()
+
+	synced := map[string]int{"subdomain": 0, "app": 0, "service": 0, "ip": 0}
+	var companies []string
+	var warnings, errs []string
+	var scopeStats []map[string]any
+	madeCompany := false
+
+	for _, target := range req.Targets {
+		if req.CreateCompany {
+			name, roots, perr := s.msTargetMeta(ctx, cl, target)
+			if perr != nil {
+				warnings = append(warnings, fmt.Sprintf("fetching details for target %s failed: %v", target, perr))
+			} else if name != "" {
+				cid, cerr := cs.UpsertByName(name)
+				if cerr != nil {
+					warnings = append(warnings, fmt.Sprintf("creating company %s failed: %v", name, cerr))
+				} else {
+					companies = append(companies, name)
+					madeCompany = true
+					if len(roots) > 0 {
+						added, skipped, invalid, scopeErrs := cs.AddScope(cid, roots, "mosaic:"+name)
+						scopeStats = append(scopeStats, map[string]any{
+							"company": name, "roots": len(roots), "added": added,
+							"skipped": skipped, "invalid": invalid,
+						})
+						if invalid > 0 {
+							warnings = append(warnings, fmt.Sprintf(
+								"target %s: %d of %d scope line(s) are not valid scope roots, so those assets will not be attributed to %s",
+								name, invalid, len(roots), name))
+						}
+						warnings = append(warnings, scopeErrs...)
+					}
+				}
+			}
+		}
+
+		hosts, truncated, ferr := s.msPageAll(ctx, cl, target, pageSize)
+		if ferr != nil {
+			errs = append(errs, fmt.Sprintf("hosts(%s) fetch failed: %v", target, ferr))
+			continue
+		}
+		if truncated {
+			warnings = append(warnings, fmt.Sprintf("hosts(%s) hit the %d row cap, truncated", target, mosaicMaxPerTarget))
+		}
+		for _, h := range hosts {
+			if e := s.msIngest(as, h, synced); e != "" {
+				errs = append(errs, e)
+			}
+		}
+	}
+
+	if madeCompany {
+		_ = cs.RecomputeAttribution()
+	}
+
+	writeJSON(w, 200, map[string]any{
+		"synced":    synced,
+		"companies": companies,
+		"scope":     scopeStats,
+		"warnings":  warnings,
+		"errors":    errs,
+	})
+}
+
+// msTargetMeta fetches a target's display name (its root) and scope roots
+// (allow-rule patterns) for company + scope creation.
+func (s *Server) msTargetMeta(ctx context.Context, cl *mcphttp.Client, root string) (string, []string, error) {
+	text, err := cl.Call(ctx, "target_detail", map[string]any{"root": root})
+	if err != nil {
+		return "", nil, err
+	}
+	var t struct {
+		Root  string `json:"root"`
+		Rules []struct {
+			Kind    string `json:"kind"`
+			Pattern string `json:"pattern"`
+		} `json:"rules"`
+	}
+	if err := json.Unmarshal([]byte(text), &t); err != nil {
+		return "", nil, err
+	}
+	var roots []string
+	seen := map[string]bool{}
+	for _, r := range t.Rules {
+		if !strings.HasPrefix(r.Kind, "allow") || r.Pattern == "" {
+			continue
+		}
+		// Obsidra scope lines are bare domains/IPs/CIDRs — H1-style
+		// "*.epicgames.com" wildcards are rejected by AddScope validation,
+		// which would leave every synced asset unattributed. Strip "*.".
+		root := strings.TrimPrefix(r.Pattern, "*.")
+		if !seen[root] {
+			seen[root] = true
+			roots = append(roots, root)
+		}
+	}
+	return t.Root, roots, nil
+}
+
+// msPageAll pages list_verified_hosts for one target until a short page or
+// the protection cap.
+func (s *Server) msPageAll(ctx context.Context, cl *mcphttp.Client, target string, pageSize int) (hosts []msHost, truncated bool, err error) {
+	for offset := 0; ; offset += pageSize {
+		text, cerr := cl.Call(ctx, "list_verified_hosts", map[string]any{
+			"target_root": target, "offset": offset, "limit": pageSize,
+		})
+		if cerr != nil {
+			return hosts, truncated, cerr
+		}
+		var env struct {
+			Hosts []msHost `json:"hosts"`
+			Total int      `json:"total"`
+		}
+		if uerr := json.Unmarshal([]byte(text), &env); uerr != nil {
+			return hosts, truncated, uerr
+		}
+		if len(env.Hosts) == 0 {
+			break
+		}
+		hosts = append(hosts, env.Hosts...)
+		if len(hosts) >= mosaicMaxPerTarget {
+			hosts = hosts[:mosaicMaxPerTarget]
+			truncated = true
+			break
+		}
+		if len(env.Hosts) < pageSize {
+			break
+		}
+	}
+	return hosts, truncated, nil
+}
+
+// msIngest writes one mosaic verified host through the SHARED ingestion
+// path (same asset gate as every other source; TaskID 0 = no task context).
+func (s *Server) msIngest(as *db.AssetStore, h msHost, synced map[string]int) string {
+	req := ingest.Request{Store: as, Worker: "mosaic"}
+	insert := func(item ingest.Item) (bool, string) {
+		outcome, err := ingest.Insert(req, []ingest.Item{item})
+		if err != nil {
+			return false, err.Error()
+		}
+		if reason, refused := outcome.Errors["0"]; refused {
+			return false, reason
+		}
+		return len(outcome.Results) > 0, ""
+	}
+	if h.Host == "" {
+		return ""
+	}
+	recordType := "A"
+	var recordValue []string
+	if len(h.IPs) > 0 {
+		recordType = "A"
+		recordValue = h.IPs
+	}
+	if ok, reason := insert(ingest.Item{Type: "subdomain", Domain: h.Host, RecordType: recordType, RecordValue: recordValue}); !ok {
+		return reason
+	}
+	synced["subdomain"]++
+	for _, ip := range h.IPs {
+		if ip == "" {
+			continue
+		}
+		if ok, _ := insert(ingest.Item{Type: "ip", IP: ip, BoundDomains: []string{h.Host}}); ok {
+			synced["ip"]++
+		}
+	}
+	if h.Attrs.URL != "" {
+		title := ""
+		if h.Attrs.Title != nil {
+			title = *h.Attrs.Title
+		}
+		item := ingest.Item{
+			Type:         "service",
+			URL:          h.Attrs.URL,
+			Technologies: h.Attrs.Tech,
+			StatusCode:   h.Attrs.Status,
+			PageTitle:    title,
+		}
+		if len(h.IPs) > 0 {
+			item.ServiceIP = h.IPs[0]
+		}
+		if ok, _ := insert(item); ok {
+			synced["service"]++
+		}
+	}
+	return ""
+}

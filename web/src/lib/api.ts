@@ -1444,6 +1444,33 @@ export const api = {
     get<{ tasks: SSTask[] }>(
       `/sync/scopesentry/tasks?page=${page}&size=${size}${search ? `&search=${encodeURIComponent(search)}` : ""}`,
     ).then((r) => arr(r.tasks)),
+  msStatus: () =>
+    get<{
+      exists: boolean;
+      configured: boolean;
+      enabled: boolean;
+      reachable: boolean;
+      url?: string;
+      agent_bindings?: number;
+      tools: string[];
+    }>("/sync/mosaic/status"),
+  msDatasource: (body: { url?: string; api_key?: string }) =>
+    post<{ id: number; enabled: boolean }>("/sync/mosaic/datasource", body),
+  msTargets: () =>
+    get<{ targets: { root: string; rules?: unknown[] }[] }>("/sync/mosaic/targets").then((r) => ({
+      targets: arr(r.targets),
+    })),
+  msSync: (body: { targets: string[]; create_company?: boolean; page_size?: number }) =>
+    post<{
+      synced: Record<string, number>;
+      companies: string[] | null;
+      scope:
+        | { company: string; roots: number; added: number; skipped: number; invalid: number }[]
+        | null;
+      warnings: string[] | null;
+      errors: string[] | null;
+    }>("/sync/mosaic/sync", body),
+
   ssSync: (body: {
     dimension: "project" | "task";
     targets: string[];

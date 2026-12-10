@@ -2421,6 +2421,11 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/sync/scopesentry/projects") return { projects: [], tag: {} };
   if (path === "/sync/scopesentry/tasks") return { tasks: [] };
   if (path === "/sync/scopesentry/sync") return { synced: {}, companies: null, warnings: null, errors: null };
+  // -- mosaic (demo: not configured) --
+  if (path === "/sync/mosaic/status")
+    return { exists: false, configured: false, enabled: false, reachable: false, tools: [] };
+  if (path === "/sync/mosaic/targets") return { targets: [] };
+  if (path === "/sync/mosaic/sync") return { synced: {}, companies: null, warnings: null, errors: null };
 
   // ── skills ──
   if (path === "/skills" && m === "GET") return { skills: D.skills };
