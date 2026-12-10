@@ -692,3 +692,111 @@ func (s *Server) msIngestFinding(as *db.AssetStore, f msFinding, synced map[stri
 	}
 	return ""
 }
+
+// ---------- Continuous diff: proxy + program-feed ingest ----------
+
+var msJuicyKeywords = []string{
+	"admin", "dev", "staging", "stage", "test", "internal", "intranet",
+	"auth", "sso", "login", "vpn", "jenkins", "gitlab", "debug",
+	"backup", "legacy", "beta", "alpha", "uat", "portal", "api",
+}
+
+func msJuicyMatches(host string) []string {
+	var out []string
+	for _, kw := range msJuicyKeywords {
+		if strings.Contains(host, kw) {
+			out = append(out, kw)
+		}
+	}
+	return out
+}
+
+type msDiff struct {
+	TargetRoot      string   `json:"target_root"`
+	ScanID          string   `json:"scan_id"`
+	NewHosts        []string `json:"new_hosts"`
+	DeadHosts       []string `json:"dead_hosts"`
+	Flapping        []string `json:"flapping"`
+	PersistentCount int      `json:"persistent_count"`
+}
+
+// GET /api/sync/mosaic/diff?target_root=
+func (s *Server) syncMSDiff(w http.ResponseWriter, r *http.Request) {
+	s.msProxyCall(w, r, "scan_diff", map[string]any{"target_root": r.URL.Query().Get("target_root")})
+}
+
+// POST /api/sync/mosaic/diff/ingest {target_root}
+// Turns the latest continuous diff into program_feed events (idempotent
+// via dedupe on scan_id+host), flagging juicy new hosts separately.
+func (s *Server) syncMSDiffIngest(w http.ResponseWriter, r *http.Request) {
+	if s.pg(w) == nil {
+		return
+	}
+	var body struct {
+		Target string `json:"target_root"`
+	}
+	if err := decode(r, &body); err != nil {
+		writeErr(w, 400, "invalid JSON: "+err.Error())
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	defer cancel()
+	cl, err := s.mosaicClient(ctx)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	defer cl.Close()
+
+	text, err := cl.Call(ctx, "scan_diff", map[string]any{"target_root": body.Target})
+	if err != nil {
+		writeErr(w, 502, "scan_diff failed: "+err.Error())
+		return
+	}
+	var diff msDiff
+	if err := json.Unmarshal([]byte(text), &diff); err != nil {
+		writeErr(w, 502, "parsing scan_diff failed: "+err.Error())
+		return
+	}
+	_, _, programHandle, merr := s.msTargetMeta(ctx, cl, body.Target)
+	if merr != nil {
+		writeErr(w, 502, "target_detail failed: "+merr.Error())
+		return
+	}
+	resp := map[string]any{
+		"target_root": body.Target, "scan_id": diff.ScanID,
+		"new": len(diff.NewHosts), "dead": len(diff.DeadHosts), "flapping": len(diff.Flapping),
+		"events_created": 0, "program": programHandle, "linked": false,
+	}
+	if programHandle == "" {
+		resp["warning"] = "target has no program handle; events not recorded"
+		writeJSON(w, 200, resp)
+		return
+	}
+	var programID int64
+	qerr := s.m.pg.QueryRow(`SELECT id FROM bounty_programs WHERE platform='hackerone' AND handle=$1`, programHandle).Scan(&programID)
+	if qerr != nil {
+		resp["warning"] = "program not found (sync the target first)"
+		writeJSON(w, 200, resp)
+		return
+	}
+	resp["linked"] = true
+	created := 0
+	emit := func(kind, summary, host, tag string) {
+		payload, _ := json.Marshal(map[string]any{"host": host, "target_root": body.Target, "scan_id": diff.ScanID, "tag": tag})
+		if isNew, ierr := s.m.pg.InsertProgramEvent(programID, kind, summary, payload, "mosaic:"+diff.ScanID+":"+tag+":"+host); ierr == nil && isNew {
+			created++
+		}
+	}
+	for _, host := range diff.NewHosts {
+		emit("mosaic_new_host", "New verified host: "+host, host, "new")
+		if juicy := msJuicyMatches(host); len(juicy) > 0 {
+			emit("mosaic_juicy_host", fmt.Sprintf("Juicy new host: %s (%s)", host, strings.Join(juicy, ",")), host, "juicy")
+		}
+	}
+	for _, host := range diff.DeadHosts {
+		emit("mosaic_dead_host", "Host no longer verifying: "+host, host, "dead")
+	}
+	resp["events_created"] = created
+	writeJSON(w, 200, resp)
+}

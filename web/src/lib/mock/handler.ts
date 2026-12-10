@@ -2436,6 +2436,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/sync/mosaic/service")
     return { console: { service: "console", unit: "mosaic-console.service", active: false, state: "inactive" }, mcp: { service: "mcp", unit: "mosaic-mcp.service", active: false, state: "inactive" } };
   if (path === "/sync/mosaic/targets") return { root: "demo.example.com", rules: 1 };
+  if (path === "/sync/mosaic/diff") return { new_hosts: [], dead_hosts: [], flapping: [], persistent_count: 0, scan_id: "demo" };
+  if (path === "/sync/mosaic/diff/ingest") return { new: 0, dead: 0, flapping: 0, events_created: 0, program: "", linked: false };
 
   // ── skills ──
   if (path === "/skills" && m === "GET") return { skills: D.skills };

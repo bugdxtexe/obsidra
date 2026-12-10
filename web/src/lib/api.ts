@@ -1522,6 +1522,16 @@ export const api = {
   msDeleteTarget: (root: string) =>
     del<{ deleted: boolean }>(`/sync/mosaic/targets/${encodeURIComponent(root)}`),
 
+  msDiff: (targetRoot: string) =>
+    get<{ new_hosts: string[]; dead_hosts: string[]; flapping: string[]; persistent_count: number; scan_id: string }>(
+      `/sync/mosaic/diff?target_root=${encodeURIComponent(targetRoot)}`,
+    ),
+  msDiffIngest: (targetRoot: string) =>
+    post<{ new: number; dead: number; flapping: number; events_created: number; program: string; linked: boolean; warning?: string }>(
+      "/sync/mosaic/diff/ingest",
+      { target_root: targetRoot },
+    ),
+
   ssSync: (body: {
     dimension: "project" | "task";
     targets: string[];

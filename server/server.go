@@ -1097,6 +1097,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/sync/mosaic/service", s.syncMSServiceControl)
 	mux.HandleFunc("POST /api/sync/mosaic/targets", s.syncMSAddTarget)
 	mux.HandleFunc("DELETE /api/sync/mosaic/targets/{root}", s.syncMSDeleteTarget)
+	mux.HandleFunc("GET /api/sync/mosaic/diff", s.syncMSDiff)
+	mux.HandleFunc("POST /api/sync/mosaic/diff/ingest", s.syncMSDiffIngest)
 	// Skill CRUD (filesystem)
 	mux.HandleFunc("GET /api/skills", s.fsListSkills)
 	mux.HandleFunc("POST /api/skills", s.fsCreateSkill)

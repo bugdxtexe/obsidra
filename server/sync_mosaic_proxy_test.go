@@ -53,6 +53,8 @@ func fakeMosaicMCP(t *testing.T) *httptest.Server {
 				} else {
 					text = `{"findings":[{"value":"/api/v1/users","host":"shop.epicgames.com","finding_type":"endpoint"}],"total":1,"offset":0,"limit":100}`
 				}
+			case "scan_diff":
+				text = `{"target_root":"epicgames.com","scan_id":"scan42","new_hosts":["shop.epicgames.com","admin-dev.epicgames.com"],"dead_hosts":["old.epicgames.com"],"flapping":["flap.epicgames.com"],"persistent_count":10,"new_count":2,"dead_count":1}`
 			case "host_detail":
 				text = `{"value":"shop.epicgames.com","kind":"hostname","verified":true,"sources":["bbot"],"attrs":{},"edges_out":[],"edges_in":[],"events":[]}`
 			case "cancel_scan":
@@ -207,5 +209,39 @@ func TestMosaicSyncLinksProgramPortsAndEndpoints(t *testing.T) {
 	}
 	if portServices < 1 {
 		t.Fatalf("expected ssh service asset from open ports, got %d", portServices)
+	}
+}
+
+func TestMosaicDiffIngestCreatesProgramEvents(t *testing.T) {
+	s := ssTestServer(t)
+	fake := fakeMosaicMCP(t)
+	installMosaicDatasource(t, s, fake.URL+"/mcp")
+
+	if _, _, err := s.m.pg.UpsertBountyProgram(&db.BountyProgram{Platform: "hackerone", Handle: "epicgames", Name: "epicgames.com"}); err != nil {
+		t.Fatal(err)
+	}
+
+	run := func() (int, string) {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/sync/mosaic/diff/ingest", strings.NewReader(`{"target_root":"epicgames.com"}`))
+		s.syncMSDiffIngest(rec, req)
+		return rec.Code, rec.Body.String()
+	}
+	code, body := run()
+	if code != 200 || !strings.Contains(body, `"events_created":4`) {
+		t.Fatalf("diff ingest status=%d body=%s (want 2 new + 1 juicy + 1 dead = 4 events)", code, body)
+	}
+	// idempotent re-ingest of the same diff creates nothing new
+	code2, body2 := run()
+	if code2 != 200 || !strings.Contains(body2, `"events_created":0`) {
+		t.Fatalf("re-ingest status=%d body=%s (want 0 new events)", code2, body2)
+	}
+
+	var juicy int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM program_events WHERE kind='mosaic_juicy_host'`).Scan(&juicy); err != nil {
+		t.Fatal(err)
+	}
+	if juicy != 1 {
+		t.Fatalf("expected 1 juicy event, got %d", juicy)
 	}
 }

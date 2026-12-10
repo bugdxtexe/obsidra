@@ -127,6 +127,22 @@ export default function ReconPage() {
     }
   };
 
+  const checkChanges = async () => {
+    if (!targetRoot) return toast.error("Select a target first");
+    setSyncMsg("checking changes…");
+    try {
+      const r = await api.msDiffIngest(targetRoot);
+      const msg = `changes: ${r.new} new · ${r.dead} dead · ${r.flapping} flapping · ${r.events_created} feed events` +
+        (r.program ? ` · program ${r.program}` : "") +
+        (r.warning ? ` · ${r.warning}` : "");
+      setSyncMsg(msg);
+      toast.success(msg);
+    } catch (e) {
+      setSyncMsg("");
+      toast.error(`Change check failed: ${(e as Error).message}`);
+    }
+  };
+
   const cancelJob = async () => {
     if (!job) return;
     try {
@@ -323,6 +339,9 @@ export default function ReconPage() {
                 </select>
                 <Button variant="outline" size="sm" onClick={syncNow} disabled={!targetRoot}>
                   Sync to Obsidra
+                </Button>
+                <Button variant="outline" size="sm" onClick={checkChanges} disabled={!targetRoot}>
+                  Check changes
                 </Button>
                 <Button variant="ghost" size="sm" onClick={() => loadHosts(offset)} disabled={loadingHosts}>
                   <RefreshCwIcon className={loadingHosts ? "size-4 animate-spin" : "size-4"} /> Refresh
