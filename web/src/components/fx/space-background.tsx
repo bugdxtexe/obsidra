@@ -1,18 +1,8 @@
 "use client";
 
 /**
- * SpaceBackground — the orbital EVA scene that sits behind the app shell.
- *
- * Physically-motivated lighting: in LEO the only meaningful sources are the Sun
- * and Earth's albedo (Earth fills ~half the sky, so it acts as a broad blue
- * light from below, not a point light). There is no atmospheric scattering and
- * no camera fill, so contrast is extreme — that is what makes it read as real.
- *
- * Assets are served from /public (earth textures from three.js's NASA Blue
- * Marble set, astronaut suit from a rigged PBR GLB with baked animations).
- *
- * Performance: skipped entirely on narrow viewports and when the user asks for
- * reduced motion (a single still frame is rendered instead).
+ * Orbital EVA scene behind the app shell. Optical: one sun plus earthshine,
+ * since LEO has no scattering to fill shadows. Assets come from /public.
  */
 
 import { useEffect, useRef, useState } from "react";
@@ -105,7 +95,7 @@ function SpaceScene() {
         userDragged = true;
       });
 
-      // ---------- sun: the only real light source ----------
+      // sun
       const sunDir = new THREE.Vector3(-16, 9, -4).normalize();
 
       const texLoader = new THREE.TextureLoader();
@@ -114,7 +104,6 @@ function SpaceScene() {
         return t;
       };
 
-      // ---------- Earth ----------
       const earthGroup = new THREE.Group();
       earthGroup.rotation.z = 0.32;
       earthGroup.rotation.y = 1.9;
@@ -137,16 +126,20 @@ function SpaceScene() {
       const earthSun = { value: sunDir.clone() };
       earthMat.onBeforeCompile = (sh) => {
         sh.uniforms.uSunDir = earthSun;
-        sh.vertexShader = "varying vec3 vWN;\n" + sh.vertexShader.replace(
-          "#include <begin_vertex>",
-          "#include <begin_vertex>\n  vWN = normalize(mat3(modelMatrix) * objectNormal);",
-        );
-        sh.fragmentShader = "varying vec3 vWN;\nuniform vec3 uSunDir;\n" + sh.fragmentShader.replace(
-          "#include <emissivemap_fragment>",
-          `#include <emissivemap_fragment>
+        sh.vertexShader =
+          "varying vec3 vWN;\n" +
+          sh.vertexShader.replace(
+            "#include <begin_vertex>",
+            "#include <begin_vertex>\n  vWN = normalize(mat3(modelMatrix) * objectNormal);",
+          );
+        sh.fragmentShader =
+          "varying vec3 vWN;\nuniform vec3 uSunDir;\n" +
+          sh.fragmentShader.replace(
+            "#include <emissivemap_fragment>",
+            `#include <emissivemap_fragment>
      float ndlE = dot(normalize(vWN), normalize(uSunDir));
      totalEmissiveRadiance *= smoothstep(0.16, -0.18, ndlE);`,
-        );
+          );
       };
       const earth = new THREE.Mesh(new THREE.SphereGeometry(earthRadius, 96, 64), earthMat);
       earthGroup.add(earth);
@@ -200,11 +193,11 @@ function SpaceScene() {
         ),
       );
 
-      // ---------- stars ----------
       const starTex = (() => {
         const cv = document.createElement("canvas");
         cv.width = cv.height = 64;
-        const cx = cv.getContext("2d")!;
+        const cx = cv.getContext("2d");
+        if (!cx) return new THREE.Texture();
         const g = cx.createRadialGradient(32, 32, 0, 32, 32, 32);
         g.addColorStop(0, "rgba(255,255,255,1)");
         g.addColorStop(0.3, "rgba(255,255,255,0.72)");
@@ -256,7 +249,7 @@ function SpaceScene() {
       starShell(1200, 200, 320, 1.7, 0.44);
       starShell(420, 180, 260, 2.5, 0.28);
 
-      // ---------- lights: one sun + earthshine, nothing else ----------
+      // lights
       const sunLight = new THREE.DirectionalLight(0xfff6e8, 4.6);
       sunLight.position.copy(sunDir).multiplyScalar(60);
       sunLight.castShadow = true;
@@ -276,7 +269,7 @@ function SpaceScene() {
       scene.add(earthShine);
       scene.add(new THREE.AmbientLight(0x0a1220, 0.3));
 
-      // ---------- environment for the suit's reflections ----------
+      // environment map for the suit
       {
         const pmrem = new THREE.PMREMGenerator(renderer);
         const envScene = new THREE.Scene();
@@ -302,9 +295,21 @@ function SpaceScene() {
         scene.environment = pmrem.fromScene(envScene, 0.06).texture;
       }
 
-      // ---------- ISS: truss + four solar wings ----------
-      const panelMat = new THREE.MeshStandardMaterial({ color: 0x1a2b52, metalness: 0.82, roughness: 0.28, emissive: 0x0a1730, emissiveIntensity: 0.45 });
-      const cellLineMat = new THREE.MeshStandardMaterial({ color: 0x35538f, metalness: 0.7, roughness: 0.35, emissive: 0x1b3560, emissiveIntensity: 0.8 });
+      // ISS
+      const panelMat = new THREE.MeshStandardMaterial({
+        color: 0x1a2b52,
+        metalness: 0.82,
+        roughness: 0.28,
+        emissive: 0x0a1730,
+        emissiveIntensity: 0.45,
+      });
+      const cellLineMat = new THREE.MeshStandardMaterial({
+        color: 0x35538f,
+        metalness: 0.7,
+        roughness: 0.35,
+        emissive: 0x1b3560,
+        emissiveIntensity: 0.8,
+      });
       const trussMat = new THREE.MeshStandardMaterial({ color: 0xc2c8d0, metalness: 0.94, roughness: 0.36 });
       const solarWing = (len: number, wid: number, strips: number) => {
         const g = new THREE.Group();
@@ -364,11 +369,13 @@ function SpaceScene() {
         station.add(rad);
       }
 
-      // ---------- tether ----------
       {
         const a = new THREE.Vector3(10.4, 6.2, -10.2);
         const b = new THREE.Vector3(6.65, 1.5, 0.9);
-        const mid = a.clone().lerp(b, 0.5).add(new THREE.Vector3(0, -2.0, 0.9));
+        const mid = a
+          .clone()
+          .lerp(b, 0.5)
+          .add(new THREE.Vector3(0, -2.0, 0.9));
         const curve = new THREE.CatmullRomCurve3([a, mid, b]);
         scene.add(
           new THREE.Mesh(
@@ -378,7 +385,6 @@ function SpaceScene() {
         );
       }
 
-      // ---------- astronaut ----------
       const astroG = new THREE.Group();
       astroG.position.set(7.0, 1.0, 1.4);
       scene.add(astroG);
@@ -410,15 +416,24 @@ function SpaceScene() {
           // Skinned bounds are the truth for rigged models (geometry bboxes lie).
           model.updateMatrixWorld(true);
           const measure = () => {
-            let minY = Infinity, maxY = -Infinity, minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+            let minY = Infinity,
+              maxY = -Infinity,
+              minX = Infinity,
+              maxX = -Infinity,
+              minZ = Infinity,
+              maxZ = -Infinity;
             model.traverse((o) => {
               const sm = o as import("three").SkinnedMesh;
               if (sm.isSkinnedMesh && sm.computeBoundingBox) {
                 sm.computeBoundingBox();
-                const bb = sm.boundingBox!.clone().applyMatrix4(sm.matrixWorld);
-                minY = Math.min(minY, bb.min.y); maxY = Math.max(maxY, bb.max.y);
-                minX = Math.min(minX, bb.min.x); maxX = Math.max(maxX, bb.max.x);
-                minZ = Math.min(minZ, bb.min.z); maxZ = Math.max(maxZ, bb.max.z);
+                if (!sm.boundingBox) return;
+                const bb = sm.boundingBox.clone().applyMatrix4(sm.matrixWorld);
+                minY = Math.min(minY, bb.min.y);
+                maxY = Math.max(maxY, bb.max.y);
+                minX = Math.min(minX, bb.min.x);
+                maxX = Math.max(maxX, bb.max.x);
+                minZ = Math.min(minZ, bb.min.z);
+                maxZ = Math.max(maxZ, bb.max.z);
               }
             });
             return { minY, maxY, minX, maxX, minZ, maxZ };
@@ -449,17 +464,22 @@ function SpaceScene() {
         },
       );
 
-      // ---------- post ----------
       const composer = new EffectComposer(renderer);
       composer.addPass(new RenderPass(scene, camera));
       const gtao = new GTAOPass(scene, camera, host.clientWidth, host.clientHeight);
       gtao.output = GTAOPass.OUTPUT.Default;
-      gtao.updateGtaoMaterial({ radius: 0.3, distanceExponent: 1.6, thickness: 1.6, scale: 1.0, samples: 16, distanceFallOff: 1.0 });
+      gtao.updateGtaoMaterial({
+        radius: 0.3,
+        distanceExponent: 1.6,
+        thickness: 1.6,
+        scale: 1.0,
+        samples: 16,
+        distanceFallOff: 1.0,
+      });
       composer.addPass(gtao);
       composer.addPass(new UnrealBloomPass(new THREE.Vector2(host.clientWidth, host.clientHeight), 0.26, 0.55, 0.86));
       composer.addPass(new OutputPass());
 
-      // ---------- interaction ----------
       const pointer = new THREE.Vector2(0, 0);
       const onPointerMove = (e: PointerEvent) => {
         pointer.x = (e.clientX / window.innerWidth) * 2 - 1;
@@ -529,8 +549,9 @@ function SpaceScene() {
         scene.traverse((o) => {
           const mesh = o as import("three").Mesh;
           if (mesh.geometry) mesh.geometry.dispose();
-          const mats = Array.isArray(mesh.material) ? mesh.material : mesh.material ? [mesh.material] : [];
-          for (const m of mats) (m as import("three").Material).dispose();
+          const raw = mesh.material;
+          const mats: (import("three").Material | undefined)[] = Array.isArray(raw) ? raw : [raw];
+          for (const m of mats) m?.dispose();
         });
       };
     })().catch((err) => {

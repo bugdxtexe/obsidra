@@ -1,8 +1,4 @@
-// Package scannerparse contains pure parsers for scanner artifacts
-// (nmap XML, nuclei JSONL, SARIF) and lockfiles (requirements.txt,
-// package-lock.json, go.mod/go.sum, Cargo.lock). It has no database or
-// server dependencies and uses only the standard library; callers map
-// the returned Asset/Finding/PackageDep values onto their own shapes.
+// Package scannerparse has pure parsers for scanner artifacts and lockfiles.
 package scannerparse
 
 import (

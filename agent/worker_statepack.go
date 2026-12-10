@@ -8,12 +8,9 @@ import (
 	"obsidra/db"
 )
 
-// Fresh-context worker mode (opt-in): instead of resuming the prior transcript
-// for a re-run intent, the worker starts a clean session and receives this
-// state pack. Authenticated browser/HTTP state lives server-side (browser
-// lease, recording proxy), so cookies and tokens survive the restart — what
-// is dropped is the transcript bulk that made median call context ~56k tokens.
-// Tradeoff: skill-gated tool unlocks seeded from history are not replayed.
+// Fresh-context mode (opt-in): a re-run intent starts clean and receives this
+// state pack instead of the transcript. Auth state lives server-side, so chains
+// continue; skill unlocks seeded from history are lost.
 
 const statePackMaxRunes = 2400
 

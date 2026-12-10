@@ -8,10 +8,7 @@ import (
 	"strings"
 )
 
-// ffuf JSON output (`ffuf -of json`): {"command": "...", "results": [
-// {"status":200,"length":1234,"words":10,"lines":3,"content-type":"text/html; charset=UTF-8",
-//  "duration":123,"resultfile":"","url":"https://example.com/admin","host":"example.com",
-//  "position":42,"error":""}, ...]}
+// ParseFFUFJSON reads `ffuf -of json` output.
 
 type ffufOutput struct {
 	Command string `json:"command"`

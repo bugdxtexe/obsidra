@@ -80,8 +80,7 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
           "peer-data-[variant=inset]:border",
           "[--dashboard-header-height:--spacing(12)]",
           "min-w-0 min-h-0 overflow-x-clip",
-          // Let the orbital background show through the shell; panels and cards
-          // keep their own surfaces so content stays readable.
+          // Let the orbital background show through; panels keep their surfaces.
           "bg-transparent",
         )}
       >

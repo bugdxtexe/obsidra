@@ -9,12 +9,8 @@ import (
 	"time"
 )
 
-// TestOpenUsesWALJournalMode: the traffic index must run in WAL mode with
-// synchronous=NORMAL. Under DELETE+FULL, commits on a multi-GB index took
-// 1.4–21s (stage-timed 2026-12-09: FTS insert ~30ms, commit ~6–13s), each
-// hold starving recordBounded into drops and stalling proxied responses.
-// WAL+NORMAL makes commits append-only without per-commit fsync of the
-// main file; readers never block the writer's commit.
+// TestOpenUsesWALJournalMode: WAL + NORMAL, autocheckpoint off; the commit cost
+// under DELETE+FULL was 1.4-21s on a multi-GB index.
 func TestOpenUsesWALJournalMode(t *testing.T) {
 	tr, _ := openTraffic(t)
 	var mode string
@@ -44,12 +40,8 @@ func TestOpenUsesWALJournalMode(t *testing.T) {
 	}
 }
 
-// TestSecondaryInstancePendingOnlySweep: per-task jump/egress-pool capture
-// proxies open secondary Traffic instances on the main instance's index
-// file. A secondary must not run its own FTS worker or integrity scan
-// (two workers racing the same pending table with multi-second commits
-// starved record() process-wide); it records pending text only, and the
-// owning instance's worker indexes it via the pending sweep.
+// TestSecondaryInstancePendingOnlySweep: a secondary shared-index instance must
+// not run its own FTS worker; the owning instance sweeps its pending rows.
 func TestSecondaryInstancePendingOnlySweep(t *testing.T) {
 	dir := t.TempDir()
 	tr, err := Open(dir, "127.0.0.1:0")
@@ -96,14 +88,8 @@ func TestSecondaryInstancePendingOnlySweep(t *testing.T) {
 	}
 }
 
-// TestSinkResponseQueuesRecordWhenWriterBusy pins the data-plane contract:
-// recording is best-effort observability queued behind the writer, never
-// stalling a proxied response. Live evidence (2026-12-09): the recording
-// proxy hung every request because record() blocked on the writer lock /
-// a locked SQLite index while holding the response hostage in
-// sink.Response; multi-second FTS commits then starved even bounded
-// waits into drops. The sink now enqueues and returns immediately; the
-// recorder goroutine records once the writer frees up.
+// TestSinkResponseQueuesRecordWhenWriterBusy pins the contract: recording is
+// queued behind the writer and never stalls a proxied response.
 func TestSinkResponseQueuesRecordWhenWriterBusy(t *testing.T) {
 	tr, _ := openTraffic(t)
 	s := &sink{t: tr}
@@ -143,9 +129,8 @@ func TestSinkResponseQueuesRecordWhenWriterBusy(t *testing.T) {
 	}
 }
 
-// TestSinkEnqueueDropsWhenQueueFull: sustained writer overload beyond
-// queue capacity drops recordings (counted) instead of ever blocking
-// the proxied response path.
+// TestSinkEnqueueDropsWhenQueueFull: a full queue drops and counts instead of
+// blocking the response path.
 func TestSinkEnqueueDropsWhenQueueFull(t *testing.T) {
 	tr, _ := openTraffic(t)
 	s := &sink{t: tr}
@@ -164,9 +149,8 @@ func TestSinkEnqueueDropsWhenQueueFull(t *testing.T) {
 	}
 }
 
-// lockHoldingConn opens a raw second connection to the same index file and
-// holds a RESERVED write lock on it, simulating a long writer (integrity
-// scan / stuck maintenance transaction) in another pooled connection.
+// lockHoldingConn holds a RESERVED write lock on the index from a second
+// connection, simulating a long writer.
 func lockHoldingConn(t *testing.T, dir string) (*sql.Conn, context.CancelFunc) {
 	t.Helper()
 	raw, err := sql.Open("sqlite", "file:"+filepath.Join(dir, "_index", "index.sqlite")+"?_pragma=busy_timeout(0)")
@@ -192,11 +176,7 @@ func lockHoldingConn(t *testing.T, dir string) (*sql.Conn, context.CancelFunc) {
 	return conn, cancel
 }
 
-// TestEnsureFTSHealthySkipFlag: shared-index instances (per-task jump /
-// egress-pool capture proxies open a second Traffic on the same dir) must
-// not run the integrity check at all — on a multi-GB index the check's
-// write statement holds the SQLite RESERVED lock for minutes, starving
-// every record() on the main instance.
+// TestEnsureFTSHealthySkipFlag: shared-index instances skip the integrity check.
 func TestEnsureFTSHealthySkipFlag(t *testing.T) {
 	tr, dir := openTraffic(t)
 	_, release := lockHoldingConn(t, dir)
@@ -218,12 +198,8 @@ func TestEnsureFTSHealthySkipFlag(t *testing.T) {
 	}
 }
 
-// TestEnsureFTSHealthySkipsWhenLockedAndHuge: the integrity-check INSERT
-// scans the whole FTS b-tree while holding the write lock. On a multi-GB
-// index that is unbounded runtime, so the check must skip fast (a) when
-// the DB is locked by another connection (busy_timeout=0 fast-fail, not a
-// 30s busy wait) and (b) when the index exceeds the size guard. A skipped
-// check reports healthy — the pre-existing degradation path.
+// TestEnsureFTSHealthySkipsWhenLockedAndHuge: the scan holds the write lock for
+// unbounded time on a multi-GB index, so size must skip it.
 func TestEnsureFTSHealthySkipsWhenLockedAndHuge(t *testing.T) {
 	tr, dir := openTraffic(t)
 	_, release := lockHoldingConn(t, dir)

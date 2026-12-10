@@ -143,10 +143,8 @@ func TestDeferredLockedToolRejected(t *testing.T) {
 	}
 }
 
-// TestSearchExtraToolsPromotesUnlockedToolForDirectCall proves the core fix:
-// discovering an unlocked deferred tool via SearchExtraTools appends its real
-// flat schema to the model's tool list on the next turn (preserving existing
-// prefix order), so the model can call it directly without ExecuteExtraTool.
+// TestSearchExtraToolsPromotesUnlockedToolForDirectCall: discovery appends the
+// real flat schema to req.Tools on the next turn, preserving prefix order.
 func TestSearchExtraToolsPromotesUnlockedToolForDirectCall(t *testing.T) {
 	turns := [][]llm.StreamEvent{
 		toolTurn("s1", tool.SearchExtraToolsName, `{"query":"select:echo"}`),

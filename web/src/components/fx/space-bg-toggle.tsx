@@ -18,12 +18,8 @@ export function spaceBgEnabled(): boolean {
 }
 
 /**
- * Opt-in switch for the orbital EVA 3D background.
- *
- * Off by default: the scene streams a ~16MB rigged model, runs GTAO + bloom and
- * a continuous render loop, which is real GPU cost on a laptop. Nothing loads
- * while it is off — the canvas, the model and the textures are only fetched
- * after this is switched on.
+ * Opt-in switch for the 3D background. Off by default: it streams a ~16MB model
+ * and a continuous render loop, which is real GPU cost on a laptop.
  */
 export function SpaceBgToggle() {
   const [enabled, setEnabled] = React.useState(false);
@@ -57,10 +53,7 @@ export function SpaceBgToggle() {
           : "Enable the 3D orbital background (heavier: loads a 16MB model)"
       }
     >
-      <OrbitIcon
-        aria-hidden="true"
-        className={enabled ? "text-signal" : "text-muted-foreground"}
-      />
+      <OrbitIcon aria-hidden="true" className={enabled ? "text-signal" : "text-muted-foreground"} />
     </Button>
   );
 }

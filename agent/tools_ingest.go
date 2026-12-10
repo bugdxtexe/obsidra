@@ -14,12 +14,9 @@ import (
 	"obsidra/scannerparse"
 )
 
-// Scanner-artifact ingest tools: parse structured scanner output files
-// (nmap XML, nuclei JSONL, SARIF, ffuf JSON, subfinder text, dependency
-// lockfiles) into assets and facts deterministically, instead of asking
-// the model to eyeball raw output and re-type it. Parsers live in
-// obsidra/scannerparse. High/critical nuclei & SARIF findings are also
-// promoted to real finding records via the FindingRecorder.
+// Scanner-artifact ingest: deterministic parsers writing assets and facts,
+// instead of the model re-typing raw scanner output. High/critical nuclei and
+// SARIF findings are also promoted to finding records.
 
 const maxIngestFacts = 50
 

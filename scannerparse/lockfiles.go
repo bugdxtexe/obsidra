@@ -8,10 +8,8 @@ import (
 	"strings"
 )
 
-// ParseLockfiles extracts dependencies from lockfiles keyed by filename.
-// Supported basenames: requirements.txt (pypi), package-lock.json (npm),
-// go.mod and go.sum (go), Cargo.lock (cargo). Keys are visited in sorted
-// order so output is deterministic; Source carries the original key.
+// ParseLockfiles extracts dependencies from lockfiles keyed by filename:
+// requirements.txt, package-lock.json, go.mod/go.sum, Cargo.lock.
 func ParseLockfiles(files map[string]string) []PackageDep {
 	keys := make([]string, 0, len(files))
 	for k := range files {

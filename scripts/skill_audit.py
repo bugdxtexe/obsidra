@@ -1,52 +1,13 @@
 #!/usr/bin/env python3
-"""Canonical skill audit for Obsidra's skills/ library.
+"""Audit skills/*/SKILL.md frontmatter.
 
-Modeled on Decepticon's docs/skill-schema.md discipline (required
-frontmatter, unique names, CI-failing audit), adapted to Obsidra's actual
-frontmatter format, as used by e.g. skills/finding-report-writing/SKILL.md:
+Errors fail the build: missing/unparseable frontmatter, name missing, name not
+equal to the directory slug, duplicate name, missing description, depends_on
+pointing at a non-existent or self skill. Warnings (missing category, rare
+category, short description) do not fail.
 
-    ---
-    name: finding-report-writing
-    category: methodology
-    description: Per-finding report contract ...
-    depends_on: [triage-validity, evidence-templates]
-    ---
-
-Python 3 standard library only (no PyYAML): the leading ``---`` block is
-parsed by hand, supporting ``key: value`` scalars (plain or quoted),
-inline lists (``[a, b]``), block lists (``- item`` lines), block scalars
-(``>`` / ``|`` and variants), and one level of indented nested keys
-(e.g. a ``metadata:`` mapping, whose keys are NOT top-level keys).
-
-Checks
-------
-Errors (exit 1 iff at least one error is found):
-
-  missing_skill_md        a skills/<slug>/ directory without SKILL.md
-  missing_frontmatter     SKILL.md does not start with a --- block
-  unparseable_frontmatter --- block is unclosed, has a malformed top-level
-                          line, a duplicate top-level key, or is not UTF-8
-  missing_name            `name` absent or empty
-  duplicate_name          `name` used by more than one skill
-  name_slug_mismatch      `name` != the directory slug
-  missing_description     `description` absent or empty
-  broken_depends_on       a `depends_on` entry (list or scalar) that does
-                          not reference an existing skill name
-  self_dependency         a skill that depends on itself
-
-Warnings (never affect the exit code):
-
-  missing_category        `category` absent or empty
-  rare_category           category value used by <= 2 skills in the corpus
-                          (observed categories are tallied; a rare value
-                          within edit distance 2 of a frequent category is
-                          called out as a possible typo)
-  short_description       `description` shorter than 40 characters
-
-Usage:
-    python3 scripts/skill_audit.py [--json] [skills_dir]
-
-Exit code is 1 iff errors > 0, otherwise 0.
+Stdlib only: the leading ``---`` block is parsed by hand (plain/quoted scalars,
+inline and block lists, block scalars, one level of nested keys).
 """
 
 import argparse
@@ -63,10 +24,7 @@ TYPO_EDIT_DISTANCE = 2
 KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(?:[ \t]+(.*))?$")
 BLOCK_SCALAR_STYLES = {">", ">-", ">+", "|", "|-", "|+"}
 
-
-# --------------------------------------------------------------------------
 # Minimal YAML-subset frontmatter parser
-# --------------------------------------------------------------------------
 
 def unquote(value):
     """Strip one layer of surrounding single/double quotes, if present."""
@@ -82,7 +40,6 @@ def unquote(value):
     if len(value) >= 2 and value[0] == "'" and value[-1] == "'":
         return value[1:-1].replace("''", "'")
     return value
-
 
 def split_inline_list(inner):
     """Split the inside of ``[a, b, "c, d"]`` on commas outside quotes."""
@@ -118,7 +75,6 @@ def split_inline_list(inner):
         items.append(tail)
     return [unquote(item) for item in items]
 
-
 def parse_scalar_or_list(raw):
     """Parse an inline value: ``[a, b]`` -> list, quoted -> unquoted str."""
     raw = raw.strip()
@@ -132,7 +88,6 @@ def parse_scalar_or_list(raw):
     if raw in ("", "~", "null", "Null", "NULL"):
         return ""
     return unquote(raw)
-
 
 def parse_frontmatter(text):
     """Parse the leading --- block of ``text``.
@@ -251,10 +206,8 @@ def parse_frontmatter(text):
         return data, "unparseable_frontmatter", problems
     return data, None, []
 
-
-# --------------------------------------------------------------------------
 # Normalisation helpers
-# --------------------------------------------------------------------------
+#
 
 def as_scalar(value):
     """Coerce a parsed value to a scalar string for name/description/etc."""
@@ -263,7 +216,6 @@ def as_scalar(value):
     if isinstance(value, list):
         return ", ".join(str(v) for v in value)
     return str(value).strip()
-
 
 def as_list(value):
     """Coerce a parsed value to a list of entries (for depends_on)."""
@@ -281,7 +233,6 @@ def as_list(value):
         return [unquote(p) for p in parts if p.strip()]
     return [text]
 
-
 def edit_distance(a, b):
     """Levenshtein distance (small strings only)."""
     if a == b:
@@ -295,10 +246,8 @@ def edit_distance(a, b):
         prev = cur
     return prev[-1]
 
-
-# --------------------------------------------------------------------------
 # Audit
-# --------------------------------------------------------------------------
+#
 
 def audit(skills_dir):
     """Audit ``skills_dir``; return (errors, warnings) as (rule, path, msg)."""
@@ -421,7 +370,6 @@ def audit(skills_dir):
 
     return errors, warnings
 
-
 def format_groups(items):
     """Group (rule, path, message) triples by rule, preserving order."""
     grouped = defaultdict(list)
@@ -437,7 +385,6 @@ def format_groups(items):
         for path, message in entries:
             lines.append("  %s: %s" % (path, message))
     return lines
-
 
 def main(argv=None):
     parser = argparse.ArgumentParser(
@@ -480,7 +427,6 @@ def main(argv=None):
         print("\n".join(out))
 
     return 1 if errors else 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

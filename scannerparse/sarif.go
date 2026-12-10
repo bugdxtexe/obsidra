@@ -64,13 +64,8 @@ type sarifLog struct {
 	Runs []sarifRun `json:"runs"`
 }
 
-// ParseSARIF parses a SARIF 2.1.0 log. Each result becomes a Finding:
-// level error/warning/note/none maps to high/medium/low/info (absent
-// level falls back to the rule's defaultConfiguration, then to
-// warning, per the SARIF default). The title is looked up from the
-// run's tool driver rules (shortDescription, then name, then the rule
-// id). URL carries the primary location as uri:startLine:startColumn
-// with whichever region parts are present.
+// ParseSARIF parses SARIF 2.1.0: level maps to severity, with the rule's
+// defaultConfiguration as fallback.
 func ParseSARIF(data []byte) ([]Finding, error) {
 	var log sarifLog
 	if err := json.Unmarshal(data, &log); err != nil {

@@ -54,12 +54,8 @@ type nmapScript struct {
 	Output string `xml:"output,attr"`
 }
 
-// ParseNmapXML parses `nmap -oX` output. One Asset is emitted per open
-// port (a host with no ports yields a single port-0 asset). Scripts
-// whose id contains "vuln" (case-insensitive), on ports or on the host,
-// become Findings: a CVSS score in the script output sets the severity,
-// otherwise output containing "VULNERABLE" is at least medium, output
-// mentioning a CVE is low, and anything else is unknown.
+// ParseNmapXML parses `nmap -oX` output: one Asset per open port, plus a
+// Finding per vuln script.
 func ParseNmapXML(data []byte) ([]Asset, []Finding, error) {
 	var run nmapRun
 	if err := xml.Unmarshal(data, &run); err != nil {

@@ -130,18 +130,11 @@ const (
 	// reclaimBudget caps one background reclamation. Deleting a busy host can free
 	// gigabytes, and the next deletion resumes wherever this one stopped.
 	reclaimBudget = 5 * time.Minute
-	// ftsIntegrityTimeout bounds the boot-time FTS integrity scan. The check
-	// is a write statement (INSERT ... VALUES('integrity-check')) that holds
-	// the SQLite RESERVED lock for the whole scan — minutes on a multi-GB
-	// index — starving every record(). On timeout it degrades to skipped
-	// (the pre-existing non-corruption path), now deliberate and bounded.
-	// Context deadlines do not reliably interrupt modernc's busy wait, so
-	// this is a backstop behind two deterministic guards in
-	// ensureFTSHealthy: the size cap and busy_timeout=0 fast-fail.
+	// ftsIntegrityTimeout bounds the boot-time FTS integrity scan, a write
+	// statement that holds SQLite's RESERVED lock for the whole scan.
 	ftsIntegrityTimeout = 20 * time.Second
-	// ftsIntegrityMaxBytes caps the index size eligible for a boot-time
-	// integrity scan. Above it the scan's runtime (and lock hold) is
-	// unbounded, so the check is skipped with a log line instead.
+	// ftsIntegrityMaxBytes skips the integrity scan on large indexes, where its
+	// runtime and lock hold are unbounded.
 	ftsIntegrityMaxBytes = 2 << 30
 )
 
@@ -155,11 +148,7 @@ type Traffic struct {
 	// cleanShutdown reports that the previous process closed the index cleanly,
 	// which is what allows the whole-index FTS integrity scan to be skipped.
 	cleanShutdown bool
-	// skipFTSIntegrity marks a secondary Traffic instance sharing the main
-	// instance's index file (per-task jump / egress-pool capture proxies).
-	// The owning instance runs the integrity check; a second instance
-	// running it holds the SQLite write lock for the whole scan on a
-	// multi-GB index and starves every record() on the main instance.
+	// skipFTSIntegrity marks a secondary instance sharing the main index file.
 	skipFTSIntegrity bool
 	// ftsPendingOnly is set on secondary shared-index instances: record()
 	// persists pending FTS text but enqueues no local index job (there is
@@ -188,9 +177,7 @@ type Traffic struct {
 	// degrades to unsupported rather than erroring.
 	fts  bool
 	ftsq *ftsQueue
-	// recordQueue/recorderDone: the async recorder goroutine's input and
-	// completion signal (see enqueueRecord/recorderLoop). Nil queue on
-	// zero-value Traffic falls back to synchronous recording.
+	// recordQueue/recorderDone: the async recorder goroutine's input and exit.
 	recordQueue  chan *mproxy.Flow
 	recorderDone chan struct{}
 	// reaping tracks background reclamation of legacy trees and index space, so
@@ -255,21 +242,12 @@ type HostTrafficPolicy struct {
 
 // OpenOptions tunes Traffic construction.
 type OpenOptions struct {
-	// SkipFTSIntegrityCheck skips the boot-time FTS integrity scan. Set it
-	// on secondary instances that share the main instance's index file
-	// (per-task jump / egress-pool capture proxies): the scan's write
-	// statement holds the SQLite RESERVED lock for its whole duration,
-	// which on a multi-GB index is minutes and starves record() on the
-	// owning instance. The owning instance still runs the check.
+	// SkipFTSIntegrityCheck skips the boot-time FTS integrity scan on secondary
+	// instances sharing the main index; the owning instance runs it.
 	SkipFTSIntegrityCheck bool
-	// SecondaryInstance marks a Traffic instance sharing the owning
-	// instance's index file (per-task jump / egress-pool capture proxies
-	// on the same data dir). Secondaries skip the integrity scan, run no
-	// FTS worker and no WAL checkpoint loop, and record pending-only:
-	// their exchanges' pending rows are indexed by the owning instance's
-	// single FTS worker via its periodic sweep. Running a second FTS
-	// worker + checkpoint loop per secondary made multi-second index
-	// commits from every instance contend for the same writer lock.
+	// SecondaryInstance marks a Traffic instance sharing the owning instance's
+	// index file (jump / egress-pool proxies): no FTS worker, no checkpoint loop,
+	// pending rows only.
 	SecondaryInstance bool
 }
 
@@ -492,16 +470,8 @@ func (t *Traffic) initIndex() error {
 	defer conn.Close()
 	// Re-applied rather than left to the DSN so the bare-DSN fallback in Open is
 	// still correct: journal_mode persists in the file header, which is what every
-	// later connection reads. WAL+NORMAL: commits append to the WAL without
-	// fsyncing the main file and readers never block the writer's commit —
-	// under DELETE+FULL, commits on a multi-GB index measured 1.4–15s
-	// (stage-timed), each hold starving recordBounded into drops. The
-	// traffic index is a search cache over evidence snapshots+blobs in
-	// Postgres/filesystem, so NORMAL's last-transactions rollback on OS
-	// crash is an acceptable trade for killing commit latency.
-	// Autocheckpoint is disabled for the same reason: a commit crossing
-	// the WAL threshold pays the whole checkpoint inside the writer
-	// transaction (measured seconds), so walCheckpointLoop owns it.
+	// WAL + synchronous=NORMAL: commits append to the WAL without fsyncing the
+	// main file, and readers never block the writer's commit.
 	for _, p := range []string{`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=30000`, `PRAGMA synchronous=NORMAL`, `PRAGMA cache_size=-65536`, `PRAGMA wal_autocheckpoint=0`} {
 		if _, err := conn.ExecContext(ctx, p); err != nil {
 			return err
@@ -581,10 +551,8 @@ func (t *Traffic) ensureFTSHealthy(ctx context.Context, conn *sql.Conn, cleanShu
 		log.Printf("[traffic] skipping full-text integrity check: previous shutdown was clean")
 		return true
 	}
-	// Size guard: the scan's cost is unbounded on a multi-GB index and it
-	// holds the write lock throughout, so large installs skip it outright
-	// (the check exists for unclean-shutdown corruption, which a busy
-	// error or a later failed query will surface anyway).
+	// Size guard: skip the scan on multi-GB indexes, where it holds the write
+	// lock for an unbounded time.
 	if fi, err := os.Stat(filepath.Join(t.dir, "_index", "index.sqlite")); err == nil && fi.Size() > ftsIntegrityMaxBytes {
 		log.Printf("[traffic] skipping full-text integrity check: index is %d bytes (scan too costly at this size)", fi.Size())
 		return true
@@ -593,12 +561,8 @@ func (t *Traffic) ensureFTSHealthy(ctx context.Context, conn *sql.Conn, cleanShu
 	defer func() {
 		log.Printf("[traffic] full-text integrity check finished in %s", time.Since(started).Round(time.Millisecond))
 	}()
-	// Fast-fail when another connection holds the write lock: with the
-	// default busy_timeout=30000 this INSERT would sit in SQLite's busy
-	// handler for the full 30s (context cancellation does not interrupt
-	// the modernc busy wait), delaying boot and then reporting skipped
-	// anyway. busy_timeout=0 makes the locked case immediate; the pinned
-	// conn's timeout is restored for later init use.
+	// Fast-fail when another connection holds the write lock: the default
+	// busy_timeout would park this INSERT in SQLite's busy handler for 30s.
 	if _, err := conn.ExecContext(ctx, `PRAGMA busy_timeout=0`); err == nil {
 		defer func() {
 			_, _ = conn.ExecContext(context.Background(), `PRAGMA busy_timeout=30000`)
@@ -1195,9 +1159,7 @@ func (s *sink) Response(f *mproxy.Flow) {
 			}
 		}
 	}
-	// Queued: recording runs before go-mitmproxy replies to the client, so
-	// the sink must never wait on the writer — enqueue and let the recorder
-	// goroutine serialize writes behind FTS/checkpoint stalls instead.
+	// Queued: the sink must never wait on the writer, so enqueue and return.
 	s.t.enqueueRecord(f)
 }
 
@@ -1785,34 +1747,23 @@ func pathExt(path string) string {
 	return path[i:]
 }
 
-// record persists one exchange under the writer lock. Direct callers
-// (tests, imports) keep the blocking semantics; the proxy sink uses
-// enqueueRecord so recording can never stall a proxied response.
+// record persists one exchange under the writer lock; the proxy sink uses
+// enqueueRecord instead.
 func (t *Traffic) record(f *mproxy.Flow) {
 	t.wmu.Lock()
 	defer t.wmu.Unlock()
 	t.recordLocked(f)
 }
 
-// errRecordQueueFull marks a recording dropped because the recorder
-// queue was full (sustained writer overload). Recording is
-// observability; it is never worth stalling a proxied response behind
-// index contention.
+// errRecordQueueFull counts a recording dropped on a full recorder queue.
 var errRecordQueueFull = errors.New("traffic recording dropped: recorder queue full")
 
-// recordQueueCap bounds queued-but-unrecorded exchanges per Traffic
-// instance. At burst rates (~50/s) this absorbs ~40s of writer stalls
-// (checkpoint copies, FTS backlogs) before dropping.
+// recordQueueCap bounds queued exchanges per instance, about 40s of stall at
+// burst rates.
 const recordQueueCap = 2048
 
-// enqueueRecord hands f to the recorder goroutine without ever blocking
-// the proxied response. The recorder serializes all writes (records and,
-// via the FTS queue, indexing) so a multi-second writer transaction —
-// measured FTS commits of 1.4–38s on the production index — delays
-// recording visibility instead of stalling traffic. Only a full queue
-// (sustained overload beyond writer throughput) drops, counted via
-// noteRecordFailure. A nil queue (zero-value Traffic) falls back to
-// synchronous recording.
+// enqueueRecord hands f to the recorder goroutine without blocking the
+// proxied response; only a full queue drops.
 func (t *Traffic) enqueueRecord(f *mproxy.Flow) {
 	if t.recordQueue == nil {
 		t.record(f)
@@ -1828,9 +1779,7 @@ func (t *Traffic) enqueueRecord(f *mproxy.Flow) {
 	}
 }
 
-// recorderLoop is the single consumer of recordQueue: it owns all
-// recording writes for this instance, so FTS indexing and checkpoint
-// stalls delay queued recordings instead of proxied responses.
+// recorderLoop is the single consumer of recordQueue.
 func (t *Traffic) recorderLoop() {
 	defer close(t.recorderDone)
 	for f := range t.recordQueue {
@@ -1938,9 +1887,7 @@ VALUES(?,?,?,?,?,?,?)`,
 				job = &ftsJob{rowid: rowid, id: id}
 			}
 		} else if t.ftsPendingOnly {
-			// Secondary shared-index instance: persist the pending text
-			// only; the owning instance's FTS worker indexes it via its
-			// periodic sweep. Never insert into ex_fts here.
+			// Secondary shared-index instance: pending rows only, never ex_fts.
 			if _, err := tx.Exec(`INSERT OR REPLACE INTO ex_fts_pending(rowid,id,content) VALUES(?,?,?)`, rowid, id, idx); err != nil {
 				log.Printf("[traffic] full-text pending write failed; recording the exchange without it: %v", err)
 				t.noteRecordFailure(err)
