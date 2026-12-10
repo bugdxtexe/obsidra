@@ -19,7 +19,7 @@ func TestMosaicSyncHonoursTheGlobalBlockList(t *testing.T) {
 	as := s.m.Assets()
 	synced := map[string]int{}
 
-	reason := s.msIngest(as, msHost{Host: blocked, IPs: []string{"203.0.113.9"}}, synced)
+	reason := s.msIngest(as, msHost{Host: blocked, IPs: []string{"203.0.113.9"}}, synced, map[string]bool{"subdomain": true, "service": true, "ip": true, "endpoint": true})
 	if reason == "" {
 		t.Fatal("a subdomain on the global block-list must be refused by the mosaic sync, not silently written")
 	}
@@ -35,7 +35,7 @@ func TestMosaicSyncHonoursTheGlobalBlockList(t *testing.T) {
 	}
 
 	// Control: an allowed host syncs and persists.
-	if reason := s.msIngest(as, msHost{Host: allowed, IPs: []string{"203.0.113.10"}}, synced); reason != "" {
+	if reason := s.msIngest(as, msHost{Host: allowed, IPs: []string{"203.0.113.10"}}, synced, map[string]bool{"subdomain": true, "service": true, "ip": true, "endpoint": true}); reason != "" {
 		t.Fatalf("allowed host refused: %s", reason)
 	}
 	if synced["subdomain"] != 1 {

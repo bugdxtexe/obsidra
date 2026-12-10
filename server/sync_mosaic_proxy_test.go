@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -14,6 +15,8 @@ import (
 // fakeMosaicMCP serves the subset of MCP the proxy handlers use:
 // initialize, tools/list, tools/call (list_verified_hosts, host_detail,
 // source_health) with JSON text results, mirroring mosaic's Python server.
+func itoa(v int) string { return strconv.Itoa(v) }
+
 func fakeMosaicMCP(t *testing.T) *httptest.Server {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -45,7 +48,20 @@ func fakeMosaicMCP(t *testing.T) *httptest.Server {
 			var text string
 			switch req.Params.Name {
 			case "list_verified_hosts":
-				text = `{"hosts":[{"host":"shop.epicgames.com","ips":["1.2.3.4"],"ports":[22,443],"sources":["bbot"],"attrs":{"title":"Shop"}}],"total":1,"offset":0,"limit":100}`
+				offset := int(req.Params.Arguments["offset"].(float64))
+				limit := int(req.Params.Arguments["limit"].(float64))
+				all := []string{
+					`{"host":"shop.epicgames.com","ips":["1.2.3.4"],"ports":[22,443],"sources":["bbot"],"attrs":{"title":"Shop","url":"https://shop.epicgames.com/"}}`,
+					`{"host":"other.epicgames.com","ips":["5.6.7.8"],"ports":[],"sources":["crtsh"],"attrs":{}}`,
+				}
+				if offset > len(all) {
+					offset = len(all)
+				}
+				end := offset + limit
+				if end > len(all) {
+					end = len(all)
+				}
+				text = `{"hosts":[` + strings.Join(all[offset:end], ",") + `],"total":2,"offset":` + itoa(offset) + `,"limit":` + itoa(limit) + `}`
 			case "target_detail":
 				text = `{"root":"epicgames.com","program":"epicgames","rules":[{"kind":"allow_wildcard","pattern":"*.epicgames.com","rule_id":"r1"}],"identify_header":{"X-Bug-Bounty":"Hackerone-x"}}`
 			case "list_findings":
@@ -279,5 +295,39 @@ func TestMosaicProxyFindingsAndScreenshot(t *testing.T) {
 	s.syncMSHostScreenshot(rec3, req3)
 	if rec3.Code != 404 {
 		t.Fatalf("missing screenshot should 404, got %d body=%s", rec3.Code, rec3.Body.String())
+	}
+}
+
+func TestMosaicSyncAssetTypeAndChangedOnlyFilters(t *testing.T) {
+	s := ssTestServer(t)
+	fake := fakeMosaicMCP(t)
+	installMosaicDatasource(t, s, fake.URL+"/mcp")
+
+	run := func(body string) map[string]any {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/api/sync/mosaic/sync", strings.NewReader(body))
+		s.syncMSRun(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("sync status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+
+	// asset-type filter: subdomain only -> no services/endpoints/other-host services counted for types filtered out
+	out := run(`{"targets":["epicgames.com"],"create_company":true,"page_size":2,"asset_types":["subdomain"]}`)
+	synced := out["synced"].(map[string]any)
+	if synced["subdomain"].(float64) != 2 || synced["service"].(float64) != 0 || synced["endpoint"].(float64) != 0 {
+		t.Fatalf("asset-type filter wrong: %v", synced)
+	}
+
+	// changed-only: fake scan_diff lists shop+admin-dev as new; only shop.epicgames.com is in hosts
+	out2 := run(`{"targets":["epicgames.com"],"create_company":true,"page_size":2,"only_new":true}`)
+	synced2 := out2["synced"].(map[string]any)
+	if synced2["subdomain"].(float64) != 1 {
+		t.Fatalf("only_new filter wrong: %v (want exactly shop)", synced2)
 	}
 }

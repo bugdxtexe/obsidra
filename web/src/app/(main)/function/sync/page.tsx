@@ -284,6 +284,7 @@ function SyncWorkbench() {
 
   const chosenTypes = ASSET_TYPES.filter((t) => assetTypes[t.key]).map((t) => t.key);
 
+
   const runSync = async () => {
     if (selected.size === 0) return toast.error(`Select at least one ${dimension === "project" ? "project" : "task"}`);
     if (chosenTypes.length === 0) return toast.error("Select at least one asset type");
@@ -517,7 +518,14 @@ function SyncResult({ result }: { result: Awaited<ReturnType<typeof api.ssSync>>
 
 // ── Mosaic panel (recon data source, mirrors ScopeSentry) ────────────────────
 
-type MSTarget = { root: string; rules?: unknown[] };
+type MSTarget = { root: string; program?: string; verified?: number; rules?: unknown[] };
+
+const MS_ASSET_TYPES: { key: string; label: string }[] = [
+  { key: "subdomain", label: "Subdomain" },
+  { key: "service", label: "Service" },
+  { key: "ip", label: "IP" },
+  { key: "endpoint", label: "Endpoint" },
+];
 
 function MosaicPanel() {
   const [status, setStatus] = React.useState<SSStatus | null>(null);
@@ -528,6 +536,14 @@ function MosaicPanel() {
   const [targets, setTargets] = React.useState<MSTarget[]>([]);
   const [selected, setSelected] = React.useState<Set<string>>(new Set());
   const [createCompany, setCreateCompany] = React.useState(true);
+  const [dimension, setDimension] = React.useState<"target" | "changed">("target");
+  const [assetTypes, setAssetTypes] = React.useState<Record<string, boolean>>({
+    subdomain: true,
+    service: true,
+    ip: true,
+    endpoint: true,
+  });
+  const [search, setSearch] = React.useState("");
   const [syncing, setSyncing] = React.useState(false);
   const [result, setResult] = React.useState<Awaited<ReturnType<typeof api.msSync>> | null>(null);
 
@@ -584,12 +600,24 @@ function MosaicPanel() {
     });
   };
 
+  const filteredTargets = targets.filter((t) => !search || t.root.toLowerCase().includes(search.toLowerCase()));
+  const toggleAll = () => {
+    setSelected((prev) => (prev.size === filteredTargets.length ? new Set() : new Set(filteredTargets.map((t) => t.root))));
+  };
+  const chosenTypes = MS_ASSET_TYPES.filter((t) => assetTypes[t.key]).map((t) => t.key);
+
   const runSync = async () => {
     if (selected.size === 0) return toast.error("Select at least one target");
+    if (chosenTypes.length === 0) return toast.error("Select at least one asset type");
     setSyncing(true);
     setResult(null);
     try {
-      const r = await api.msSync({ targets: [...selected], create_company: createCompany });
+      const r = await api.msSync({
+        targets: [...selected],
+        create_company: createCompany,
+        asset_types: chosenTypes,
+        only_new: dimension === "changed",
+      });
       setResult(r);
       const total = Object.values(r.synced ?? {}).reduce((a, b) => a + b, 0);
       toast.success(`Sync complete, ${total} assets imported`);
@@ -650,28 +678,107 @@ function MosaicPanel() {
       {ready ? (
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">Sync mosaic targets</CardTitle>
+            <CardTitle className="text-base">Choose data to sync</CardTitle>
           </CardHeader>
-          <CardContent className="space-y-3">
-            <div className="space-y-2">
-              {targets.length === 0 && <p className="text-sm text-muted-foreground">No targets in mosaic yet.</p>}
-              {targets.map((t) => (
-                <label key={t.root} className="flex items-center gap-2 text-sm">
-                  <Checkbox checked={selected.has(t.root)} onCheckedChange={() => toggle(t.root)} />
-                  <span>{t.root}</span>
-                  {typeof t.rules?.length === "number" && (
-                    <span className="text-muted-foreground">({t.rules.length} rules)</span>
-                  )}
+          <CardContent className="space-y-4">
+            <Tabs
+              value={dimension}
+              onValueChange={(v) => setDimension(v as "target" | "changed")}
+            >
+              <TabsList>
+                <TabsTrigger value="target">By target</TabsTrigger>
+                <TabsTrigger value="changed">By changed only</TabsTrigger>
+              </TabsList>
+            </Tabs>
+
+            <div className="flex flex-wrap items-center gap-4">
+              <span className="font-medium text-sm">Sync assets:</span>
+              {MS_ASSET_TYPES.map((t) => (
+                <label key={t.key} htmlFor={`msat-${t.key}`} className="flex items-center gap-1.5 text-sm">
+                  <Checkbox
+                    id={`msat-${t.key}`}
+                    checked={!!assetTypes[t.key]}
+                    onCheckedChange={(c) => setAssetTypes((prev) => ({ ...prev, [t.key]: !!c }))}
+                  />
+                  {t.label}
                 </label>
               ))}
+              <label htmlFor="ms-create-company" className="flex items-center gap-1.5 text-sm">
+                <Checkbox
+                  id="ms-create-company"
+                  checked={createCompany}
+                  onCheckedChange={(c) => setCreateCompany(!!c)}
+                />
+                Create companies per target and write their asset scope
+              </label>
             </div>
-            <label className="flex items-center gap-2 text-sm">
-              <Checkbox checked={createCompany} onCheckedChange={(v) => setCreateCompany(v === true)} />
-              Create/find company per target and attach its scope
-            </label>
-            <Button onClick={runSync} disabled={syncing || selected.size === 0}>
-              <DownloadIcon className="mr-2 size-4" /> {syncing ? "Syncing…" : "Sync selected"}
-            </Button>
+
+            <div className="flex items-center gap-2">
+              <div className="relative max-w-xs flex-1">
+                <SearchIcon className="absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" />
+                <Input
+                  className="pl-8"
+                  placeholder="Search target root"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </div>
+              <Button variant="outline" size="sm" onClick={loadTargets}>
+                <RefreshCwIcon className="size-4" />
+              </Button>
+              <div className="flex-1" />
+              <span className="text-muted-foreground text-xs">{selected.size} selected</span>
+              <Button onClick={runSync} disabled={syncing || selected.size === 0}>
+                <DownloadIcon className={syncing ? "size-4 animate-pulse" : "size-4"} /> Sync selected
+              </Button>
+            </div>
+
+            <div className="rounded-md border">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="w-10">
+                      <Checkbox
+                        checked={filteredTargets.length > 0 && selected.size === filteredTargets.length}
+                        onCheckedChange={toggleAll}
+                      />
+                    </TableHead>
+                    <TableHead>Target</TableHead>
+                    <TableHead>Rules</TableHead>
+                    <TableHead className="text-right">Verified</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {filteredTargets.length === 0 ? (
+                    <TableRow>
+                      <TableCell colSpan={4} className="py-8 text-center text-muted-foreground text-sm">
+                        {targets.length === 0 ? "No targets in mosaic yet." : "No targets match the search."}
+                      </TableCell>
+                    </TableRow>
+                  ) : (
+                    filteredTargets.map((t) => (
+                      <TableRow key={t.root} className="cursor-pointer" onClick={() => toggle(t.root)}>
+                        <TableCell onClick={(e) => e.stopPropagation()}>
+                          <Checkbox checked={selected.has(t.root)} onCheckedChange={() => toggle(t.root)} />
+                        </TableCell>
+                        <TableCell className="font-medium">
+                          {t.root}
+                          {t.program ? <Badge variant="secondary" className="ml-2">{t.program}</Badge> : null}
+                        </TableCell>
+                        <TableCell>{t.rules?.length ?? 0}</TableCell>
+                        <TableCell className="text-right">{t.verified ?? "n/a"}</TableCell>
+                      </TableRow>
+                    ))
+                  )}
+                </TableBody>
+              </Table>
+            </div>
+            {dimension === "changed" && (
+              <p className="text-muted-foreground text-xs">
+                Changed-only syncs hosts the latest continuous diff marked new (run a scan cycle first if none).
+              </p>
+            )}
+
             {result && (
               <div className="space-y-2 text-sm">
                 <p>
@@ -680,6 +787,7 @@ function MosaicPanel() {
                     .map(([k, v]) => `${k}=${v}`)
                     .join(", ")}
                   {result.companies && result.companies.length > 0 && <> · companies: {result.companies.join(", ")}</>}
+                  {result.programs && result.programs.length > 0 && <> · programs: {result.programs.join(", ")}</>}
                 </p>
                 {result.warnings && result.warnings.length > 0 && (
                   <ul className="list-inside list-disc text-amber-500">

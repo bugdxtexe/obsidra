@@ -1457,10 +1457,10 @@ export const api = {
   msDatasource: (body: { url?: string; api_key?: string }) =>
     post<{ id: number; enabled: boolean }>("/sync/mosaic/datasource", body),
   msTargets: () =>
-    get<{ targets: { root: string; rules?: unknown[] }[] }>("/sync/mosaic/targets").then((r) => ({
+    get<{ targets: { root: string; program?: string; verified?: number; rules?: unknown[] }[] }>("/sync/mosaic/targets").then((r) => ({
       targets: arr(r.targets),
     })),
-  msSync: (body: { targets: string[]; create_company?: boolean; page_size?: number }) =>
+  msSync: (body: { targets: string[]; create_company?: boolean; page_size?: number; asset_types?: string[]; only_new?: boolean }) =>
     post<{
       synced: Record<string, number>;
       companies: string[] | null;

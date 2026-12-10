@@ -159,10 +159,26 @@ func (s *Server) syncMSTargets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, "list_targets failed: "+err.Error())
 		return
 	}
-	var targets []json.RawMessage
+	var targets []map[string]any
 	if err := json.Unmarshal([]byte(text), &targets); err != nil {
 		writeErr(w, 502, "parsing the target list failed: "+err.Error())
 		return
+	}
+	// Enrich with verified-host counts (ScopeSentry workbench shows asset
+	// counts per project; the mosaic workbench mirrors that column).
+	for _, t := range targets {
+		root, _ := t["root"].(string)
+		if root == "" {
+			continue
+		}
+		if htext, herr := cl.Call(ctx, "list_verified_hosts", map[string]any{"target_root": root, "limit": 1}); herr == nil {
+			var env struct {
+				Total int `json:"total"`
+			}
+			if json.Unmarshal([]byte(htext), &env) == nil {
+				t["verified"] = env.Total
+			}
+		}
 	}
 	writeJSON(w, 200, map[string]any{"targets": targets})
 }
@@ -173,6 +189,11 @@ type msSyncReq struct {
 	Targets       []string `json:"targets"`
 	CreateCompany bool     `json:"create_company"`
 	PageSize      int      `json:"page_size"`
+	// AssetTypes optionally restricts which asset families sync
+	// (subdomain/service/ip/endpoint); empty means all.
+	AssetTypes []string `json:"asset_types"`
+	// OnlyNew syncs only hosts the latest continuous diff marked new.
+	OnlyNew bool `json:"only_new"`
 }
 
 type msHost struct {
@@ -280,14 +301,45 @@ func (s *Server) syncMSRun(w http.ResponseWriter, r *http.Request) {
 		if truncated {
 			warnings = append(warnings, fmt.Sprintf("hosts(%s) hit the %d row cap, truncated", target, mosaicMaxPerTarget))
 		}
+		typeSet := map[string]bool{"subdomain": true, "service": true, "ip": true, "endpoint": true}
+		if len(req.AssetTypes) > 0 {
+			typeSet = map[string]bool{}
+			for _, t := range req.AssetTypes {
+				typeSet[t] = true
+			}
+		}
+		var newSet map[string]bool
+		if req.OnlyNew {
+			newSet = map[string]bool{}
+			if dtext, derr := cl.Call(ctx, "scan_diff", map[string]any{"target_root": target}); derr != nil {
+				warnings = append(warnings, fmt.Sprintf("only_new: scan_diff for %s failed (%v); syncing all hosts", target, derr))
+				newSet = nil
+			} else {
+				var diff msDiff
+				if json.Unmarshal([]byte(dtext), &diff) == nil {
+					for _, h := range diff.NewHosts {
+						newSet[h] = true
+					}
+				} else {
+					warnings = append(warnings, fmt.Sprintf("only_new: parsing scan_diff for %s failed; syncing all hosts", target))
+					newSet = nil
+				}
+			}
+		}
 		for _, h := range hosts {
-			if e := s.msIngest(as, h, synced); e != "" {
+			if newSet != nil && !newSet[h.Host] {
+				continue
+			}
+			if e := s.msIngest(as, h, synced, typeSet); e != "" {
 				errs = append(errs, e)
 			}
 		}
 		// Findings-depth sync: crawl endpoints + param inventory become
 		// endpoint assets (secrets are never synced across).
 		for _, ftype := range []string{"endpoint", "params"} {
+			if !typeSet["endpoint"] {
+				break
+			}
 			finds, ftrunc, ferr := s.msPageFindings(ctx, cl, target, ftype, pageSize)
 			if ferr != nil {
 				errs = append(errs, fmt.Sprintf("findings(%s,%s) fetch failed: %v", ftype, target, ferr))
@@ -389,7 +441,7 @@ func (s *Server) msPageAll(ctx context.Context, cl *mcphttp.Client, target strin
 
 // msIngest writes one mosaic verified host through the SHARED ingestion
 // path (same asset gate as every other source; TaskID 0 = no task context).
-func (s *Server) msIngest(as *db.AssetStore, h msHost, synced map[string]int) string {
+func (s *Server) msIngest(as *db.AssetStore, h msHost, synced map[string]int, typeSet map[string]bool) string {
 	req := ingest.Request{Store: as, Worker: "mosaic"}
 	insert := func(item ingest.Item) (bool, string) {
 		outcome, err := ingest.Insert(req, []ingest.Item{item})
@@ -410,11 +462,16 @@ func (s *Server) msIngest(as *db.AssetStore, h msHost, synced map[string]int) st
 		recordType = "A"
 		recordValue = h.IPs
 	}
-	if ok, reason := insert(ingest.Item{Type: "subdomain", Domain: h.Host, RecordType: recordType, RecordValue: recordValue}); !ok {
-		return reason
+	if typeSet["subdomain"] {
+		if ok, reason := insert(ingest.Item{Type: "subdomain", Domain: h.Host, RecordType: recordType, RecordValue: recordValue}); !ok {
+			return reason
+		}
+		synced["subdomain"]++
 	}
-	synced["subdomain"]++
 	for _, ip := range h.IPs {
+		if !typeSet["ip"] {
+			break
+		}
 		if ip == "" {
 			continue
 		}
@@ -423,6 +480,9 @@ func (s *Server) msIngest(as *db.AssetStore, h msHost, synced map[string]int) st
 		}
 	}
 	for _, port := range h.Ports {
+		if !typeSet["service"] {
+			break
+		}
 		if port == 80 || port == 443 {
 			continue
 		}
@@ -434,7 +494,7 @@ func (s *Server) msIngest(as *db.AssetStore, h msHost, synced map[string]int) st
 			synced["service"]++
 		}
 	}
-	if h.Attrs.URL != "" {
+	if typeSet["service"] && h.Attrs.URL != "" {
 		title := ""
 		if h.Attrs.Title != nil {
 			title = *h.Attrs.Title
