@@ -30,6 +30,7 @@ function statusBadge(status?: number | null) {
 export default function ReconPage() {
   const [status, setStatus] = React.useState<Awaited<ReturnType<typeof api.msStatus>> | null>(null);
   const [targets, setTargets] = React.useState<{ root: string }[]>([]);
+  const [loadingTargets, setLoadingTargets] = React.useState(true);
   const [targetRoot, setTargetRoot] = React.useState("");
   const [hosts, setHosts] = React.useState<MSHost[]>([]);
   const [total, setTotal] = React.useState(0);
@@ -113,6 +114,7 @@ export default function ReconPage() {
 
   React.useEffect(() => {
     if (!ready) return;
+    setLoadingTargets(true);
     api
       .msTargets()
       .then((r) => {
@@ -122,7 +124,8 @@ export default function ReconPage() {
         const preferred = r.targets?.find((t) => t.root === "epicgames.com") ?? r.targets?.[0];
         if (preferred) setTargetRoot(preferred.root);
       })
-      .catch((e) => toast.error(`Failed to load targets: ${e.message}`));
+      .catch((e) => toast.error(`Failed to load targets: ${e.message}`))
+      .finally(() => setLoadingTargets(false));
     loadHealth();
   }, [ready, loadHealth]);
 
@@ -515,7 +518,7 @@ export default function ReconPage() {
                         <TableRow>
                           <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
                             {hosts.length === 0
-                              ? "No verified hosts for this target yet. Run a scan from Manage."
+                              ? (loadingTargets || loadingHosts ? "Loading targets…" : "No verified hosts for this target yet. Run a scan from Manage.")
                               : "No hosts match this filter on this page. Clear the filter or change page."}
                           </TableCell>
                         </TableRow>
