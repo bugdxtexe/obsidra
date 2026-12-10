@@ -1,5 +1,6 @@
 ---
 name: third-party-code-review
+category: methodology
 description: Mandatory before using any third-party code (public exploits/PoCs, GitHub raw files, gists, cloned repos, pip/npm/go packages, scripts piped to a shell). Read it whenever you are about to download, clone, install or run code you did not write yourself. Explains the operator-approval gate, how to pre-audit the code, and the SHA-256 blocklist.
 ---
 # Third-party code review (MANDATORY)

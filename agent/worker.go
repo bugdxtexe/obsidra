@@ -96,6 +96,10 @@ type Worker struct {
 	// path. Read per run so a profile/task toggle takes effect without rebuilding
 	// the agent. nil = streaming (default).
 	nonStreamingFn func() bool
+	// freshContextFn resolves whether this run starts from a clean session with
+	// a state pack instead of resuming the prior transcript (see
+	// buildWorkerStatePack). Read per run. nil = resume (default).
+	freshContextFn func() bool
 	// noaEnabledFn resolves whether this run uses the experimental noa context-
 	// compression mechanism. Read per run, like nonStreaming. nil = off (built-in
 	// compaction).
@@ -195,6 +199,13 @@ func hasWorkerChatMessage(messages []llm.Message, requestID string) bool {
 // model path (true = non-streaming). nil/unset = streaming (default). Read per
 // run so a profile or task-chain toggle takes effect without rebuilding.
 func (w *Worker) SetNonStreaming(fn func() bool) { w.nonStreamingFn = fn }
+
+// SetFreshContext wires a resolver for fresh-context-per-intent runs: true =
+// skip transcript resume and start from a compact state pack instead. nil =
+// resume (default). Read per run so the toggle takes effect without rebuilding.
+func (w *Worker) SetFreshContext(fn func() bool) { w.freshContextFn = fn }
+
+func (w *Worker) freshContext() bool { return w.freshContextFn != nil && w.freshContextFn() }
 
 func (w *Worker) nonStreaming() bool { return w.nonStreamingFn != nil && w.nonStreamingFn() }
 
@@ -753,9 +764,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// full output preserved on disk. Truncation limit uses the SDK default (30000 characters).
 		ToolOutputDir: cmdOutDir(runDir),
 		Compaction:    compactionConfig(tierCompactionWin), // tier-aware worker compaction window (32K scout / 64K standard / 128K chain_lead)
-		Todos:         actool.NewTodoStore(),                                          // session-level scratch todos (TodoWrite), for planning only, dropped on exit
-		NonStreaming:  w.nonStreaming(),                                               // when this profile picks non-streaming, go through Provider.Complete
-		MaxTokens:     w.maxTokens(),                                                  // 0 = send no limit, the server default decides
+		Todos:         actool.NewTodoStore(),               // session-level scratch todos (TodoWrite), for planning only, dropped on exit
+		NonStreaming:  w.nonStreaming(),                    // when this profile picks non-streaming, go through Provider.Complete
+		MaxTokens:     w.maxTokens(),                       // 0 = send no limit, the server default decides
 	}
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks
@@ -802,7 +813,8 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// session exists the worker continues from where it left off instead of
 	// restarting from scratch.
 	alreadyRecorded := false
-	if w.tx != nil {
+	freshCtx := w.freshContext()
+	if w.tx != nil && !freshCtx {
 		_ = s.Resume(opts.SessionID)
 		alreadyRecorded = requestID != "" && hasWorkerChatMessage(s.Messages(), requestID)
 		if len(s.Messages()) > 0 && message == "" {
@@ -810,6 +822,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			input = "Continue executing."
 		} else if len(s.Messages()) > 0 {
 			seedUnlockFromHistory(s.Messages(), def.UnlockSkill)
+		}
+	}
+	if freshCtx {
+		// Clean session, no transcript: brief the worker from graph state
+		// instead. Browser/HTTP auth state persists server-side, so the
+		// 4-rung chain can continue without replaying the whole history.
+		if pack := buildWorkerStatePack(ts, intent); pack != "" {
+			input = pack + "\n\n" + input
 		}
 	}
 	if message != "" {

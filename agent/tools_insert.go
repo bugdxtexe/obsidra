@@ -456,7 +456,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// asset management (handlers guard nil store internally).
 		// add_company_scope is not given to worker: defining company asset scope is the job of planning/main-control/Auto; the worker only executes exploration.
 		t.insertAssets(), t.listAssets(),
-		// Cross-work lookback: a worker may also reuse other works' observations, avoiding duplicated effort.
+		// scanner artifact ingest: structured parsers write assets/facts directly.
+		t.ingestNmapXML(), t.ingestNucleiJSONL(), t.ingestSARIF(), t.ingestLockfiles(),
 		// search_all_worker_traces: no need to know intent_id first; pull matching steps globally by keyword;
 		// get_worker_trace: after locking onto one work, list its steps / search in place / fetch full content.
 		t.searchAllWorkerTraces(), t.getWorkerTrace(),

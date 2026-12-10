@@ -1,6 +1,6 @@
 ---
 name: source-aware-sast
-category: custom
+category: tooling
 aliases: ["source-aware-sast"]
 description: Practical source-aware SAST and AST playbook for semgrep, ast-grep, gitleaks, and trivy fs
 depends_on: []

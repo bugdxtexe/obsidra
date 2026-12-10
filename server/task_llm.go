@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"iter"
 	"log"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -723,9 +724,10 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	}
 	wk.SetFindingRecorder(s.evidenceStore())
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
-	wk.SetNonStreaming(workerRuntime.nonStreaming) // follow the streaming switch of the task's currently active profile (read every round)
-	wk.SetMaxTokens(workerRuntime.maxTokens)       // same as above, the output cap also follows the currently active profile
-	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)     // experimental: noa context compaction (platform-level switch, read every run)
+	wk.SetNonStreaming(workerRuntime.nonStreaming)                                              // follow the streaming switch of the task's currently active profile (read every round)
+	wk.SetMaxTokens(workerRuntime.maxTokens)                                                    // same as above, the output cap also follows the currently active profile
+	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)                                                  // experimental: noa context compaction (platform-level switch, read every run)
+	wk.SetFreshContext(func() bool { return os.Getenv("OBSIDRA_FRESH_WORKER_CONTEXT") == "1" }) // fresh-context-per-intent (state pack instead of transcript resume)
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	wk.SetProxy(proxyAddr, proxyCA)
 	wk.SetUASuffix(uaSuffix)
