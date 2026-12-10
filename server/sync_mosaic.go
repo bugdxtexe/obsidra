@@ -177,6 +177,7 @@ type msSyncReq struct {
 type msHost struct {
 	Host    string   `json:"host"`
 	IPs     []string `json:"ips"`
+	Ports   []int    `json:"ports"`
 	Sources []string `json:"sources"`
 	Attrs   struct {
 		Title  *string  `json:"title"`
@@ -219,15 +220,16 @@ func (s *Server) syncMSRun(w http.ResponseWriter, r *http.Request) {
 	}
 	defer cl.Close()
 
-	synced := map[string]int{"subdomain": 0, "app": 0, "service": 0, "ip": 0}
+	synced := map[string]int{"subdomain": 0, "app": 0, "service": 0, "ip": 0, "endpoint": 0}
 	var companies []string
+	var programs []string
 	var warnings, errs []string
 	var scopeStats []map[string]any
 	madeCompany := false
 
 	for _, target := range req.Targets {
 		if req.CreateCompany {
-			name, roots, perr := s.msTargetMeta(ctx, cl, target)
+			name, roots, programHandle, perr := s.msTargetMeta(ctx, cl, target)
 			if perr != nil {
 				warnings = append(warnings, fmt.Sprintf("fetching details for target %s failed: %v", target, perr))
 			} else if name != "" {
@@ -237,6 +239,21 @@ func (s *Server) syncMSRun(w http.ResponseWriter, r *http.Request) {
 				} else {
 					companies = append(companies, name)
 					madeCompany = true
+					if programHandle != "" {
+						_, _, perr2 := s.m.pg.UpsertBountyProgram(&db.BountyProgram{
+							Platform: "hackerone", Handle: programHandle, Name: name, CompanyID: &cid,
+						})
+						if perr2 == nil {
+							// UpsertBountyProgram does not persist company_id (its INSERT
+							// lacks the column); link explicitly.
+							_, perr2 = s.m.pg.Exec(`UPDATE bounty_programs SET company_id = $1 WHERE platform = 'hackerone' AND handle = $2`, cid, programHandle)
+						}
+						if perr2 != nil {
+							warnings = append(warnings, fmt.Sprintf("linking program %s failed: %v", programHandle, perr2))
+						} else {
+							programs = append(programs, programHandle)
+						}
+					}
 					if len(roots) > 0 {
 						added, skipped, invalid, scopeErrs := cs.AddScope(cid, roots, "mosaic:"+name)
 						scopeStats = append(scopeStats, map[string]any{
@@ -267,6 +284,23 @@ func (s *Server) syncMSRun(w http.ResponseWriter, r *http.Request) {
 				errs = append(errs, e)
 			}
 		}
+		// Findings-depth sync: crawl endpoints + param inventory become
+		// endpoint assets (secrets are never synced across).
+		for _, ftype := range []string{"endpoint", "params"} {
+			finds, ftrunc, ferr := s.msPageFindings(ctx, cl, target, ftype, pageSize)
+			if ferr != nil {
+				errs = append(errs, fmt.Sprintf("findings(%s,%s) fetch failed: %v", ftype, target, ferr))
+				continue
+			}
+			if ftrunc {
+				warnings = append(warnings, fmt.Sprintf("findings(%s,%s) hit the %d row cap, truncated", ftype, target, mosaicMaxPerTarget))
+			}
+			for _, f := range finds {
+				if e := s.msIngestFinding(as, f, synced); e != "" {
+					errs = append(errs, e)
+				}
+			}
+		}
 	}
 
 	if madeCompany {
@@ -276,6 +310,7 @@ func (s *Server) syncMSRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{
 		"synced":    synced,
 		"companies": companies,
+		"programs":  programs,
 		"scope":     scopeStats,
 		"warnings":  warnings,
 		"errors":    errs,
@@ -284,20 +319,21 @@ func (s *Server) syncMSRun(w http.ResponseWriter, r *http.Request) {
 
 // msTargetMeta fetches a target's display name (its root) and scope roots
 // (allow-rule patterns) for company + scope creation.
-func (s *Server) msTargetMeta(ctx context.Context, cl *mcphttp.Client, root string) (string, []string, error) {
+func (s *Server) msTargetMeta(ctx context.Context, cl *mcphttp.Client, root string) (string, []string, string, error) {
 	text, err := cl.Call(ctx, "target_detail", map[string]any{"root": root})
 	if err != nil {
-		return "", nil, err
+		return "", nil, "", err
 	}
 	var t struct {
-		Root  string `json:"root"`
-		Rules []struct {
+		Root    string `json:"root"`
+		Program string `json:"program"`
+		Rules   []struct {
 			Kind    string `json:"kind"`
 			Pattern string `json:"pattern"`
 		} `json:"rules"`
 	}
 	if err := json.Unmarshal([]byte(text), &t); err != nil {
-		return "", nil, err
+		return "", nil, "", err
 	}
 	var roots []string
 	seen := map[string]bool{}
@@ -314,7 +350,7 @@ func (s *Server) msTargetMeta(ctx context.Context, cl *mcphttp.Client, root stri
 			roots = append(roots, root)
 		}
 	}
-	return t.Root, roots, nil
+	return t.Root, roots, t.Program, nil
 }
 
 // msPageAll pages list_verified_hosts for one target until a short page or
@@ -383,6 +419,18 @@ func (s *Server) msIngest(as *db.AssetStore, h msHost, synced map[string]int) st
 		}
 		if ok, _ := insert(ingest.Item{Type: "ip", IP: ip, BoundDomains: []string{h.Host}}); ok {
 			synced["ip"]++
+		}
+	}
+	for _, port := range h.Ports {
+		if port == 80 || port == 443 {
+			continue
+		}
+		item := ingest.Item{Type: "service", Domain: h.Host, Port: port, Proto: "tcp", ServiceName: msPortServiceName(port)}
+		if len(h.IPs) > 0 {
+			item.ServiceIP = h.IPs[0]
+		}
+		if ok, _ := insert(item); ok {
+			synced["service"]++
 		}
 	}
 	if h.Attrs.URL != "" {
@@ -532,4 +580,115 @@ func (s *Server) syncMSAddTarget(w http.ResponseWriter, r *http.Request) {
 // DELETE /api/sync/mosaic/targets/{root}
 func (s *Server) syncMSDeleteTarget(w http.ResponseWriter, r *http.Request) {
 	s.msProxyCall(w, r, "delete_target", map[string]any{"root": r.PathValue("root")})
+}
+
+type msFinding struct {
+	Value       string   `json:"value"`
+	Host        string   `json:"host"`
+	FindingType string   `json:"finding_type"`
+	Params      []string `json:"params"`
+}
+
+func msPortServiceName(port int) string {
+	switch port {
+	case 21:
+		return "ftp"
+	case 22:
+		return "ssh"
+	case 23:
+		return "telnet"
+	case 3306:
+		return "mysql"
+	case 3389:
+		return "rdp"
+	case 5432:
+		return "postgres"
+	case 5900:
+		return "vnc"
+	case 6379:
+		return "redis"
+	case 9200:
+		return "elasticsearch"
+	case 27017:
+		return "mongodb"
+	default:
+		return ""
+	}
+}
+
+// msPageFindings pages list_findings for one target + finding_type.
+func (s *Server) msPageFindings(ctx context.Context, cl *mcphttp.Client, target, ftype string, pageSize int) ([]msFinding, bool, error) {
+	var out []msFinding
+	truncated := false
+	for offset := 0; ; offset += pageSize {
+		text, cerr := cl.Call(ctx, "list_findings", map[string]any{
+			"target_root": target, "finding_type": ftype, "offset": offset, "limit": pageSize,
+		})
+		if cerr != nil {
+			return out, truncated, cerr
+		}
+		var env struct {
+			Findings []msFinding `json:"findings"`
+			Total    int         `json:"total"`
+		}
+		if uerr := json.Unmarshal([]byte(text), &env); uerr != nil {
+			return out, truncated, uerr
+		}
+		if len(env.Findings) == 0 {
+			break
+		}
+		out = append(out, env.Findings...)
+		if len(out) >= mosaicMaxPerTarget {
+			out = out[:mosaicMaxPerTarget]
+			truncated = true
+			break
+		}
+		if len(env.Findings) < pageSize {
+			break
+		}
+	}
+	return out, truncated, nil
+}
+
+// msIngestFinding maps one mosaic finding to an endpoint asset through the
+// shared ingest path. Secret candidates are never synced across.
+func (s *Server) msIngestFinding(as *db.AssetStore, f msFinding, synced map[string]int) string {
+	req := ingest.Request{Store: as, Worker: "mosaic"}
+	insert := func(item ingest.Item) (bool, string) {
+		outcome, err := ingest.Insert(req, []ingest.Item{item})
+		if err != nil {
+			return false, err.Error()
+		}
+		if reason, refused := outcome.Errors["0"]; refused {
+			return false, reason
+		}
+		return len(outcome.Results) > 0, ""
+	}
+	switch f.FindingType {
+	case "endpoint":
+		url := f.Value
+		if strings.HasPrefix(url, "/") {
+			if f.Host == "" {
+				return ""
+			}
+			url = "https://" + f.Host + url
+		}
+		if ok, reason := insert(ingest.Item{Type: "endpoint", URL: url, Method: "GET"}); !ok {
+			return reason
+		}
+		synced["endpoint"]++
+	case "params":
+		if f.Host == "" || len(f.Params) == 0 {
+			return ""
+		}
+		params := make([]map[string]any, 0, len(f.Params))
+		for _, name := range f.Params {
+			params = append(params, map[string]any{"name": name})
+		}
+		if ok, reason := insert(ingest.Item{Type: "endpoint", URL: "https://" + f.Host + "/", Method: "GET", Params: params}); !ok {
+			return reason
+		}
+		synced["endpoint"]++
+	}
+	return ""
 }

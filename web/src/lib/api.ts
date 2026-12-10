@@ -1464,6 +1464,7 @@ export const api = {
     post<{
       synced: Record<string, number>;
       companies: string[] | null;
+      programs?: string[] | null;
       scope:
         | { company: string; roots: number; added: number; skipped: number; invalid: number }[]
         | null;

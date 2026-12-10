@@ -44,7 +44,15 @@ func fakeMosaicMCP(t *testing.T) *httptest.Server {
 			var text string
 			switch req.Params.Name {
 			case "list_verified_hosts":
-				text = `{"hosts":[{"host":"shop.epicgames.com","ips":["1.2.3.4"],"sources":["bbot"],"attrs":{"title":"Shop"}}],"total":1,"offset":0,"limit":100}`
+				text = `{"hosts":[{"host":"shop.epicgames.com","ips":["1.2.3.4"],"ports":[22,443],"sources":["bbot"],"attrs":{"title":"Shop"}}],"total":1,"offset":0,"limit":100}`
+			case "target_detail":
+				text = `{"root":"epicgames.com","program":"epicgames","rules":[{"kind":"allow_wildcard","pattern":"*.epicgames.com","rule_id":"r1"}],"identify_header":{"X-Bug-Bounty":"Hackerone-x"}}`
+			case "list_findings":
+				if req.Params.Arguments["finding_type"] == "params" {
+					text = `{"findings":[{"value":"shop.epicgames.com","host":"shop.epicgames.com","finding_type":"params","params":["id","q"]}],"total":1,"offset":0,"limit":100}`
+				} else {
+					text = `{"findings":[{"value":"/api/v1/users","host":"shop.epicgames.com","finding_type":"endpoint"}],"total":1,"offset":0,"limit":100}`
+				}
 			case "host_detail":
 				text = `{"value":"shop.epicgames.com","kind":"hostname","verified":true,"sources":["bbot"],"attrs":{},"edges_out":[],"edges_in":[],"events":[]}`
 			case "cancel_scan":
@@ -162,5 +170,42 @@ func TestMosaicProxyServiceAndTargets(t *testing.T) {
 	s.syncMSDeleteTarget(rec4, req4)
 	if rec4.Code != 200 || !strings.Contains(rec4.Body.String(), `"deleted":true`) {
 		t.Fatalf("delete target proxy status=%d body=%s", rec4.Code, rec4.Body.String())
+	}
+}
+
+func TestMosaicSyncLinksProgramPortsAndEndpoints(t *testing.T) {
+	s := ssTestServer(t)
+	fake := fakeMosaicMCP(t)
+	installMosaicDatasource(t, s, fake.URL+"/mcp")
+
+	rec := httptest.NewRecorder()
+	body := `{"targets":["epicgames.com"],"create_company":true,"page_size":2}`
+	req := httptest.NewRequest(http.MethodPost, "/api/sync/mosaic/sync", strings.NewReader(body))
+	s.syncMSRun(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("sync status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"programs":["epicgames"]`) {
+		t.Fatalf("sync response missing program link: %s", rec.Body.String())
+	}
+
+	var programs, endpoints, portServices int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM bounty_programs WHERE platform='hackerone' AND handle='epicgames' AND company_id IS NOT NULL`).Scan(&programs); err != nil {
+		t.Fatal(err)
+	}
+	if programs != 1 {
+		t.Fatalf("expected 1 linked program, got %d", programs)
+	}
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM assets WHERE type='endpoint'`).Scan(&endpoints); err != nil {
+		t.Fatal(err)
+	}
+	if endpoints < 1 {
+		t.Fatalf("expected endpoint assets from findings, got %d", endpoints)
+	}
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM assets WHERE type='service' AND port=22`).Scan(&portServices); err != nil {
+		t.Fatal(err)
+	}
+	if portServices < 1 {
+		t.Fatalf("expected ssh service asset from open ports, got %d", portServices)
 	}
 }

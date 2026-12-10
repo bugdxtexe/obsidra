@@ -114,7 +114,10 @@ export default function ReconPage() {
     try {
       const r = await api.msSync({ targets: [targetRoot], create_company: true });
       const total = Object.values(r.synced ?? {}).reduce((a, b) => a + b, 0);
-      const msg = `synced ${total} assets` + (r.companies?.length ? ` · companies: ${r.companies.join(", ")}` : "");
+      const msg =
+        `synced ${total} assets` +
+        (r.companies?.length ? ` · companies: ${r.companies.join(", ")}` : "") +
+        (r.programs?.length ? ` · programs: ${r.programs.join(", ")}` : "");
       setSyncMsg(msg);
       toast.success(msg);
       if (r.errors?.length) toast.error(`${r.errors.length} sync errors (see Asset Sync → Mosaic)`);
