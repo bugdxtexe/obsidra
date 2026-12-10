@@ -518,10 +518,20 @@ export function SpaceBackground() {
 
   return (
     <div
-      ref={hostRef}
       aria-hidden="true"
       data-space-bg="on"
       className="pointer-events-none fixed inset-0 -z-10 overflow-hidden bg-[#010106]"
-    />
+    >
+      <div ref={hostRef} className="absolute inset-0" />
+      {/* Legibility scrim. Page text ("Tasks board", subtitles, the 9-10px
+          uppercase labels) otherwise sits straight on stars and solar panels and
+          loses contrast. A flat layer guarantees a predictable surface for all
+          content, and the radial adds extra depth where text is densest while
+          easing off on the right so the astronaut stays the subject. */}
+      <div className="absolute inset-0 bg-[#010106]/35" />
+      <div className="absolute inset-0 bg-[radial-gradient(120%_100%_at_18%_35%,rgba(1,1,6,0.80)_0%,rgba(1,1,6,0.62)_45%,rgba(1,1,6,0.32)_72%,rgba(1,1,6,0.06)_100%)]" />
+      <div className="absolute inset-x-0 top-0 h-32 bg-[linear-gradient(to_bottom,rgba(1,1,6,0.55),transparent)]" />
+      <div className="absolute inset-x-0 bottom-0 h-40 bg-[linear-gradient(to_top,rgba(1,1,6,0.45),transparent)]" />
+    </div>
   );
 }

@@ -149,7 +149,9 @@
   --secondary: #1a1922;
   --secondary-foreground: #e9e7f0;
   --muted: #17161e;
-  --muted-foreground: #a6a2b3;
+  /* Lifted from #a6a2b3: muted body/label text now sits over the 3D background,
+     not a flat #08080b surface, so it needs a little more contrast headroom. */
+  --muted-foreground: #b4b0c2;
   --accent: #201e2a;
   --accent-foreground: #f2f1f6;
   --destructive: #f0526a;
