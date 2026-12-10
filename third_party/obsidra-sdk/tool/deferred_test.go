@@ -123,4 +123,51 @@ func TestExecuteExtraTool(t *testing.T) {
 	if !r.IsError || !strings.Contains(r.Content[0].Text, "call echo directly") {
 		t.Fatalf("empty params should redirect to a direct call, got %+v", r)
 	}
+
+	// Handler-validated tools (no schema-required fields, like
+	// android_stealth_browse whose handler checks url itself): absent
+	// params reach the handler with {}, the handler errors, and the
+	// error must STILL carry the direct-call redirect. Tools that
+	// legitimately succeed on {} must pass through untouched.
+	needURL := Build(Spec{
+		Name:        "needurl",
+		Description: "Opens a URL; handler validates url itself.",
+		Schema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"url": map[string]any{"type": "string"}},
+		},
+		Run: func(_ context.Context, in json.RawMessage, _ *ToolContext) (Result, error) {
+			var a struct {
+				URL string `json:"url"`
+			}
+			_ = json.Unmarshal(in, &a)
+			if a.URL == "" {
+				return Errorf("url is required"), nil
+			}
+			return Text("opened:" + a.URL), nil
+		},
+	})
+	anyOK := Build(Spec{
+		Name:        "anyok",
+		Description: "Succeeds on empty params.",
+		Schema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"q": map[string]any{"type": "string"}},
+		},
+		Run: func(_ context.Context, in json.RawMessage, _ *ToolContext) (Result, error) {
+			return Text("ok"), nil
+		},
+	})
+	reg2 := NewRegistry(needURL, anyOK)
+	exec2 := NewExecuteExtraTool(reg2, NewUnlockSet("needurl", "anyok"))
+
+	r, _ = exec2.Call(context.Background(), json.RawMessage(`{"tool_name":"needurl"}`), nil)
+	if !r.IsError || !strings.Contains(r.Content[0].Text, "url is required") || !strings.Contains(r.Content[0].Text, "call needurl directly") {
+		t.Fatalf("handler error on absent params must append direct-call redirect, got %+v", r)
+	}
+
+	r, _ = exec2.Call(context.Background(), json.RawMessage(`{"tool_name":"anyok"}`), nil)
+	if r.IsError || r.Content[0].Text != "ok" {
+		t.Fatalf("bare call that succeeds on {} must pass through untouched, got %+v", r)
+	}
 }
