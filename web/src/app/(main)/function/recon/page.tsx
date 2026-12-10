@@ -21,6 +21,12 @@ type MSHostDetail = Awaited<ReturnType<typeof api.msHostDetail>>;
 
 const PAGE_SIZE = 100;
 
+function statusBadge(status?: number | null) {
+  if (status == null) return <span className="text-muted-foreground">—</span>;
+  const cls = status < 300 ? "bg-emerald-500/15 text-emerald-400" : status < 400 ? "bg-amber-500/15 text-amber-400" : "bg-red-500/15 text-red-400";
+  return <span className={`rounded px-1.5 py-0.5 font-mono text-xs ${cls}`}>{status}</span>;
+}
+
 export default function ReconPage() {
   const [status, setStatus] = React.useState<Awaited<ReturnType<typeof api.msStatus>> | null>(null);
   const [targets, setTargets] = React.useState<{ root: string }[]>([]);
@@ -38,6 +44,12 @@ export default function ReconPage() {
   const [svcStatus, setSvcStatus] = React.useState<Awaited<ReturnType<typeof api.msServiceStatus>> | null>(null);
   const [newRoot, setNewRoot] = React.useState("");
   const [newRules, setNewRules] = React.useState("allow_wildcard *.example.com");
+  const [sort, setSort] = React.useState("host");
+  const [findType, setFindType] = React.useState("endpoint");
+  const [findings, setFindings] = React.useState<Awaited<ReturnType<typeof api.msFindings>>["findings"]>([]);
+  const [findTotal, setFindTotal] = React.useState(0);
+  const [shotBust, setShotBust] = React.useState(0);
+  const [shotMissing, setShotMissing] = React.useState(false);
   const pollRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
 
   const ready = !!status && status.exists && status.configured && status.enabled && status.reachable;
@@ -53,7 +65,7 @@ export default function ReconPage() {
     (off: number) => {
       setLoadingHosts(true);
       api
-        .msHosts(targetRoot, off, PAGE_SIZE)
+        .msHosts(targetRoot, off, PAGE_SIZE, sort)
         .then((r) => {
           setHosts(r.hosts ?? []);
           setTotal(r.total ?? 0);
@@ -62,7 +74,7 @@ export default function ReconPage() {
         .catch((e) => toast.error(`Failed to load hosts: ${e.message}`))
         .finally(() => setLoadingHosts(false));
     },
-    [targetRoot],
+    [targetRoot, sort],
   );
 
   const loadHealth = React.useCallback(() => {
@@ -98,6 +110,21 @@ export default function ReconPage() {
       .catch((e) => toast.error(`Failed to load targets: ${e.message}`));
     loadHealth();
   }, [ready, loadHealth]);
+
+  const loadFindings = React.useCallback(() => {
+    if (!targetRoot) return;
+    api
+      .msFindings(targetRoot, findType, 0, 100)
+      .then((r) => {
+        setFindings(r.findings ?? []);
+        setFindTotal(r.total ?? 0);
+      })
+      .catch((e) => toast.error(`Failed to load findings: ${e.message}`));
+  }, [targetRoot, findType]);
+
+  React.useEffect(() => {
+    if (ready && targetRoot) loadFindings();
+  }, [ready, targetRoot, loadFindings]);
 
   React.useEffect(() => {
     if (ready && targetRoot) loadHosts(0);
@@ -156,7 +183,24 @@ export default function ReconPage() {
     }
   };
 
+  const takeShot = async () => {
+    if (!detail) return;
+    try {
+      const r = await api.msTakeScreenshot(detail.value);
+      if (r.ok) {
+        setShotMissing(false);
+        setShotBust(Date.now());
+        toast.success(`Screenshot captured for ${detail.value}`);
+      } else {
+        toast.error(`Screenshot failed: ${r.error || "unknown"}`);
+      }
+    } catch (e) {
+      toast.error(`Screenshot failed: ${(e as Error).message}`);
+    }
+  };
+
   const openDetail = async (host: string) => {
+    setShotMissing(false);
     try {
       setDetail(await api.msHostDetail(host));
     } catch (e) {
@@ -328,6 +372,18 @@ export default function ReconPage() {
               <div className="flex items-center gap-2">
                 <select
                   className="rounded-md border bg-background px-2 py-1 text-sm"
+                  value={sort}
+                  onChange={(e) => setSort(e.target.value)}
+                  title="Sort hosts"
+                >
+                  <option value="host">Host A–Z</option>
+                  <option value="status">Status ↑</option>
+                  <option value="title">Title A–Z</option>
+                  <option value="sources">Most sources</option>
+                  <option value="juicy">Juicy first</option>
+                </select>
+                <select
+                  className="rounded-md border bg-background px-2 py-1 text-sm"
                   value={targetRoot}
                   onChange={(e) => setTargetRoot(e.target.value)}
                 >
@@ -358,7 +414,9 @@ export default function ReconPage() {
                 <TableHeader>
                   <TableRow>
                     <TableHead>Host</TableHead>
+                    <TableHead>Status</TableHead>
                     <TableHead>IPs</TableHead>
+                    <TableHead>Ports</TableHead>
                     <TableHead>Title</TableHead>
                     <TableHead>Tech</TableHead>
                     <TableHead>Sources</TableHead>
@@ -368,7 +426,9 @@ export default function ReconPage() {
                   {hosts.map((h) => (
                     <TableRow key={h.host} className="cursor-pointer" onClick={() => openDetail(h.host)}>
                       <TableCell className="font-medium">{h.host}</TableCell>
+                      <TableCell>{statusBadge(h.attrs?.status)}</TableCell>
                       <TableCell>{h.ips.slice(0, 2).join(", ")}{h.ips.length > 2 ? ` +${h.ips.length - 2}` : ""}</TableCell>
+                      <TableCell>{(h.ports ?? []).join(", ") || "—"}</TableCell>
                       <TableCell>{h.attrs?.title ?? "—"}</TableCell>
                       <TableCell>{(h.attrs?.tech ?? []).join(", ") || "—"}</TableCell>
                       <TableCell>{h.sources.join(", ")}</TableCell>
@@ -376,7 +436,7 @@ export default function ReconPage() {
                   ))}
                   {hosts.length === 0 && !loadingHosts && (
                     <TableRow>
-                      <TableCell colSpan={5} className="text-muted-foreground">
+                      <TableCell colSpan={7} className="text-muted-foreground">
                         No verified hosts for this target yet.
                       </TableCell>
                     </TableRow>
@@ -399,6 +459,21 @@ export default function ReconPage() {
                     <Badge variant="secondary">{detail.kind}</Badge>
                     {detail.verified ? <Badge>verified</Badge> : <Badge variant="outline">unverified</Badge>}
                     <span className="text-xs text-muted-foreground">sources: {detail.sources.join(", ")}</span>
+                  </div>
+                  <div className="space-y-2">
+                    {!shotMissing ? (
+                      <img
+                        src={`/api/sync/mosaic/shot/${encodeURIComponent(detail.value)}?t=${shotBust}`}
+                        alt={`Screenshot of ${detail.value}`}
+                        className="max-h-72 rounded-md border object-contain"
+                        onError={() => setShotMissing(true)}
+                      />
+                    ) : (
+                      <p className="text-xs text-muted-foreground">No screenshot captured yet.</p>
+                    )}
+                    <Button variant="outline" size="sm" onClick={takeShot}>
+                      {shotMissing ? "Take screenshot" : "Retake screenshot"}
+                    </Button>
                   </div>
                   {detail.edges_out.length > 0 && (
                     <Table>
@@ -514,6 +589,58 @@ export default function ReconPage() {
               </CardContent>
             </Card>
           </div>
+
+          <Card>
+            <CardHeader className="flex flex-row items-center justify-between">
+              <CardTitle className="text-base">Findings (JS mining & deep checks)</CardTitle>
+              <div className="flex items-center gap-2">
+                <select
+                  className="rounded-md border bg-background px-2 py-1 text-sm"
+                  value={findType}
+                  onChange={(e) => setFindType(e.target.value)}
+                >
+                  <option value="endpoint">Endpoints (JS crawl)</option>
+                  <option value="open-port">Open ports</option>
+                  <option value="params">Parameters</option>
+                  <option value="email">Emails</option>
+                  <option value="secret-candidate">Secret candidates</option>
+                </select>
+                <Button variant="ghost" size="sm" onClick={loadFindings}>
+                  <RefreshCwIcon className="size-4" /> Refresh
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent>
+              <p className="mb-2 text-sm text-muted-foreground">
+                {findTotal.toLocaleString()} {findType} finding(s){findTotal > 100 ? " · showing first 100" : ""}
+              </p>
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Finding</TableHead>
+                    <TableHead>Host</TableHead>
+                    <TableHead>Source</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {findings.map((f, i) => (
+                    <TableRow key={`${f.value}-${i}`}>
+                      <TableCell className="max-w-md truncate font-mono text-xs">{f.value}</TableCell>
+                      <TableCell>{f.host}</TableCell>
+                      <TableCell className="text-xs text-muted-foreground">{f.source_url ?? f.pattern ?? ""}</TableCell>
+                    </TableRow>
+                  ))}
+                  {findings.length === 0 && (
+                    <TableRow>
+                      <TableCell colSpan={3} className="text-muted-foreground">
+                        No {findType} findings yet — run a deep scan (crawl stage) first.
+                      </TableCell>
+                    </TableRow>
+                  )}
+                </TableBody>
+              </Table>
+            </CardContent>
+          </Card>
 
           <p className="flex items-center gap-2 text-xs text-muted-foreground">
             <SearchIcon className="size-3.5" /> Data comes from the Mosaic MCP data source; configure or re-sync in Asset Sync → Mosaic.

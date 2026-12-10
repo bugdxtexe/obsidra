@@ -1472,18 +1472,28 @@ export const api = {
       errors: string[] | null;
     }>("/sync/mosaic/sync", body),
 
-  msHosts: (targetRoot = "", offset = 0, limit = 100) =>
+  msHosts: (targetRoot = "", offset = 0, limit = 100, sort = "host") =>
     get<{
       hosts: {
         host: string;
         ips: string[];
+        ports: number[];
         sources: string[];
         attrs: { title?: string | null; status?: number | null; tech?: string[]; url?: string };
       }[];
       total: number;
     }>(
-      `/sync/mosaic/hosts?target_root=${encodeURIComponent(targetRoot)}&offset=${offset}&limit=${limit}`,
+      `/sync/mosaic/hosts?target_root=${encodeURIComponent(targetRoot)}&offset=${offset}&limit=${limit}&sort=${sort}`,
     ),
+  msFindings: (targetRoot = "", findingType = "endpoint", offset = 0, limit = 100) =>
+    get<{
+      findings: { value: string; host: string; finding_type: string; source_url?: string; pattern?: string; port?: number; params?: string[] }[];
+      total: number;
+    }>(
+      `/sync/mosaic/findings?target_root=${encodeURIComponent(targetRoot)}&finding_type=${findingType}&offset=${offset}&limit=${limit}${findingType === "secret-candidate" ? "&include_secrets=true" : ""}`,
+    ),
+  msTakeScreenshot: (host: string) =>
+    post<{ host: string; ok: boolean; error?: string }>(`/sync/mosaic/shot/${encodeURIComponent(host)}/take`, {}),
   msHostDetail: (host: string) =>
     get<{
       value: string;

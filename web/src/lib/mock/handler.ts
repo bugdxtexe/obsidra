@@ -2438,6 +2438,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (path === "/sync/mosaic/targets") return { root: "demo.example.com", rules: 1 };
   if (path === "/sync/mosaic/diff") return { new_hosts: [], dead_hosts: [], flapping: [], persistent_count: 0, scan_id: "demo" };
   if (path === "/sync/mosaic/diff/ingest") return { new: 0, dead: 0, flapping: 0, events_created: 0, program: "", linked: false };
+  if (path === "/sync/mosaic/findings") return { findings: [], total: 0, offset: 0, limit: 100 };
+  if (path.startsWith("/sync/mosaic/shot/")) return { host: "demo.example.com", ok: true };
 
   // ── skills ──
   if (path === "/skills" && m === "GET") return { skills: D.skills };

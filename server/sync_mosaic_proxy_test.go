@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -55,6 +56,12 @@ func fakeMosaicMCP(t *testing.T) *httptest.Server {
 				}
 			case "scan_diff":
 				text = `{"target_root":"epicgames.com","scan_id":"scan42","new_hosts":["shop.epicgames.com","admin-dev.epicgames.com"],"dead_hosts":["old.epicgames.com"],"flapping":["flap.epicgames.com"],"persistent_count":10,"new_count":2,"dead_count":1}`
+			case "host_screenshot":
+				if req.Params.Arguments["host"] == "shop.epicgames.com" {
+					text = `{"host":"shop.epicgames.com","exists":true,"png_base64":"iVBORw=="}`
+				} else {
+					text = `{"host":"other.epicgames.com","exists":false}`
+				}
 			case "host_detail":
 				text = `{"value":"shop.epicgames.com","kind":"hostname","verified":true,"sources":["bbot"],"attrs":{},"edges_out":[],"edges_in":[],"events":[]}`
 			case "cancel_scan":
@@ -243,5 +250,34 @@ func TestMosaicDiffIngestCreatesProgramEvents(t *testing.T) {
 	}
 	if juicy != 1 {
 		t.Fatalf("expected 1 juicy event, got %d", juicy)
+	}
+}
+
+func TestMosaicProxyFindingsAndScreenshot(t *testing.T) {
+	s := ssTestServer(t)
+	fake := fakeMosaicMCP(t)
+	installMosaicDatasource(t, s, fake.URL+"/mcp")
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/sync/mosaic/findings?target_root=epicgames.com&finding_type=endpoint", nil)
+	s.syncMSFindings(rec, req)
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), "/api/v1/users") {
+		t.Fatalf("findings proxy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec2 := httptest.NewRecorder()
+	req2 := httptest.NewRequest(http.MethodGet, "/api/sync/mosaic/shot/shop.epicgames.com", nil)
+	req2.SetPathValue("host", "shop.epicgames.com")
+	s.syncMSHostScreenshot(rec2, req2)
+	if rec2.Code != 200 || rec2.Header().Get("Content-Type") != "image/png" || !bytes.Equal(rec2.Body.Bytes(), []byte{0x89, 'P', 'N', 'G'}) {
+		t.Fatalf("screenshot proxy status=%d ct=%q body=%v", rec2.Code, rec2.Header().Get("Content-Type"), rec2.Body.Bytes())
+	}
+
+	rec3 := httptest.NewRecorder()
+	req3 := httptest.NewRequest(http.MethodGet, "/api/sync/mosaic/shot/other.epicgames.com", nil)
+	req3.SetPathValue("host", "other.epicgames.com")
+	s.syncMSHostScreenshot(rec3, req3)
+	if rec3.Code != 404 {
+		t.Fatalf("missing screenshot should 404, got %d body=%s", rec3.Code, rec3.Body.String())
 	}
 }

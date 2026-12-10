@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -495,6 +496,9 @@ func (s *Server) syncMSHosts(w http.ResponseWriter, r *http.Request) {
 	if tr := r.URL.Query().Get("target_root"); tr != "" {
 		args["target_root"] = tr
 	}
+	if so := r.URL.Query().Get("sort"); so != "" {
+		args["sort"] = so
+	}
 	s.msProxyCall(w, r, "list_verified_hosts", args)
 }
 
@@ -799,4 +803,75 @@ func (s *Server) syncMSDiffIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	resp["events_created"] = created
 	writeJSON(w, 200, resp)
+}
+
+// ---------- Findings browser + screenshots ----------
+
+// GET /api/sync/mosaic/findings?target_root=&finding_type=&offset=&limit=
+func (s *Server) syncMSFindings(w http.ResponseWriter, r *http.Request) {
+	args := map[string]any{
+		"offset": queryInt(r, "offset", 0),
+		"limit":  queryInt(r, "limit", 100),
+	}
+	if v := r.URL.Query().Get("target_root"); v != "" {
+		args["target_root"] = v
+	}
+	if v := r.URL.Query().Get("finding_type"); v != "" {
+		args["finding_type"] = v
+	}
+	if r.URL.Query().Get("include_secrets") == "true" {
+		args["include_secrets"] = true
+	}
+	s.msProxyCall(w, r, "list_findings", args)
+}
+
+// GET /api/sync/mosaic/shot/{host} — streams the stored PNG (404 JSON when none).
+func (s *Server) syncMSHostScreenshot(w http.ResponseWriter, r *http.Request) {
+	if s.pg(w) == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	defer cancel()
+	cl, err := s.mosaicClient(ctx)
+	if err != nil {
+		writeErr(w, 502, err.Error())
+		return
+	}
+	defer cl.Close()
+	text, err := cl.Call(ctx, "host_screenshot", map[string]any{"host": r.PathValue("host")})
+	if err != nil {
+		writeErr(w, 502, "host_screenshot failed: "+err.Error())
+		return
+	}
+	var out struct {
+		Exists    bool   `json:"exists"`
+		PNGBase64 string `json:"png_base64"`
+		Error     string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(text), &out); err != nil {
+		writeErr(w, 502, "parsing host_screenshot failed: "+err.Error())
+		return
+	}
+	if !out.Exists {
+		msg := "no screenshot captured"
+		if out.Error != "" {
+			msg = out.Error
+		}
+		writeErr(w, 404, msg)
+		return
+	}
+	png, err := base64.StdEncoding.DecodeString(out.PNGBase64)
+	if err != nil {
+		writeErr(w, 502, "decoding screenshot failed: "+err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "image/png")
+	w.Header().Set("Cache-Control", "private, max-age=300")
+	w.WriteHeader(200)
+	_, _ = w.Write(png)
+}
+
+// POST /api/sync/mosaic/shot/{host}/take — capture now via mosaic's Chrome.
+func (s *Server) syncMSTakeScreenshot(w http.ResponseWriter, r *http.Request) {
+	s.msProxyCall(w, r, "take_screenshot", map[string]any{"host": r.PathValue("host")})
 }
