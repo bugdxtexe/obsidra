@@ -7,7 +7,7 @@ import (
 )
 
 // ssTestServer builds a PG-backed Server for tests (relocated from the
-// removed ScopeSentry gate test; shared by all mosaic sync tests).
+// removed legacy asset-sync gate test; shared by all mosaic sync tests).
 func ssTestServer(t *testing.T) *Server {
 	t.Helper()
 	m, err := NewManager(t.TempDir(), "")
@@ -27,7 +27,7 @@ func installGlobalBlockRule(t *testing.T, s *Server, kind, pattern string) {
 	t.Cleanup(func() { _, _ = s.m.pg.Exec(`DELETE FROM asset_intercept_rules WHERE id=$1`, rule.ID) })
 }
 
-// Mirror of the ScopeSentry gate test: mosaic-synced assets must pass the
+// Mirror of the legacy asset-sync gate test: mosaic-synced assets must pass the
 // same shared ingestion gate (global block-list) as every other source.
 
 func TestMosaicSyncHonoursTheGlobalBlockList(t *testing.T) {

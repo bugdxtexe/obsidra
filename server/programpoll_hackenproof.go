@@ -25,7 +25,7 @@ import (
 // adds under System → MCP, named "HackenProof"), while the complete public
 // program list comes from the platform's sitemap. The listing therefore needs no
 // credentials; the per-program reads (scope, policy, rewards) go through the MCP
-// server with the operator's API key, exactly like the ScopeSentry data source:
+// server with the operator's API key, exactly like the mosaic data source:
 // direct mcphttp.Client.Call, no agent involvement, no permission prompts.
 
 const (

@@ -33,21 +33,6 @@ POSITIONAL = {"$0", "$1", "$2", "$3", "$4", "$5", "$6", "$7", "$8", "$9"}
 # provider citation. Keep it explicit and grouped by provider.
 # token: skill directories allowed to cite it (scoped so one skill cannot hide an invented name in another).
 EXTERNAL_API = {
-    # ScopeSentry API.
-    "add_asset_tag": {"scopesentry"},
-    "create_project": {"scopesentry"},
-    "create_scan_task": {"scopesentry"},
-    "create_scan_template": {"scopesentry"},
-    "get_asset_detail": {"scopesentry"},
-    "get_project": {"scopesentry"},
-    "get_scan_template": {"scopesentry"},
-    "get_task": {"scopesentry"},
-    "list_nodes": {"scopesentry"},
-    "list_plugin_modules": {"scopesentry"},
-    "list_plugins": {"scopesentry"},
-    "list_projects": {"scopesentry"},
-    "list_projects_data": {"scopesentry"},
-    "list_scan_templates": {"scopesentry"},
     # sms-gate.app API.
     "get_balance": {"sms-verification"},
     "get_countries": {"sms-verification"},

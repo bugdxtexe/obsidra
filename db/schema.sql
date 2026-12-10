@@ -1193,14 +1193,6 @@ DROP TRIGGER IF EXISTS trg_mcp_upd ON mcp_servers;
 CREATE TRIGGER trg_mcp_upd BEFORE UPDATE ON mcp_servers
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
--- Default data-source placeholder: the ScopeSentry asset-sync MCP (URL and credentials empty, disabled).
--- Lets the "asset sync" page detect whether a data source is configured; the user fills in the url and
--- X-API-Key on the page and then enables it. Inserted only when missing, never overwriting a server the
--- user configured or enabled (schema.sql is Exec'd on every start).
-INSERT INTO mcp_servers (name, transport, url, env, enabled)
-VALUES ('ScopeSentry', 'http', NULL, '{"X-API-Key":""}', false)
-ON CONFLICT (name) DO NOTHING;
-
 CREATE TABLE IF NOT EXISTS mcp_tools_cache (
     id            BIGSERIAL PRIMARY KEY,
     server_id     BIGINT NOT NULL REFERENCES mcp_servers(id) ON DELETE CASCADE,

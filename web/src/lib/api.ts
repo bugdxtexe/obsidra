@@ -1419,7 +1419,7 @@ export const api = {
     post<{ id: number; name: string; scopes: string[]; token: string }>("/mcp-server/tokens", { name, scopes }),
   revokeMcpToken: (id: number) => del<{ revoked: boolean; id: number }>(`/mcp-server/tokens/${id}`),
 
-  // ---- Asset sync (ScopeSentry data source) ----
+  // Asset sync (mosaic data source)
   msStatus: () =>
     get<{
       exists: boolean;

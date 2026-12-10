@@ -234,7 +234,7 @@ func NewSearchExtraToolsWithPromote(reg *Registry, deferred []string, unlock *Un
 			// addByQuery resolves one query token: exact full-name first, then
 			// case-insensitive suffix match against each searchable tool name so that
 			// short MCP tool names like "list_projects" also find
-			// "mcp__scopesentry__list_projects".
+			// "mcp__playwright__browser_navigate".
 			addByQuery := func(token string) {
 				token = strings.TrimSpace(token)
 				if token == "" {
@@ -270,8 +270,8 @@ func NewSearchExtraToolsWithPromote(reg *Registry, deferred []string, unlock *Un
 					if !ok {
 						continue
 					}
-					// normalise __ → space so "scopesentry list_projects" finds
-					// "mcp__scopesentry__list_projects".
+					// normalise __ → space so "playwright browser_navigate" finds
+					// "mcp__playwright__browser_navigate".
 					haystack := strings.ReplaceAll(
 						strings.ToLower(t.Name()+" "+t.Description()), "__", " ")
 					allMatch := true

@@ -954,7 +954,7 @@ func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 // MCPAgentBindingCount reports how many agents are allowed to use an MCP server. A server
 // can be enabled and reachable and still be invisible to every agent: visibility is a
 // separate per-agent grant (agent_visibility), and connecting a new data source does not
-// create one. The ScopeSentry status surface reports this so "connected" is not mistaken
+// create one. The asset-sync status surface reports this so "connected" is not mistaken
 // for "agents can query it".
 func (d *DB) MCPAgentBindingCount(resourceID int64) (int, error) {
 	var n int

@@ -19,10 +19,10 @@ import (
 //
 // Mosaic is a recon engine (Python, SQLite graph) exposed as an MCP http
 // transport server: verified-host enumeration with provenance, probe attrs
-// and scan triggering. Like ScopeSentry it maps into Obsidra's company +
+// and scan triggering. It maps into Obsidra's company +
 // asset model through the shared ingest path. The data source is an http
 // transport MCP row named "Mosaic" (url + optional X-API-Key in mcp_servers);
-// unlike ScopeSentry the key is optional because mosaic deploys localhost /
+// the key is optional because mosaic deploys localhost /
 // tunnel-only by default.
 
 const (
@@ -32,7 +32,7 @@ const (
 )
 
 // findMCPByName returns the MCP server row with the given name, or nil.
-// (Relocated here when the ScopeSentry sync was removed; shared with the
+// (Relocated here when the legacy asset sync was removed; shared with the
 // notify API's queryInt helper below.)
 func (s *Server) findMCPByName(name string) (*db.MCPServer, error) {
 	all, err := s.m.pg.ListMCP()
@@ -48,7 +48,7 @@ func (s *Server) findMCPByName(name string) (*db.MCPServer, error) {
 }
 
 // envHasValue reports whether any value in an MCP env map is non-blank
-// (shared by the program pollers; relocated from the removed ScopeSentry sync).
+// (shared by the program pollers; relocated from the removed legacy asset sync).
 func envHasValue(raw json.RawMessage) bool {
 	for _, v := range jsonStrMap(raw) {
 		if strings.TrimSpace(v) != "" {
@@ -201,7 +201,7 @@ func (s *Server) syncMSTargets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, "parsing the target list failed: "+err.Error())
 		return
 	}
-	// Enrich with verified-host counts (ScopeSentry workbench shows asset
+	// Enrich with verified-host counts (the workbench shows asset
 	// counts per project; the mosaic workbench mirrors that column).
 	for _, t := range targets {
 		root, _ := t["root"].(string)
