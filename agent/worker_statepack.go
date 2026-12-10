@@ -81,10 +81,50 @@ func buildWorkerStatePack(ts *db.ExplorationStore, intent *db.Node) string {
 			}
 		}
 	}
-	b.WriteString("\nFirst actions: rebuild state (task graph, this intent's facts/assets, task findings), re-open browser_session to reuse the authenticated session, and do not repeat probes already recorded as facts.")
-	r := []rune(b.String())
-	if len(r) > statePackMaxRunes {
-		return string(r[:statePackMaxRunes])
+	if ts != nil {
+		seen := map[int64]bool{}
+		if intent != nil {
+			if ids, err := ts.FactsYielded(intent.ID); err == nil && len(ids) > 0 {
+				if nodes, err := ts.NodesByIDs(ids); err == nil && len(nodes) > 0 {
+					b.WriteString("\nFacts already yielded by this intent:")
+					for i, n := range nodes {
+						if i >= 8 {
+							break
+						}
+						seen[n.ID] = true
+						if txt := intentPayloadText(n.Payload); txt != "" {
+							fmt.Fprintf(&b, "\n- %s", truncateRunes(txt, 200))
+						}
+					}
+				}
+			}
+		}
+		if facts, err := ts.ListByKind("fact", 8); err == nil && len(facts) > 0 {
+			b.WriteString("\nRecent facts:")
+			added := 0
+			for _, f := range facts {
+				if seen[f.ID] {
+					continue
+				}
+				if txt := intentPayloadText(f.Payload); txt != "" {
+					fmt.Fprintf(&b, "\n- %s", truncateRunes(txt, 200))
+					added++
+				}
+				if added >= 8 {
+					break
+				}
+			}
+		}
 	}
-	return b.String()
+	guidance := "\nFirst actions: rebuild state (task graph, this intent's facts/assets, task findings), re-open browser_session to reuse the authenticated session, and do not repeat probes already recorded as facts."
+	body := b.String()
+	// Guidance is the last thing the worker reads — reserve its space instead
+	// of letting the overall cap truncate it away.
+	if room := statePackMaxRunes - len([]rune(guidance)); len([]rune(body)) > room {
+		if room < 0 {
+			room = 0
+		}
+		body = string([]rune(body)[:room])
+	}
+	return body + guidance
 }

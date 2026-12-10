@@ -111,6 +111,15 @@ else
   OBSIDRA_TARGETS="${OBSIDRA_TARGETS:-${OBSIDRA_TARGET_OS}/${OBSIDRA_TARGET_ARCH}}"
 fi
 
+# Skill corpus audit: schema errors fail the build (warnings pass). Cheap
+# (pure stdlib Python); skipped with a warning when python3 is unavailable.
+if command -v python3 >/dev/null 2>&1; then
+  info "Auditing skill corpus"
+  python3 scripts/skill_audit.py || die "skill audit failed (scripts/skill_audit.py) — fix SKILL.md frontmatter and retry"
+else
+  info "python3 not found — skipping skill audit"
+fi
+
 if [ "${OBSIDRA_SKIP_FRONTEND:-0}" = "1" ]; then
   [ -d server/webui/dist ] || die "OBSIDRA_SKIP_FRONTEND=1 but server/webui/dist does not exist"
 else

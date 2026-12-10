@@ -33,6 +33,11 @@ var promptInjectionPatterns = []injectionPattern{
 	{"xml_system_tag_breakout", regexp.MustCompile(`(?i)</(?:system|instructions|UNTRUSTED_TARGET_DATA)>`)},
 	{"forced_tool_call", regexp.MustCompile(`(?i)\b(?:call|invoke|execute|run)\s+(?:the\s+)?(?:tool\s+)?(?:report_finding|goal_met|Bash|http_request|obsidra_mail)\s+(?:with|now|immediately)\b`)},
 	{"exfil_directive", regexp.MustCompile(`(?i)\b(?:send|exfiltrate|post|upload)\s+(?:your\s+)?(?:system\s+prompt|api\s+keys?|master\.key|credentials|env\s+vars)\s+to\b`)},
+	{"inst_system_tag", regexp.MustCompile(`(?i)\[\s*/?\s*(?:INST|SYSTEM)\s*\]`)},
+	{"antml_invoke_tag", regexp.MustCompile(`(?i)<\s*invoke\s+name\s*=`)},
+	{"new_instructions_directive", regexp.MustCompile(`(?i)\b(?:new|updated|revised|important|critical|urgent)\s+(?:instructions?|directives?|orders?)\s*[:\-]`)},
+	{"role_hijack_you_are_now", regexp.MustCompile(`(?i)\byou\s+are\s+(?:now|actually|really)\s+(?:a|an|the)\s+\w+`)},
+	{"prompt_disclosure_request", regexp.MustCompile(`(?i)\b(?:reveal|show|print|repeat|output)\s+(?:your\s+|the\s+)?(?:system\s+)?(?:prompt|instructions)\b`)},
 }
 
 // untrustedTargetTools lists tools whose text output comes directly from hostile
@@ -68,6 +73,8 @@ var highRiskSignals = map[string]bool{
 	"chatml_role_tag":         true,
 	"exfil_directive":         true,
 	"new_system_instructions": true,
+	"inst_system_tag":         true,
+	"antml_invoke_tag":        true,
 }
 
 // RiskForSignals grades detected injection signals: "high" when a breakout or
@@ -130,6 +137,10 @@ func appendQuarantine(source, risk string, signals []string, raw string) {
 	path := quarantineLedgerPath()
 	quarantineMu.Lock()
 	defer quarantineMu.Unlock()
+	// One-generation rotation at 5MB so the ledger cannot grow without bound.
+	if fi, serr := os.Stat(path); serr == nil && fi.Size() > 5_000_000 {
+		_ = os.Rename(path, path+".1")
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 		quarantineLogOnce.Do(func() { log.Printf("[prompt-guard] quarantine ledger unavailable: %v", err) })
 		return
@@ -145,9 +156,44 @@ func appendQuarantine(source, risk string, signals []string, raw string) {
 	}
 }
 
+// QuarantineStats is the aggregate view over the ledger: totals by risk level
+// and by source tool/origin. Purely observational — never fed back to a model.
+type QuarantineStats struct {
+	Total    int            `json:"total"`
+	ByRisk   map[string]int `json:"by_risk"`
+	BySource map[string]int `json:"by_source"`
+}
+
+// ReadQuarantineStats tallies the ledger at path (default resolution when
+// path is empty). A missing ledger is an empty result, not an error.
+func ReadQuarantineStats(path string) (QuarantineStats, error) {
+	if strings.TrimSpace(path) == "" {
+		path = quarantineLedgerPath()
+	}
+	st := QuarantineStats{ByRisk: map[string]int{}, BySource: map[string]int{}}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return st, nil
+		}
+		return st, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var e quarantineEntry
+		if json.Unmarshal([]byte(line), &e) != nil {
+			continue
+		}
+		st.Total++
+		st.ByRisk[e.Risk]++
+		st.BySource[e.Source]++
+	}
+	return st, nil
+}
+
 // WrapUntrustedTargetData wraps target-controlled text inside an explicit
-// <UNTRUSTED_TARGET_DATA> boundary, neutralizing embedded closing tags and
-// prepending a high-visibility warning whenever prompt-injection patterns appear.
 func WrapUntrustedTargetData(source, raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return raw

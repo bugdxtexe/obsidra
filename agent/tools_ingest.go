@@ -15,9 +15,11 @@ import (
 )
 
 // Scanner-artifact ingest tools: parse structured scanner output files
-// (nmap XML, nuclei JSONL, SARIF, dependency lockfiles) into assets and
-// facts deterministically, instead of asking the model to eyeball raw
-// output and re-type it. Parsers live in obsidra/scannerparse.
+// (nmap XML, nuclei JSONL, SARIF, ffuf JSON, subfinder text, dependency
+// lockfiles) into assets and facts deterministically, instead of asking
+// the model to eyeball raw output and re-type it. Parsers live in
+// obsidra/scannerparse. High/critical nuclei & SARIF findings are also
+// promoted to real finding records via the FindingRecorder.
 
 const maxIngestFacts = 50
 
@@ -55,7 +57,31 @@ func (t *ToolSet) recordIngestFact(summary, detail, evidence string) (int64, err
 	}, t.ownerNode)
 }
 
-func (t *ToolSet) ingestFindings(source string, findings []scannerparse.Finding) (recorded int, errs []string) {
+// promoteIngestFinding turns a high/critical scanner finding into a real
+// finding record (same write path as report_finding, without traffic refs).
+func (t *ToolSet) promoteIngestFinding(ctx context.Context, source string, f scannerparse.Finding) error {
+	if t.ts == nil {
+		return fmt.Errorf("exploration store unavailable")
+	}
+	name := truncateRunes(f.Title, 96)
+	if name == "" {
+		name = truncateRunes(f.RuleID, 96)
+	}
+	input := db.RecordFindingInput{
+		TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: t.ownerNode,
+		VulnClass: f.RuleID, Name: name, Severity: f.Severity,
+		Summary: truncateRunes(f.Description, 500), Evidence: truncateRunes(f.Evidence, 2000),
+		Worker: t.worker,
+	}
+	if t.findingRecorder != nil {
+		_, err := t.findingRecorder.Record(ctx, input, nil)
+		return err
+	}
+	_, err := t.ts.RecordFinding(ctx, input)
+	return err
+}
+
+func (t *ToolSet) ingestFindings(ctx context.Context, source string, findings []scannerparse.Finding, promote bool) (recorded int, promoted int, errs []string) {
 	for _, f := range findings {
 		if recorded >= maxIngestFacts {
 			errs = append(errs, fmt.Sprintf("truncated: %d findings not recorded (cap %d)", len(findings)-recorded, maxIngestFacts))
@@ -85,14 +111,21 @@ func (t *ToolSet) ingestFindings(source string, findings []scannerparse.Finding)
 			continue
 		}
 		recorded++
+		if promote && (f.Severity == "critical" || f.Severity == "high") {
+			if err := t.promoteIngestFinding(ctx, source, f); err != nil {
+				errs = append(errs, fmt.Sprintf("promote %s: %v", f.RuleID, err))
+			} else {
+				promoted++
+			}
+		}
 	}
-	return recorded, errs
+	return recorded, promoted, errs
 }
 
 func (t *ToolSet) ingestNmapXML() actool.CoreTool {
 	return writeTool(
 		"ingest_nmap_xml",
-		"Parse an nmap XML output file and register its hosts/ports as assets plus vuln-script findings as facts. Prefer an absolute path (e.g. a .tool-spill path from a previous scan). Returns {assets, facts, errors}.",
+		"Parse an nmap XML output file and register its hosts/ports as assets plus vuln-script findings as facts. Prefer an absolute path (e.g. a .tool-spill path from a previous scan). Returns {assets, facts, findings, errors}.",
 		obj(map[string]any{
 			"path": str("Path to the nmap XML file (absolute preferred)"),
 		}),
@@ -132,9 +165,9 @@ func (t *ToolSet) ingestNmapXML() actool.CoreTool {
 					}
 				}
 			}
-			recorded, ferrs := t.ingestFindings("nmap", findings)
+			recorded, promoted, ferrs := t.ingestFindings(ctx, "nmap", findings, false)
 			errs = append(errs, ferrs...)
-			return jsonResult(map[string]any{"assets": created, "facts": recorded, "findings": len(findings), "errors": errs})
+			return jsonResult(map[string]any{"assets": created, "facts": recorded, "promoted": promoted, "findings": len(findings), "errors": errs})
 		},
 	)
 }
@@ -142,7 +175,7 @@ func (t *ToolSet) ingestNmapXML() actool.CoreTool {
 func (t *ToolSet) ingestNucleiJSONL() actool.CoreTool {
 	return writeTool(
 		"ingest_nuclei_jsonl",
-		"Parse nuclei JSONL output (one finding JSON per line) and record each finding as a fact with its severity, matched URL and curl evidence. Returns {facts, findings, errors}.",
+		"Parse nuclei JSONL output (one finding JSON per line) and record each finding as a fact with its severity, matched URL and curl evidence. Critical/high findings are also promoted to finding records. Returns {facts, promoted, findings, errors}.",
 		obj(map[string]any{
 			"path": str("Path to the nuclei JSONL file (absolute preferred)"),
 		}),
@@ -159,8 +192,8 @@ func (t *ToolSet) ingestNucleiJSONL() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("parse nuclei jsonl: " + err.Error()), nil
 			}
-			recorded, errs := t.ingestFindings("nuclei", findings)
-			return jsonResult(map[string]any{"facts": recorded, "findings": len(findings), "errors": errs})
+			recorded, promoted, errs := t.ingestFindings(ctx, "nuclei", findings, true)
+			return jsonResult(map[string]any{"facts": recorded, "promoted": promoted, "findings": len(findings), "errors": errs})
 		},
 	)
 }
@@ -168,7 +201,7 @@ func (t *ToolSet) ingestNucleiJSONL() actool.CoreTool {
 func (t *ToolSet) ingestSARIF() actool.CoreTool {
 	return writeTool(
 		"ingest_sarif",
-		"Parse a SARIF report (semgrep/codeql/etc.) and record each result as a fact with rule id, severity, location and message. Returns {facts, findings, errors}.",
+		"Parse a SARIF report (semgrep/codeql/etc.) and record each result as a fact with rule id, severity, location and message. Critical/high results are also promoted to finding records. Returns {facts, promoted, findings, errors}.",
 		obj(map[string]any{
 			"path": str("Path to the SARIF file (absolute preferred)"),
 		}),
@@ -185,8 +218,72 @@ func (t *ToolSet) ingestSARIF() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("parse sarif: " + err.Error()), nil
 			}
-			recorded, errs := t.ingestFindings("sarif", findings)
-			return jsonResult(map[string]any{"facts": recorded, "findings": len(findings), "errors": errs})
+			recorded, promoted, errs := t.ingestFindings(ctx, "sarif", findings, true)
+			return jsonResult(map[string]any{"facts": recorded, "promoted": promoted, "findings": len(findings), "errors": errs})
+		},
+	)
+}
+
+func (t *ToolSet) ingestFFUFJSON() actool.CoreTool {
+	return writeTool(
+		"ingest_ffuf_json",
+		"Parse ffuf JSON output (-of json) and record each hit as a fact with status/length/words evidence. Returns {facts, findings, errors}.",
+		obj(map[string]any{
+			"path": str("Path to the ffuf JSON file (absolute preferred)"),
+		}),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Path string `json:"path"`
+			}
+			_ = json.Unmarshal(in, &a)
+			data, _, err := t.resolveIngestFile(a.Path)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			findings, err := scannerparse.ParseFFUFJSON(data)
+			if err != nil {
+				return actool.Errorf("parse ffuf json: " + err.Error()), nil
+			}
+			recorded, promoted, errs := t.ingestFindings(ctx, "ffuf", findings, false)
+			return jsonResult(map[string]any{"facts": recorded, "promoted": promoted, "findings": len(findings), "errors": errs})
+		},
+	)
+}
+
+func (t *ToolSet) ingestSubfinderText() actool.CoreTool {
+	return writeTool(
+		"ingest_subfinder_text",
+		"Parse subfinder plain-text output (one hostname per line) and register each discovered subdomain as an asset. Returns {assets, errors}.",
+		obj(map[string]any{
+			"path": str("Path to the subfinder output file (absolute preferred)"),
+		}),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Path string `json:"path"`
+			}
+			_ = json.Unmarshal(in, &a)
+			data, _, err := t.resolveIngestFile(a.Path)
+			if err != nil {
+				return actool.Errorf(err.Error()), nil
+			}
+			if t.as == nil {
+				return actool.Errorf("asset store unavailable"), nil
+			}
+			hosts := scannerparse.ParseSubfinderText(string(data))
+			created := 0
+			var errs []string
+			for _, h := range hosts {
+				if created >= 500 {
+					errs = append(errs, "truncated at 500 subdomains")
+					break
+				}
+				if _, err := t.as.UpsertSubdomain(db.UpsertSubdomainReq{Domain: h, TaskID: t.taskID}); err != nil {
+					errs = append(errs, fmt.Sprintf("%s: %v", h, err))
+					continue
+				}
+				created++
+			}
+			return jsonResult(map[string]any{"assets": created, "hosts": len(hosts), "errors": errs})
 		},
 	)
 }
