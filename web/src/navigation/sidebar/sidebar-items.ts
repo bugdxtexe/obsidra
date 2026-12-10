@@ -21,6 +21,7 @@ import {
   Network,
   Plug,
   Radar,
+  ScanSearch,
   Radio,
   ScrollText,
   Settings2,
@@ -75,6 +76,7 @@ export const sidebarItems: NavGroup[] = [
     items: [
       { id: "assets", title: "Assets", url: "/function/assets", icon: Network },
       { id: "sync", title: "Asset Sync", url: "/function/sync", icon: FolderSync },
+      { id: "recon", title: "Recon", url: "/function/recon", icon: ScanSearch },
       { id: "workspace", title: "Workspace", url: "/function/workspace", icon: FolderOpen },
       { id: "programs", title: "Programs", url: "/function/programs", icon: Radar },
       { id: "accounts", title: "Test accounts", url: "/function/accounts", icon: KeyRound },

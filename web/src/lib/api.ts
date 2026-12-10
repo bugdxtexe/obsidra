@@ -1444,6 +1444,104 @@ export const api = {
     get<{ tasks: SSTask[] }>(
       `/sync/scopesentry/tasks?page=${page}&size=${size}${search ? `&search=${encodeURIComponent(search)}` : ""}`,
     ).then((r) => arr(r.tasks)),
+  msStatus: () =>
+    get<{
+      exists: boolean;
+      configured: boolean;
+      enabled: boolean;
+      reachable: boolean;
+      url?: string;
+      agent_bindings?: number;
+      tools: string[];
+    }>("/sync/mosaic/status"),
+  msDatasource: (body: { url?: string; api_key?: string }) =>
+    post<{ id: number; enabled: boolean }>("/sync/mosaic/datasource", body),
+  msTargets: () =>
+    get<{ targets: { root: string; program?: string; verified?: number; rules?: unknown[] }[] }>("/sync/mosaic/targets").then((r) => ({
+      targets: arr(r.targets),
+    })),
+  msSync: (body: { targets: string[]; create_company?: boolean; page_size?: number; asset_types?: string[]; only_new?: boolean }) =>
+    post<{
+      synced: Record<string, number>;
+      companies: string[] | null;
+      programs?: string[] | null;
+      scope:
+        | { company: string; roots: number; added: number; skipped: number; invalid: number }[]
+        | null;
+      warnings: string[] | null;
+      errors: string[] | null;
+    }>("/sync/mosaic/sync", body),
+
+  msHosts: (targetRoot = "", offset = 0, limit = 100, sort = "host") =>
+    get<{
+      hosts: {
+        host: string;
+        ips: string[];
+        ports: number[];
+        sources: string[];
+        attrs: { title?: string | null; status?: number | null; tech?: string[]; url?: string };
+      }[];
+      total: number;
+    }>(
+      `/sync/mosaic/hosts?target_root=${encodeURIComponent(targetRoot)}&offset=${offset}&limit=${limit}&sort=${sort}`,
+    ),
+  msFindings: (targetRoot = "", findingType = "endpoint", offset = 0, limit = 100) =>
+    get<{
+      findings: { value: string; host: string; finding_type: string; source_url?: string; pattern?: string; port?: number; params?: string[] }[];
+      total: number;
+    }>(
+      `/sync/mosaic/findings?target_root=${encodeURIComponent(targetRoot)}&finding_type=${findingType}&offset=${offset}&limit=${limit}${findingType === "secret-candidate" ? "&include_secrets=true" : ""}`,
+    ),
+  msTakeScreenshot: (host: string) =>
+    post<{ host: string; ok: boolean; error?: string }>(`/sync/mosaic/shot/${encodeURIComponent(host)}/take`, {}),
+  msHostDetail: (host: string) =>
+    get<{
+      value: string;
+      kind: string;
+      verified: boolean;
+      sources: string[];
+      attrs: Record<string, unknown>;
+      edges_out: { dst: string; kind: string; source: string; verified: boolean }[];
+      edges_in: { src: string; kind: string; source: string; verified: boolean }[];
+      events: { source: string; scan_id: string; ts: number; attrs: Record<string, unknown> }[];
+    }>(`/sync/mosaic/hosts/${encodeURIComponent(host)}`),
+  msHealth: () =>
+    get<Record<string, { events: number; accepted: number; deduped: number; errors: number; last_error?: string }>>(
+      "/sync/mosaic/health",
+    ),
+  msTriggerScan: (body: { target: string; mode: string; rounds?: number }) =>
+    post<{ id: string; status: string; pid: number }>("/sync/mosaic/scan", body),
+  msCancelScan: (jobId: string) =>
+    post<{ id: string; status: string; returncode: number | null }>(
+      `/sync/mosaic/scan/${encodeURIComponent(jobId)}/cancel`,
+      {},
+    ),
+  msScanStatus: (jobId: string) =>
+    get<{ id: string; status: string; returncode: number | null; lines: string[] }>(
+      `/sync/mosaic/scan/${encodeURIComponent(jobId)}`,
+    ),
+
+  msServiceStatus: () =>
+    get<Record<string, { service: string; unit: string; active: boolean; state: string; pid?: number | null; since?: string }>>(
+      "/sync/mosaic/service",
+    ),
+  msServiceControl: (service: string, action: string) =>
+    post<{ service: string; action: string; scheduled?: boolean }>(`/sync/mosaic/service`, { service, action }),
+  msAddTarget: (body: { root?: string; program?: string; rules?: { kind: string; pattern: string }[] }) =>
+    post<{ root: string; rules: number }>("/sync/mosaic/targets", body),
+  msDeleteTarget: (root: string) =>
+    del<{ deleted: boolean }>(`/sync/mosaic/targets/${encodeURIComponent(root)}`),
+
+  msDiff: (targetRoot: string) =>
+    get<{ new_hosts: string[]; dead_hosts: string[]; flapping: string[]; persistent_count: number; scan_id: string }>(
+      `/sync/mosaic/diff?target_root=${encodeURIComponent(targetRoot)}`,
+    ),
+  msDiffIngest: (targetRoot: string) =>
+    post<{ new: number; dead: number; flapping: number; events_created: number; program: string; linked: boolean; warning?: string }>(
+      "/sync/mosaic/diff/ingest",
+      { target_root: targetRoot },
+    ),
+
   ssSync: (body: {
     dimension: "project" | "task";
     targets: string[];
