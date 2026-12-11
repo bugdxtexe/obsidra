@@ -402,40 +402,64 @@ const (
 	maxColdGraphEdges = 40_000
 )
 
-// coldEdgesPageSize bounds one EdgesPage query. It is deliberately far
-// above any realistic edges-per-src count: the EdgesPage cursor is
-// src-granular (afterSrcID = last edge's From, WHERE src_id > cursor), so
-// a page ending mid-src would skip that src's remaining edges — a limit
-// comfortably above max edges-per-src keeps that caveat theoretical.
+// coldEdgesPageSize bounds one EdgesPageAfter query. The tuple cursor
+// (src_id, rel, dst_id) resumes mid-src, so a page ending inside one src
+// group no longer skips that group's remainder (AG-10 residual: the old
+// src-granular cursor skipped any src with more edges than a page); the
+// size is now purely a per-query row bound, not a correctness limit.
 const coldEdgesPageSize = 5_000
 
-// edgesPageFunc is one cursor page fetch (db EdgesPage semantics).
-type edgesPageFunc func(afterSrcID int64, limit int) ([]db.Edge, error)
+// edgesPageAfterFunc is one tuple-cursor page fetch (db EdgesPageAfter
+// semantics): edges strictly after the (src_id, rel, dst_id) cursor, in
+// that order, and the cursor to resume from.
+type edgesPageAfterFunc func(after db.EdgeCursor, limit int) ([]db.Edge, db.EdgeCursor, error)
 
-// loadEdgesPaged iterates cursor pages until a short page, the cap, or a
-// non-advancing cursor (stall guard against a broken fetcher looping
+func edgeCursorOf(e db.Edge) db.EdgeCursor {
+	return db.EdgeCursor{SrcID: e.From, Rel: e.Rel, DstID: e.To}
+}
+
+// edgeCursorAfter reports whether cursor a sorts strictly after b in
+// (src_id, rel, dst_id) order.
+func edgeCursorAfter(a, b db.EdgeCursor) bool {
+	if a.SrcID != b.SrcID {
+		return a.SrcID > b.SrcID
+	}
+	if a.Rel != b.Rel {
+		return a.Rel > b.Rel
+	}
+	return a.DstID > b.DstID
+}
+
+// loadEdgesPaged iterates tuple-cursor pages until a short page, the cap,
+// or a non-advancing cursor (stall guard against a broken fetcher looping
 // forever). capped reports the hard maxColdGraphEdges stop was hit.
-func loadEdgesPaged(fetch edgesPageFunc, pageSize, cap int) ([]db.Edge, bool, error) {
+func loadEdgesPaged(fetch edgesPageAfterFunc, pageSize, cap int) ([]db.Edge, bool, error) {
 	if pageSize <= 0 {
 		pageSize = coldEdgesPageSize
 	}
 	var out []db.Edge
-	var after int64
+	var after db.EdgeCursor
 	for len(out) < cap {
 		limit := pageSize
 		if remain := cap - len(out); remain < limit {
 			limit = remain
 		}
-		page, err := fetch(after, limit)
+		page, next, err := fetch(after, limit)
 		if err != nil {
 			return nil, false, err
 		}
 		if len(page) == 0 {
 			break
 		}
-		next := page[len(page)-1].From
-		if next <= after {
-			break // non-advancing cursor: discard the stale page, never spin
+		if !edgeCursorAfter(next, after) {
+			// Returned cursor did not advance (e.g. a fetcher echoing
+			// the input cursor): fall back to the last edge's own
+			// tuple. If even that does not advance, the page is a
+			// replay — discard it and stop, never spin.
+			next = edgeCursorOf(page[len(page)-1])
+			if !edgeCursorAfter(next, after) {
+				break
+			}
 		}
 		out = append(out, page...)
 		if len(page) < limit {
@@ -464,7 +488,7 @@ func loadColdGraph(ts *db.ExplorationStore) (*coldGraph, map[int64]*db.Node, err
 	if len(nodes) >= maxColdGraphNodes {
 		log.Printf("[compaction] cold graph node load capped at %d (exp=%d); older/newer tail excluded this round", maxColdGraphNodes, ts.ID())
 	}
-	edges, capped, err := loadEdgesPaged(ts.EdgesPage, coldEdgesPageSize, maxColdGraphEdges)
+	edges, capped, err := loadEdgesPaged(ts.EdgesPageAfter, coldEdgesPageSize, maxColdGraphEdges)
 	if err != nil {
 		return nil, nil, err
 	}
