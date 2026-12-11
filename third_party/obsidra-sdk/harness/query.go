@@ -20,9 +20,11 @@ type QueryInput struct {
 	System          []string
 	DynamicBoundary int
 	Messages        []llm.Message // conversation including the latest user turn
-	// SystemReminder, when non-empty, is prepended as the first message on each
+	// SystemReminder, when non-empty, is appended after the conversation on each
 	// model call. It is not stored in conversation history — the host builds it
-	// fresh per Prompt call so it never accumulates across turns.
+	// fresh per Prompt call so it never accumulates across turns. It goes last,
+	// not first, because prefix caches match from the first token: a volatile
+	// reminder ahead of the history invalidates every cached message.
 	SystemReminder string
 	Tools          *tool.Registry
 	// DeferredTools names tools whose schemas are withheld from the model's tool
@@ -833,12 +835,23 @@ func (l *loop) requestMessages() []llm.Message {
 	return llm.MessagesForAPI(l.messages)
 }
 
+// placeSystemReminder appends the per-call reminder after the conversation
+// instead of prepending it. Prefix caches match from the first token, so a
+// volatile reminder at messages[0] invalidates the whole history whenever it
+// changes (date rollover, host counters); at the end only the reminder itself
+// is uncached.
+func placeSystemReminder(msgs []llm.Message, reminder string) []llm.Message {
+	if reminder == "" {
+		return msgs
+	}
+	out := make([]llm.Message, 0, len(msgs)+1)
+	out = append(out, msgs...)
+	return append(out, llm.UserText(reminder))
+}
+
 func (l *loop) streamAndExecute(schemas []llm.ToolSchema) (asst llm.Message, exec *streamExec, stopReason string, err error, consumerStopped, aborted bool) {
 	l.maybeInjectTodoReminder()
-	msgs := l.requestMessages()
-	if l.in.SystemReminder != "" {
-		msgs = append([]llm.Message{llm.UserText(l.in.SystemReminder)}, msgs...)
-	}
+	msgs := placeSystemReminder(l.requestMessages(), l.in.SystemReminder)
 	req := llm.CompletionRequest{
 		System:          l.in.System,
 		DynamicBoundary: l.in.DynamicBoundary,
