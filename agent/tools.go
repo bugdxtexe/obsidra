@@ -78,6 +78,15 @@ type ToolSet struct {
 	// auto-scope hook (insertAssets) is skipped, and add_task_scope/list_untested_assets
 	// are filtered out of the agent's tool list. The scope field stays regardless.
 	coverageDisabled bool
+	// Completion-gate data-source seams (AG-3). Nil in production, where the
+	// helpers below read the real stores; tests inject erroring fakes to pin
+	// the fail-closed behavior. A nil seam with no backing store is an error,
+	// never a silent zero.
+	countOpenIntentsFn    func() (int, error)
+	countRunningIntentsFn func() (int, error)
+	taskCoverageFn        func() (*db.Coverage, error)
+	stuckHighFn           func() ([]db.StuckFinding, error)
+	listGoalsFn           func() ([]*db.Node, error)
 	// oob is the out-of-band collaborator; nil = the OOB tools are not offered.
 	oob OOBCollaborator
 	// huntMemory is cross-task memory; nil = the hunt_memory tool is not offered.
@@ -1599,7 +1608,12 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if strings.TrimSpace(it.Summary) == "" {
 		return 0, fmt.Errorf("summary cannot be empty")
 	}
-	if err := t.checkClosedHypothesis(pid(it.HypothesisID), pid(it.RouteID), pid(it.InputID), it.VulnClass, it.NewEvidence, it.ReopenReason); err != nil {
+	// AG-7: validate the closed-hypothesis guard without side effects. The
+	// reopen (if any) is committed below only after the intent node exists,
+	// so a validation failure further down (bad parent, asset-intercept,
+	// duplicate) leaves the hypothesis untouched.
+	reopenTarget, err := t.closedHypothesisReopenTarget(pid(it.HypothesisID), pid(it.RouteID), pid(it.InputID), it.VulnClass, it.NewEvidence, it.ReopenReason)
+	if err != nil {
 		return 0, err
 	}
 	// Validate the anchors first (before creating the node, so a bad anchor does not leave an orphan intent).
@@ -1755,6 +1769,15 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			_ = t.ts.Link(origin, db.RelDerivedFrom, id)
 		}
 	}
+	// AG-7: the intent now exists — commit the hypothesis reopen that
+	// validation approved. (If this write fails the intent still stands;
+	// the caller sees the error and the duplicate-intent guard makes a
+	// retry safe, while the hypothesis simply stays closed for upsert.)
+	if reopenTarget != nil && t.ts.DB() != nil {
+		if _, rerr := t.ts.DB().ReopenHypothesis(context.Background(), reopenTarget.ID, it.NewEvidence, it.ReopenReason); rerr != nil {
+			return id, fmt.Errorf("intent created but reopening hypothesis #%d failed: %w", reopenTarget.ID, rerr)
+		}
+	}
 	return id, nil
 }
 
@@ -1840,33 +1863,96 @@ func (t *ToolSet) listGoals() actool.CoreTool {
 		})
 }
 
+// Completion-gate data-source helpers (AG-3). Each returns an error when
+// its source is unavailable or fails, so callers fail closed: previously
+// every lookup error was swallowed into zero/nil and the gate resolved to
+// "complete" on a database outage.
+func (t *ToolSet) countOpenIntents() (int, error) {
+	if t.countOpenIntentsFn != nil {
+		return t.countOpenIntentsFn()
+	}
+	if t.ts == nil {
+		return 0, fmt.Errorf("no exploration store")
+	}
+	return t.ts.CountOpenIntents()
+}
+
+func (t *ToolSet) countRunningIntents() (int, error) {
+	if t.countRunningIntentsFn != nil {
+		return t.countRunningIntentsFn()
+	}
+	if t.ts == nil {
+		return 0, fmt.Errorf("no exploration store")
+	}
+	return t.ts.CountRunningIntents()
+}
+
+func (t *ToolSet) taskCoverage() (*db.Coverage, error) {
+	if t.taskCoverageFn != nil {
+		return t.taskCoverageFn()
+	}
+	if t.as == nil || t.taskID <= 0 {
+		return nil, fmt.Errorf("no asset store or task context for coverage")
+	}
+	return t.as.TaskCoverageWithSources(t.taskID)
+}
+
+func (t *ToolSet) stuckHighFindings() ([]db.StuckFinding, error) {
+	if t.stuckHighFn != nil {
+		return t.stuckHighFn()
+	}
+	if t.ts == nil {
+		return nil, fmt.Errorf("no exploration store")
+	}
+	fh, err := t.ts.FindingHealthDigest()
+	if err != nil {
+		return nil, err
+	}
+	return fh.StuckHigh, nil
+}
+
+func (t *ToolSet) listGoalNodes() ([]*db.Node, error) {
+	if t.listGoalsFn != nil {
+		return t.listGoalsFn()
+	}
+	if t.ts == nil {
+		return nil, fmt.Errorf("no exploration store")
+	}
+	return t.ts.ListByKind(db.KindGoal, 1000)
+}
+
 // completionBlock performs the exhaustive-hunt check at a completion point: open intents
 // plus untested in-scope assets (when coverage is enabled). It returns "" when the task may
-// complete.
+// complete. AG-3: any lookup error (or missing data source) is a block
+// reason — completion cannot be verified, so it does not happen.
 func (t *ToolSet) completionBlock() string {
-	open, running := 0, 0
-	if t.ts != nil {
-		if n, err := t.ts.CountOpenIntents(); err == nil {
-			open = n
-		}
-		if n, err := t.ts.CountRunningIntents(); err == nil {
-			running = n
-		}
+	var problems []string
+	open, err := t.countOpenIntents()
+	if err != nil {
+		problems = append(problems, fmt.Sprintf("open-intent count: %v", err))
+	}
+	running, err := t.countRunningIntents()
+	if err != nil {
+		problems = append(problems, fmt.Sprintf("running-intent count: %v", err))
 	}
 	var cov *db.Coverage
-	if !t.coverageDisabled && t.as != nil && t.taskID > 0 {
-		if c, err := t.as.TaskCoverageWithSources(t.taskID); err == nil {
+	if !t.coverageDisabled {
+		c, cerr := t.taskCoverage()
+		if cerr != nil {
+			problems = append(problems, fmt.Sprintf("coverage: %v", cerr))
+		} else {
 			cov = c
 		}
 	}
 	// Evidence-quality leg: high/critical findings parked in
 	// quarantined/needs-evidence block completion even on coverage-off
 	// tasks (FindingHealthDigest counts them per exploration).
-	var stuckHigh []db.StuckFinding
-	if t.ts != nil {
-		if fh, err := t.ts.FindingHealthDigest(); err == nil {
-			stuckHigh = fh.StuckHigh
-		}
+	stuckHigh, err := t.stuckHighFindings()
+	if err != nil {
+		problems = append(problems, fmt.Sprintf("stuck-finding health: %v", err))
+	}
+	if len(problems) > 0 {
+		return fmt.Sprintf("cannot verify completion: %s; finish or retry after the lookup recovers instead of ending the task now", strings.Join(problems, "; "))
 	}
 	return completionBlockReasonFull(open, running, cov, t.coverageDisabled, stuckHigh)
 }
@@ -1933,20 +2019,29 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 					findingVulnClass = ep.VulnClass
 				}
 			}
+			// AG-3: a quota/exhaustion proof needs its coverage and intent
+			// counts verified — a lookup error blocks instead of silently
+			// reading as "no coverage needed / nothing active".
 			var cov *db.Coverage
-			if (reqs.CoverageMinPct > 0 || a.Exhausted) && t.as != nil && t.taskID > 0 {
-				if c, cerr := t.as.TaskCoverageWithSources(t.taskID); cerr == nil {
-					cov = c
+			if reqs.CoverageMinPct > 0 || a.Exhausted {
+				c, cerr := t.taskCoverage()
+				if cerr != nil {
+					return actool.Errorf(fmt.Sprintf("goal not proven: cannot verify coverage for this goal's quota/exhaustion proof (%v); leave the goal open and retry once the lookup recovers", cerr)), nil
 				}
+				cov = c
 			}
 			activeIntents := 0
-			if a.Exhausted && t.ts != nil {
-				if n, err := t.ts.CountOpenIntents(); err == nil {
-					activeIntents += n
+			if a.Exhausted {
+				n, err := t.countOpenIntents()
+				if err != nil {
+					return actool.Errorf(fmt.Sprintf("goal not proven: cannot verify open intents before closing a goal as exhausted (%v); leave the goal open and retry once the lookup recovers", err)), nil
 				}
-				if n, err := t.ts.CountRunningIntents(); err == nil {
-					activeIntents += n
+				activeIntents += n
+				n, err = t.countRunningIntents()
+				if err != nil {
+					return actool.Errorf(fmt.Sprintf("goal not proven: cannot verify running intents before closing a goal as exhausted (%v); leave the goal open and retry once the lookup recovers", err)), nil
 				}
+				activeIntents += n
 			}
 			// An achievement goal (no vulnclass) is closed by a capture fact, so the fact
 			// has to be a POSITIVE capture: a fact saying the target stopped, the budget
@@ -1974,7 +2069,14 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			// Completion gate: refuse the proof if it would mark the LAST goal while real
 			// hunting work remains (open intents or untested in-scope assets). A bug-bounty
 			// task does not end on the planner's say-so while the scope is untested.
-			if goals, gerr := t.ts.ListByKind(db.KindGoal, 1000); gerr == nil {
+			// AG-3: if the goal list itself cannot be read, the last-goal
+			// determination is unverifiable — block rather than skip the
+			// completion gate entirely.
+			goals, gerr := t.listGoalNodes()
+			if gerr != nil {
+				return actool.Errorf(fmt.Sprintf("goal not proven: cannot list this task's goals to check whether this is the last one (%v); leave the goal open and retry once the lookup recovers", gerr)), nil
+			}
+			{
 				lastUnmet := true
 				for _, g := range goals {
 					if g.ID == goal {
@@ -2030,11 +2132,26 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 }
 
 func (t *ToolSet) goalMet() actool.CoreTool {
-	return writeTool("goal_met", "[End the whole task now] - call only when you are sure [every goal of the task is truly achieved and the whole thing is wrapped up] (note this is the task as a [whole]; achieving just one of its goals/one flag/one vulnerability [does not count] - in that case just mark that goal with prove_goal). ⚠️It is not for \"ending this planning round\": whether this round has no new intent to dispatch or is waiting on worker output, [just end the round, do not call this tool] (0 intents is perfectly normal). Normal judgment should prefer proving goals one by one with prove_goal; goal_met is only a way to skip per-goal proof and wrap up globally.",
+	return writeTool("goal_met", "[End the whole task now] - call only when you are sure [every goal of the task is truly achieved and the whole thing is wrapped up] (note this is the task as a [whole]; achieving just one of its goals/one flag/one vulnerability [does not count] - in that case just mark that goal with prove_goal). ⚠️It is not for \"ending this planning round\": whether this round has no new intent to dispatch or is waiting on worker output, [just end the round, do not call this tool] (0 intents is perfectly normal). Normal judgment should prefer proving goals one by one with prove_goal: goal_met verifies every goal is already proven met (via prove_goal) and no completion blockers remain, and refuses otherwise — it cannot skip per-goal proof.",
 		obj(map[string]any{"reason": str("reason for completion (must be evidence that the goal is truly achieved, not a round-ending reason like \"no new direction this round\")")}, "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Reason string }
 			_ = json.Unmarshal(in, &a)
+			// AG-3: goal_met gets the same fail-closed checks as prove_goal's
+			// last-goal path. It is default-unbound (not bound to any agent by
+			// default), but once bound manually it must not bypass per-goal
+			// proof: every goal must already be met, and the completion gate
+			// (which now blocks on any lookup error) must be clear. A task
+			// with no goals at all is governed by the completion gate alone.
+			goals, err := t.listGoalNodes()
+			if err != nil {
+				return actool.Errorf(fmt.Sprintf("task not complete: cannot verify this task's goals (%v); leave the task running and retry once the lookup recovers", err)), nil
+			}
+			for _, g := range goals {
+				if g.State != "met" {
+					return actool.Errorf(fmt.Sprintf("task not complete: goal #%d is not marked met; prove each goal with prove_goal (evidence-backed) first — goal_met does not skip per-goal proof", g.ID)), nil
+				}
+			}
 			if block := t.completionBlock(); block != "" {
 				return actool.Errorf("task not complete: " + block), nil
 			}
@@ -2055,6 +2172,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"impact":           str("Verified impact in deliverable prose: what an attacker gains, quantified (whose data, how many records, which privilege). Must be demonstrated, not theoretical"),
 		"remediation":      str("Actionable fix at parameter or code level, one or two concrete steps"),
 		"evidence_hint_id": idp("Optional: the ID of the hint node in this task that corresponds to this vulnerability; its structured traffic_refs are carried automatically. Cannot reference an inherited hint or another vulnerability's hint"),
+		"force_new":        map[string]any{"type": "boolean", "description": "Optional: set true to register this finding even if it fingerprint-matches an existing finding (distinct bug on the same endpoint/class that dedup would wrongly suppress). Default false: exact class+method+endpoint duplicates are not re-registered."},
 		"traffic_refs": map[string]any{"type": "array", "description": "Optional; for HTTP/HTTPS vulnerabilities, first search and verify one by one that the request/response really supports the conclusion, then fill in the real IDs in reproduction order. For non-HTTP vulnerabilities such as TCP, or when nothing was captured or no exact record is found, omit it or pass [] - reporting is not blocked; you may explain why in evidence and supply other verifiable evidence. Do not guess IDs, do not infer a link from host name/timestamp, and do not re-probe merely to fill in traffic. Roles: baseline normal control / proof vulnerability demonstration / verification supplementary verification / supporting auxiliary evidence.",
 			"items": obj(map[string]any{"traffic_id": str("real traffic ID returned by traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("how this traffic supports the vulnerability conclusion")}, "traffic_id")},
 	}, "severity", "summary", "description", "impact", "remediation"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -2105,7 +2223,12 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		// pays for is quarantined at filing time (kept, releasable, never in the report),
 		// and an upgradeable class carries its upgrade condition in the tool result so the
 		// caller can strengthen the finding now instead of learning it from triage.
-		blocked, acceptanceReason := FindingAcceptanceBlocked(a.VulnClass, a.Name, a.Summary+" "+a.Evidence)
+		// AG-14: blocked classes judge the finding's own class+name only.
+		// Evidence is not fed to the blocker (it routinely quotes
+		// rate-limit/CSP vocabulary circumstantially on real findings);
+		// the blind-OOB gate below still reads summary+evidence, where
+		// blindness markers legitimately live.
+		blocked, acceptanceReason := FindingAcceptanceBlocked(a.VulnClass, a.Name, a.Summary)
 		acceptanceWarnings := FindingAcceptanceWarnings(a.VulnClass, a.Name, a.Summary)
 		// Blind classes are proof-gated, not class-blocked: the same class is reportable
 		// the moment the target called back. The gate therefore runs after the class

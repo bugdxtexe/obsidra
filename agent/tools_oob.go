@@ -158,13 +158,37 @@ var oobTokenRE = regexp.MustCompile(`\b[0-9a-f]{32}\b`)
 
 // oobProofForBlind reports whether this task recorded a callback that can stand behind a
 // blind claim, and returns the hit that makes it proof. Citations win: if the finding quotes
-// a token, only that token's hits count. Otherwise the whole task is searched, because the
-// model may quote the URL without the token or paste the hit id instead.
+// a token, only that token's hits count.
 //
-// A lookup error is not proof of absence: the check fails OPEN (reported as proven, with the
-// error in the note) because losing a real finding to a transient database error is worse
-// than letting one unproven claim through to triage.
+// AG-13 fail-closed rules (what is enforced here):
+//   - a lookup error proves NOTHING (the caller quarantines the finding);
+//   - a token-less claim is never vouched by an arbitrary historical hit:
+//     it needs a hit recorded after the claiming intent started (its
+//     CreatedAt, when the worker's intent node is known). With no known
+//     intent start, only a cited token can prove the claim. A cited
+//     token's own hits are not time-filtered — the token itself binds the
+//     hit to this probe.
 func (t *ToolSet) oobProofForBlind(ctx context.Context, text string) (bool, string) {
+	return t.oobProofForBlindSince(ctx, text, t.intentStartedAt())
+}
+
+// intentStartedAt is when the intent this ToolSet is working on was created
+// (the worker's claimed intent node), or the zero time when unknown
+// (planner/main roles, no store).
+func (t *ToolSet) intentStartedAt() time.Time {
+	if t.ts == nil || t.ownerNode <= 0 {
+		return time.Time{}
+	}
+	n, err := t.ts.GetNode(t.ownerNode)
+	if err != nil || n == nil {
+		return time.Time{}
+	}
+	return n.CreatedAt
+}
+
+// oobProofForBlindSince is oobProofForBlind with an explicit intent-start
+// bound for token-less claims (zero = unknown start: cited tokens only).
+func (t *ToolSet) oobProofForBlindSince(ctx context.Context, text string, intentStart time.Time) (bool, string) {
 	if t.oob == nil {
 		return false, ""
 	}
@@ -177,7 +201,7 @@ func (t *ToolSet) oobProofForBlind(ctx context.Context, text string) (bool, stri
 		seen[tok] = true
 		hits, err := t.oob.ListOOBHits(ctx, t.taskID, tok, 0, 1)
 		if err != nil {
-			return true, "the callback lookup failed (" + err.Error() + "), so the gate was not applied"
+			return false, ""
 		}
 		if len(hits) > 0 {
 			return true, oobProofDetail(hits[0])
@@ -189,12 +213,17 @@ func (t *ToolSet) oobProofForBlind(ctx context.Context, text string) (bool, stri
 		// this claim.
 		return false, ""
 	}
-	hits, err := t.oob.ListOOBHits(ctx, t.taskID, "", 0, 1)
-	if err != nil {
-		return true, "the callback lookup failed (" + err.Error() + "), so the gate was not applied"
+	if intentStart.IsZero() {
+		return false, ""
 	}
-	if len(hits) > 0 {
-		return true, oobProofDetail(hits[0])
+	hits, err := t.oob.ListOOBHits(ctx, t.taskID, "", 0, 50)
+	if err != nil {
+		return false, ""
+	}
+	for _, h := range hits {
+		if h.ReceivedAt.After(intentStart) {
+			return true, oobProofDetail(h)
+		}
 	}
 	return false, ""
 }

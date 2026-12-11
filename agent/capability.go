@@ -246,12 +246,39 @@ var negativeCapabilityMarkers = []string{
 	"requires authentication", "user_does_not_exist", "account not found",
 	"returns 400", "return 400", "returns 401", "return 401", "returns 403", "return 403",
 	"untested", "not yet tested",
+	// AG-1: a summary that says the attack was blocked (or that no callback
+	// arrived) is a negative result even when filed as a finding.
+	"blocked", "no oob", "no callback", "callback not received", "no callback received",
+	"nothing arrived", "no hit recorded",
+}
+
+// strongNegativeMarkers appear in the detail/evidence as unambiguous
+// statements that the probe produced nothing. Unlike the summary markers
+// they must not fire on baseline quotes, so the set stays tiny: phrases that
+// contradict the capability claim itself.
+var strongNegativeMarkers = []string{
+	"no oob callback", "no callback received", "callback not received",
+	"nothing arrived", "no hit recorded", "no oob hit",
 }
 
 // ExtractHeldCapabilitiesFromText parses an observed positive fact or confirmed
 // finding into zero or more typed held capabilities. Inferred facts and negative
 // observations always return nil so dead ends never pollute the chain ledger.
 func ExtractHeldCapabilitiesFromText(summary, detail, vulnClass, confidence string, isFinding bool) []ExtractedCapability {
+	return extractHeldCapabilitiesForStatus(summary, detail, vulnClass, confidence, isFinding, "")
+}
+
+// extractHeldCapabilitiesForStatus is the status-aware variant: a finding
+// whose triage status is not deliverable (pending, quarantined,
+// needs_evidence, ...) mints no capabilities at all, however positive its
+// text — with the triage agent on, every freshly filed finding is pending,
+// and auto-recording verified caps from it poisoned the ledger before
+// triage ever judged it (AG-1). An empty findingStatus means "unknown"
+// (pure text extraction); facts ignore findingStatus entirely.
+func extractHeldCapabilitiesForStatus(summary, detail, vulnClass, confidence string, isFinding bool, findingStatus string) []ExtractedCapability {
+	if isFinding && findingStatus != "" && !db.DeliverableFindingStatus(findingStatus) {
+		return nil
+	}
 	if !isFinding && strings.ToLower(strings.TrimSpace(confidence)) != "observed" {
 		return nil
 	}
@@ -259,16 +286,22 @@ func ExtractHeldCapabilitiesFromText(summary, detail, vulnClass, confidence stri
 	if sumLow == "" {
 		return nil
 	}
-	if !isFinding {
-		for _, neg := range negativeCapabilityMarkers {
-			if strings.Contains(sumLow, neg) {
-				return nil
-			}
+	// AG-1: negatives apply to findings too. Previously only facts were
+	// screened, so any finding mentioning a class verb minted a verified
+	// capability even when its own summary said the attack was blocked.
+	for _, neg := range negativeCapabilityMarkers {
+		if strings.Contains(sumLow, neg) {
+			return nil
 		}
 	}
 
 	fullText := summary + "\n" + detail
 	low := strings.ToLower(fullText)
+	for _, neg := range strongNegativeMarkers {
+		if strings.Contains(low, neg) {
+			return nil
+		}
+	}
 	vc := db.NormalizeIntentClass(strings.TrimSpace(vulnClass))
 
 	obj := "target"
@@ -300,13 +333,20 @@ func ExtractHeldCapabilitiesFromText(summary, detail, vulnClass, confidence stri
 		strings.Contains(low, "api key") || strings.Contains(low, "session token") ||
 		strings.Contains(low, "access token") || strings.Contains(low, "admin session") ||
 		strings.Contains(low, "valid credential")
-	tokenNegated := !isFinding && (strings.Contains(low, "no valid ") ||
+	tokenNegated := strings.Contains(low, "no valid ") ||
 		strings.Contains(low, "no bearer") || strings.Contains(low, "no token") ||
 		strings.Contains(low, "could not be minted") || strings.Contains(low, "still requires") ||
-		strings.Contains(low, "blocked at ") || strings.Contains(low, "still blocked"))
-	tokenAcquired := isFinding || strings.Contains(low, "extracted") || strings.Contains(low, "obtained") ||
+		strings.Contains(low, "blocked at ") || strings.Contains(low, "still blocked")
+	// AG-1: being a finding is not an acquisition cue. Mentioning a
+	// bearer/JWT produces no capability unless the text also says one was
+	// actually obtained.
+	tokenAcquired := strings.Contains(low, "extracted") || strings.Contains(low, "obtained") ||
 		strings.Contains(low, "minted ") || strings.Contains(low, "leaked") ||
-		strings.Contains(low, "logged in as") || strings.Contains(low, "returned 200")
+		strings.Contains(low, "captured") || strings.Contains(low, "harvested") ||
+		strings.Contains(low, "received a ") || strings.Contains(low, "issued ") ||
+		strings.Contains(low, "granted") || strings.Contains(low, "stolen") ||
+		strings.Contains(low, "logged in as") || strings.Contains(low, "authenticated as") ||
+		strings.Contains(low, "returned 200")
 	if hasToken && tokenAcquired && !tokenNegated {
 		holder := "authenticated_token"
 		if strings.Contains(low, "admin session") || strings.Contains(low, "admin token") ||
@@ -379,11 +419,25 @@ func ExtractHeldCapabilitiesFromText(summary, detail, vulnClass, confidence stri
 // autoRecordCapabilities persists deduplicated verified held capabilities derived
 // from a newly recorded observed fact or confirmed finding, and reopens matching
 // escalation candidates automatically. Best-effort: never fails the primary write.
+//
+// AG-1: for findings the triage status is looked up and fail-closed — only a
+// deliverable (confirmed/resolved/fixed/risk-accepted) finding auto-records.
+// A freshly filed finding is pending in both triage modes, so at filing time
+// this now records nothing from findings; the triage-confirmation path must
+// re-drive auto-record once it marks a finding confirmed (server lane).
 func (t *ToolSet) autoRecordCapabilities(provingNodeID int64, summary, detail, vulnClass, confidence string, isFinding bool, anchors []int64, trafficRefs []string) int {
 	if t.ts == nil || provingNodeID <= 0 {
 		return 0
 	}
-	caps := ExtractHeldCapabilitiesFromText(summary, detail, vulnClass, confidence, isFinding)
+	findingStatus := ""
+	if isFinding {
+		st, found, err := t.ts.FindingStatusForNode(provingNodeID)
+		if err != nil || !found || !db.DeliverableFindingStatus(st) {
+			return 0
+		}
+		findingStatus = st
+	}
+	caps := extractHeldCapabilitiesForStatus(summary, detail, vulnClass, confidence, isFinding, findingStatus)
 	if len(caps) == 0 {
 		return 0
 	}

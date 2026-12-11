@@ -46,10 +46,30 @@ func (t *ToolSet) canonicalSurfaceMatrix() actool.CoreTool {
 	)
 }
 
+// validateProposeHypothesisState enforces the AG-7 split of duties: workers
+// propose non-terminal hypotheses; only the planner closes them (via
+// upsert_hypothesis, behind the exhaustion gate). A worker filing
+// state=refuted directly bypassed that gate and marked the direction's
+// coordinates tested task-wide. Returns "" when the proposal is valid.
+func validateProposeHypothesisState(state, terminalCause string) string {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "", "proposed", "testing", "queued":
+		// non-terminal: valid
+	case "confirmed", "refuted", "blocked":
+		return fmt.Sprintf("state %q is terminal: propose_hypothesis only accepts non-terminal states (proposed, testing, queued). Record the outcome as a fact (record_fact) and leave closing to the planner's upsert_hypothesis, which enforces the exhaustion gate", strings.TrimSpace(state))
+	default:
+		return fmt.Sprintf("state %q is not a valid hypothesis state (proposed, queued, testing)", strings.TrimSpace(state))
+	}
+	if strings.TrimSpace(terminalCause) != "" {
+		return "terminal_cause is a terminal annotation and cannot be set by propose_hypothesis: record the outcome as a fact (record_fact) and leave closing (with its cause) to the planner's upsert_hypothesis"
+	}
+	return ""
+}
+
 func (t *ToolSet) proposeHypothesis() actool.CoreTool {
 	return t.writeExpTool(
 		"propose_hypothesis",
-		"Record a structured, durable vulnerability hypothesis in the task's hypothesis ledger (replacing ad-hoc prose handoffs) with target route/input coordinates, precondition exchange ID, confidence, state, and terminal cause, waking the Planner on newly proposed leads.",
+		"Record a structured, durable vulnerability hypothesis in the task's hypothesis ledger (replacing ad-hoc prose handoffs) with target route/input coordinates, precondition exchange ID, and confidence, waking the Planner on newly proposed leads. Non-terminal states only (proposed/testing/queued): closing a hypothesis is the planner's upsert_hypothesis, behind its exhaustion gate.",
 		obj(map[string]any{
 			"vuln_class":               str("normalized vulnerability class (e.g. idor, bfla, auth-bypass, ssrf, sqli, xss, business-logic, race-condition)"),
 			"claim_summary":            str("concise technical hypothesis and required differential test"),
@@ -58,8 +78,7 @@ func (t *ToolSet) proposeHypothesis() actool.CoreTool {
 			"matrix_cell_id":           intp("optional auth_matrix_cells.id"),
 			"precondition_exchange_id": str("optional captured traffic exchange id establishing the baseline or anomaly"),
 			"confidence":               map[string]any{"type": "number", "description": "confidence 0..1 (default 0.5)"},
-			"state":                    map[string]any{"type": "string", "enum": []string{"proposed", "queued", "testing", "confirmed", "refuted", "blocked"}, "description": "hypothesis lifecycle state (default proposed)"},
-			"terminal_cause":           map[string]any{"type": "string", "enum": []string{"", "clean_negative", "waf_filtered", "auth_expired", "rate_limited", "tool_error", "budget_exhausted", "finding_filed"}, "description": "optional structured stop/terminal cause"},
+			"state":                    map[string]any{"type": "string", "enum": []string{"proposed", "queued", "testing"}, "description": "non-terminal hypothesis lifecycle state (default proposed); terminal states are refused here — the planner closes via upsert_hypothesis"},
 		}, "vuln_class", "claim_summary"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -83,6 +102,13 @@ func (t *ToolSet) proposeHypothesis() actool.CoreTool {
 			summary := strings.TrimSpace(a.ClaimSummary)
 			if vc == "" || summary == "" {
 				return actool.Errorf("vuln_class and claim_summary are required"), nil
+			}
+			if why := validateProposeHypothesisState(a.State, a.TerminalCause); why != "" {
+				return actool.Errorf(why), nil
+			}
+			state := strings.ToLower(strings.TrimSpace(a.State))
+			if state == "" {
+				state = "proposed"
 			}
 			if t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
 				return actool.Errorf("propose_hypothesis requires an active task exploration context"), nil
@@ -116,8 +142,8 @@ func (t *ToolSet) proposeHypothesis() actool.CoreTool {
 				PreconditionExchangeID: strings.TrimSpace(a.PreconditionExchangeID),
 				ClaimSummary:           summary,
 				Confidence:             a.Confidence,
-				State:                  strings.TrimSpace(a.State),
-				TerminalCause:          strings.TrimSpace(a.TerminalCause),
+				State:                  state,
+				TerminalCause:          "",
 			})
 			if err != nil {
 				return actool.Errorf("failed to record hypothesis: " + err.Error()), nil

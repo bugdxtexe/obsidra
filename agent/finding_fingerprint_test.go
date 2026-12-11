@@ -19,7 +19,7 @@ func TestFindingFingerprintDeterminismAndDistinctness(t *testing.T) {
 	reworded := db.RecordFindingInput{
 		VulnClass: "sqli",
 		Name:      "Re-verified SQLi",
-		Summary:   "Confirmed again on https://APP.EXAMPLE.TEST/api/v1/products/search/?sort=desc&q=2",
+		Summary:   "Confirmed again: GET https://APP.EXAMPLE.TEST/api/v1/products/search/?sort=desc&q=2",
 		AssetIDs:  []int64{10, 42, 10},
 	}
 	fp1, fp2 := FindingFingerprint(base), FindingFingerprint(reworded)

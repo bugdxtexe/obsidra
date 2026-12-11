@@ -2,6 +2,8 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -45,8 +47,9 @@ func TestMatchClosedHypothesis(t *testing.T) {
 }
 
 // End to end through the store: a closed hypothesis blocks an intent that shares
-// its canonical coordinate, and supplying new evidence + a reopen reason reopens
-// the hypothesis instead of failing the intent.
+// its canonical coordinate, and supplying new evidence + a reopen reason lets
+// the intent through — with the reopen committed by addOneIntent at intent
+// creation, not by validation (AG-7).
 func TestCheckClosedHypothesisGuardEndToEnd(t *testing.T) {
 	ts, d, taskID := discoveryToolSet(t)
 	ctx := context.Background()
@@ -76,16 +79,37 @@ func TestCheckClosedHypothesisGuardEndToEnd(t *testing.T) {
 	if err := ts.checkClosedHypothesis(0, routeID, 0, "ssrf", "", ""); err != nil {
 		t.Fatalf("different class must pass, got %v", err)
 	}
-	// Supplying both reopen fields reopens the hypothesis and lets the intent through.
+	// AG-7: validation alone must NOT reopen — supplying both fields passes
+	// the check but leaves the hypothesis closed. The reopen is committed
+	// by addOneIntent only after the intent itself is created, so a failed
+	// intent creation cannot mutate the ledger.
 	if err := ts.checkClosedHypothesis(0, routeID, 0, "idor", "exchange 77 shows 200 for foreign order", "earlier probes missed the tenant header"); err != nil {
-		t.Fatalf("reopen with evidence must pass, got %v", err)
+		t.Fatalf("reopen with evidence must pass validation, got %v", err)
 	}
 	h, err := d.GetHypothesis(ctx, hypID)
 	if err != nil {
 		t.Fatal(err)
 	}
+	if h.State == "proposed" {
+		t.Fatalf("validation must not reopen the hypothesis (side effect at check time), got %+v", h)
+	}
+	// Committing the intent through addOneIntent performs the reopen.
+	intentID, err := ts.addOneIntent(intentItem{
+		Summary:      "Retry cross-tenant invoice read with tenant header variant",
+		VulnClass:    "idor",
+		RouteID:      json.RawMessage(strconv.FormatInt(routeID, 10)),
+		NewEvidence:  "exchange 77 shows 200 for foreign order",
+		ReopenReason: "earlier probes missed the tenant header",
+	})
+	if err != nil || intentID == 0 {
+		t.Fatalf("addOneIntent with reopen fields must create the intent: id=%d err=%v", intentID, err)
+	}
+	h, err = d.GetHypothesis(ctx, hypID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if h.State != "proposed" || h.NewEvidence == "" {
-		t.Fatalf("hypothesis must be reopened with evidence stored, got %+v", h)
+		t.Fatalf("hypothesis must be reopened with evidence stored after intent commit, got %+v", h)
 	}
 	// Reopened means open: the guard no longer blocks.
 	if err := ts.checkClosedHypothesis(0, routeID, 0, "idor", "", ""); err != nil {

@@ -79,40 +79,116 @@ var goalSevRank = map[string]int{
 	"critical":      4,
 }
 
+// goalTextMentions reports whether any phrase occurs in the (lowercased)
+// goal text in a non-negated context. AG-2: plain substring inference
+// inverted on prohibitions — "low severity findings must NOT prove this
+// goal" used to *allow* low findings. An occurrence counts only when no
+// negation cue appears in the window around it.
+func goalTextMentions(combined string, phrases ...string) bool {
+	for _, phrase := range phrases {
+		for start := 0; ; {
+			i := strings.Index(combined[start:], phrase)
+			if i < 0 {
+				break
+			}
+			i += start
+			if !goalMentionNegated(combined, i, len(phrase)) {
+				return true
+			}
+			start = i + len(phrase)
+		}
+	}
+	return false
+}
+
+var goalNegationCues = []string{
+	"not ", "n't", "never", "cannot", "can't", "no longer",
+	"insufficient", "not enough", "not sufficient", "unacceptable", "ineligible",
+}
+
+func goalMentionNegated(combined string, idx, length int) bool {
+	lo := idx - 48
+	if lo < 0 {
+		lo = 0
+	}
+	hi := idx + length + 48
+	if hi > len(combined) {
+		hi = len(combined)
+	}
+	window := combined[lo:hi]
+	for _, cue := range goalNegationCues {
+		if strings.Contains(window, cue) {
+			return true
+		}
+	}
+	return false
+}
+
 // checkFindingMeetsGoalBar verifies that a finding used to prove a goal meets the
 // goal's minimum severity bar and class requirement. In bug-bounty hunting, low/info
 // findings (e.g. username enumeration or exposed package.json) are stepping-stone
 // leads, never campaign-ending goal proofs.
+//
+// AG-2 rules:
+//   - a class goal with a finding that has no (or an unrecognized) class or
+//     severity blocks — missing data never passes;
+//   - a structured min_severity, when present and recognized, is the only
+//     bar (text inference is not consulted, and an explicit structured
+//     "low"/"info" bar genuinely allows low findings);
+//   - without a structured bar, text inference is negation-aware and the
+//     stronger of any critical/high mentions governs.
 func checkFindingMeetsGoalBar(goalText, successCriteria, goalMinSev, goalVulnClass, findingSeverity, findingVulnClass string) string {
 	sev := strings.ToLower(strings.TrimSpace(findingSeverity))
 	fClass := db.NormalizeIntentClass(findingVulnClass)
 	gClass := db.NormalizeIntentClass(goalVulnClass)
 
-	if gClass != "" && fClass != "" && gClass != fClass {
-		return fmt.Sprintf("this goal requires vulnerability class %q, but the evidence finding is %q; prove it with a confirmed %q finding instead", gClass, fClass, gClass)
+	if gClass != "" {
+		if fClass == "" {
+			return fmt.Sprintf("this goal requires vulnerability class %q, but the evidence finding declares no vulnerability class; prove it with a confirmed %q finding with a recorded class instead", gClass, gClass)
+		}
+		if gClass != fClass {
+			return fmt.Sprintf("this goal requires vulnerability class %q, but the evidence finding is %q; prove it with a confirmed %q finding instead", gClass, fClass, gClass)
+		}
 	}
 	if sev == "" {
+		if gClass != "" {
+			return fmt.Sprintf("this goal requires vulnerability class %q, but the evidence finding declares no severity; a finding with no recorded severity cannot prove a class goal — record its severity (or prove with a severity-graded finding) first", gClass)
+		}
 		return ""
 	}
-	combinedGoal := strings.ToLower(goalText + " " + successCriteria)
-	allowsLow := strings.Contains(combinedGoal, "low-severity") || strings.Contains(combinedGoal, "low severity") || strings.Contains(combinedGoal, "informational")
-	if (sev == "low" || sev == "info" || sev == "informational") && !allowsLow {
-		return fmt.Sprintf("a %s-severity finding (%s) cannot mark a hunting goal met: low/informational findings are stepping-stone leads, not goal-closing impact; keep the goal open and either chain/escalate this finding into a medium/high/critical exploit or continue hunting the target surface", sev, fClass)
+	sevRank := goalSevRank[sev]
+	if sevRank == 0 && gClass != "" {
+		return fmt.Sprintf("the evidence finding's severity %q is not a recognized severity level, so it cannot prove a class goal; record a critical/high/medium/low severity first", sev)
 	}
 
-	requiredSev := strings.ToLower(strings.TrimSpace(goalMinSev))
-	if requiredSev == "" {
-		hasCrit := strings.Contains(combinedGoal, "critical-severity") || strings.Contains(combinedGoal, "critical severity") || strings.Contains(combinedGoal, "critical-impact") || strings.Contains(combinedGoal, "critical impact")
-		hasHigh := strings.Contains(combinedGoal, "high-impact") || strings.Contains(combinedGoal, "high impact") || strings.Contains(combinedGoal, "high-severity") || strings.Contains(combinedGoal, "high severity")
+	combinedGoal := strings.ToLower(goalText + " " + successCriteria)
+	structuredSev := strings.ToLower(strings.TrimSpace(goalMinSev))
+	structuredRank := goalSevRank[structuredSev]
+
+	requiredSev := structuredSev
+	allowsLow := false
+	if structuredRank > 0 {
+		allowsLow = structuredRank <= 1
+	} else {
+		allowsLow = goalTextMentions(combinedGoal, "low-severity", "low severity", "informational")
+		hasCrit := goalTextMentions(combinedGoal, "critical-severity", "critical severity", "critical-impact", "critical impact")
+		hasHigh := goalTextMentions(combinedGoal, "high-impact", "high impact", "high-severity", "high severity")
 		switch {
-		case hasCrit && !hasHigh:
+		case hasCrit:
 			requiredSev = "critical"
 		case hasHigh:
 			requiredSev = "high"
 		}
 	}
+	if (sev == "low" || sev == "info" || sev == "informational") && !allowsLow {
+		return fmt.Sprintf("a %s-severity finding (%s) cannot mark a hunting goal met: low/informational findings are stepping-stone leads, not goal-closing impact; keep the goal open and either chain/escalate this finding into a medium/high/critical exploit or continue hunting the target surface", sev, fClass)
+	}
+
 	if requiredRank := goalSevRank[requiredSev]; requiredRank > 0 {
-		if gotRank := goalSevRank[sev]; gotRank > 0 && gotRank < requiredRank {
+		if sevRank == 0 {
+			return fmt.Sprintf("this goal requires at least %s-severity impact, but the evidence finding's severity %q is not recognized; record a recognized severity before calling prove_goal", requiredSev, sev)
+		}
+		if sevRank < requiredRank {
 			return fmt.Sprintf("this goal requires at least %s-severity impact, but the evidence finding is %s-severity (%s); escalate the finding into a higher-impact chain or keep hunting for a %s+ vulnerability before calling prove_goal", requiredSev, sev, fClass, requiredSev)
 		}
 	}

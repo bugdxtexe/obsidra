@@ -181,26 +181,40 @@ func matchClosedHypothesis(hyps []db.Hypothesis, hypID, routeID, inputID int64, 
 	return nil
 }
 
-// checkClosedHypothesis rejects an add_intent variant of a closed hypothesis unless
-// the caller supplies BOTH new_evidence and reopen_reason, which reopens it.
-func (t *ToolSet) checkClosedHypothesis(hypID, routeID, inputID int64, vulnClass, newEvidence, reopenReason string) error {
+// closedHypothesisReopenTarget is the pure validation half of the closed-
+// hypothesis guard (AG-7): it finds the closed hypothesis an intent is a
+// variant of and, when the caller supplied BOTH new_evidence and
+// reopen_reason, returns it as the reopen target WITHOUT mutating anything.
+// A nil target with a nil error means no closed hypothesis matches. The
+// caller performs the reopen only after its own commit succeeds
+// (addOneIntent), so a failed/aborted intent can no longer reopen a
+// hypothesis as a side effect of validation.
+func (t *ToolSet) closedHypothesisReopenTarget(hypID, routeID, inputID int64, vulnClass, newEvidence, reopenReason string) (*db.Hypothesis, error) {
 	if t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
-		return nil
+		return nil, nil
 	}
 	if hypID <= 0 && routeID <= 0 && inputID <= 0 {
-		return nil
+		return nil, nil
 	}
 	closed, err := t.ts.DB().ClosedHypothesesForTask(context.Background(), t.taskID)
 	if err != nil || len(closed) == 0 {
-		return nil
+		return nil, nil
 	}
 	matched := matchClosedHypothesis(closed, hypID, routeID, inputID, vulnClass)
 	if matched == nil {
-		return nil
+		return nil, nil
 	}
 	if strings.TrimSpace(newEvidence) == "" || strings.TrimSpace(reopenReason) == "" {
-		return fmt.Errorf("hypothesis #%d is closed (%s): variants of a closed hypothesis are blocked unless both new_evidence and reopen_reason are provided", matched.ID, matched.CloseReason)
+		return nil, fmt.Errorf("hypothesis #%d is closed (%s): variants of a closed hypothesis are blocked unless both new_evidence and reopen_reason are provided", matched.ID, matched.CloseReason)
 	}
-	_, err = t.ts.DB().ReopenHypothesis(context.Background(), matched.ID, newEvidence, reopenReason)
+	return matched, nil
+}
+
+// checkClosedHypothesis rejects an add_intent variant of a closed hypothesis unless
+// the caller supplies BOTH new_evidence and reopen_reason. Validation only —
+// it never writes; the reopen itself happens at intent-commit time in
+// addOneIntent (AG-7).
+func (t *ToolSet) checkClosedHypothesis(hypID, routeID, inputID int64, vulnClass, newEvidence, reopenReason string) error {
+	_, err := t.closedHypothesisReopenTarget(hypID, routeID, inputID, vulnClass, newEvidence, reopenReason)
 	return err
 }

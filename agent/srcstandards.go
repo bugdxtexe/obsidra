@@ -88,8 +88,11 @@ type blockedClass struct {
 	keywords []string
 }
 
-// blockedClasses are matched against the vulnerability class, name and summary. They are
-// ordered from more specific to more general so the reported reason names the closest class.
+// blockedClasses are matched against the vulnerability class and name ONLY
+// (AG-14): summary/evidence routinely quote blocked-class vocabulary
+// circumstantially ("the login also has no rate limit… then ATO"), and
+// quarantining a real finding for that lost bounty. They are ordered from
+// more specific to more general so the reported reason names the closest class.
 var blockedClasses = []blockedClass{
 	{"version or fingerprint disclosure", []string{"version disclosure", "version disclosure", "fingerprint", "banner grab", "server banner", "outdated version", "software version", "port disclosure", "open port information"}},
 	{"clickjacking", []string{"clickjacking", "click jacking", "iframe framing", "framing attack", "ui redress"}},
@@ -131,16 +134,43 @@ func acceptanceText(parts ...string) string {
 // FindingAcceptanceBlocked reports whether a finding in this class must be quarantined, and
 // why. Only the classes that are never paid are blocked; the judgement calls stay warnings
 // (FindingAcceptanceWarning) so a real bug in a fuzzy class is never silently dropped.
+//
+// AG-14: the match haystack is vulnClass + name only. The summary parameter
+// is retained for call-site compatibility but deliberately unused for
+// blocking — summaries and evidence quote blocked-class vocabulary
+// circumstantially, and a finding's own declared class/name is the claim
+// being judged. (Warnings below still read the summary.)
 func FindingAcceptanceBlocked(vulnClass, name, summary string) (bool, string) {
-	text := acceptanceText(vulnClass, name, summary)
+	_ = summary
+	text := acceptanceText(vulnClass, name)
 	for _, class := range blockedClasses {
 		for _, keyword := range class.keywords {
-			if strings.Contains(text, keyword) {
+			if matchAcceptanceKeyword(text, keyword) {
 				return true, class.name + " is not paid by bounty platforms on its own: " + acceptanceUpgradeReason(class.name)
 			}
 		}
 	}
 	return false, ""
+}
+
+// matchAcceptanceKeyword matches a blocked/upgradeable keyword against the
+// class haystack. Multi-word phrases match as substrings; short single
+// tokens (spf, dmarc, csrf, idor, …) match on word boundaries so a
+// substring inside an unrelated word ("aspf") cannot fire the gate.
+func matchAcceptanceKeyword(text, kw string) bool {
+	if !strings.Contains(kw, " ") && len(kw) <= 5 && isAlphaKeyword(kw) {
+		return regexp.MustCompile(`\b` + regexp.QuoteMeta(kw) + `\b`).MatchString(text)
+	}
+	return strings.Contains(text, kw)
+}
+
+func isAlphaKeyword(kw string) bool {
+	for _, r := range kw {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') {
+			return false
+		}
+	}
+	return len(kw) > 0
 }
 
 // acceptanceUpgradeReason names what would make a blocked class reportable, so the model
@@ -169,7 +199,7 @@ func FindingAcceptanceWarnings(vulnClass, name, summary string) []string {
 	var out []string
 	for _, class := range upgradeableClasses {
 		for _, keyword := range class.keywords {
-			if strings.Contains(text, keyword) {
+			if matchAcceptanceKeyword(text, keyword) {
 				out = append(out, class.name+": "+class.upgrade)
 				break
 			}

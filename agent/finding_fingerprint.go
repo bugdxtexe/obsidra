@@ -22,34 +22,102 @@ type findingFingerprintMatch struct {
 }
 
 var (
-	fpURLRe        = regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>\]\)]+`)
-	fpMethodPathRe = regexp.MustCompile(`(?i)\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/[^\s"'<>\]\)]+)`)
-	fpBarePathRe   = regexp.MustCompile(`(?:^|[\s(\["'])(/[a-zA-Z0-9._~/%{}:-]+(?:\?[a-zA-Z0-9._~=&%-]+)?)`)
-	fpParamRe      = regexp.MustCompile(`(?i)\b(?:param(?:eter)?|field|query\s+param(?:eter)?)\s*(?:=|:|\s+)\s*["'\x60]?([a-zA-Z_][a-zA-Z0-9_.-]{0,63})["'\x60]?`)
-	fpNonAlnumRe   = regexp.MustCompile(`[^a-z0-9]+`)
+	fpURLRe         = regexp.MustCompile(`(?i)\bhttps?://[^\s"'<>\]\)]+`)
+	fpMethodPathRe  = regexp.MustCompile(`(?i)\b(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(/[^\s"'<>\]\)]+)`)
+	fpMethodAssocRe = regexp.MustCompile(`(?i)\b(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+(?:https?://[^\s"'<>\]\)]+|/[^\s"'<>\]\)]+)`)
+	fpMethodEqRe    = regexp.MustCompile(`(?i)\bmethod\s*[=:]\s*(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b`)
+	fpNumericSegRe  = regexp.MustCompile(`^[0-9]+$`)
+	fpBarePathRe    = regexp.MustCompile(`(?:^|[\s(\["'])(/[a-zA-Z0-9._~/%{}:-]+(?:\?[a-zA-Z0-9._~=&%-]+)?)`)
+	fpParamRe       = regexp.MustCompile(`(?i)\b(?:param(?:eter)?|field|query\s+param(?:eter)?)\s*(?:=|:|\s+)\s*["'\x60]?([a-zA-Z_][a-zA-Z0-9_.-]{0,63})["'\x60]?`)
+	fpNonAlnumRe    = regexp.MustCompile(`[^a-z0-9]+`)
 )
 
 // FindingFingerprint returns a deterministic SHA-256 fingerprint for a finding from
-// three required axes: normalized vulnerability class, canonical asset IDs (sorted,
-// deduped) or URL host, and the normalized endpoint path and/or parameter name.
+// the required axes: normalized vulnerability class, canonical asset IDs (sorted,
+// deduped) or URL host, the HTTP method when the text states one, and the
+// normalized (numeric-templated) endpoint path and/or parameter name of the
+// LAST/proof URL in the text.
 // If any axis cannot be extracted unambiguously it returns "" so callers fall through
 // to LLM triage instead of risking a false collision.
 func FindingFingerprint(in db.RecordFindingInput) string {
+	c, ok := fingerprintComponents(in)
+	if !ok {
+		return ""
+	}
+	h := sha256.Sum256([]byte(c.class + "\x00" + c.assetKeys[0] + "\x00" + c.method + "\x00" + c.endpoint))
+	return "fp:" + hex.EncodeToString(h[:16])
+}
+
+// fpComponents is a finding's fingerprint decomposed into its axes, so
+// duplicate matching can bridge the cases a single hash cannot: an
+// id-keyed record vs a host-keyed one (AG-4 asset-key mismatch), and a
+// method stated on one side only.
+type fpComponents struct {
+	class     string
+	assetKeys []string // ids-key and/or host-key, whichever are derivable
+	method    string   // "" when the text states no method
+	endpoint  string
+}
+
+// fingerprintComponents decomposes an input; ok=false when the required
+// class/endpoint axes are missing (same conditions FindingFingerprint
+// returns "" for).
+func fingerprintComponents(in db.RecordFindingInput) (fpComponents, bool) {
 	vulnClass := normalizeFingerprintToken(in.VulnClass)
 	if vulnClass == "" {
-		return ""
+		return fpComponents{}, false
 	}
 	corpus := strings.Join([]string{in.Name, in.Summary, in.Evidence}, "\n")
-	assetKey := canonicalFindingAssetKey(in.AssetIDs, corpus)
-	if assetKey == "" {
-		return ""
-	}
 	endpointKey := canonicalFindingEndpointKey(corpus)
 	if endpointKey == "" {
-		return ""
+		return fpComponents{}, false
 	}
-	h := sha256.Sum256([]byte(vulnClass + "\x00" + assetKey + "\x00" + endpointKey))
-	return "fp:" + hex.EncodeToString(h[:16])
+	var assetKeys []string
+	if ids := canonicalFindingAssetKey(in.AssetIDs, ""); ids != "" {
+		assetKeys = append(assetKeys, ids)
+	}
+	if host := canonicalFindingAssetKey(nil, corpus); host != "" {
+		assetKeys = append(assetKeys, host)
+	}
+	if len(assetKeys) == 0 {
+		return fpComponents{}, false
+	}
+	return fpComponents{class: vulnClass, assetKeys: assetKeys, method: fingerprintMethod(corpus), endpoint: endpointKey}, true
+}
+
+// compatible reports whether two decomposed findings are the same bug:
+// class and endpoint equal, asset keys intersect (bridging id-keyed vs
+// host-keyed records), and methods compatible — equal, or unstated on
+// either side. Two different stated methods (GET vs POST) never match.
+func (c fpComponents) compatible(o fpComponents) bool {
+	if c.class == "" || c.class != o.class || c.endpoint == "" || c.endpoint != o.endpoint {
+		return false
+	}
+	if c.method != "" && o.method != "" && c.method != o.method {
+		return false
+	}
+	for _, a := range c.assetKeys {
+		for _, b := range o.assetKeys {
+			if a == b {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// fingerprintMethod extracts the HTTP method the finding's proof used: the
+// last explicit "METHOD url/path" association in the corpus (the proof is
+// normally quoted last, after the baseline), falling back to a structured
+// method= token. "" when the text states no method.
+func fingerprintMethod(corpus string) string {
+	if m := fpMethodAssocRe.FindAllStringSubmatch(corpus, 64); len(m) > 0 {
+		return strings.ToUpper(m[len(m)-1][1])
+	}
+	if m := fpMethodEqRe.FindStringSubmatch(corpus); len(m) == 2 {
+		return strings.ToUpper(strings.TrimSpace(m[1]))
+	}
+	return ""
 }
 
 func normalizeFingerprintToken(s string) string {
@@ -81,24 +149,32 @@ func canonicalFindingAssetKey(assetIDs []int64, corpus string) string {
 			return "ids:" + strings.Join(parts, ",")
 		}
 	}
-	for _, raw := range fpURLRe.FindAllString(corpus, 4) {
+	// AG-4: key the host off the last URL to match the endpoint key's
+	// proof-URL preference (the first URL is usually the baseline/control).
+	host := ""
+	for _, raw := range fpURLRe.FindAllString(corpus, 16) {
 		raw = strings.TrimRight(raw, ".,;:!?)")
 		u, err := url.Parse(raw)
 		if err != nil || strings.TrimSpace(u.Host) == "" {
 			continue
 		}
-		return "host:" + strings.ToLower(strings.TrimSuffix(u.Host, "."))
+		host = "host:" + strings.ToLower(strings.TrimSuffix(u.Host, "."))
 	}
-	return ""
+	return host
 }
 
 func canonicalFindingEndpointKey(corpus string) string {
 	var pathSig string
 	var paramNames []string
 
-	// Prefer explicit URLs so scheme/host are stripped cleanly.
-	for _, raw := range fpURLRe.FindAllString(corpus, 4) {
-		raw = strings.TrimRight(raw, ".,;:!?)")
+	// Prefer explicit URLs so scheme/host are stripped cleanly. AG-4: take
+	// the LAST URL with a path — findings routinely quote the baseline /
+	// control request first and the proof request last, and the proof
+	// endpoint is the finding's identity. (Proof-role traffic_refs would
+	// be stronger still; resolving them needs a traffic-URL seam, deferred.)
+	urls := fpURLRe.FindAllString(corpus, 16)
+	for i := len(urls) - 1; i >= 0; i-- {
+		raw := strings.TrimRight(urls[i], ".,;:!?)")
 		u, err := url.Parse(raw)
 		if err != nil {
 			continue
@@ -162,7 +238,16 @@ func normalizeEndpointPath(p string) string {
 	if p = strings.TrimRight(p, "/"); p == "" {
 		return ""
 	}
-	return p
+	// AG-4: template pure-numeric segments ({id}) so the same endpoint
+	// under different object ids is one finding. Version segments like
+	// "v1" are not pure numeric and survive.
+	segs := strings.Split(p, "/")
+	for i, seg := range segs {
+		if fpNumericSegRe.MatchString(seg) {
+			segs[i] = "{id}"
+		}
+	}
+	return strings.Join(segs, "/")
 }
 
 func sortedQueryParamNames(rawQuery string) []string {
@@ -198,9 +283,14 @@ func dedupSortedStrings(in []string) []string {
 	return out
 }
 
+// isDismissedFindingStatus reports whether a stored finding must NOT block
+// a later filing via fingerprint dedup. AG-4: beyond the dismissed states,
+// quarantined and needs-evidence findings are not deliverable canonicals —
+// letting one suppress a re-filing loses the real bug behind it. Live
+// states (pending/in-progress/confirmed/...) still block.
 func isDismissedFindingStatus(status string) bool {
 	switch strings.ToLower(strings.TrimSpace(status)) {
-	case "false_positive", "ignored", "duplicate":
+	case "false_positive", "ignored", "duplicate", "quarantined", "needs_evidence":
 		return true
 	default:
 		return false
@@ -236,8 +326,8 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 	if t.ts == nil {
 		return findingFingerprintMatch{}, false
 	}
-	candFP := FindingFingerprint(in)
-	if candFP == "" {
+	candComp, ok := fingerprintComponents(in)
+	if !ok {
 		return findingFingerprintMatch{}, false
 	}
 	nodes, err := t.ts.ListByKindWithSources(db.KindFinding, 500)
@@ -255,8 +345,11 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 			continue
 		}
 		cand.AssetIDs = n.Anchors
-		if fp := FindingFingerprint(cand); fp != "" && fp == candFP {
-			return findingFingerprintMatch{FindingID: n.FindingID, NodeID: n.ID, Fingerprint: candFP}, true
+		// AG-4: component compatibility bridges id-keyed vs host-keyed
+		// records and stated-vs-unstated methods, while two stated
+		// different methods never match.
+		if storedComp, sok := fingerprintComponents(cand); sok && candComp.compatible(storedComp) {
+			return findingFingerprintMatch{FindingID: n.FindingID, NodeID: n.ID, Fingerprint: FindingFingerprint(in)}, true
 		}
 	}
 	return findingFingerprintMatch{}, false
