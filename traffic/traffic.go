@@ -1346,7 +1346,8 @@ func policyClearKeys(hosts []string) (map[string]bool, bool) {
 }
 
 // hostPolicyFor returns the merged HostTrafficPolicy matching host (exact host first,
-// then any matching "*.suffix" domain policy).
+// then any matching "*.suffix" domain policy). Across registrations for the same host
+// pattern, the first-registered value for a given header key wins.
 func (t *Traffic) hostPolicyFor(host string) (HostTrafficPolicy, bool) {
 	if t == nil {
 		return HostTrafficPolicy{}, false

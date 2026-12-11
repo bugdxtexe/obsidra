@@ -33,6 +33,25 @@ jobs:
           ./llmpool/ ./llmrec/ ./mcphttp/
           ./guard/ ./intercept/ ./agent/ ./traffic/ ./config/
 
+  # TR-8 residual: the Windows LockFileEx index lock (traffic/index_lock_windows.go)
+  # is only cross-compiled/vetted on non-Windows hosts; this job executes it on a
+  # real Windows runner (TestWindowsIndexLockBlocksSecondAcquire is windows-only,
+  # TestIndexLockBlocksGCBlobs exercises gcBlobs blocking through the same lock).
+  traffic-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go build (windows)
+        run: go build ./traffic/
+      - name: go vet (windows)
+        run: go vet ./traffic/
+      - name: go test windows index lock (TR-8)
+        run: go test ./traffic/ -run 'TestWindowsIndexLock|TestIndexLockBlocksGCBlobs' -count=1
+
   web:
     runs-on: ubuntu-latest
     steps:
