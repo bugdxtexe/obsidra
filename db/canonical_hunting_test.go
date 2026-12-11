@@ -192,6 +192,12 @@ func (c *fakeCanonicalConn) QueryContext(_ context.Context, query string, _ []dr
 	}
 	c.drv.mu.Unlock()
 	switch {
+	case strings.Contains(query, "FROM task_scope_exclusion"):
+		// DB-1: the exclusion probe scans exactly one column; the generic
+		// task_scope branch below also matches this substring and used to
+		// return 5-column rows, which database/sql rejects on Scan. The
+		// fail-closed ingest gate then (correctly) denied the insert.
+		return &fakeCanonicalRows{cols: []string{"domain"}}, nil
 	case strings.Contains(query, "FROM task_scope"):
 		return &fakeCanonicalRows{
 			cols: []string{"kind", "domain", "value", "net", "company_id"},

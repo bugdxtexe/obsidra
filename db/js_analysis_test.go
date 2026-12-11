@@ -348,6 +348,14 @@ func TestJSArchiveRestoreRemapsFileIDs(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM js_files WHERE id=$1`, collisionID) })
 
+	// The shared test DB accumulates orphan records from other tests/runs;
+	// count them now so the post-restore assertion measures only THIS restore.
+	var orphansBefore int
+	if err := d.QueryRow(`SELECT count(*) FROM js_analysis_records r
+WHERE NOT EXISTS (SELECT 1 FROM js_files f WHERE f.id=r.file_id AND f.task_id=$1)`, task.ID).Scan(&orphansBefore); err != nil {
+		t.Fatal(err)
+	}
+
 	if _, err := d.QueueTaskArchiveRestore(archive.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -402,8 +410,8 @@ func TestJSArchiveRestoreRemapsFileIDs(t *testing.T) {
 WHERE NOT EXISTS (SELECT 1 FROM js_files f WHERE f.id=r.file_id AND f.task_id=$1)`, task.ID).Scan(&orphaned); err != nil {
 		t.Fatal(err)
 	}
-	if orphaned != 0 {
-		t.Fatalf("restore left %d records pointing outside the task", orphaned)
+	if orphaned != orphansBefore {
+		t.Fatalf("restore left %d records pointing outside the task (before=%d)", orphaned, orphansBefore)
 	}
 	if err := d.CompleteTaskArchiveRestore(archive.ID); err != nil {
 		t.Fatal(err)
