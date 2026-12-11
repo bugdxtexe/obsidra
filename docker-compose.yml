@@ -5,12 +5,24 @@
 # everything else (exec, volumes, networks, swarm, system prune) is refused
 # by the proxy. The proxy publishes NO ports and sits only on the internal
 # docker-control network, which browser engine containers (joined to the
-# default network only) cannot reach. Image pinned by digest (IN-4 pass-3):
-# 0.2.0 index digest resolved 2026-12-12 via `docker buildx imagetools
-# inspect tecnativa/docker-socket-proxy:0.2.0`; bump deliberately.
+# default network only) cannot reach. Image pinned by digest (IN-4 pass-4):
+# tecnativa/docker-socket-proxy:3.4 index digest resolved 2026-12-12 via
+# `docker buildx imagetools inspect` + Hub API. Upstream's v0.6.0 release
+# notes deprecate the old vX.Y.Z Docker tags (v0.5.0 was the last) in favour
+# of lts/latest/3.4; 3.4 stays on the HAProxy 3.4 line (HAProxy 3.4.9 here,
+# upstream revision 8dbf6078517214ecf8473f95edd3a9d1db7e5e38; latest/lts
+# currently resolve to fd2294f299284d272199257f0455ec0e80557c34d5cf2803ff3fc8b6562a4d99,
+# the same revision rebuilt seconds apart). Env-toggle names/semantics are
+# unchanged from 0.2.0 (below: CONTAINERS/IMAGES/POST/VERSION/PING/INFO on,
+# EXEC off so `docker exec` gets 403). A/B smoke 2026-12-12 (temp project,
+# loopback port, same env): version/info/ping, ps, image inspect,
+# create/inspect/start/wait/logs/rm and detached `run -d --pull=never` +
+# inspect Pid all pass on both; `docker run --rm hello-world` attach timed
+# out at 90s uncaptured on 0.2.0 but completes in 0.58s with output on 3.4.
+# That attach fix is the reason for the bump; bump deliberately.
 services:
   docker-socket-proxy:
-    image: tecnativa/docker-socket-proxy:0.2.0@sha256:083bd0ed8783e366d745f332f0e4489816dd35d984bef8f16e6d89484a22c082
+    image: tecnativa/docker-socket-proxy:3.4@sha256:ce56048233667f37a67c5b5696782b513b14d3af22843db82bec9b2eb810b3c1
     environment:
       CONTAINERS: "1"
       IMAGES: "1"

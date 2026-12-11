@@ -75,7 +75,28 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # @playwright/cli: provides playwright-cli; --help is run afterwards to verify it is executable.
 # Then install playwright (browser management); --with-deps provisions chromium and its system dependencies,
 # so the container's MCP/CLI works on first start without downloading a browser.
-RUN npm install -g @playwright/mcp@0.0.83 @playwright/cli@0.1.24 playwright@1.64.0-alpha-1790635538000 \
+# IN-23 pass-4: tarballs are downloaded from registry.npmjs.org and sha256-verified
+# (`sha256sum -c`) before `npm install -g <tarball>`, mirroring the Docker CLI /
+# jadx pins below. Each *_SHA256 was computed 2026-12-12 from the downloaded
+# tarball after its sha512 (dist.integrity) and sha1 (dist.shasum) were verified
+# against https://registry.npmjs.org/<pkg>/<version> metadata; recompute both
+# when bumping a version. (npm has no `--integrity` install flag — verified
+# absent from npm 11's help — hence the tarball+checksum pattern.) Transitive
+# dependencies are still resolved by npm from the registry at build time.
+ARG PLAYWRIGHT_MCP_VERSION=0.0.83
+ARG PLAYWRIGHT_MCP_SHA256=f0014a13361b1ee2d8607a4e187868ab9a6e8ac637dbcd66e4af43f738d0c8cb
+ARG PLAYWRIGHT_CLI_VERSION=0.1.24
+ARG PLAYWRIGHT_CLI_SHA256=3423d619cb25c9666f835ef5e9c9d3aad5a1969594f554e563460ff3d65d43ff
+ARG PLAYWRIGHT_VERSION=1.64.0-alpha-1790635538000
+ARG PLAYWRIGHT_SHA256=436022a21e7a7c34436970fe04ab3fccae87a5045d3ed5af3f66c6e3ba377ee8
+RUN curl -fsSL "https://registry.npmjs.org/@playwright/mcp/-/mcp-${PLAYWRIGHT_MCP_VERSION}.tgz" -o /tmp/mcp.tgz \
+    && printf '%s  %s\n' "${PLAYWRIGHT_MCP_SHA256}" /tmp/mcp.tgz | sha256sum -c - \
+    && curl -fsSL "https://registry.npmjs.org/@playwright/cli/-/cli-${PLAYWRIGHT_CLI_VERSION}.tgz" -o /tmp/cli.tgz \
+    && printf '%s  %s\n' "${PLAYWRIGHT_CLI_SHA256}" /tmp/cli.tgz | sha256sum -c - \
+    && curl -fsSL "https://registry.npmjs.org/playwright/-/playwright-${PLAYWRIGHT_VERSION}.tgz" -o /tmp/playwright.tgz \
+    && printf '%s  %s\n' "${PLAYWRIGHT_SHA256}" /tmp/playwright.tgz | sha256sum -c - \
+    && npm install -g /tmp/mcp.tgz /tmp/cli.tgz /tmp/playwright.tgz \
+    && rm -f /tmp/mcp.tgz /tmp/cli.tgz /tmp/playwright.tgz \
     && playwright-cli --help \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
@@ -146,10 +167,17 @@ RUN mkdir -p /usr/local/share && mv /usr/local/bin/obsidra-tools.txt /usr/local/
 # devices); apksigner/zipalign complete the APK repack path; frida-tools/objection
 # provide runtime hooks and TLS-unpinning for authorized test builds; mobile-mcp is
 # the device-automation MCP server the android-pentesting skill unlocks on demand.
+# IN-23 pass-4: same tarball+sha256sum pattern as the Playwright globals above
+# (registry dist.integrity sha512 + dist.shasum verified 2026-12-12).
+ARG MOBILE_MCP_VERSION=1.0.20
+ARG MOBILE_MCP_SHA256=1b94d93981638a7a1d453b745f9b08cef9cfa52568209ba64670cbe1af65bb51
 RUN apt-get update && apt-get install -y --no-install-recommends \
       adb apksigner zipalign \
     && rm -rf /var/lib/apt/lists/* \
-    && npm install -g @mobilenext/mobile-mcp@1.0.20 \
+    && curl -fsSL "https://registry.npmjs.org/@mobilenext/mobile-mcp/-/mobile-mcp-${MOBILE_MCP_VERSION}.tgz" -o /tmp/mobile-mcp.tgz \
+    && printf '%s  %s\n' "${MOBILE_MCP_SHA256}" /tmp/mobile-mcp.tgz | sha256sum -c - \
+    && npm install -g /tmp/mobile-mcp.tgz \
+    && rm -f /tmp/mobile-mcp.tgz \
     && adb version | head -1 \
     && mcp-server-mobile --version
 
