@@ -66,6 +66,30 @@ func TestOpenPassesThroughPlaintext(t *testing.T) {
 	}
 }
 
+// TestMobileSettingsAreSecretKeys: the mobile device-agent and VSPhone
+// credentials are bearer secrets stored in the settings KV. They must be on
+// the sealing list, or they stay plaintext even with a master key (DB-4).
+// Key strings verified against server/mobile_provision.go and
+// server/mobile_cloud_api.go setting-name constants.
+func TestMobileSettingsAreSecretKeys(t *testing.T) {
+	for _, key := range []string{
+		"mobile_device_agent_token",
+		"mobile_vsphone_token",
+		"mobile_vsphone_access_key",
+		"mobile_vsphone_secret_key",
+	} {
+		if !isSecretSettingKey(key) {
+			t.Fatalf("isSecretSettingKey(%q) = false, want true", key)
+		}
+	}
+	if !isSecretSettingKey("mail_profile_secret.profile-1.imap_password") {
+		t.Fatal("mail_profile_secret.* prefix must stay a secret key")
+	}
+	if isSecretSettingKey("traffic_capture") {
+		t.Fatal("a non-secret setting must not be classified as a secret key")
+	}
+}
+
 // TestOpenSealedWithoutKeyIsAnError: removing the key must fail loudly for
 // encrypted rows instead of serving a truncated ciphertext as an API key.
 func TestOpenSealedWithoutKeyIsAnError(t *testing.T) {

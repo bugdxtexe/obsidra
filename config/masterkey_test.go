@@ -69,6 +69,65 @@ func TestMasterKeyWrongLengthIsAnError(t *testing.T) {
 	}
 }
 
+// TestDecodeMasterKeyExactLengthOnly: the decoder must accept exactly the
+// documented shapes (64 hex chars, base64 of 32 bytes, raw 32 bytes) and
+// reject everything else. Accepting a longer file's first 32 bytes silently
+// turned an arbitrary passphrase file into a truncated key (DB-9).
+func TestDecodeMasterKeyExactLengthOnly(t *testing.T) {
+	key := masterKeyBytes()
+	hexKey := []byte(hex.EncodeToString(key))
+	b64Key := []byte(base64.StdEncoding.EncodeToString(key))
+	if len(b64Key) != 44 {
+		t.Fatalf("test setup: base64 of 32 bytes is %d chars, want 44", len(b64Key))
+	}
+	// A binary key whose edge bytes are whitespace: TrimSpace-first decoding
+	// would corrupt it, so the raw-32 path must win before any trimming.
+	edgeKey := make([]byte, 32)
+	for i := range edgeKey {
+		edgeKey[i] = byte(i + 1)
+	}
+	edgeKey[0] = ' '
+	edgeKey[31] = '\n'
+
+	tests := []struct {
+		name    string
+		content []byte
+		want    []byte // nil means want an error
+	}{
+		{"hex64", hexKey, key},
+		{"hex64 trailing newline", append(append([]byte{}, hexKey...), '\n'), key},
+		{"base64 44", b64Key, key},
+		{"base64 44 trailing newline", append(append([]byte{}, b64Key...), '\n'), key},
+		{"raw exactly 32", key, key},
+		{"raw 32 with whitespace edges", edgeKey, edgeKey},
+		{"overlong passphrase", []byte("correct horse battery staple extra!"), nil},
+		{"33 raw bytes", append(append([]byte{}, key...), 0xEE), nil},
+		{"31 raw bytes", key[:31], nil},
+		{"hex64 plus extra char", append(append([]byte{}, hexKey...), 'a'), nil},
+		{"44 chars not base64", []byte("!!!!not-base64!!!!not-base64!!!!not-base64!!"), nil},
+		{"32 char passphrase with newline", []byte("12345678901234567890123456789012\n"), nil},
+		{"empty", []byte{}, nil},
+		{"too short text", []byte("too-short"), nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := decodeMasterKey(tc.content)
+			if tc.want == nil {
+				if err == nil {
+					t.Fatalf("decodeMasterKey(%q) = %x, want an error", tc.content, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("decodeMasterKey: %v, want key %x", err, tc.want)
+			}
+			if string(got) != string(tc.want) {
+				t.Fatalf("key mismatch: got %x want %x", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestMasterKeyMissingFileIsAnError(t *testing.T) {
 	t.Setenv("OBSIDRA_MASTER_KEY_FILE", filepath.Join(t.TempDir(), "absent.key"))
 	if _, err := MasterKey(); err == nil {

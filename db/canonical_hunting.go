@@ -470,7 +470,14 @@ func (d *DB) IngestCanonicalEndpointWithAuth(ctx context.Context, taskID int64, 
 		return 0, nil
 	}
 	if as := d.Assets(); as != nil {
-		if allowed, err := as.TaskAllowsHostAuthorized(taskID, stripHostPort(authority)); err == nil && !allowed {
+		// Fail closed (DB-1): a failed scope lookup skips the ingest like a
+		// denial, so an out-of-scope host cannot enter the canonical surface
+		// while the scope store is erroring.
+		allowed, lookupErr := as.TaskAllowsHostAuthorized(taskID, stripHostPort(authority))
+		if !scopeDecisionAllows(allowed, lookupErr) {
+			if lookupErr != nil {
+				log.Printf("[canonical] task %d: skipped ingest of %s: scope lookup failed: %v", taskID, stripHostPort(authority), lookupErr)
+			}
 			return 0, nil
 		}
 	}
@@ -818,8 +825,13 @@ FROM canonical_routes WHERE task_id = $1 ORDER BY last_seen_at DESC, id DESC LIM
 			if !seen {
 				var aerr error
 				ok, aerr = as.TaskAllowsHostAuthorized(taskID, h)
-				if aerr != nil {
-					ok = true
+				if !scopeDecisionAllows(ok, aerr) {
+					// Fail closed (DB-1): a failed lookup excludes the host
+					// from the surface instead of admitting it.
+					if aerr != nil {
+						log.Printf("[canonical] task %d: excluded %s from surface: scope lookup failed: %v", taskID, h, aerr)
+					}
+					ok = false
 				}
 				hostAllowed[h] = ok
 			}

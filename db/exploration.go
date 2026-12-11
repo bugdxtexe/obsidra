@@ -423,14 +423,36 @@ func (s *ExplorationStore) DeleteGoal(id int64) error {
 	return nil
 }
 
-// SetIntentState updates an intent node's state.
-// ResetRunningIntents returns any intent left in 'running' back to 'open' so it
-// is re-claimed. Called on startup: a 'running' intent with no live worker (a
-// backend restart or crashed worker goroutine left it stuck) would otherwise spin
-// forever in the UI. Workers resume from their transcript, so reopening is safe.
+// heartbeatExpiredResetLease is how long a running intent may go without a
+// heartbeat before ResetRunningIntents treats its worker as dead. It mirrors
+// the worker claim lease (3 missed 20s heartbeats, intentClaimLease in
+// server/engine.go); the constant is duplicated here because db cannot
+// import server.
+const heartbeatExpiredResetLease = 60 * time.Second
+
+// ResetRunningIntents returns heartbeat-expired 'running' intents to 'open'
+// so they are re-claimed. Called on startup. Unlike a blanket reset, a
+// second process starting alongside a live one must not steal intents whose
+// workers are still heartbeating: only intents with no heartbeat, or none
+// within heartbeatExpiredResetLease, are reopened (DB-3). A crashed run's
+// intents cross that lease quickly and ReclaimStaleIntents applies the same
+// rule during the run, so startup delay is bounded by the lease, not forever.
 func (s *ExplorationStore) ResetRunningIntents() (int64, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='running'`, s.expID)
+	return s.ResetExpiredRunningIntents(heartbeatExpiredResetLease)
+}
+
+// ResetExpiredRunningIntents is ResetRunningIntents with an explicit lease:
+// running intents whose heartbeat is older than lease (or absent) return to
+// 'open' with owner, claimed_at and heartbeat_at cleared. A non-positive
+// lease is refused rather than treated as "reset everything".
+func (s *ExplorationStore) ResetExpiredRunningIntents(lease time.Duration) (int64, error) {
+	if lease <= 0 {
+		return 0, fmt.Errorf("reset lease must be positive, got %v", lease)
+	}
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='open', completed_at=NULL, blocked_reason=NULL, owner=NULL, claimed_at=NULL, heartbeat_at=NULL, updated_at=now()
+WHERE exploration_id=$1 AND kind='intent' AND state='running'
+  AND (heartbeat_at IS NULL OR heartbeat_at < now() - $2::interval)`, s.expID, lease.String())
 	if err != nil {
 		return 0, err
 	}
@@ -467,6 +489,10 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
 	return n, nil
 }
 
+// SetIntentState updates an intent node's state unconditionally. Retained
+// for callers that legitimately hold no lease (operator control paths).
+// Worker completions must use CompareAndSetIntentStateOwned so a stale
+// worker cannot clobber an intent that was reclaimed and re-claimed (DB-3).
 func (s *ExplorationStore) SetIntentState(id int64, state string) error {
 	// terminal states stamp completed_at; reopening (back to open/running) clears it.
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
@@ -474,6 +500,48 @@ func (s *ExplorationStore) SetIntentState(id int64, state string) error {
 SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $4 THEN now() ELSE NULL END
 WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, terminal)
 	return err
+}
+
+// stateCASChanged reports whether a CAS update changed exactly one row.
+func stateCASChanged(res sql.Result, err error) (bool, error) {
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	return n == 1, err
+}
+
+// CompareAndSetIntentStateOwned transitions one intent only when its current
+// state still matches expected AND its lease owner is still owner. This is
+// the completion boundary for a claiming worker: once the lease is reclaimed
+// and the intent re-claimed by another owner, the stale worker's settlement
+// matches no row and changes nothing (DB-3). An empty owner is refused
+// instead of matching unclaimed rows.
+func (s *ExplorationStore) CompareAndSetIntentStateOwned(id int64, owner, expected, state string) (bool, error) {
+	owner = strings.TrimSpace(owner)
+	if owner == "" {
+		return false, fmt.Errorf("intent owner is required for an owned transition")
+	}
+	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
+	return stateCASChanged(s.db.Exec(`UPDATE exploration_nodes
+SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $6 THEN now() ELSE NULL END
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4 AND owner=$5`, state, id, s.expID, expected, owner, terminal))
+}
+
+// CompareAndSetNodeStateOwned is the owner+state CAS for SetNodeState
+// completions on leased nodes, mirroring SetNodeState's update (including
+// content_version, without intent completed_at stamping; intent completions
+// should use CompareAndSetIntentStateOwned). Nodes without an owner (goals,
+// facts) never match a non-empty owner, so this fences intent nodes; goal
+// transitions keep using SetNodeState or a state-only CAS.
+func (s *ExplorationStore) CompareAndSetNodeStateOwned(id int64, owner, expected, state string) (bool, error) {
+	owner = strings.TrimSpace(owner)
+	if owner == "" {
+		return false, fmt.Errorf("node owner is required for an owned transition")
+	}
+	return stateCASChanged(s.db.Exec(`UPDATE exploration_nodes
+SET state=$1, blocked_reason=NULL, content_version=content_version+1
+WHERE id=$2 AND exploration_id=$3 AND state=$4 AND owner=$5`, state, id, s.expID, expected, owner))
 }
 
 // CompareAndSetIntentState transitions one local intent only when its current

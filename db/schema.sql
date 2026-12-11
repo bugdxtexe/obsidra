@@ -1516,9 +1516,10 @@ CREATE INDEX IF NOT EXISTS idx_findings_asset_ids ON findings USING GIN(asset_id
 -- bearer tokens never enter this table: they live in process RAM while a
 -- session is live and in the 0600 supervisor.json sidecar under artifact_root
 -- for crash custody, which archives exclude by design. endpoint is structural
--- control-channel metadata only, and its key names are constrained against
--- credential shapes at every nesting depth, so no schema column can hold a
--- bearer.
+-- control-channel metadata only, and both its key names and its string values
+-- are constrained against credential shapes at every nesting depth, so no
+-- schema column can hold a bearer (DB-17: values such as "Bearer ..." or
+-- "ws://host/?token=..." are rejected too, mirroring browserLeaseEndpointAllowed).
 CREATE OR REPLACE FUNCTION browser_lease_endpoint_keys_allowed(endpoint JSONB)
 RETURNS BOOLEAN
 LANGUAGE sql
@@ -1537,14 +1538,22 @@ WITH RECURSIVE nodes(node) AS (
         FROM jsonb_array_elements(CASE WHEN jsonb_typeof(parent.node) = 'array'
                                        THEN parent.node ELSE '[]'::jsonb END) e
     ) expanded
-    WHERE jsonb_typeof(expanded.value) IN ('object','array')
+    WHERE jsonb_typeof(expanded.value) IN ('object','array','string')
 )
 SELECT NOT EXISTS (
     SELECT 1 FROM nodes n
-    CROSS JOIN LATERAL jsonb_object_keys(
-        CASE WHEN jsonb_typeof(n.node) = 'object' THEN n.node ELSE '{}'::jsonb END
-    ) k
-    WHERE k ~* '(token|secret|bearer|password|passwd|pwd|credential|api[-_]?key)'
+    WHERE (
+        jsonb_typeof(n.node) = 'object'
+        AND EXISTS (
+            SELECT 1
+            FROM jsonb_object_keys(n.node) k
+            WHERE k ~* '(token|secret|bearer|password|passwd|pwd|credential|api[-_]?key)'
+        )
+    )
+    OR (
+        jsonb_typeof(n.node) = 'string'
+        AND n.node #>> '{}' ~* '(bearer[[:space:]][^[:space:]]+|authorization[[:space:]]*:|[#?&](token|access[-_]?token|refresh[-_]?token|api[-_]?key|secret|password|passwd|pwd|credential|auth[-_]?token)[^=&[:space:]]*=|://[^/[:space:]:]+:[^/[:space:]@]+@)'
+    )
 )
 $$;
 CREATE TABLE IF NOT EXISTS browser_leases (

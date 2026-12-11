@@ -35,21 +35,38 @@ func MasterKey() ([]byte, error) {
 	return key, nil
 }
 
-// decodeMasterKey accepts the three obvious file shapes: 64 hex characters,
-// standard base64 of 32 bytes, or a raw binary 32-byte file.
+// decodeMasterKey accepts exactly three file shapes, at exactly their
+// documented lengths: 64 hex characters, standard base64 of 32 bytes (44
+// characters), or a raw binary file of exactly 32 bytes. Anything else is an
+// error: a longer file must never be silently truncated into a key, or a
+// passphrase file would quietly become its own first-32-bytes key (DB-9).
+// The raw path is checked before trimming so a binary key whose edge bytes
+// happen to be whitespace is preserved verbatim. Hex/base64 files may carry
+// surrounding whitespace such as a trailing newline.
 func decodeMasterKey(raw []byte) ([]byte, error) {
-	text := strings.TrimSpace(string(raw))
-	if len(text) == 2*masterKeyLen {
-		if key, err := hex.DecodeString(text); err == nil {
-			return key, nil
-		}
-	}
-	if key, err := base64.StdEncoding.DecodeString(text); err == nil && len(key) == masterKeyLen {
+	if len(raw) == masterKeyLen {
+		key := make([]byte, masterKeyLen)
+		copy(key, raw)
 		return key, nil
 	}
-	if len(raw) >= masterKeyLen {
-		return raw[:masterKeyLen], nil
+	text := strings.TrimSpace(string(raw))
+	switch len(text) {
+	case 2 * masterKeyLen:
+		key, err := hex.DecodeString(text)
+		if err != nil {
+			return nil, fmt.Errorf("decode %d-character master key as hex: %w", len(text), err)
+		}
+		return key, nil
+	case 44: // standard base64 encoding of exactly 32 bytes
+		key, err := base64.StdEncoding.DecodeString(text)
+		if err != nil {
+			return nil, fmt.Errorf("decode master key as base64: %w", err)
+		}
+		if len(key) != masterKeyLen {
+			return nil, fmt.Errorf("base64 master key decodes to %d bytes, want %d", len(key), masterKeyLen)
+		}
+		return key, nil
 	}
-	return nil, fmt.Errorf("want %d raw bytes, %d hex characters or base64 of %d bytes",
-		masterKeyLen, 2*masterKeyLen, masterKeyLen)
+	return nil, fmt.Errorf("want %d raw bytes, %d hex characters or base64 of %d bytes, got %d bytes",
+		masterKeyLen, 2*masterKeyLen, masterKeyLen, len(raw))
 }

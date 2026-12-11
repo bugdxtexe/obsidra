@@ -97,14 +97,22 @@ owner, proxy_policy, ua_policy, status, awaiting_operation, expires_at, artifact
 endpoint::text, created_at, updated_at`
 
 // browserLeaseEndpointForbiddenKey matches endpoint metadata key names that
-// suggest a credential. The guard is structural: the key name is rejected, the
-// value is never inspected and never appears in any error. The same pattern is
-// enforced by the schema CHECK at every nesting depth, so neither the store
-// nor an archive restore can write a bearer-shaped key into the column.
+// suggest a credential.
 var browserLeaseEndpointForbiddenKey = regexp.MustCompile(`(?i)(token|secret|bearer|password|passwd|pwd|credential|api[-_]?key)`)
 
+// browserLeaseEndpointForbiddenValue matches credential shapes inside string
+// VALUES: a bearer or authorization header value, a credential carried as a
+// URL query/fragment parameter (`?token=...`, `#token=...`), or password
+// userinfo in a URL (`scheme://user:pass@host`). Key-name checks alone let
+// all of these through under an innocuous key such as "url" (DB-17).
+var browserLeaseEndpointForbiddenValue = regexp.MustCompile(`(?i)(bearer\s+\S+|authorization\s*:|[#?&](token|access[-_]?token|refresh[-_]?token|api[-_]?key|secret|password|passwd|pwd|credential|auth[-_]?token)[^=&\s]*=|://[^/\s:]+:[^/\s@]+@)`)
+
 // browserLeaseEndpointAllowed walks one endpoint value and rejects
-// credential-shaped key names at any depth.
+// credential-shaped key names at any depth, plus credential-shaped string
+// values. A rejected value is never echoed into the error, so a canary token
+// cannot leak through the rejection itself. The same rules are enforced by
+// the schema CHECK (browser_lease_endpoint_keys_allowed), so neither the
+// store nor an archive restore can write them into the column.
 func browserLeaseEndpointAllowed(value any) error {
 	switch typed := value.(type) {
 	case map[string]any:
@@ -121,6 +129,10 @@ func browserLeaseEndpointAllowed(value any) error {
 			if err := browserLeaseEndpointAllowed(item); err != nil {
 				return err
 			}
+		}
+	case string:
+		if browserLeaseEndpointForbiddenValue.MatchString(typed) {
+			return fmt.Errorf("%w: value contains a credential", ErrBrowserLeaseEndpointKey)
 		}
 	}
 	return nil
@@ -429,7 +441,28 @@ func (s *BrowserLeaseStore) Recover(id int64, owner string) (BrowserLease, error
 // status clears a pending operation, and a terminal lease never returns to a
 // non-terminal status, so terminal rows cannot be revived into holding a
 // profile again.
+//
+// SetStatus is owner-neutral for compatibility with its existing server
+// callers (approval flow in server/browser_policy.go, session tool in
+// server/browser_tools.go), which do not currently pass the lease owner.
+// New callers that hold an owner must use SetStatusOwned instead (DB-17).
 func (s *BrowserLeaseStore) SetStatus(id int64, status, detail string) error {
+	return s.setStatus(id, "", false, status, detail)
+}
+
+// SetStatusOwned is SetStatus with an owner predicate: only the lease owner
+// may move the lease, mirroring Renew/Release/Recover. A mismatched owner
+// fails with ErrBrowserLeaseOwnerMismatch and leaves the row untouched, and
+// an empty owner is refused outright (DB-17).
+func (s *BrowserLeaseStore) SetStatusOwned(id int64, owner, status, detail string) error {
+	owner = strings.TrimSpace(owner)
+	if owner == "" {
+		return fmt.Errorf("%w: owner is required", ErrBrowserLeaseInvalid)
+	}
+	return s.setStatus(id, owner, true, status, detail)
+}
+
+func (s *BrowserLeaseStore) setStatus(id int64, owner string, enforceOwner bool, status, detail string) error {
 	if id <= 0 {
 		return fmt.Errorf("%w: lease id is required", ErrBrowserLeaseInvalid)
 	}
@@ -444,16 +477,28 @@ func (s *BrowserLeaseStore) SetStatus(id int64, status, detail string) error {
 			return fmt.Errorf("%w: awaiting approval requires the pending operation id", ErrBrowserLeaseInvalid)
 		}
 	}
-	res, err := s.db.Exec(`UPDATE browser_leases
+	query := `UPDATE browser_leases
 SET status=$2, awaiting_operation=$3, last_detail=$4
 WHERE id=$1
-  AND (status NOT IN ('expired','released','failed') OR $2 IN ('expired','released','failed'))`,
-		id, status, awaiting, detail)
+  AND (status NOT IN ('expired','released','failed') OR $2 IN ('expired','released','failed'))`
+	args := []any{id, status, awaiting, detail}
+	if enforceOwner {
+		query += ` AND owner=$5`
+		args = append(args, owner)
+	}
+	res, err := s.db.Exec(query, args...)
 	if err != nil {
 		return fmt.Errorf("browser lease status: %w", err)
 	}
 	if count, err := res.RowsAffected(); err == nil && count == 1 {
 		return nil
+	}
+	if enforceOwner {
+		current, stateErr := s.browserLeaseOwnerState(id, owner, "status")
+		if stateErr != nil {
+			return stateErr
+		}
+		return fmt.Errorf("%w: lease %d is %s and cannot return to %s", ErrBrowserLeaseTerminal, id, current, status)
 	}
 	var current string
 	err = s.db.QueryRow(`SELECT status FROM browser_leases WHERE id=$1`, id).Scan(&current)

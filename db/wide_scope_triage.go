@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/url"
 	"regexp"
 	"sort"
@@ -746,7 +747,12 @@ WHERE task_id = $1 AND status = 'confirmed'`, taskID)
 			}
 		}
 		if as != nil {
-			if ok, err := as.TaskAllowsHostAuthorized(taskID, hostOnly); err == nil && !ok {
+			// Fail closed (DB-1): a failed lookup skips the host like a denial.
+			ok, lookupErr := as.TaskAllowsHostAuthorized(taskID, hostOnly)
+			if !scopeDecisionAllows(ok, lookupErr) {
+				if lookupErr != nil {
+					log.Printf("[wide-scope] task %d: skipped %s: scope lookup failed: %v", taskID, hostOnly, lookupErr)
+				}
 				continue
 			}
 		}

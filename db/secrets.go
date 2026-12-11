@@ -42,7 +42,20 @@ var secretSettingKeys = []string{
 	"test_email.imap_password",
 	// Multi-mailbox profiles carry IMAP/SMTP passwords and optional proxy credentials.
 	"mail_profiles_v1",
+	// Mobile fleet credentials: the device-agent bearer token and the VSPhone
+	// API token/access/secret keys (server/mobile_provision.go,
+	// server/mobile_cloud_api.go). All reads and writes go through
+	// GetSetting/SetSetting, so listing them here seals them at rest (DB-4).
+	"mobile_device_agent_token", "mobile_vsphone_token",
+	"mobile_vsphone_access_key", "mobile_vsphone_secret_key",
 }
+
+// secretSettingsPredicate matches every settings row isSecretSettingKey
+// classifies as secret: the enumerated keys plus the mail_profile_secret.*
+// prefix. The count and re-seal queries must use this predicate, not only
+// the enumerated list, or prefix-classified secrets are never counted or
+// migrated even though SetSetting seals them on write (DB-4).
+const secretSettingsPredicate = `(key = ANY($1) OR key LIKE 'mail_profile_secret.%')`
 
 func isSecretSettingKey(key string) bool {
 	if strings.HasPrefix(key, "mail_profile_secret.") {
@@ -180,7 +193,7 @@ func (d *DB) PlaintextSecretCount() (int, error) {
 	}
 	var settings int
 	if err := d.QueryRow(`SELECT count(*) FROM settings
-		WHERE key = ANY($1) AND value NOT LIKE '`+sealedSecretPrefix+`%'`, secretSettingKeys).Scan(&settings); err != nil {
+		WHERE `+secretSettingsPredicate+` AND value NOT LIKE '`+sealedSecretPrefix+`%'`, secretSettingKeys).Scan(&settings); err != nil {
 		return 0, err
 	}
 	var channels int
@@ -188,7 +201,12 @@ func (d *DB) PlaintextSecretCount() (int, error) {
 		WHERE COALESCE(jsonb_typeof(config),'') <> 'string'`).Scan(&channels); err != nil {
 		return 0, err
 	}
-	return n + settings + channels, nil
+	var credentials int
+	if err := d.QueryRow(`SELECT count(*) FROM task_credentials
+		WHERE COALESCE(password,'') <> '' AND password NOT LIKE '` + sealedSecretPrefix + `%'`).Scan(&credentials); err != nil {
+		return 0, err
+	}
+	return n + settings + channels + credentials, nil
 }
 
 // EncryptPlaintextSecrets re-seals every stored secret that is still plaintext,
@@ -226,7 +244,7 @@ func (d *DB) EncryptPlaintextSecrets() (int, error) {
 	// Settings-KV credentials: only the known secret keys, and only values that
 	// are still plaintext.
 	rows2, err := d.Query(`SELECT key, value FROM settings
-		WHERE key = ANY($1) AND value NOT LIKE '`+sealedSecretPrefix+`%'`, secretSettingKeys)
+		WHERE `+secretSettingsPredicate+` AND value NOT LIKE '`+sealedSecretPrefix+`%'`, secretSettingKeys)
 	if err != nil {
 		return 0, err
 	}
@@ -272,6 +290,33 @@ func (d *DB) EncryptPlaintextSecrets() (int, error) {
 	}
 	rows3.Close()
 
+	// Per-task credentials: passwords are sealed on write by
+	// UpsertTaskCredential, but rows stored before a master key existed (or
+	// written plaintext by older code) must join the migration too (DB-4).
+	rows4, err := d.Query(`SELECT id, password FROM task_credentials
+		WHERE COALESCE(password,'') <> '' AND password NOT LIKE '` + sealedSecretPrefix + `%'`)
+	if err != nil {
+		return 0, err
+	}
+	type credentialRow struct {
+		id       int64
+		password string
+	}
+	var credentialsTodo []credentialRow
+	for rows4.Next() {
+		var r credentialRow
+		if err := rows4.Scan(&r.id, &r.password); err != nil {
+			rows4.Close()
+			return 0, err
+		}
+		credentialsTodo = append(credentialsTodo, r)
+	}
+	if err := rows4.Err(); err != nil {
+		rows4.Close()
+		return 0, err
+	}
+	rows4.Close()
+
 	for _, r := range settingsTodo {
 		sealed, err := sealSecret(d.masterKey, r.value)
 		if err != nil {
@@ -297,6 +342,16 @@ func (d *DB) EncryptPlaintextSecrets() (int, error) {
 		n++
 	}
 
+	for _, r := range credentialsTodo {
+		sealed, err := sealSecret(d.masterKey, r.password)
+		if err != nil {
+			return n, fmt.Errorf("seal task credential %d: %w", r.id, err)
+		}
+		if _, err := d.Exec(`UPDATE task_credentials SET password=$2 WHERE id=$1 AND password=$3`, r.id, sealed, r.password); err != nil {
+			return n, fmt.Errorf("update task credential %d: %w", r.id, err)
+		}
+		n++
+	}
 	for _, p := range todo {
 		sealed, err := sealSecret(d.masterKey, p.plain)
 		if err != nil {

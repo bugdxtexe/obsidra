@@ -46,6 +46,14 @@ ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, key
 // that does GetSetting-then-write is only on a fast-fail path — when the read errors or two
 // requests race, the existing value is not clobbered by an ON CONFLICT DO UPDATE.
 func (d *DB) InsertSettingIfAbsent(key, value string) (inserted bool, err error) {
+	// Seal secret values exactly like SetSetting (DB-4): set-once must not be
+	// a plaintext side door for credential keys. Non-secret keys (such as
+	// auth.password_hash, a one-way hash) keep their stored form.
+	if isSecretSettingKey(key) {
+		if value, err = d.encryptStored(value); err != nil {
+			return false, fmt.Errorf("encrypt setting %s: %w", key, err)
+		}
+	}
 	res, err := d.Exec(`
 INSERT INTO settings(key, value) VALUES ($1, $2)
 ON CONFLICT (key) DO NOTHING`, key, value)

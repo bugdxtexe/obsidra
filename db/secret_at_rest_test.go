@@ -396,6 +396,127 @@ func TestProviderAPIKeysAreEncryptedAtRest(t *testing.T) {
 	}
 }
 
+// TestMobileSettingsAreEncryptedAtRest: mobile bearer credentials seal on
+// write and re-seal on migration, like every other secret setting (DB-4).
+func TestMobileSettingsAreEncryptedAtRest(t *testing.T) {
+	d := secretTestDB(t)
+	d.SetMasterKey(secretKey(7))
+	for _, key := range []string{
+		"mobile_device_agent_token",
+		"mobile_vsphone_token",
+		"mobile_vsphone_access_key",
+		"mobile_vsphone_secret_key",
+	} {
+		plain := "mobile-plain-" + key
+		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM settings WHERE key = $1`, key) })
+		if err := d.SetSetting(key, plain); err != nil {
+			t.Fatalf("SetSetting(%s): %v", key, err)
+		}
+		if stored := storedSetting(t, d, key); !isSealed(stored) || strings.Contains(stored, plain) {
+			t.Fatalf("%s stored unsealed: %q", key, stored)
+		}
+		if got, ok, err := d.GetSetting(key); err != nil || !ok || got != plain {
+			t.Fatalf("GetSetting(%s) = (%q, %v, %v), want plaintext", key, got, ok, err)
+		}
+	}
+	// A row written before the key was listed must be re-sealed by startup.
+	const key = "mobile_vsphone_token"
+	if _, err := d.Exec(`UPDATE settings SET value = $1 WHERE key = $2`, "legacy-vsphone-token", key); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := d.EncryptPlaintextSecrets(); err != nil || n < 1 {
+		t.Fatalf("EncryptPlaintextSecrets = (%d, %v), want at least 1", n, err)
+	}
+	if stored := storedSetting(t, d, key); !isSealed(stored) {
+		t.Fatalf("migration left %s plaintext: %q", key, stored)
+	}
+}
+
+// TestMailProfileSecretAndTaskCredentialsAreCountedAndResealed: the count and
+// the re-seal pass must cover the mail_profile_secret.* prefix and
+// task_credentials, not only the enumerated setting keys (DB-4). Otherwise
+// diagnostics under-reports plaintext secrets and startup migration skips
+// them forever.
+func TestMailProfileSecretAndTaskCredentialsAreCountedAndResealed(t *testing.T) {
+	d := secretTestDB(t)
+	d.SetMasterKey(secretKey(7))
+	mailKey := fmt.Sprintf("mail_profile_secret.reseal-%d.imap_password", time.Now().UnixNano())
+	const mailPlain = "imap-plain-before-migration"
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM settings WHERE key = $1`, mailKey) })
+	if _, err := d.Exec(`INSERT INTO settings(key, value) VALUES ($1, $2)`, mailKey, mailPlain); err != nil {
+		t.Fatal(err)
+	}
+
+	task, err := d.CreateTask("reseal credentials", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatalf("create task: %v", err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	const credPlain = "task-cred-plain-before-migration"
+	var credID int64
+	if err := d.QueryRow(`INSERT INTO task_credentials(task_id, domain, username, password, source, note)
+		VALUES ($1, 'reseal.example', 'alice', $2, 'user', '') RETURNING id`, task.ID, credPlain).Scan(&credID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM task_credentials WHERE id = $1`, credID) })
+
+	before, err := d.PlaintextSecretCount()
+	if err != nil {
+		t.Fatalf("PlaintextSecretCount: %v", err)
+	}
+	if before < 2 {
+		t.Fatalf("PlaintextSecretCount = %d, want at least the mail secret and the task credential", before)
+	}
+	if n, err := d.EncryptPlaintextSecrets(); err != nil || n < 2 {
+		t.Fatalf("EncryptPlaintextSecrets = (%d, %v), want at least 2", n, err)
+	}
+	if stored := storedSetting(t, d, mailKey); !isSealed(stored) || strings.Contains(stored, mailPlain) {
+		t.Fatalf("mail_profile_secret row left plaintext: %q", stored)
+	}
+	if got, _, err := d.GetSetting(mailKey); err != nil || got != mailPlain {
+		t.Fatalf("GetSetting(mail secret) = (%q, %v), want the plaintext back", got, err)
+	}
+	var storedCred string
+	if err := d.QueryRow(`SELECT password FROM task_credentials WHERE id = $1`, credID).Scan(&storedCred); err != nil {
+		t.Fatal(err)
+	}
+	if !isSealed(storedCred) || strings.Contains(storedCred, credPlain) {
+		t.Fatalf("task credential left plaintext: %q", storedCred)
+	}
+	creds, err := d.TaskCredentials(task.ID)
+	if err != nil || len(creds) != 1 || creds[0].Password != credPlain {
+		t.Fatalf("TaskCredentials = (%+v, %v), want the plaintext back", creds, err)
+	}
+}
+
+// TestInsertSettingIfAbsentSealsSecretSettings: the set-once write path must
+// seal secret values like SetSetting does (DB-4); a non-secret key stays
+// plaintext.
+func TestInsertSettingIfAbsentSealsSecretSettings(t *testing.T) {
+	d := secretTestDB(t)
+	d.SetMasterKey(secretKey(7))
+	const key = "mobile_vsphone_token"
+	const plain = "insert-if-absent-secret"
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM settings WHERE key = $1`, key) })
+	inserted, err := d.InsertSettingIfAbsent(key, plain)
+	if err != nil || !inserted {
+		t.Fatalf("InsertSettingIfAbsent = (%v, %v), want (true, nil)", inserted, err)
+	}
+	if stored := storedSetting(t, d, key); !isSealed(stored) || strings.Contains(stored, plain) {
+		t.Fatalf("InsertSettingIfAbsent stored unsealed: %q", stored)
+	}
+	if got, ok, err := d.GetSetting(key); err != nil || !ok || got != plain {
+		t.Fatalf("GetSetting = (%q, %v, %v), want the plaintext back", got, ok, err)
+	}
+	inserted, err = d.InsertSettingIfAbsent(key, "second")
+	if err != nil || inserted {
+		t.Fatalf("second InsertSettingIfAbsent = (%v, %v), want (false, nil)", inserted, err)
+	}
+	if got, _, _ := d.GetSetting(key); got != plain {
+		t.Fatalf("value changed to %q, want the first value kept", got)
+	}
+}
+
 // storedSetting reads a settings value exactly as it sits in the table.
 func storedSetting(t *testing.T, d *DB, key string) string {
 	t.Helper()

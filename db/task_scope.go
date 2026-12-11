@@ -121,8 +121,14 @@ func (s *AssetStore) AddAutoScope(taskID int64, assetType, domain, rawURL, ip st
 	if host != "" {
 		// Authorization covers IP-literal hosts too: an endpoint at 203.0.113.9 is not
 		// inside a target declared only as a domain, and discovery must not widen it.
-		if allowed, err := s.TaskAllowsHostAuthorized(taskID, host); err == nil && !allowed {
-			log.Printf("[scope] task %d: refused to auto-scope %s (outside authorized scope; declare it with add_task_scope first)", taskID, host)
+		// Fail closed (DB-1): a failed lookup is a refusal, not permission.
+		allowed, lookupErr := s.TaskAllowsHostAuthorized(taskID, host)
+		if !scopeDecisionAllows(allowed, lookupErr) {
+			if lookupErr != nil {
+				log.Printf("[scope] task %d: refused to auto-scope %s: scope lookup failed: %v (declare it with add_task_scope first)", taskID, host, lookupErr)
+			} else {
+				log.Printf("[scope] task %d: refused to auto-scope %s (outside authorized scope; declare it with add_task_scope first)", taskID, host)
+			}
 			return nil
 		}
 	}
@@ -168,8 +174,13 @@ func (s *AssetStore) addAutoIPScope(taskID int64, ip string) error {
 		return nil
 	}
 	host := strings.TrimSuffix(strings.SplitN(c, "/", 2)[0], "/32")
-	if allowed, err := s.TaskAllowsHostAuthorized(taskID, host); err == nil && !allowed {
-		log.Printf("[scope] task %d: refused to auto-scope %s (outside authorized scope; declare it with add_task_scope first)", taskID, host)
+	allowed, lookupErr := s.TaskAllowsHostAuthorized(taskID, host)
+	if !scopeDecisionAllows(allowed, lookupErr) {
+		if lookupErr != nil {
+			log.Printf("[scope] task %d: refused to auto-scope %s: scope lookup failed: %v (declare it with add_task_scope first)", taskID, host, lookupErr)
+		} else {
+			log.Printf("[scope] task %d: refused to auto-scope %s (outside authorized scope; declare it with add_task_scope first)", taskID, host)
+		}
 		return nil
 	}
 	return s.upsertTaskScope(TaskScope{TaskID: taskID, Kind: "ip", Net: c})
@@ -779,6 +790,14 @@ ORDER BY t.id LIMIT $`+limPos+` OFFSET $`+offPos, pageArgs...)
 	return out, total, rows.Err()
 }
 
+// scopeDecisionAllows is the fail-closed scope predicate every db/ gate uses:
+// a host is allowed only when the lookup succeeded AND said allowed. A lookup
+// error is a denial, never permission (DB-1). Callers log the error case so a
+// broken scope store is visible instead of silently widening egress.
+func scopeDecisionAllows(allowed bool, err error) bool {
+	return err == nil && allowed
+}
+
 // TaskAllowsHost reports whether a task's declared scope covers a host. A task with
 // NO scope rows allows everything (returns true, nil): scope here is the operator's
 // declared target set, and the broader system widens it as a run explores, so an
@@ -798,11 +817,18 @@ func (s *AssetStore) TaskAllowsHostAuthorized(taskID int64, host string) (bool, 
 }
 
 func (s *AssetStore) taskAllowsHost(taskID int64, host string, authorizedOnly bool) (bool, error) {
-	if taskID <= 0 || s == nil {
-		return true, nil
-	}
 	trimmed := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if trimmed == "" {
+		// An empty host is never authorized (DB-1): callers that failed to
+		// extract a hostname must not proceed as if it had been checked.
+		return false, nil
+	}
+	if taskID <= 0 || s == nil {
+		// No-task-context sentinel, kept deliberately: taskID <= 0 (or a nil
+		// store) means there is no task whose scope could be checked, which
+		// global flows rely on. It is the absence of a check, not a failed
+		// one; a real taskID with a real host always reaches the query below.
+		// Locked by TestTaskAllowsHostNoTaskContextKeepsPermissiveSemantics.
 		return true, nil
 	}
 	query := `SELECT kind, COALESCE(domain,''), COALESCE(value,''), COALESCE(net::text,''), COALESCE(company_id,0)
