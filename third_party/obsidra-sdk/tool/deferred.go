@@ -359,42 +359,35 @@ func NewExecuteExtraToolWithPromote(reg *Registry, unlock *UnlockSet, promoted *
 			return permission.Allowed()
 		},
 		Run: func(ctx context.Context, in json.RawMessage, tc *ToolContext) (Result, error) {
-			var args struct {
-				ToolName   string          `json:"tool_name"`
-				Params     json.RawMessage `json:"params"`
-				ParamsJSON string          `json:"params_json"`
-			}
-			if err := json.Unmarshal(in, &args); err != nil {
+			toolName, params, err := ResolveExtraToolParams(in)
+			if err != nil {
 				return Errorf("Error: " + err.Error()), nil
 			}
-			if args.ToolName == "" {
-				return Errorf("Error: tool_name is required"), nil
-			}
-			t, ok := reg.Get(args.ToolName)
+			argsToolName := toolName
+			t, ok := reg.Get(argsToolName)
 			if !ok {
-				return Errorf("Error: unknown tool " + args.ToolName), nil
+				return Errorf("Error: unknown tool " + argsToolName), nil
 			}
-			if unlock != nil && !unlock.Has(args.ToolName) {
-				return Errorf("Error: tool " + args.ToolName +
+			if unlock != nil && !unlock.Has(argsToolName) {
+				return Errorf("Error: tool " + argsToolName +
 					" is not unlocked in this session — load the skill that provides it first."), nil
 			}
-			params := extractExtraToolParams(in, args.Params, args.ParamsJSON)
 			paramsAbsent := len(params) == 0
 			directHint := func() string {
 				if promoted != nil {
-					promoted.Add(args.ToolName)
-					return args.ToolName + " is now loaded in your tool list — call " + args.ToolName + " directly by name with flat arguments on your next turn (or pass params_json as a JSON string to " + ExecuteExtraToolName + ")"
+					promoted.Add(argsToolName)
+					return argsToolName + " is now loaded in your tool list — call " + argsToolName + " directly by name with flat arguments on your next turn (or pass params_json as a JSON string to " + ExecuteExtraToolName + ")"
 				}
-				return "call " + args.ToolName + " directly by name with flat arguments or pass params_json as a JSON string to " + ExecuteExtraToolName
+				return "call " + argsToolName + " directly by name with flat arguments or pass params_json as a JSON string to " + ExecuteExtraToolName
 			}
 			if paramsAbsent {
 				if req, _ := t.InputSchema()["required"].([]any); len(req) > 0 {
-					return Errorf("Error: invalid params for " + args.ToolName + ": params arrived EMPTY (your wrapped call lost its arguments) — " + directHint()), nil
+					return Errorf("Error: invalid params for " + argsToolName + ": params arrived EMPTY (your wrapped call lost its arguments) — " + directHint()), nil
 				}
 				params = json.RawMessage("{}")
 			}
 			if err := ValidateInput(t.InputSchema(), params); err != nil {
-				return Errorf("Error: invalid params for " + args.ToolName + ": " + err.Error()), nil
+				return Errorf("Error: invalid params for " + argsToolName + ": " + err.Error()), nil
 			}
 			result, callErr := t.Call(ctx, params, tc)
 			if paramsAbsent && callErr == nil && result.IsError {
@@ -408,6 +401,37 @@ func NewExecuteExtraToolWithPromote(reg *Registry, unlock *UnlockSet, promoted *
 			return result, callErr
 		},
 	})
+}
+
+// ResolveExtraToolParams is the single resolver for an ExecuteExtraTool envelope:
+// it returns the inner tool name and its resolved parameter object for every
+// form the invoker accepts. Both deferred execution (above) and host policy
+// gates (e.g. Obsidra's guard, which must judge the real call before it runs)
+// call this, so the call the gate judged is exactly the call that executes.
+// Guarding a narrower envelope than the executor accepts is a bypass: the
+// params-as-string, params_json, and flat-sibling forms would run ungated.
+//
+// Accepted forms, in precedence order (see extractExtraToolParams):
+//  1. {"tool_name":T,"params":{...}} (params may also be a JSON-encoded string);
+//  2. {"tool_name":T,"params_json":"{...}"};
+//  3. {"tool_name":T, ...flat sibling keys...} when params/params_json are absent.
+//
+// params is nil when the envelope carries no parameters at all (callers decide
+// whether that is an error or {}). An error is returned when the payload is not
+// a JSON object or tool_name is missing/not a string.
+func ResolveExtraToolParams(rawIn json.RawMessage) (toolName string, params json.RawMessage, err error) {
+	var args struct {
+		ToolName   string          `json:"tool_name"`
+		Params     json.RawMessage `json:"params"`
+		ParamsJSON string          `json:"params_json"`
+	}
+	if err := json.Unmarshal(rawIn, &args); err != nil {
+		return "", nil, fmt.Errorf("malformed deferred tool call: %w", err)
+	}
+	if args.ToolName == "" {
+		return "", nil, fmt.Errorf("malformed deferred tool call: tool_name is required")
+	}
+	return args.ToolName, extractExtraToolParams(rawIn, args.Params, args.ParamsJSON), nil
 }
 
 // extractExtraToolParams resolves the inner tool's JSON object from ExecuteExtraTool

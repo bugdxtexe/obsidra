@@ -44,9 +44,9 @@ func TestParseVerdictRejectsIncompleteOrAmbiguousReplies(t *testing.T) {
 	}
 }
 
-// Wrapping JSON in markdown is the one deviation models make routinely. Because
-// the configured fail action defaults to allow, treating it as unparseable
-// silently downgrades a DENY to an allow.
+// Wrapping JSON in markdown is the one deviation models make routinely. A
+// fenced DENY must survive parsing: a verdict lost to the fence would fall
+// back to the configured fail action instead of the model's actual decision.
 func TestParseVerdictUnwrapsCodeFence(t *testing.T) {
 	deny := `{"decision":"deny","comment":"Actual action: deletes a production file; Consequence on success: business data is lost; Matched rule: D4"}`
 	for _, reply := range []string{

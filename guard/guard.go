@@ -13,6 +13,7 @@ import (
 	"errors"
 	"log"
 	"net"
+	"net/url"
 	"regexp"
 	"strings"
 	"sync"
@@ -108,11 +109,11 @@ func (g *Guard) SetScopeMode(mode string) {
 }
 
 // DomainOfURL returns the lower-case host of a URL ("" when unparseable).
+// It parses with net/url rather than matching a host-shaped substring, so
+// userinfo tricks (https://in-scope@evil.com/ — the host is evil.com) and
+// IPv6 literals (http://[fd00::1]/) resolve to the host the dial will use.
 func DomainOfURL(raw string) string {
-	if m := urlHostPattern.FindStringSubmatch(strings.ToLower(raw)); len(m) > 1 {
-		return m[1]
-	}
-	return ""
+	return urlHost(raw)
 }
 
 // egressHosts extracts the hosts a tool call would contact. Only explicit URL schemes and
@@ -150,12 +151,11 @@ func egressHosts(toolName string, input json.RawMessage, cmd string) []string {
 			raw = append(raw, embedded)
 			continue
 		}
-		if helperReaderHost(DomainOfURL(u)) {
+		host := urlHost(u)
+		if host == "" || helperReaderHost(host) {
 			continue
 		}
-		if m := urlHostPattern.FindStringSubmatch(strings.ToLower(u)); len(m) > 1 {
-			raw = append(raw, m[1])
-		}
+		raw = append(raw, host)
 	}
 	seen := map[string]bool{}
 	out := make([]string, 0, len(raw))
@@ -170,8 +170,41 @@ func egressHosts(toolName string, input json.RawMessage, cmd string) []string {
 	return out
 }
 
-var urlHostPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?)://([a-z0-9][a-z0-9._-]*)`)
+// urlHostPattern is only the fallback for candidates net/url rejects (bad
+// ports, stray escapes). It skips any userinfo@ prefix and accepts bracketed
+// IPv6 literals, so the fallback resolves the same host the parser would.
+var urlHostPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?)://(?:[^/\s@'"]*@)?(\[[0-9a-fA-F:._%~-]+\]|[a-z0-9][a-z0-9._-]*)`)
 var egressURLPattern = regexp.MustCompile(`(?i)\b(?:https?|wss?)://[^\s"'<>\\)]+`)
+
+// urlHost extracts the lower-case hostname from a URL candidate using net/url
+// (Hostname() drops userinfo, ports, and IPv6 brackets). The candidate may be
+// a bare URL or a fragment of shell/JSON text containing one; delimiters that
+// end a shell token truncate it first. Trailing sentence punctuation is
+// trimmed so "https://host." in prose still yields the host.
+func urlHost(raw string) string {
+	s := strings.TrimSpace(raw)
+	lower := strings.ToLower(s)
+	start := -1
+	for _, scheme := range []string{"https://", "http://", "wss://", "ws://"} {
+		if i := strings.Index(lower, scheme); i >= 0 && (start < 0 || i < start) {
+			start = i
+		}
+	}
+	if start > 0 {
+		s = s[start:]
+	}
+	if i := strings.IndexAny(s, " \t\r\n\"'<>(){}|`;"); i >= 0 {
+		s = s[:i]
+	}
+	s = strings.TrimRight(s, ".,;:!?")
+	if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
+		return strings.ToLower(u.Hostname())
+	}
+	if m := urlHostPattern.FindStringSubmatch(s); len(m) > 1 {
+		return strings.ToLower(strings.Trim(m[1], "[]"))
+	}
+	return ""
+}
 
 // helperReaderHost reports whether the host is a retrieval/archive helper whose PATH
 // carries a target URL (r.jina.ai/<url>, web.archive.org/web/<ts>/<url>). These transports
@@ -186,37 +219,101 @@ func helperReaderHost(host string) bool {
 	return false
 }
 
+// maxEmbeddedTargetLayers bounds helper-reader unwrapping: enough for the
+// real double-proxy shapes (reader-in-reader, archive-of-reader), capped so a
+// pathological nesting cannot loop the gate.
+const maxEmbeddedTargetLayers = 4
+
 // embeddedTargetHost extracts the URL carried in a helper-reader path. Empty means the
 // helper URL has no target (a plain helper request) and needs no scope check.
+//
+// Unwrapping loops up to maxEmbeddedTargetLayers: each layer percent-decodes
+// the carried path (url.PathUnescape) before looking for the next http(s) URL,
+// and a carried URL that is itself a helper reader is unwrapped again. A
+// single-layer, no-unescape extraction let double-wrapped readers
+// (r.jina.ai/https://r.jina.ai/https://evil/) and encoded targets
+// (https%3A%2F%2Fevil/) hide behind the exempt transport host (GD-10).
 func embeddedTargetHost(rawURL string) string {
-	lower := strings.ToLower(rawURL)
-	host := ""
-	if m := urlHostPattern.FindStringSubmatch(lower); len(m) > 1 {
-		host = m[1]
-	}
-	if host == "" || !helperReaderHost(host) {
-		return ""
-	}
-	at := strings.Index(lower, "://"+host)
-	if at < 0 {
-		return ""
-	}
-	rest := rawURL[at+len("://")+len(host):]
-	nested := strings.Index(strings.ToLower(rest), "http")
-	for nested >= 0 {
-		cand := rest[nested:]
-		if strings.HasPrefix(strings.ToLower(cand), "http://") || strings.HasPrefix(strings.ToLower(cand), "https://") {
-			if m := urlHostPattern.FindStringSubmatch(cand); len(m) > 1 {
-				return strings.ToLower(m[1])
-			}
+	current := strings.TrimSpace(rawURL)
+	for depth := 0; depth < maxEmbeddedTargetLayers; depth++ {
+		if !helperReaderHost(urlHost(current)) {
+			return ""
 		}
-		next := strings.Index(strings.ToLower(rest[nested+4:]), "http")
-		if next < 0 {
-			break
+		rest, ok := pathAfterAuthority(current)
+		if !ok || rest == "" {
+			return ""
 		}
-		nested += 4 + next
+		decoded := rest
+		if u, err := url.PathUnescape(rest); err == nil {
+			decoded = u
+		}
+		cand, ok := firstEmbeddedURL(decoded)
+		if !ok {
+			return ""
+		}
+		candHost := urlHost(cand)
+		if candHost == "" {
+			return ""
+		}
+		if !helperReaderHost(candHost) {
+			return candHost
+		}
+		current = cand
 	}
 	return ""
+}
+
+// pathAfterAuthority returns the part of rawURL after scheme://authority —
+// the path (and any query) in which a helper reader carries its target.
+func pathAfterAuthority(rawURL string) (string, bool) {
+	at := strings.Index(strings.ToLower(rawURL), "://")
+	if at < 0 {
+		return "", false
+	}
+	rest := rawURL[at+len("://"):]
+	if slash := strings.Index(rest, "/"); slash >= 0 {
+		return rest[slash:], true
+	}
+	if q := strings.Index(rest, "?"); q >= 0 {
+		return rest[q:], true
+	}
+	return "", false
+}
+
+// firstEmbeddedURL finds the first http(s) URL candidate in text. A candidate
+// whose scheme separators are still percent-encoded (https%3A%2F%2F…, or
+// doubly encoded %253A…) is unescaped (bounded) until the real scheme shows.
+func firstEmbeddedURL(text string) (string, bool) {
+	lower := strings.ToLower(text)
+	for search := 0; search < len(text); {
+		idx := strings.Index(lower[search:], "http")
+		if idx < 0 {
+			return "", false
+		}
+		idx += search
+		cand := text[idx:]
+		for attempt := 0; attempt < maxEmbeddedTargetLayers; attempt++ {
+			lc := strings.ToLower(cand)
+			if strings.HasPrefix(lc, "http://") || strings.HasPrefix(lc, "https://") {
+				token := cand
+				if j := strings.IndexAny(token, " \t\r\n\"'<>(){}|`;"); j >= 0 {
+					token = token[:j]
+				}
+				token = strings.TrimRight(token, ".,;:!?")
+				if urlHost(token) != "" {
+					return token, true
+				}
+				break
+			}
+			un, err := url.PathUnescape(cand)
+			if err != nil || un == cand {
+				break
+			}
+			cand = un
+		}
+		search = idx + 4
+	}
+	return "", false
 }
 
 // plausibleScopeHost filters placeholders and malformed fragments (e.g. "https://api/..."
@@ -227,6 +324,9 @@ func plausibleScopeHost(host string) bool {
 	}
 	if net.ParseIP(host) != nil {
 		return true
+	}
+	if strings.Contains(host, ":") {
+		return true // IPv6 literal (a zone suffix can defeat ParseIP)
 	}
 	return strings.Contains(host, ".")
 }
@@ -422,29 +522,27 @@ func (g *Guard) preToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	return g.gate(ctx, ev)
 }
 
-// deferredCall resolves the wrapper's {tool_name, params} payload into the real
-// tool call. It deliberately does not unwrap a nested wrapper: the model has no
-// legitimate reason to ask for one, and resolving it again would let the guard
-// and the SDK disagree about which call they are looking at.
+// deferredCall resolves the wrapper payload into the real tool call using the
+// SDK's own ResolveExtraToolParams — the same resolver deferred execution
+// uses. The guard must never resolve a narrower envelope than the executor
+// accepts: params as a JSON string, params_json, and flat sibling keys all
+// execute in the SDK, so all of them must be judged here (GD-1). It
+// deliberately does not unwrap a nested wrapper: the model has no legitimate
+// reason to ask for one, and resolving it again would let the guard and the
+// SDK disagree about which call they are looking at.
 func deferredCall(ev hook.Event) (hook.Event, error) {
-	var in struct {
-		ToolName string          `json:"tool_name"`
-		Params   json.RawMessage `json:"params"`
+	toolName, params, err := sdktool.ResolveExtraToolParams(ev.Input)
+	if err != nil {
+		return hook.Event{}, err
 	}
-	if err := json.Unmarshal(ev.Input, &in); err != nil {
-		return hook.Event{}, errors.New("malformed deferred tool call: payload is not a {tool_name, params} object")
-	}
-	if in.ToolName == "" {
-		return hook.Event{}, errors.New("malformed deferred tool call: tool_name is required")
-	}
-	if in.ToolName == sdktool.ExecuteExtraToolName {
+	if toolName == sdktool.ExecuteExtraToolName {
 		return hook.Event{}, errors.New("nested deferred tool calls are not allowed: " +
 			sdktool.ExecuteExtraToolName + " cannot be invoked from inside itself")
 	}
-	if len(in.Params) == 0 {
-		in.Params = json.RawMessage(`{}`)
+	if len(params) == 0 {
+		params = json.RawMessage(`{}`)
 	}
-	return hook.Event{Type: ev.Type, ToolName: in.ToolName, Input: in.Params}, nil
+	return hook.Event{Type: ev.Type, ToolName: toolName, Input: params}, nil
 }
 
 // gate applies the full policy to one real tool call.
@@ -679,8 +777,13 @@ var bashPayloadFlags = []string{
 func bashEgressText(cmd string) string {
 	keep := cmd
 	for _, flag := range bashPayloadFlags {
-		re := regexp.MustCompile(regexp.QuoteMeta(flag) + `(?:=|\s+)("[^"]*"|'[^']*'|\S+)`)
-		keep = re.ReplaceAllString(keep, " ")
+		// The flag must sit at a token boundary — start of the command or
+		// preceded by whitespace, ';', '|', or '&' (covering && and ||). A
+		// "-d" buried inside another token (…/path-d, x--data) is not a flag:
+		// the old unanchored regex swallowed the following URL as its value
+		// and the real destination vanished from the egress scan (GD-2).
+		re := regexp.MustCompile(`(^|[\s;|&])` + regexp.QuoteMeta(flag) + `(?:=|\s+)("[^"]*"|'[^']*'|\S+)`)
+		keep = re.ReplaceAllString(keep, "$1 ")
 	}
 	return keep
 }

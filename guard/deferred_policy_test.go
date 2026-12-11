@@ -11,6 +11,7 @@ import (
 	"obsidra-sdk/hook"
 	"obsidra-sdk/tool"
 	"obsidra/intercept"
+	"obsidra/runctx"
 )
 
 // deferredToolEvent builds the PreToolUse event the model's deferred call
@@ -150,6 +151,113 @@ func TestDeferredCallRejectsNestedWrapper(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(res.Message), "nested") {
 		t.Fatalf("block message does not explain the nesting rejection: %q", res.Message)
+	}
+}
+
+// deferredEnvelopeForms renders one inner call in every envelope form the SDK's
+// ExecuteExtraTool accepts: params object, params as a JSON string, params_json,
+// and flat sibling keys. The guard and the SDK must resolve all four to the same
+// inner call, or the forms the guard cannot see become execution paths it never
+// judged (GD-1).
+func deferredEnvelopeForms(t *testing.T, inner string, params map[string]any) map[string]string {
+	t.Helper()
+	paramsJSON, err := json.Marshal(params)
+	if err != nil {
+		t.Fatalf("marshal params: %v", err)
+	}
+	flat := map[string]any{"tool_name": inner}
+	for k, v := range params {
+		flat[k] = v
+	}
+	flatJSON, err := json.Marshal(flat)
+	if err != nil {
+		t.Fatalf("marshal flat envelope: %v", err)
+	}
+	objectJSON, err := json.Marshal(map[string]any{"tool_name": inner, "params": json.RawMessage(paramsJSON)})
+	if err != nil {
+		t.Fatalf("marshal object envelope: %v", err)
+	}
+	stringJSON, err := json.Marshal(map[string]any{"tool_name": inner, "params": string(paramsJSON)})
+	if err != nil {
+		t.Fatalf("marshal string envelope: %v", err)
+	}
+	paramsJSONEnv, err := json.Marshal(map[string]any{"tool_name": inner, "params_json": string(paramsJSON)})
+	if err != nil {
+		t.Fatalf("marshal params_json envelope: %v", err)
+	}
+	return map[string]string{
+		"params object":      string(objectJSON),
+		"params JSON string": string(stringJSON),
+		"params_json string": string(paramsJSONEnv),
+		"flat sibling keys":  string(flatJSON),
+	}
+}
+
+// TestDeferredEnvelopeFormsBlockExcludedBashHost (GD-1): every envelope form the
+// SDK executes must be resolved by the guard to the real Bash call, so an
+// out-of-scope destination is blocked however the model wrapped it.
+func TestDeferredEnvelopeFormsBlockExcludedBashHost(t *testing.T) {
+	for name, payload := range deferredEnvelopeForms(t, "Bash", map[string]any{
+		"command": "curl -s https://authenticator.cursor.sh/login",
+	}) {
+		t.Run(name, func(t *testing.T) {
+			g := New()
+			g.SetScopeMode(ScopeModeBlock)
+			g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) {
+				return host == "in.example" || strings.HasSuffix(host, ".in.example"), true, nil
+			})
+			g.SetExclusionCheck(func(_ int64, host string) (bool, string, error) {
+				if host == "authenticator.cursor.sh" {
+					return true, "program out-of-scope exclusion (authenticator.cursor.sh)", nil
+				}
+				return false, "", nil
+			})
+			ctx := runctx.With(context.Background(), runctx.Info{TaskID: 2518})
+			res := g.preToolUse(ctx, hook.Event{Type: hook.PreToolUse, ToolName: tool.ExecuteExtraToolName, Input: json.RawMessage(payload)})
+			if res.Decision != "block" {
+				t.Fatalf("deferred Bash to an excluded host in %q envelope was not blocked: %+v", name, res)
+			}
+		})
+	}
+	// The same forms carrying an in-scope destination must stay allowed: the
+	// shared resolver must not turn the guard into a blanket wrapper ban.
+	for name, payload := range deferredEnvelopeForms(t, "Bash", map[string]any{
+		"command": "curl -s https://in.example/api",
+	}) {
+		t.Run("allowed/"+name, func(t *testing.T) {
+			g := New()
+			g.SetScopeMode(ScopeModeBlock)
+			g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) {
+				return host == "in.example" || strings.HasSuffix(host, ".in.example"), true, nil
+			})
+			ctx := runctx.With(context.Background(), runctx.Info{TaskID: 2518})
+			res := g.preToolUse(ctx, hook.Event{Type: hook.PreToolUse, ToolName: tool.ExecuteExtraToolName, Input: json.RawMessage(payload)})
+			if res.Decision == "block" {
+				t.Fatalf("deferred Bash to an in-scope host in %q envelope was blocked: %+v", name, res)
+			}
+		})
+	}
+}
+
+// TestDeferredEnvelopeFormsBlockProtectedRead (GD-1): the control-plane path
+// check must see the real file path in every envelope form, not just the
+// params-object shape.
+func TestDeferredEnvelopeFormsBlockProtectedRead(t *testing.T) {
+	// One fixture supplies both the guard and the secret it protects; the
+	// envelope forms are rebuilt per subtest against that secret.
+	for name := range deferredEnvelopeForms(t, "Read", map[string]any{"file_path": "placeholder"}) {
+		t.Run(name, func(t *testing.T) {
+			g, workDir, secret := pathGuardFixture(t)
+			payload := deferredEnvelopeForms(t, "Read", map[string]any{"file_path": secret})[name]
+			ctx := intercept.WithReviewWorkingDirectory(context.Background(), workDir)
+			res := g.preToolUse(ctx, hook.Event{Type: hook.PreToolUse, ToolName: tool.ExecuteExtraToolName, Input: json.RawMessage(payload)})
+			if res.Decision != "block" {
+				t.Fatalf("deferred Read of a control-plane secret in %q envelope was not blocked: %+v", name, res)
+			}
+			if !strings.Contains(res.Message, "control-plane secret") {
+				t.Fatalf("block message does not name the control-plane check: %q", res.Message)
+			}
+		})
 	}
 }
 

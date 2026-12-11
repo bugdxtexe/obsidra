@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -253,6 +254,18 @@ func (i *Interceptor) Invalidate() {
 	i.mu.Unlock()
 }
 
+// ValidateInterceptRulePattern reports whether a rule pattern is usable:
+// regex patterns must compile, other match types are literal and always pass.
+// Rule save paths should call this so a bad regex is rejected at save time;
+// loadLocked enforces the same check for rules already stored (GD-7).
+func ValidateInterceptRulePattern(matchType, pattern string) error {
+	if matchType != "regex" {
+		return nil
+	}
+	_, err := regexp.Compile(pattern)
+	return err
+}
+
 func (i *Interceptor) loadLocked() error {
 	rules, err := i.db.ListInterceptRules()
 	if err != nil {
@@ -264,11 +277,15 @@ func (i *Interceptor) loadLocked() error {
 			continue
 		}
 		cr := compiledRule{InterceptRule: r}
+		if err := ValidateInterceptRulePattern(r.MatchType, r.Pattern); err != nil {
+			// A rule that cannot compile must not be silently skipped: the
+			// call it was meant to judge would run ungated. Fail the load
+			// loudly; match() turns a load failure into a deny.
+			log.Printf("[intercept] invalid regex in intercept rule %q (id %d, pattern %q): %v; refusing to load rules", r.Name, r.ID, r.Pattern, err)
+			return fmt.Errorf("invalid regex in intercept rule %q (id %d): %w", r.Name, r.ID, err)
+		}
 		if r.MatchType == "regex" {
-			re, err := regexp.Compile(r.Pattern)
-			if err != nil {
-				continue // skip rules with bad regex rather than crashing
-			}
+			re, _ := regexp.Compile(r.Pattern) // validated above
 			cr.re = re
 		}
 		out = append(out, cr)
@@ -337,7 +354,13 @@ func (i *Interceptor) IsToolEnabled(name string) bool {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 	if i.enabledTools == nil {
-		_ = i.loadLocked()
+		if err := i.loadLocked(); err != nil {
+			// Unknown configuration must fail closed: treat the tool as
+			// intercept-enabled so the guard reaches Match, which denies on
+			// the same load failure, instead of skipping scrutiny (GD-7).
+			log.Printf("[intercept] failed to load enabled tools: %v; treating %s as intercept-enabled", err, name)
+			return true
+		}
 	}
 	return i.enabledTools[name]
 }
@@ -428,8 +451,14 @@ const (
 
 // Judge default values.
 const (
-	defaultJudgeTimeoutSecs      = 15
-	defaultJudgeFailAction       = "allow"
+	defaultJudgeTimeoutSecs = 15
+	// defaultJudgeFailAction is deny: a judge that errors, times out, or
+	// answers unparseably must not silently become an ungated allow (GD-7).
+	// An operator can still store an explicit allow/ask policy; only the
+	// unset/invalid default changed. This applies only when the judge is
+	// enabled and wired — with no judge at all, the guard's recorded
+	// default-allow fallthrough is unchanged.
+	defaultJudgeFailAction       = "deny"
 	defaultJudgeAskTimeoutSecs   = 300
 	defaultJudgeAskTimeoutAction = "deny"
 )
@@ -549,8 +578,9 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 // Judge runs the LLM fallback judge for a tool call that matched no rule. It
 // returns (Decision, true) when the judge produced a terminal verdict, or
 // (Decision{}, false) when the fallback is disabled or not wired (caller then
-// keeps the current behavior: allow). On model error or an unparseable reply it
-// falls back to the configured FailAction. Ask verdicts carry the human-approval
+// keeps the current behavior: allow, recorded — that path is unchanged). On
+// model error or an unparseable reply it falls back to the configured
+// FailAction, which defaults to deny (GD-7). Ask verdicts carry the human-approval
 // timeout so the existing HandleAsk consumes them unchanged.
 func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool) {
 	cfg := i.judgeConfig()
@@ -643,7 +673,17 @@ func (i *Interceptor) MatchInDir(workingDir, toolName string, input []byte) (Dec
 
 func (i *Interceptor) match(workingDir, toolName string, input []byte) (Decision, bool) {
 	rules, err := i.rules()
-	if err != nil || len(rules) == 0 {
+	if err != nil {
+		// Rules could not be loaded (DB error, invalid stored regex): denying
+		// is the only honest verdict. Returning no-match here used to let the
+		// guard allow the call with no rule ever evaluated (GD-7).
+		log.Printf("[intercept] failed to load intercept rules: %v; denying %s by default", err, toolName)
+		return Decision{
+			Action:  "deny",
+			Message: "intercept rules failed to load; denying by default: " + err.Error(),
+		}, true
+	}
+	if len(rules) == 0 {
 		return Decision{}, false
 	}
 	for _, r := range rules {

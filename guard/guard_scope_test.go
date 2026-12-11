@@ -373,3 +373,130 @@ func TestGuardHardBlocksExplicitExclusionInWarnMode(t *testing.T) {
 		t.Fatal("non-excluded recon host should not be hard-blocked in warn mode")
 	}
 }
+
+// GD-2: payload-flag stripping must only fire at a token boundary. A "-d"
+// buried inside another token (a URL path segment like /path-d) is data in
+// that token, not a curl flag: the old substring regex swallowed the NEXT
+// URL as the flag's value and the evil destination vanished from the scan.
+func TestEgressScopeGatePathFlagCollision(t *testing.T) {
+	g := New()
+	g.SetScopeMode(ScopeModeBlock)
+	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) { return host == "in.target.io", true, nil })
+	ctx := runctx.With(context.Background(), runctx.Info{TaskID: 1})
+	blocked := func(cmd string) bool {
+		ev := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":` + strconvQuote(cmd) + `}`)}
+		_, b := g.enforceScope(ctx, ev, cmd)
+		return b
+	}
+	blockedCmds := []string{
+		`curl -s https://in.target.io/path-d https://evil.attacker.io/x`,
+		`curl -s https://in.target.io/x--data https://evil.attacker.io/x`,
+		`true && curl -s https://in.target.io/path-d https://evil.attacker.io/x`,
+		`curl -s https://in.target.io/a-d https://evil.attacker.io/x`,
+	}
+	for _, cmd := range blockedCmds {
+		if !blocked(cmd) {
+			t.Fatalf("destination after a flag-like path segment was not blocked: %s", cmd)
+		}
+	}
+	allowedCmds := []string{
+		// A real flag at a token boundary still strips its payload value: the
+		// metadata URL inside -d is data for the in-scope target, not egress.
+		`curl -s https://in.target.io/fetch -d '{"url":"http://169.254.169.254/latest/meta-data/"}'`,
+		`curl -s https://in.target.io/fetch --data='{"url":"http://169.254.169.254/"}'`,
+		`curl -s https://in.target.io/fetch;curl -s https://in.target.io/other -d '{"url":"http://10.0.0.5/"}'`,
+		`curl -s https://in.target.io/fetch && curl -s https://in.target.io/other -d '{"url":"http://10.0.0.5/"}'`,
+	}
+	for _, cmd := range allowedCmds {
+		if blocked(cmd) {
+			t.Fatalf("legit payload-flag command was blocked: %s", cmd)
+		}
+	}
+}
+
+// GD-3: host extraction must come from real URL parsing. The old regex read
+// userinfo as the host (https://in-scope@evil.com/ looked in-scope) and never
+// matched IPv6 literals at all.
+func TestEgressScopeGateUserinfoAndIPv6Hosts(t *testing.T) {
+	g := New()
+	g.SetScopeMode(ScopeModeBlock)
+	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) { return host == "in.target.io", true, nil })
+	ctx := runctx.With(context.Background(), runctx.Info{TaskID: 1})
+	blocked := func(cmd string) bool {
+		ev := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":` + strconvQuote(cmd) + `}`)}
+		_, b := g.enforceScope(ctx, ev, cmd)
+		return b
+	}
+	for _, cmd := range []string{
+		`curl -s https://in.target.io@evil.attacker.io/`,
+		`curl -s https://user:pass@evil.attacker.io/x`,
+		`curl -s http://[fd00::1]/admin`,
+		`curl -s http://[2606:4700:4700::1111]/x`,
+	} {
+		if !blocked(cmd) {
+			t.Fatalf("out-of-scope host hidden by userinfo/IPv6 form was not blocked: %s", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`curl -s https://user:pass@in.target.io/api`,
+		`curl -s https://in.target.io:8443/api`,
+		`curl -s http://[::1]:8787/api/status`,
+	} {
+		if blocked(cmd) {
+			t.Fatalf("in-scope/loopback URL with userinfo, port, or IPv6 was blocked: %s", cmd)
+		}
+	}
+	if got := DomainOfURL("https://user:pass@Evil.Attacker.IO/x"); got != "evil.attacker.io" {
+		t.Fatalf("DomainOfURL(userinfo) = %q, want evil.attacker.io", got)
+	}
+	if got := DomainOfURL("http://[fd00::1]:8080/x"); got != "fd00::1" {
+		t.Fatalf("DomainOfURL(ipv6) = %q, want fd00::1", got)
+	}
+}
+
+// GD-10: helper-reader unwrapping used to stop at one layer and never
+// unescaped, so a double-wrapped reader (r.jina.ai carrying another r.jina.ai
+// URL, or an archive.org URL carrying a reader) and percent-encoded targets
+// (%3A%2F%2F) hid the real destination behind an exempt transport host.
+func TestEgressScopeGateHelperReaderLayers(t *testing.T) {
+	g := New()
+	g.SetScopeMode(ScopeModeBlock)
+	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) { return host == "in.target.io", true, nil })
+	ctx := runctx.With(context.Background(), runctx.Info{TaskID: 1})
+	blocked := func(cmd string) bool {
+		ev := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":` + strconvQuote(cmd) + `}`)}
+		_, b := g.enforceScope(ctx, ev, cmd)
+		return b
+	}
+	for _, cmd := range []string{
+		`curl -s "https://r.jina.ai/https://r.jina.ai/https://evil.attacker.io/page"`,
+		`curl -s "https://r.jina.ai/https://web.archive.org/web/2024/https://evil.attacker.io/page"`,
+		`curl -s "https://r.jina.ai/https%3A%2F%2Fevil.attacker.io%2Fpage"`,
+		`curl -s "https://r.jina.ai/https%253A%252F%252Fevil.attacker.io%252Fpage"`,
+		`curl -s "https://web.archive.org/web/2024/https://r.jina.ai/https%3A%2F%2Fevil.attacker.io%2Fpage"`,
+	} {
+		if !blocked(cmd) {
+			t.Fatalf("layered/encoded helper-reader target was not blocked: %s", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		`curl -s "https://r.jina.ai/https://r.jina.ai/https://in.target.io/page"`,
+		`curl -s "https://r.jina.ai/https%3A%2F%2Fin.target.io%2Fpage"`,
+		`curl -s "https://r.jina.ai/https%253A%252F%252Fin.target.io%252Fpage"`,
+	} {
+		if blocked(cmd) {
+			t.Fatalf("layered helper-reader with an in-scope target was blocked: %s", cmd)
+		}
+	}
+	for raw, want := range map[string]string{
+		"https://r.jina.ai/https://r.jina.ai/https://evil.attacker.io/page":      "evil.attacker.io",
+		"https://r.jina.ai/https%3A%2F%2Fevil.attacker.io%2Fpage":                "evil.attacker.io",
+		"https://web.archive.org/web/2024/https%3A%2F%2Fevil.attacker.io%2Fpage": "evil.attacker.io",
+		"https://r.jina.ai/":        "",
+		"https://in.target.io/page": "",
+	} {
+		if got := embeddedTargetHost(raw); got != want {
+			t.Errorf("embeddedTargetHost(%q) = %q, want %q", raw, got, want)
+		}
+	}
+}

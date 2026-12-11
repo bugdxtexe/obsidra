@@ -172,6 +172,45 @@ func TestExecuteExtraTool(t *testing.T) {
 	}
 }
 
+// TestResolveExtraToolParamsAllEnvelopeForms pins the shared resolver host
+// gates rely on: every form ExecuteExtraTool executes must resolve here to the
+// same tool name and parameter object.
+func TestResolveExtraToolParamsAllEnvelopeForms(t *testing.T) {
+	for name, raw := range map[string]string{
+		"params object":      `{"tool_name":"echo","params":{"msg":"obj"}}`,
+		"params JSON string": `{"tool_name":"echo","params":"{\"msg\":\"str\"}"}`,
+		"params_json string": `{"tool_name":"echo","params_json":"{\"msg\":\"pj\"}"}`,
+		"flat sibling keys":  `{"tool_name":"echo","msg":"flat"}`,
+		"params null + flat": `{"tool_name":"echo","params":null,"msg":"flat-null"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			toolName, params, err := ResolveExtraToolParams(json.RawMessage(raw))
+			if err != nil {
+				t.Fatalf("ResolveExtraToolParams(%s): %v", raw, err)
+			}
+			if toolName != "echo" {
+				t.Fatalf("toolName = %q, want echo", toolName)
+			}
+			var got struct {
+				Msg string `json:"msg"`
+			}
+			if err := json.Unmarshal(params, &got); err != nil || got.Msg == "" {
+				t.Fatalf("params = %s (err %v), want an object carrying msg", params, err)
+			}
+		})
+	}
+	// No parameters anywhere resolves to nil params (not an error): the invoker
+	// decides whether the target tool tolerates {}.
+	if toolName, params, err := ResolveExtraToolParams(json.RawMessage(`{"tool_name":"echo"}`)); err != nil || toolName != "echo" || len(params) != 0 {
+		t.Fatalf("bare envelope = (%q, %s, %v), want (echo, nil, nil)", toolName, params, err)
+	}
+	for _, raw := range []string{`not-json`, `null`, `{}`, `{"tool_name":""}`, `{"tool_name":42}`, `{"params":{}}`} {
+		if _, _, err := ResolveExtraToolParams(json.RawMessage(raw)); err == nil {
+			t.Errorf("malformed envelope %q resolved without error", raw)
+		}
+	}
+}
+
 func TestExecuteExtraToolFlexibleParamFormsAndSchema(t *testing.T) {
 	reg := NewRegistry(echoTool())
 	unlock := NewUnlockSet("echo")
