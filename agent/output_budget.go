@@ -18,15 +18,10 @@ import (
 )
 
 // DefaultSinglePageToolBytes caps any single tool response injected into model
-// context (~1.5K tokens) so a single verbose Bash/traffic/graph call cannot
-// inflate every subsequent turn in steps × context. Full output is preserved
-// byte-exact on disk in the intent's spill directory.
-//
-// The ceiling is also a prompt-cache budget: a turn only re-uses the prefix it
-// shares with the previous one, so every injected token is billed as a miss
-// (measured: 3,450 new tokens per turn against a 131K average prompt). 6KB keeps
-// one result near 1.5K tokens; see TestSinglePageBudgetBoundsTurnGrowth.
-const DefaultSinglePageToolBytes = 6 * 1024
+// context (~3K tokens) so a single verbose Bash/traffic/graph call cannot inflate
+// every subsequent turn in steps × context. Full output is preserved byte-exact
+// on disk in the intent's spill directory.
+const DefaultSinglePageToolBytes = 12 * 1024
 
 var safeSpillNameRe = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
 
