@@ -157,7 +157,10 @@ func run() int {
 	if keyDir == "" {
 		keyDir = filepath.Join(*dataDir, ".keys")
 	}
-	srv := server.New(ctx, mgr, skillDir, *dataDir, keyDir)
+	srv, err := server.New(ctx, mgr, skillDir, *dataDir, keyDir)
+	if err != nil {
+		log.Fatalf("server init: %v", err)
+	}
 	// Agent bash commands run inside this container as root; a task that rewrites
 	// /etc/resolv.conf takes the database and the console down with it. Watchdog only
 	// acts when the boot resolver was the Docker-embedded one (127.0.0.11).

@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	actool "obsidra-sdk/tool"
+	"obsidra/agent"
 	"obsidra/db"
 )
 
@@ -194,6 +195,16 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			}
 			escalation := ""
 			if a.Status == "accepted" {
+				// AG-1 follow-up: filing-time capability auto-record is
+				// fail-closed while pending; re-drive it now that triage
+				// made the finding deliverable. Best-effort.
+				if ri := agent.RunInfoFrom(ctx); ri.ExplorationID > 0 && ri.TaskID > 0 && f.NodeID != nil && *f.NodeID > 0 {
+					detail := f.Description
+					if detail == "" {
+						detail = f.Evidence
+					}
+					agent.AutoRecordCapabilitiesForFinding(s.m.pg.Exploration(ri.ExplorationID), ri.TaskID, *f.NodeID, f.Summary, detail, f.VulnClass)
+				}
 				hypothesis := strings.TrimSpace(a.EscalationHypothesis)
 				severity := strings.ToLower(strings.TrimSpace(f.Severity))
 				candidate := severity == "low" || severity == "medium" || severity == "high"

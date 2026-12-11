@@ -42,8 +42,8 @@ var BuildVersion = "dev"
 // Server exposes the Obsidra backend over a JSON HTTP API for the shadcn/ui
 // frontend.
 type Server struct {
-	goalSeedMu    sync.Mutex // one goal-seeding writer per process
-	priceFeedOnce sync.Once  // one daily model-price refresh goroutine per process
+	goalSeedMus   sync.Map  // expID -> *sync.Mutex: one goal-seeding writer per exploration (the DB claim row is the cross-process single-writer guarantee; a process-global lock held across LLM decomposition starved every other task's seeding)
+	priceFeedOnce sync.Once // one daily model-price refresh goroutine per process
 	m             *Manager
 	engine        *Engine
 	ctx           context.Context
@@ -173,10 +173,14 @@ type triggeredRun struct {
 	mergeable bool   // true for finding/goal event triggers (merge by taskID)
 }
 
-func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) *Server {
+// New builds the server. It returns an error instead of calling
+// log.Fatalf for the one failure library construction cannot recover from
+// on its own (an unloadable JWT signing key, XC-10): the caller decides
+// whether that is fatal at its own boundary (cmd) or a test failure.
+func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDir string) (*Server, error) {
 	key, err := loadOrCreateJWTKey(keyDir, dataDir, filepath.Dir(keyDir))
 	if err != nil {
-		log.Fatalf("[auth] JWT key: %v", err)
+		return nil, fmt.Errorf("[auth] JWT key: %w", err)
 	}
 	// Make the data tree private to the server before any agent can run: the
 	// per-task sandbox uids can only read their own task/session directory.
@@ -376,7 +380,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	go s.reconcileConcurrency()
 	s.startTaskArchiveWorker()
 	s.wireInterceptReviewer() // LLM fallback approval: commands that miss the intercept rules are judged by the model
-	return s
+	return s, nil
 }
 
 // Restored deadline and worker loops must inherit the same context as new tasks,
@@ -389,7 +393,13 @@ func (s *Server) restoreTaskRuntimes() {
 		lifecycle := t.lifecycleSnapshot()
 		// clear stale 'running' intents from a prior crash/restart (no live worker
 		// owns them) so they re-claim instead of spinning forever in the UI.
-		if n, _ := t.Store.ResetRunningIntents(); n > 0 {
+		// SV-17: a failed reset must not be swallowed — the intents stay
+		// 'running' under a dead owner, so fail this task paused (loops idle,
+		// nothing re-claims the stale rows) and say so in the log.
+		if n, err := t.Store.ResetRunningIntents(); err != nil {
+			log.Printf("[engine] task %s reset stale running intents failed (%v); restoring it paused", t.ID, err)
+			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
+		} else if n > 0 {
 			log.Printf("[engine] task %s reset %d stale running intents to open", t.ID, n)
 		}
 		if lifecycle.Paused {
@@ -405,7 +415,17 @@ func (s *Server) restoreTaskRuntimes() {
 	// The stored pause flag is the authority here: a manager-created handle can still carry
 	// the pre-pause value, and goal seeding may call the LLM, which must never happen for a
 	// task the operator paused. One query for the whole list instead of one per task.
-	pausedAt, _ := m.pg.PausedAtByExploration()
+	pausedAt, pausedErr := m.pg.PausedAtByExploration()
+	if pausedErr != nil {
+		// SV-17 fail-paused: the stored pause flag is the authority for the
+		// restore loop below, and the in-memory handle can carry the
+		// pre-pause value. If that read fails, restoring tasks as runnable
+		// could resume engagements the operator paused or spend LLM calls
+		// seeding goals for them. Treat every task as paused instead.
+		log.Printf("[engine] paused-state read failed (%v); restoring all tasks fail-paused", pausedErr)
+		pausedAt = nil
+	}
+	failPaused := pausedErr != nil
 	// Restore every task that had already been admitted before shutdown. Starting
 	// only the active UI task left other non-queued tasks counted as concurrency
 	// occupants without live loops, which could permanently block the persistent
@@ -413,9 +433,12 @@ func (s *Server) restoreTaskRuntimes() {
 	for _, t := range m.List() {
 		lifecycle := t.lifecycleSnapshot()
 		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
-			paused := lifecycle.Paused
+			paused := lifecycle.Paused || failPaused
 			if _, ok := pausedAt[t.ExpID]; ok {
 				paused = true
+			}
+			if failPaused {
+				s.engine.Pause(t.ID, agent.AbortPausedOnReload)
 			}
 			// A task admitted just before a restart can be restored without goal nodes
 			// (goal seeding happens at admission). Seed them for a task that may run;
@@ -807,6 +830,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/init", s.authInit)
 	mux.HandleFunc("POST /api/auth/login", s.authLogin)
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
+	mux.HandleFunc("GET /api/auth/me", s.authMe)
+	mux.HandleFunc("POST /api/auth/sse-ticket", s.authSseTicket)
 
 	mux.HandleFunc("GET /api/health", s.health)
 	mux.HandleFunc("GET /api/stats", s.stats)
@@ -1485,10 +1510,29 @@ func restoreRerunIntent(t *Task, before *db.Node) error {
 	if t == nil || before == nil {
 		return fmt.Errorf("missing intent rollback snapshot")
 	}
+	// DB-3: this rollback runs after this handler reopened the intent, so its
+	// expected state is 'open'. A worker that claimed it in between must win:
+	// the unconditional SetIntentState used to clobber that live claim back
+	// to the snapshot state. CAS open->before.State and report honestly when
+	// the intent moved on (the caller surfaces the rollback failure).
 	if before.State == "blocked" && before.BlockedReason != "" {
+		changed, err := t.Store.CompareAndSetIntentState(before.ID, "open", "blocked")
+		if err != nil {
+			return err
+		}
+		if !changed {
+			return fmt.Errorf("intent %d changed concurrently; rollback to blocked skipped", before.ID)
+		}
 		return t.Store.SetIntentBlockedReason(before.ID, before.BlockedReason)
 	}
-	return t.Store.SetIntentState(before.ID, before.State)
+	changed, err := t.Store.CompareAndSetIntentState(before.ID, "open", before.State)
+	if err != nil {
+		return err
+	}
+	if !changed {
+		return fmt.Errorf("intent %d changed concurrently; rollback to %s skipped", before.ID, before.State)
+	}
+	return nil
 }
 
 func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
@@ -3466,14 +3510,21 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 
 	ch, unsub := logSink.subscribe()
 	defer unsub()
-	send := func(l LogLine) {
+	// SV-9: send reports write failure so a disconnected client ends the
+	// replay/live loops immediately instead of streaming into the void.
+	send := func(l LogLine) bool {
 		b, _ := json.Marshal(l)
-		fmt.Fprintf(w, "data: %s\n\n", b)
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
+			return false
+		}
 		flusher.Flush()
+		return true
 	}
 	lines, cursor := logSink.recent(since, 1000)
 	for _, l := range lines {
-		send(l)
+		if r.Context().Err() != nil || !send(l) {
+			return
+		}
 	}
 	if cursor > since {
 		since = cursor
@@ -3495,9 +3546,13 @@ func (s *Server) streamLogs(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			since = l.Seq
-			send(l)
+			if !send(l) {
+				return
+			}
 		case <-ping.C:
-			fmt.Fprint(w, ": ping\n\n")
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}
@@ -3544,15 +3599,21 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	// Write an initial SSE comment immediately so browsers (especially Firefox/Gecko)
 	// receive the first body chunk and fire EventSource.onopen right away instead of
 	// staying in CONNECTING ("Reconnecting") until the 20s ping ticker fires.
-	fmt.Fprint(w, ": connected\n\n")
+	if _, err := fmt.Fprint(w, ": connected\n\n"); err != nil {
+		return
+	}
 	flusher.Flush()
 
 	// Emit a standard SSE id: line so the browser echoes it as Last-Event-ID on
 	// auto-reconnect (see cursor precedence above).
-	sendSSE := func(a db.Activity) {
+	// SV-9: sendSSE reports failure; both loops stop on a dead client.
+	sendSSE := func(a db.Activity) bool {
 		b, _ := json.Marshal(activityDTO(a))
-		fmt.Fprintf(w, "id: %d\ndata: %s\n\n", a.ID, b)
+		if _, err := fmt.Fprintf(w, "id: %d\ndata: %s\n\n", a.ID, b); err != nil {
+			return false
+		}
 		flusher.Flush()
+		return true
 	}
 
 	// Compensate the DB backlog after `since` in batches until caught up. This is the
@@ -3564,13 +3625,20 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 	// the id<=since skip below drops any that this replay already covered.
 	const replayBatch = 500
 	for {
+		// SV-9: a client that disconnected during a long replay must end
+		// the loop (and the DB polling) instead of running to catch-up.
+		if r.Context().Err() != nil {
+			return
+		}
 		items, cursor, err := t.Store.ActivityList(intentPtr, since, replayBatch)
 		if err != nil {
 			log.Printf("[activity/stream] task=%s replay since=%d: %v", t.ID, since, err)
 			return
 		}
 		for _, a := range items {
-			sendSSE(a)
+			if r.Context().Err() != nil || !sendSSE(a) {
+				return
+			}
 		}
 		if cursor > since {
 			since = cursor
@@ -3592,6 +3660,16 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 			if !ok {
 				return
 			}
+			if a.Kind == resyncActivityKind {
+				// SV-9: the broadcaster dropped events for this slow
+				// subscriber. Tell the client to refetch from its last
+				// seq instead of leaving a silent gap in the stream.
+				if _, err := fmt.Fprintf(w, "event: resync\ndata: {\"since\":%d}\n\n", since); err != nil {
+					return
+				}
+				flusher.Flush()
+				continue
+			}
 			if a.ID <= since {
 				continue // already replayed
 			}
@@ -3599,9 +3677,13 @@ func (s *Server) streamActivity(w http.ResponseWriter, r *http.Request) {
 				continue // scoped session: only this intent's steps
 			}
 			since = a.ID
-			sendSSE(a)
+			if !sendSSE(a) {
+				return
+			}
 		case <-ping.C:
-			fmt.Fprint(w, ": ping\n\n")
+			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
+				return
+			}
 			flusher.Flush()
 		}
 	}

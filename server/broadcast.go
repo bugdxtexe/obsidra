@@ -46,16 +46,32 @@ func (b *Broadcaster) Subscribe(task string) (<-chan db.Activity, func()) {
 	}
 }
 
+// resyncActivityKind marks the synthetic activity Publish enqueues when a
+// subscriber's buffer overflows: the SSE handler turns it into a resync
+// event so the client refetches from the DB from its last seq instead of
+// silently missing the dropped activities (SV-9).
+const resyncActivityKind = "resync"
+
 // Publish fans an activity out to all subscribers of a task. Non-blocking: if a
 // subscriber's buffer is full the event is dropped — the client reconnects with
 // its last seq cursor and catches up the gap from the DB, so liveness never
-// stalls the engine.
+// stalls the engine. On a drop the oldest buffered event is evicted to make
+// room for one resync signal, so the gap is observable rather than silent.
 func (b *Broadcaster) Publish(task string, a db.Activity) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for ch := range b.subs[task] {
 		select {
 		case ch <- a:
+			continue
+		default:
+		}
+		select {
+		case <-ch: // evict oldest; the DB remains the source of truth for it
+		default:
+		}
+		select {
+		case ch <- db.Activity{Kind: resyncActivityKind}:
 		default:
 		}
 	}

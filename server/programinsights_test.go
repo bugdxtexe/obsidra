@@ -350,6 +350,7 @@ func defaultSeed(slug string) programSeed {
 func TestInsightAnalyzeCachesByInputHash(t *testing.T) {
 	env := newInsightEnv(t)
 	id, _ := seedInsightProgram(t, env.pg, defaultSeed("cache"))
+	env.skipIfOtherBoardPrograms(7, id)
 
 	queued, started := env.analyze(map[string]any{"days": 7, "platform": "hackerone"})
 	if queued < 1 || !started {
@@ -406,11 +407,17 @@ func (e *insightEnv) latestInsight(programID int64, days int) *programs.Insight 
 func TestInsightForceCallsTheModelAgain(t *testing.T) {
 	env := newInsightEnv(t)
 	id, _ := seedInsightProgram(t, env.pg, defaultSeed("force"))
+	env.skipIfOtherBoardPrograms(7, id)
 
 	env.analyze(map[string]any{"days": 7, "platform": "hackerone"})
 	env.waitIdle()
 	before := env.fake.callCount()
 	first := env.latestInsight(id, 7)
+	if first == nil {
+		// B: dereferencing first below panicked and killed the whole test
+		// binary (the suite-ending panic). Fail this test cleanly instead.
+		t.Fatal("no stored insight after the first analyze run")
+	}
 
 	time.Sleep(15 * time.Millisecond)
 	queued, _ := env.analyze(map[string]any{"days": 7, "platform": "hackerone", "force": true})
@@ -422,6 +429,9 @@ func TestInsightForceCallsTheModelAgain(t *testing.T) {
 		t.Fatalf("force did not call the model again (%d calls)", env.fake.callCount())
 	}
 	second := env.latestInsight(id, 7)
+	if second == nil {
+		t.Fatal("no stored insight after the forced analyze run")
+	}
 	if !second.GeneratedAt.After(first.GeneratedAt) {
 		t.Fatalf("a forced verdict must carry a newer generation time: %s vs %s", second.GeneratedAt, first.GeneratedAt)
 	}
@@ -437,6 +447,7 @@ func TestInsightForceCallsTheModelAgain(t *testing.T) {
 func TestInsightChangedInputIsAnalyzedAgainAndOldOneKeptAsHistory(t *testing.T) {
 	env := newInsightEnv(t)
 	id, _ := seedInsightProgram(t, env.pg, defaultSeed("changed"))
+	env.skipIfOtherBoardPrograms(7, id)
 
 	env.analyze(map[string]any{"days": 7, "platform": "hackerone"})
 	env.waitIdle()
@@ -922,6 +933,7 @@ func TestInsightAutoPassHonorsMaxPerRun(t *testing.T) {
 func TestInsightPollerHookTriggersAnAutomaticPass(t *testing.T) {
 	env := newInsightEnv(t)
 	id, _ := seedInsightProgram(t, env.pg, defaultSeed("hook"))
+	env.skipIfOtherBoardPrograms(7, id)
 	if env.s.programPoller == nil {
 		t.Skip("the server has no program poller")
 	}

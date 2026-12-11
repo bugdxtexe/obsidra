@@ -38,7 +38,12 @@ printf '127.0.0.1:8080\n'
 	}
 	t.Setenv("PATH", dir)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	// C: 3s was flaky under full-suite load (the call also dials TLS SAN
+	// extraction for 127.0.0.1:443 under the same ctx, and PATH is
+	// process-global while other tests exec subprocesses). The fake naabu
+	// itself is instant; the budget only needs to stop host starvation from
+	// looking like a scan failure. Standalone this runs in ~0.3s.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	out, err := (&Server{}).reconActionPortsAndTLS(ctx, 0, []string{"127.0.0.1"}, "8080")
 	if err != nil {

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"path/filepath"
 	"strconv"
@@ -627,13 +626,37 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 type triggerBehavior struct {
 	runMode     string // serial | parallel
 	mergeMode   string // by_task | all | none (used by serial; parallel ignores it, each fire gets its own conversation)
-	maxParallel int    // per-agent concurrency cap for parallel; <=0 = unlimited
+	maxParallel int    // per-agent concurrency cap for parallel (clamped by parallelTriggerLimit)
+}
+
+const (
+	// maxQueuedTriggerRunsPerAgent bounds pending (not yet launched) trigger
+	// fires per agent (SV-11): without a cap a finding/tool-call storm grows
+	// the queue (and every merged message) without bound.
+	maxQueuedTriggerRunsPerAgent = 64
+	// Trigger parallelism is clamped to this range: the stored 0 used to mean
+	// "unlimited" (math.MaxInt concurrent runs), one storm away from taking
+	// the process down (SV-11).
+	defaultParallelTriggerRuns = 5
+	maxParallelTriggerRuns     = 20
+)
+
+// parallelTriggerLimit resolves a stored max_parallel into a sane launch
+// limit: unset/non-positive means the default, oversized values clamp.
+func parallelTriggerLimit(maxParallel int) int {
+	if maxParallel <= 0 {
+		return defaultParallelTriggerRuns
+	}
+	if maxParallel > maxParallelTriggerRuns {
+		return maxParallelTriggerRuns
+	}
+	return maxParallel
 }
 
 // readTriggerBehavior loads an agent's policy, falling back to safe defaults
 // (serial / all / 5) on any error or unknown enum value.
 func (s *Server) readTriggerBehavior(agentKey string) triggerBehavior {
-	b := triggerBehavior{runMode: "serial", mergeMode: "all", maxParallel: 5}
+	b := triggerBehavior{runMode: "serial", mergeMode: "all", maxParallel: defaultParallelTriggerRuns}
 	if s.m.pg == nil {
 		return b
 	}
@@ -648,7 +671,7 @@ func (s *Server) readTriggerBehavior(agentKey string) triggerBehavior {
 	case "by_task", "all", "none":
 		b.mergeMode = a.TriggerMergeMode
 	}
-	b.maxParallel = a.TriggerMaxParallel
+	b.maxParallel = parallelTriggerLimit(a.TriggerMaxParallel)
 	return b
 }
 
@@ -656,20 +679,46 @@ func (s *Server) readTriggerBehavior(agentKey string) triggerBehavior {
 // agent's policy decides concurrency + merge: serial → run one at a time (optionally
 // merging by task / all / none); parallel → run each fire in its own concurrent
 // conversation up to trigger_max_parallel. Distinct agents always run concurrently.
-func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) {
-	if s.m.pg == nil || s.chatAgentRef() == nil {
-		return
+//
+// Reports whether the fire was actually enqueued (SV-4): callers that persist
+// watermarks (the scheduler) must only advance past events whose fires were
+// accepted, and a dropped fire (unconfigured agent, full queue) must be
+// visible rather than silently lost.
+func (s *Server) StartTriggeredRun(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) bool {
+	if s.m == nil || s.m.pg == nil || s.chatAgentRef() == nil {
+		return false
 	}
 	cfg := s.readTriggerBehavior(agentKey) // DB read BEFORE the lock (never under queueMu)
+	return s.enqueueTriggeredRun(triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable}, cfg)
+}
+
+// enqueueTriggeredRun appends one fire to its agent's bounded queue and pumps
+// it. Returns false (and logs) when the queue is already at the per-agent cap.
+func (s *Server) enqueueTriggeredRun(item triggeredRun, cfg triggerBehavior) bool {
 	s.queueMu.Lock()
-	s.triggerCfg[agentKey] = cfg
-	s.triggerQ[agentKey] = append(s.triggerQ[agentKey], triggeredRun{agentKey: agentKey, title: title, message: message, taskID: taskID, taskDesc: taskDesc, taskGoal: taskGoal, mergeable: mergeable})
-	s.pumpLocked(agentKey)
-	s.queueMu.Unlock()
+	defer s.queueMu.Unlock()
+	if s.triggerCfg == nil {
+		s.triggerCfg = map[string]triggerBehavior{}
+	}
+	if s.triggerQ == nil {
+		s.triggerQ = map[string][]triggeredRun{}
+	}
+	if s.triggerActive == nil {
+		s.triggerActive = map[string]int{}
+	}
+	s.triggerCfg[item.agentKey] = cfg
+	if len(s.triggerQ[item.agentKey]) >= maxQueuedTriggerRunsPerAgent {
+		log.Printf("[trigger] queue for agent %s is full (%d queued); dropping fire %q for task %d",
+			item.agentKey, len(s.triggerQ[item.agentKey]), item.title, item.taskID)
+		return false
+	}
+	s.triggerQ[item.agentKey] = append(s.triggerQ[item.agentKey], item)
+	s.pumpLocked(item.agentKey)
+	return true
 }
 
 // pumpLocked launches queued fires for one agent up to its concurrency limit, then
-// returns. Serial → limit 1; parallel → limit = maxParallel (<=0 → unlimited). Each
+// returns. Serial → limit 1; parallel → limit = clamped maxParallel. Each
 // launched run re-pumps on completion (runAndPump) to fill the freed slot. Caller
 // holds queueMu.
 func (s *Server) pumpLocked(agentKey string) {
@@ -679,11 +728,7 @@ func (s *Server) pumpLocked(agentKey string) {
 	cfg := s.triggerCfg[agentKey]
 	limit := 1
 	if cfg.runMode == "parallel" {
-		if cfg.maxParallel <= 0 {
-			limit = math.MaxInt
-		} else {
-			limit = cfg.maxParallel
-		}
+		limit = parallelTriggerLimit(cfg.maxParallel)
 	}
 	for s.triggerActive[agentKey] < limit && len(s.triggerQ[agentKey]) > 0 {
 		item := s.nextTriggerRun(agentKey, cfg)

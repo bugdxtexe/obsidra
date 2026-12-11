@@ -47,7 +47,7 @@ func (s *Server) regenerateTaskGoal(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	t.Goal = text
+	t.setGoalText(text)
 	// Wake the planner so the next round reads the new goal instead of the old one.
 	t.NotifyHint([]string{"the operator regenerated the task goal; the goal below replaced the previous one"})
 	writeJSON(w, 200, map[string]any{"mode": mode, "text": text, "goals": goals, "rules": rules})

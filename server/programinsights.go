@@ -688,12 +688,21 @@ func (svc *programInsightService) store(pg *db.DB, prov insightProvider, in prog
 	if err != nil {
 		return programs.Insight{}, fmt.Errorf("encoding the insight: %w", err)
 	}
-	row, _, err := pg.SaveProgramInsight(db.ProgramInsightRow{
+	row, written, err := pg.SaveProgramInsight(db.ProgramInsightRow{
 		ProgramID: in.ProgramID, WindowDays: in.WindowDays, InputHash: hash, Model: prov.model,
 		ProfileName: prov.profile, Priority: insight.Priority, Verdict: insight.Verdict, Payload: payload,
 	}, true)
 	if err != nil {
 		return programs.Insight{}, err
+	}
+	if !written {
+		// B: SaveProgramInsight reports (row, false, nil) when the
+		// ON CONFLICT ... WHERE replace clause matched nothing. Discarding
+		// that flag counted the job done while storing nothing, so the
+		// board showed a completed run with no verdict (and callers
+		// dereferencing the "stored" insight got nil). Fail the job loudly.
+		log.Printf("[insights] program %d insight not written (window %d, hash %s): conflict without replace", in.ProgramID, in.WindowDays, hash)
+		return programs.Insight{}, fmt.Errorf("insight for program %d was not stored", in.ProgramID)
 	}
 	insight.GeneratedAt = row.CreatedAt
 	insight.Stale = false

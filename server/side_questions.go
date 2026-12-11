@@ -62,6 +62,8 @@ func (s *Server) initSideQuestions() {
 	if err := s.m.pg.InterruptSideRequests(s.ctx); err != nil {
 		log.Printf("[btw] recover: %v", err)
 	}
+	// GD-26: scrub account secrets from snapshots before they persist.
+	s.ctx = sidequestion.WithMessageRedactor(s.ctx, agent.RedactAccountMessages)
 	s.ctx = sidequestion.WithPublisher(s.ctx, func(snap sidequestion.Snapshot) {
 		s.side.mu.Lock()
 		defer s.side.mu.Unlock()

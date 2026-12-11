@@ -35,7 +35,10 @@ func newQuietServer(t *testing.T, m *Manager, skillDir, dataDir, keyDir string) 
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	s := New(ctx, m, skillDir, dataDir, keyDir)
+	s, err := New(ctx, m, skillDir, dataDir, keyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.archiveWG.Wait()
 	<-s.side.done
 	return s
@@ -142,7 +145,10 @@ func TestNewQuietServerKeepsLeftoverTasksInert(t *testing.T) {
 func newLiveServer(t *testing.T, m *Manager, skillDir, dataDir, keyDir string) *Server {
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
-	s := New(ctx, m, skillDir, dataDir, keyDir)
+	s, err := New(ctx, m, skillDir, dataDir, keyDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() {
 		cancel()
 		s.archiveWG.Wait()

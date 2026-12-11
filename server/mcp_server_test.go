@@ -230,7 +230,10 @@ func TestMCPTaskCreateScopeEndToEnd(t *testing.T) {
 	t.Cleanup(func() { m.Close() })
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	s := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	s, err := New(ctx, m, t.TempDir(), t.TempDir(), t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.archiveWG.Wait()
 	<-s.side.done
 	h := s.Handler()

@@ -51,7 +51,10 @@ func (f *goalCreateFixture) goals(expID int64) []*db.Node {
 	f.t.Helper()
 	var goals []*db.Node
 	var err error
-	for i := 0; i < 30; i++ {
+	// Seeding is async and (with a provider configured) first attempts an
+	// LLM decomposition before the deterministic fallback write, which can
+	// take well over 3s on a dev DB with a real profile. Poll up to 30s.
+	for i := 0; i < 300; i++ {
 		goals, err = f.m.pg.Exploration(expID).ListByKind("goal", 10)
 		if err == nil && len(goals) > 0 {
 			break

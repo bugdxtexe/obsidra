@@ -166,7 +166,7 @@ type Engine struct {
 	steerMu  sync.Mutex
 	steerBox map[int64][]string
 
-	plannerRound sync.Map // taskID -> int, planner round counter (for UI round separators)
+	plannerRound sync.Map // taskID -> *int64, planner round counter (for UI round separators)
 
 	// Task-level timeout (see docs/task-level-timeout-and-settlement.md):
 	settling     sync.Map // taskID -> bool, the task has entered settlement (stop dispatching/claiming new intents)
@@ -201,11 +201,11 @@ type workExecution struct {
 }
 
 // nextPlannerRound returns the next planner round number for a task (1-based).
+// SV-16: atomic increment on a shared counter; LoadOrStore(+1)/Store handed
+// the same round to concurrent callers.
 func (e *Engine) nextPlannerRound(taskID string) int {
-	v, _ := e.plannerRound.LoadOrStore(taskID, 0)
-	n := v.(int) + 1
-	e.plannerRound.Store(taskID, n)
-	return n
+	v, _ := e.plannerRound.LoadOrStore(taskID, new(int64))
+	return int(atomic.AddInt64(v.(*int64), 1))
 }
 
 // Pause stops a task: marks it paused AND cancels any in-flight planner/worker run
@@ -242,9 +242,25 @@ func (e *Engine) AbortDelete(taskID string, keepPaused bool) {
 		e.paused.Delete(taskID)
 	}
 	e.deleteMu.Unlock()
-	if !keepPaused && e.m != nil {
+	// SV-7: settlement may have been marked while the delete was in flight
+	// (settleTask, or its early returns on the deleting barrier). Leaving
+	// settling set wedges the task: workers skip claiming forever and only a
+	// restart recovers. Clear it and restart the deadline coordinator (its
+	// marker is still held by the settled/aborted coordinator goroutine) so
+	// an actually-due deadline settles again instead of never.
+	wasSettling := e.isSettling(taskID)
+	if wasSettling {
+		e.settling.Delete(taskID)
+		e.coordStarted.Delete(taskID)
+	}
+	if e.m != nil {
 		if t, ok := e.m.Task(taskID); ok {
-			t.Notify()
+			if !keepPaused {
+				t.Notify()
+			}
+			if wasSettling && t.timeoutSeconds() > 0 && !isTerminalStatus(t.lifecycleSnapshot().Status) {
+				e.ensureDeadlineCoordinator(t, t.timeoutSeconds())
+			}
 		}
 	}
 }
@@ -434,8 +450,16 @@ func (e *Engine) BeginLLMCall(taskID string) {
 func (e *Engine) EndLLMCall(taskID string) {
 	if v, ok := e.llmCalls.Load(taskID); ok {
 		p := v.(*int64)
-		if atomic.AddInt64(p, -1) <= 0 {
-			atomic.StoreInt64(p, 0)
+		// SV-16: CAS decrement floored at zero. Add(-1)+Store(0) could clobber
+		// a concurrent BeginLLMCall increment that landed between the two.
+		for {
+			cur := atomic.LoadInt64(p)
+			if cur <= 0 {
+				return
+			}
+			if atomic.CompareAndSwapInt64(p, cur, cur-1) {
+				return
+			}
 		}
 	}
 }
@@ -624,6 +648,12 @@ func intentClassOf(payload json.RawMessage) string {
 	return ""
 }
 
+// maxSteersPerIntent caps undelivered course-corrections for one running
+// work (SV-15): a worker that never reaches a tool boundary must not let the
+// planner grow steerBox without bound, and the planner gets an honest
+// queue-full error instead of a correction that will arrive stale, if ever.
+const maxSteersPerIntent = 8
+
 // SteerWork queues a mid-run course-correction for the work running intentID (the
 // planner's steer_work tool). The worker delivers it before its next tool call and
 // re-plans — no kill. Errors if no work is currently running that intent.
@@ -631,15 +661,22 @@ func (e *Engine) SteerWork(intentID int64, msg string) error {
 	if strings.TrimSpace(msg) == "" {
 		return fmt.Errorf("correction message must not be empty")
 	}
+	// SV-15: check-and-append under workMu so the work cannot finish (and
+	// detachWork drop the box) between the running check and the append,
+	// which queued corrections for dead work that the next run then drained
+	// as if fresh. Lock order workMu -> steerMu; drainSteer takes steerMu
+	// alone, so no inverse order exists.
 	e.workMu.Lock()
-	running := e.work[intentID] != nil
-	e.workMu.Unlock()
-	if !running {
+	defer e.workMu.Unlock()
+	if e.work[intentID] == nil {
 		return fmt.Errorf("%w: intent %d has no running work right now (it may have finished or not been claimed)", agent.ErrWorkNotRunning, intentID)
 	}
 	e.steerMu.Lock()
+	defer e.steerMu.Unlock()
+	if len(e.steerBox[intentID]) >= maxSteersPerIntent {
+		return fmt.Errorf("steer queue for intent %d is full (cap %d undelivered corrections): the work is not reaching a tool call to deliver them", intentID, maxSteersPerIntent)
+	}
 	e.steerBox[intentID] = append(e.steerBox[intentID], msg)
-	e.steerMu.Unlock()
 	return nil
 }
 
@@ -1146,7 +1183,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		taskIDInt, _ := strconv.ParseInt(t.ID, 10, 64)
 		e.BeginLLMCall(t.ID)
 		e.emitActivity(t, generatingActivity("planner", "Planning round"))
-		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.Goal, triggers, emit)
+		met, reason, err := planner.Plan(ectx, taskIDInt, e.m.assets, t.Store, t.goalText(), triggers, emit)
 		e.EndLLMCall(t.ID)
 		// Persist this round's rationale as the handoff for the next round (or a
 		// restarted task / failover profile). Best effort, like the review record.
@@ -1483,14 +1520,28 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		terminalReason = terminalBlockedReason(state, reason)
 		log.Printf("[worker %s] intent %d timed out (exhausted), wrote back %s after settlement", name, intent.ID, wrote)
 	}
+	// SV-10: hunt memory records what THIS worker's settlement proved. Only
+	// record the outcome when our own terminal transition actually won the
+	// CAS; if the lease was reclaimed and another owner settled the intent,
+	// recording "failure" here poisons later tasks' priors with a direction
+	// this worker never got to finish.
+	settled := false
 	if state == "blocked" && isTaskLLMChainExhausted(err) {
 		// The LLM chain is exhausted: that path revokes the intent by assigning the
 		// blocked state directly (no compare-and-set expected of a running intent).
-		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)
+		if reasonErr := t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota); reasonErr != nil {
+			log.Printf("[worker %s] task %s intent #%d failed to persist blocked state (LLM quota): %v", name, t.ID, intent.ID, reasonErr)
+		} else {
+			settled = true
+		}
 	} else if stateErr := settleIntentTerminal(t.Store, intent.ID, state, terminalReason, name); stateErr != nil {
 		log.Printf("[worker %s] task %s intent #%d failed to persist terminal state %s: %v", name, t.ID, intent.ID, state, stateErr)
+	} else {
+		settled = true
 	}
-	e.rememberIntentOutcome(t, intent, state, wrote)
+	if shouldRecordHuntOutcome(settled, state, wrote) {
+		e.rememberIntentOutcome(t, intent, state, wrote)
+	}
 	log.Printf("[worker %s] task %s intent #%d finished: %s (wrote back %s)", name, t.ID, intent.ID, state, wrote)
 	e.touch(t.ID)
 	t.NotifyDone(intent.ID) // results changed the graph -> wake the planner (with the just-finished intent id)
@@ -1690,6 +1741,13 @@ func (e *Engine) reclaimStaleIntents(t *Task) {
 	t.Notify()
 }
 
+// shouldRecordHuntOutcome gates rememberIntentOutcome (SV-10): the terminal
+// CAS must have been won by this worker, the outcome must be a dead end, and
+// the run must not have produced a finding (findings record their own win).
+func shouldRecordHuntOutcome(settled bool, state string, wrote agent.WriteCounts) bool {
+	return settled && (state == "exhausted" || state == "blocked") && wrote.Findings == 0
+}
+
 // rememberIntentOutcome records what this direction taught us about its hosts, so a later
 // task does not re-walk it. Only failed directions are recorded here: a successful one is
 // recorded from the finding itself (db.AddFinding), which carries the real class and name.
@@ -1739,9 +1797,22 @@ func mustParseTaskID(id string) int64 {
 }
 
 func (e *Engine) claimNext(t *Task, name string) *db.Node {
-	fr, _ := t.Store.Frontier(20)
+	// SV-17: a frontier/claim DB error must not look exactly like "nothing
+	// claimable" (the worker loop would poll a broken DB forever, silently).
+	// The caller already backs off 800ms on nil; logging makes the outage
+	// visible at the claim site.
+	fr, err := t.Store.Frontier(20)
+	if err != nil {
+		log.Printf("[worker %s] task %s frontier read failed: %v", name, t.ID, err)
+		return nil
+	}
 	for _, in := range fr {
-		if ok, _ := t.Store.ClaimIntent(in.ID, name); ok {
+		ok, cerr := t.Store.ClaimIntent(in.ID, name)
+		if cerr != nil {
+			log.Printf("[worker %s] task %s claim intent #%d failed: %v", name, t.ID, in.ID, cerr)
+			continue
+		}
+		if ok {
 			return in
 		}
 	}

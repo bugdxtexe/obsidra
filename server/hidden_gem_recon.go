@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/bits"
 	"net"
 	"net/http"
@@ -745,8 +746,14 @@ func (s *Server) reconActionPortsAndTLS(ctx context.Context, taskID int64, hosts
 		nctx, cancel := context.WithTimeout(ctx, 50*time.Second)
 		cmd := exec.CommandContext(nctx, naabuBin, "-silent", "-scan-type", "c", "-p", ports, "-rate", "200", "-timeout", "3000", "-retries", "1")
 		cmd.Stdin = strings.NewReader(strings.Join(allowedHosts, "\n") + "\n")
-		out, _ := cmd.Output()
+		out, naabuErr := cmd.Output()
 		cancel()
+		if naabuErr != nil {
+			// C: discarding this error made a failed/timed-out naabu run
+			// indistinguishable from "no open ports". Log it so a silent
+			// scan failure is diagnosable from server logs alone.
+			log.Printf("[recon] naabu scan failed for %d host(s): %v", len(allowedHosts), naabuErr)
+		}
 		sc := bufio.NewScanner(bytes.NewReader(out))
 		for sc.Scan() {
 			if line := strings.TrimSpace(sc.Text()); line != "" {

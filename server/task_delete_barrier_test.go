@@ -190,7 +190,8 @@ func TestStopTaskCancelsRuntimeAndClearsLifecycleState(t *testing.T) {
 	e.started.Store(taskID, true)
 	e.lastAct.Store(taskID, int64(1))
 	e.paused.Store(taskID, true)
-	e.plannerRound.Store(taskID, 3)
+	plannerRoundValue := int64(3)
+	e.plannerRound.Store(taskID, &plannerRoundValue)
 	e.coordStarted.Store(taskID, true)
 	e.deleteMu.RUnlock()
 

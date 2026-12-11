@@ -85,6 +85,8 @@ func (m *Manager) StartTaskEgressPool(taskID int64, proxies []string) error {
 	if err != nil {
 		return fmt.Errorf("egress pool capture proxy: %w", err)
 	}
+	// TR-13: pool proxies get the task's host policies like jump proxies.
+	tr.SetPolicyTaskID(taskID)
 	tr.SetUpstreamPicker(pool.pick)
 	go func() {
 		if err := tr.Start(); err != nil {
@@ -124,7 +126,8 @@ func taskProxyURLForBrowser(taskAddr, configuredBrowserProxy string, dockerized 
 // ensureTaskEgressPool starts the task's pool when it has one and no jump host. A jump
 // host is mandatory egress and wins over the pool when both are configured.
 func (s *Server) ensureTaskEgressPool(t *Task) {
-	if t == nil || strings.TrimSpace(t.JumpHost) != "" || len(t.EgressProxies) == 0 {
+	jumpHost, _ := t.jumpSnapshot()
+	if t == nil || strings.TrimSpace(jumpHost) != "" || len(t.EgressProxies) == 0 {
 		return
 	}
 	if _, _, ok := s.m.TaskProxy(int64Of(t.ID)); ok {

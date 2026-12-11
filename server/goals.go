@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"obsidra/agent"
 	"obsidra/db"
@@ -66,7 +67,7 @@ func (s *Server) seedRestoredGoals(t *Task) bool {
 	if err != nil || len(goals) > 0 {
 		return false
 	}
-	if strings.TrimSpace(t.Goal+t.Description) == "" {
+	if strings.TrimSpace(t.goalText()+t.Description) == "" {
 		return false
 	}
 	ctx := s.engine.execContextFor(s.ctx, t.ID)
@@ -84,7 +85,7 @@ func (s *Server) restoredTaskNeedsGoals(t *Task) bool {
 	if t == nil || t.Store == nil {
 		return false
 	}
-	if strings.TrimSpace(t.Goal+t.Description) == "" {
+	if strings.TrimSpace(t.goalText()+t.Description) == "" {
 		return false
 	}
 	goals, err := t.Store.ListByKind(db.KindGoal, 1)
@@ -301,7 +302,35 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 	}
 	// A task can be paused before its round 0 finished, or restored after a restart in that
 	// window: materialise the goals now, before it resumes. No-op once they exist.
-	s.seedRestoredGoals(t)
+	// SV-12: seeding can call the LLM decomposer, and this path runs under
+	// concMu (admitTaskWhen/reconcileConcurrency) — holding it across the
+	// model call froze pause/delete/admission for every task. Mirror the
+	// bootstrap branch above: register the operation under the lock, then
+	// seed + run in a goroutine after it.
+	if s.restoredTaskNeedsGoals(t) {
+		if s.engine.beginTaskOperation(t.ID) {
+			// Clear the queue pause barrier synchronously (cheap, under the
+			// lock): seedRestoredGoals seeds via execContextFor, which returns
+			// a cancelled context while paused — seeding before Resume would
+			// silently no-op, and deferring Resume into the goroutine leaves
+			// the just-promoted task paused past reconcileConcurrency's return.
+			s.engine.Resume(t)
+			// Coordinator registration is cheap and part of admission (the
+			// pre-SV-12 sync path started them before returning); only the
+			// potentially minutes-long LLM seeding belongs in the goroutine.
+			s.engine.startDeadlineCoordinator(s.ctx, t)
+			s.engine.startNoResultCoordinator(s.ctx, t)
+			go func() {
+				defer s.engine.decInflight(t.ID)
+				s.seedRestoredGoals(t)
+				if s.engine.IsDeleting(t.ID) {
+					return
+				}
+				s.engine.Run(s.ctx, t)
+			}()
+		}
+		return
+	}
 	s.engine.Run(s.ctx, t)
 	s.engine.Resume(t)
 	// Run returns early for an already-started task. Explicitly ensure a timeout
@@ -458,27 +487,56 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 	if t == nil {
 		return nil
 	}
-	// One seeding writer per process: creation-time seeding and admission both call this.
-	s.goalSeedMu.Lock()
-	defer s.goalSeedMu.Unlock()
+	// One seeding writer per exploration: creation-time seeding and admission
+	// both call this; the DB claim below is the cross-process guarantee, so
+	// the in-process lock only needs to be per-exploration — a global lock
+	// held across an LLM decomposition starved all other tasks' seeding.
+	seedMu, _ := s.goalSeedMus.LoadOrStore(t.ExpID, &sync.Mutex{})
+	seedMu.(*sync.Mutex).Lock()
+	defer seedMu.(*sync.Mutex).Unlock()
 	// Idempotent: a restart or a retried admission must not duplicate goal nodes.
 	if existing, err := t.Store.ListByKind("goal", 1); err == nil && len(existing) > 0 {
 		return nil
 	}
 	// Cross-process single writer: the DB claim makes duplication impossible even when
 	// several instances race the same exploration.
+	claimedSeed := false
 	if s.m != nil && s.m.pg != nil {
 		claimed, err := s.m.pg.ClaimGoalSeeding(t.ExpID)
-		if err != nil || !claimed {
+		if err != nil {
+			log.Printf("[goals] task %s goal-seed claim failed (exp %d): %v", t.ID, t.ExpID, err)
 			return nil
 		}
+		if !claimed {
+			log.Printf("[goals] task %s goal seeding already claimed (exp %d); skipping", t.ID, t.ExpID)
+			return nil
+		}
+		claimedSeed = true
 	}
+	if claimedSeed {
+		// The claim row is permanent (db.ClaimGoalSeeding never releases), so
+		// a pass that exits without writing any goal node would burn the
+		// claim forever and no later admission could ever seed this task
+		// (A: "goal nodes = 0"). Release it when this pass wrote nothing;
+		// goals written by the LLM decomposer itself also count as written.
+		defer func() {
+			if existing, err := t.Store.ListByKind(db.KindGoal, 1); err == nil && len(existing) == 0 {
+				if _, err := s.m.pg.Exec(`DELETE FROM goal_seeding WHERE exploration_id=$1`, t.ExpID); err != nil {
+					log.Printf("[goals] task %s releasing unused goal-seed claim (exp %d): %v", t.ID, t.ExpID, err)
+				} else {
+					log.Printf("[goals] task %s wrote no goal nodes; released goal-seed claim for a later retry", t.ID)
+				}
+			}
+		}()
+	}
+	// SV-5: snapshot the goal once; regeneration may replace it concurrently.
+	goalText := t.goalText()
 	// Use the SAME LLM the task runs on (its pinned profile, else the active profile),
 	// NOT agent.FromEnv() — the LLM is configured via the UI (DB profile), not env vars,
 	// so FromEnv returned empty and every task silently fell back to the crude rule
 	// splitter (which shredded URLs / made meaningless 2-way splits).
-	plan := agent.PlanGoal(t.Goal, t.Description)
-	if plan.Mode == agent.GoalModeProvided && strings.TrimSpace(t.Goal) == agent.DefaultHuntGoal {
+	plan := agent.PlanGoal(goalText, t.Description)
+	if plan.Mode == agent.GoalModeProvided && strings.TrimSpace(goalText) == agent.DefaultHuntGoal {
 		// The goal was resolved at creation from a targets-only description; it is the
 		// default, not an operator instruction, so it must not be decomposed by the LLM.
 		plan = agent.GoalPlan{Mode: agent.GoalModeDefault, Text: agent.DefaultHuntGoal}
@@ -489,12 +547,14 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 	// Persist the resolved goal back onto the task row when the operator supplied none, so
 	// tasks.goal and the UI reflect the generated goal instead of staying empty.
 	persistResolved := func(specs []goalSpec) []goalSpec {
-		if strings.TrimSpace(t.Goal) != "" || len(specs) == 0 || s.m == nil || s.m.pg == nil {
+		if strings.TrimSpace(t.goalText()) != "" || len(specs) == 0 || s.m == nil || s.m.pg == nil {
 			return specs
 		}
 		if id, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
-			if err := s.m.pg.SetTaskGoal(id, specs[0].Text); err == nil {
-				t.Goal = specs[0].Text
+			if err := s.m.pg.SetTaskGoal(id, specs[0].Text); err != nil {
+				log.Printf("[goals] task %s persisting resolved goal: %v", t.ID, err)
+			} else {
+				t.setGoalText(specs[0].Text)
 			}
 		}
 		return specs
@@ -522,7 +582,7 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 	taskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	s.engine.BeginLLMCall(t.ID)
 	goalRuntime := s.agentsForTask(t).runtime
-	decomposed := agent.DecomposeGoalsWithProvider(ctx, goalRuntime, s.m.dir, t.Goal, t.Description, as, t.Store, taskID,
+	decomposed := agent.DecomposeGoalsWithProvider(ctx, goalRuntime, s.m.dir, goalText, t.Description, as, t.Store, taskID,
 		plan.Mode == agent.GoalModeDescription, goalRuntime.nonStreaming(), goalRuntime.maxTokens(), emit)
 	s.engine.EndLLMCall(t.ID)
 	for _, g := range decomposed {
@@ -539,7 +599,7 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 			// Derive candidate targets from the description, then collapse sibling hosts
 			// into product-area goals (check-bunny shape), not one goal per host.
 			var candidates []string
-			for _, d := range goalspec.Derive(t.Description + "\n" + t.Goal) {
+			for _, d := range goalspec.Derive(t.Description + "\n" + goalText) {
 				candidates = append(candidates, d.Target...)
 			}
 			drafts := goalspec.DeriveAreaGoals(candidates, t.Description)
@@ -581,7 +641,7 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 		// Provided goal, no decomposition (LLM error / no provider, or a goal-only task
 		// with no description): keep the operator's text verbatim but give the goal the
 		// executable fields so it is provable and budgeted instead of raw prose.
-		if g := strings.TrimSpace(t.Goal); g != "" {
+		if g := strings.TrimSpace(goalText); g != "" {
 			log.Printf("[goals] task %s: the LLM goal decomposition produced nothing; storing the provided goal with structured fallback fields", t.ID)
 			origin, _ := t.Store.OriginFactID()
 			id, _ := t.Store.AddNode(db.KindGoal, structuredFallbackGoal(g, "fallback"), 0, "open", "system", nil)
@@ -594,15 +654,33 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 	return persistResolved(specs)
 }
 
+// creationSeedContext decides the context for creation-time goal seeding
+// (A): admission parks a queued task behind the engine Pause barrier, and
+// execContextFor then returns an already-cancelled context — so seeding via
+// execContextFor bailed exactly in the queued case seedGoalsAtCreation exists
+// for, leaving the task goal-less until promotion. Goal seeding is a DB
+// write (plus an optional LLM decompose), not task execution, so it runs on
+// the service context and only the delete barrier and service shutdown stop
+// it.
+func (s *Server) creationSeedContext(t *Task) (context.Context, bool) {
+	if t == nil || s.engine == nil || s.ctx == nil {
+		return nil, false
+	}
+	if s.ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
+		return nil, false
+	}
+	return s.ctx, true
+}
+
 // seedGoalsAtCreation runs the goal pass as soon as a task exists, instead of waiting for
 // admission: a queued task without a concurrency slot used to sit goal-less (and "n/a") until
 // a restart reseeded it. createGoals is idempotent, so admission still proceeds normally.
 func (s *Server) seedGoalsAtCreation(t *Task) {
-	if t == nil || s.engine == nil {
-		return
-	}
-	ctx := s.engine.execContextFor(s.ctx, t.ID)
-	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
+	ctx, ok := s.creationSeedContext(t)
+	if !ok {
+		if t != nil {
+			log.Printf("[goals] task %s creation-time goal seeding skipped (deleting or service stopping)", t.ID)
+		}
 		return
 	}
 	s.createGoals(ctx, t, func(a db.Activity) { s.engine.emitActivity(t, a) })

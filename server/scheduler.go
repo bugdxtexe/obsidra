@@ -18,7 +18,9 @@ import (
 // Each fire enqueues a NEW conversation on the agent's per-agent trigger queue
 // (StartTriggeredRun): fires for the same agent run one at a time in FIFO order,
 // distinct agents still run concurrently. State is persisted (per-trigger last_fire
-// + finding watermark + fired-goal set) so a restart resumes without double-firing.
+// + finding watermark + fired-goal set) after successful enqueue (SV-4), so a
+// restart resumes at-least-once: a crash between enqueue and persist can
+// re-fire once, but a failed fire is never silently consumed.
 // Triggers only attach to CUSTOM agents.
 type Scheduler struct {
 	s    *Server
@@ -84,7 +86,7 @@ func (sc *Scheduler) init() {
 				}
 			}
 		}
-		_ = sc.pg.SetSchedState(schedKeyLastFinding, strconv.FormatInt(maxID, 10))
+		sc.setStateLogged(schedKeyLastFinding, strconv.FormatInt(maxID, 10))
 	}
 	if sc.mustState(schedKeyFiredGoals) == "" {
 		set := map[int64]bool{}
@@ -104,7 +106,7 @@ func (sc *Scheduler) init() {
 				}
 			}
 		}
-		_ = sc.pg.SetSchedState(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
+		sc.setStateLogged(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
 	}
 	if sc.mustState(schedKeyLastToolCall) == "" {
 		var maxID int64
@@ -115,7 +117,7 @@ func (sc *Scheduler) init() {
 				}
 			}
 		}
-		_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
+		sc.setStateLogged(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
 	}
 	if sc.mustState(schedKeyLastTaskCreate) == "" {
 		var maxID int64
@@ -126,7 +128,7 @@ func (sc *Scheduler) init() {
 				}
 			}
 		}
-		_ = sc.pg.SetSchedState(schedKeyLastTaskCreate, strconv.FormatInt(maxID, 10))
+		sc.setStateLogged(schedKeyLastTaskCreate, strconv.FormatInt(maxID, 10))
 	}
 }
 
@@ -139,6 +141,7 @@ func (sc *Scheduler) step() {
 	sc.missedReviewSweep()
 	triggers, err := sc.pg.ListEnabledTriggers()
 	if err != nil {
+		log.Printf("[scheduler] list enabled triggers: %v", err)
 		return
 	}
 	if len(triggers) == 0 {
@@ -214,7 +217,11 @@ func (sc *Scheduler) recoverTriageWindow(window triageRecoveryWindow) {
 		}
 	}
 	findings, err := sc.pg.PendingFindingsForTriageRecovery(window.MinAge, window.MaxAge, window.Batch)
-	if err != nil || len(findings) == 0 {
+	if err != nil {
+		log.Printf("[scheduler] triage recovery (%s) pending findings: %v", window.Name, err)
+		return
+	}
+	if len(findings) == 0 {
 		return
 	}
 	changed := false
@@ -236,9 +243,13 @@ func (sc *Scheduler) recoverTriageWindow(window triageRecoveryWindow) {
 			msg = fmt.Sprintf("[Cold backlog recovery: this finding has been pending since %s with no triage verdict, older than the interrupted-run window. It needs a verdict now - triage it.]\n\n"+
 				"finding_id=%d finding_node_id=%d task_id=%d\n\n%s", f.CreatedAt.UTC().Format(time.RFC3339), f.FindingID, f.NodeID, f.TaskID, triagerToolCallMessage)
 		}
-		sc.s.StartTriggeredRun("triager",
+		if !sc.s.StartTriggeredRun("triager",
 			fmt.Sprintf("triage recovery · task#%d", f.TaskID),
-			msg, f.TaskID, true, f.TaskDesc, f.TaskGoal)
+			msg, f.TaskID, true, f.TaskDesc, f.TaskGoal) {
+			// Not enqueued: do not burn a recovery attempt on a fire that
+			// never happened (SV-4); the next window retries it.
+			continue
+		}
 		mark.Count++
 		mark.LastUnix = now.Unix()
 		attempts[key] = mark
@@ -246,7 +257,9 @@ func (sc *Scheduler) recoverTriageWindow(window triageRecoveryWindow) {
 	}
 	if changed {
 		if b, err := json.Marshal(attempts); err == nil {
-			_ = sc.pg.SetSchedState(window.StateKey, string(b))
+			sc.setStateLogged(window.StateKey, string(b))
+		} else {
+			log.Printf("[scheduler] triage recovery (%s) attempts encode: %v", window.Name, err)
 		}
 	}
 }
@@ -262,9 +275,18 @@ func (sc *Scheduler) fireIntervals(triggers []*db.AgentTrigger) {
 		if !due {
 			continue
 		}
-		_ = sc.pg.TouchTriggerFire(tr.ID)
 		ctx := "\n\n[This run was triggered on a schedule]" + now.Format(" 2006-01-02 15:04:05 MST")
-		sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Scheduled trigger · %s", now.Format("15:04")), tr.IntervalMessage+ctx, 0, false, "", "")
+		// SV-4: persist last_fire only after the fire was enqueued. Touching
+		// first lost the event on start failure; ignoring its error hid
+		// scheduler stalls. (Crash between enqueue and touch can still
+		// double-fire once on restart: at-least-once beats lost.)
+		if sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Scheduled trigger · %s", now.Format("15:04")), tr.IntervalMessage+ctx, 0, false, "", "") {
+			if err := sc.pg.TouchTriggerFire(tr.ID); err != nil {
+				log.Printf("[scheduler] touch trigger %d after fire: %v", tr.ID, err)
+			}
+		} else {
+			log.Printf("[scheduler] interval trigger %d (agent %s) not enqueued; retries next tick", tr.ID, tr.AgentKey)
+		}
 	}
 }
 
@@ -279,27 +301,40 @@ func (sc *Scheduler) fireFindings(triggers []*db.AgentTrigger) {
 	}
 	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastFinding), 10, 64)
 	events, err := sc.pg.NewFindingsSince(last)
-	if err != nil || len(events) == 0 {
+	if err != nil {
+		log.Printf("[scheduler] new findings since %d: %v", last, err)
+		return
+	}
+	if len(events) == 0 {
 		return
 	}
 	// Advance the watermark whether or not any on_finding trigger is active: a
 	// finding fires only for triggers live at the moment it appears. Otherwise a
 	// trigger enabled later would replay the entire historical backlog at once.
-	maxID := last
+	// SV-4: advance only past events whose fires were all enqueued; stop at the
+	// first failure so the event retries next tick instead of being lost.
+	advanced := last
 	for _, e := range events {
-		if e.NodeID > maxID {
-			maxID = e.NodeID
+		if len(want) > 0 {
+			msgCtx := fmt.Sprintf("\n\n[This run was triggered by a finding in the task]\nFinding: [%s/%s] %s",
+				e.VulnClass, e.Severity, e.Summary)
+			enqueued := true
+			for _, tr := range want {
+				if !sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("finding trigger · task#%d", e.TaskID), tr.FindingMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal) {
+					enqueued = false
+					break
+				}
+			}
+			if !enqueued {
+				log.Printf("[scheduler] finding event %d not fully enqueued; watermark stays at %d", e.NodeID, advanced)
+				break
+			}
 		}
-		if len(want) == 0 {
-			continue
-		}
-		msgCtx := fmt.Sprintf("\n\n[This run was triggered by a finding in the task]\nFinding: [%s/%s] %s",
-			e.VulnClass, e.Severity, e.Summary)
-		for _, tr := range want {
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("finding trigger · task#%d", e.TaskID), tr.FindingMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+		if e.NodeID > advanced {
+			advanced = e.NodeID
 		}
 	}
-	_ = sc.pg.SetSchedState(schedKeyLastFinding, strconv.FormatInt(maxID, 10))
+	sc.advanceWatermarkLogged(schedKeyLastFinding, last, advanced)
 }
 
 // fireGoals fires on_goal_met triggers for met goals not yet in the fired set.
@@ -311,26 +346,38 @@ func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {
 		}
 	}
 	events, err := sc.pg.MetGoals()
-	if err != nil || len(events) == 0 {
+	if err != nil {
+		log.Printf("[scheduler] met goals: %v", err)
+		return
+	}
+	if len(events) == 0 {
 		return
 	}
 	// Mark goals as consumed whether or not a trigger is active, so enabling an
 	// on_goal_met trigger later doesn't replay every already-met goal.
+	// SV-4: mark consumed only after every fire for that goal was enqueued.
 	fired := sc.firedGoalSet()
 	changed := false
 	for _, e := range events {
 		if fired[e.NodeID] {
 			continue
 		}
+		if len(want) > 0 {
+			msgCtx := fmt.Sprintf("\n\n[This run was triggered by the task meeting a goal]\nGoal met: %s", e.Summary)
+			enqueued := true
+			for _, tr := range want {
+				if !sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("goal trigger · task#%d", e.TaskID), tr.GoalMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal) {
+					enqueued = false
+					break
+				}
+			}
+			if !enqueued {
+				log.Printf("[scheduler] goal event %d not fully enqueued; left unconsumed for retry", e.NodeID)
+				break
+			}
+		}
 		fired[e.NodeID] = true
 		changed = true
-		if len(want) == 0 {
-			continue
-		}
-		msgCtx := fmt.Sprintf("\n\n[This run was triggered by the task meeting a goal]\nGoal met: %s", e.Summary)
-		for _, tr := range want {
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("goal trigger · task#%d", e.TaskID), tr.GoalMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
-		}
 	}
 	if changed {
 		sc.saveFiredGoalSet(fired)
@@ -348,24 +395,36 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 	}
 	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastTimeout), 10, 64)
 	events, err := sc.pg.TimedOutTasksSince(last)
-	if err != nil || len(events) == 0 {
+	if err != nil {
+		log.Printf("[scheduler] timed-out tasks since %d: %v", last, err)
+		return
+	}
+	if len(events) == 0 {
 		return
 	}
 	// Advance the watermark even with no active trigger — see fireFindings.
-	maxID := last
+	// SV-4: only past fully enqueued events.
+	advanced := last
 	for _, e := range events {
-		if e.NodeID > maxID {
-			maxID = e.NodeID
+		if len(want) > 0 {
+			msgCtx := "\n\n[This run was triggered by the task timing out]"
+			enqueued := true
+			for _, tr := range want {
+				if !sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("timeout trigger · task#%d", e.TaskID), tr.TaskTimeoutMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal) {
+					enqueued = false
+					break
+				}
+			}
+			if !enqueued {
+				log.Printf("[scheduler] timeout event %d not fully enqueued; watermark stays at %d", e.NodeID, advanced)
+				break
+			}
 		}
-		if len(want) == 0 {
-			continue
-		}
-		msgCtx := "\n\n[This run was triggered by the task timing out]"
-		for _, tr := range want {
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("timeout trigger · task#%d", e.TaskID), tr.TaskTimeoutMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+		if e.NodeID > advanced {
+			advanced = e.NodeID
 		}
 	}
-	_ = sc.pg.SetSchedState(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
+	sc.advanceWatermarkLogged(schedKeyLastTimeout, last, advanced)
 }
 
 // fireTaskCreates fires on_task_create triggers for tasks newly created above the
@@ -379,24 +438,36 @@ func (sc *Scheduler) fireTaskCreates(triggers []*db.AgentTrigger) {
 	}
 	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastTaskCreate), 10, 64)
 	events, err := sc.pg.NewTasksSince(last)
-	if err != nil || len(events) == 0 {
+	if err != nil {
+		log.Printf("[scheduler] new tasks since %d: %v", last, err)
+		return
+	}
+	if len(events) == 0 {
 		return
 	}
 	// Advance the watermark even with no active trigger — see fireFindings.
-	maxID := last
+	// SV-4: only past fully enqueued events.
+	advanced := last
 	for _, e := range events {
-		if e.NodeID > maxID {
-			maxID = e.NodeID
+		if len(want) > 0 {
+			msgCtx := "\n\n[This run was triggered by task creation]"
+			enqueued := true
+			for _, tr := range want {
+				if !sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("task create trigger · task#%d", e.TaskID), tr.TaskCreateMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal) {
+					enqueued = false
+					break
+				}
+			}
+			if !enqueued {
+				log.Printf("[scheduler] task-create event %d not fully enqueued; watermark stays at %d", e.NodeID, advanced)
+				break
+			}
 		}
-		if len(want) == 0 {
-			continue
-		}
-		msgCtx := "\n\n[This run was triggered by task creation]"
-		for _, tr := range want {
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("task create trigger · task#%d", e.TaskID), tr.TaskCreateMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+		if e.NodeID > advanced {
+			advanced = e.NodeID
 		}
 	}
-	_ = sc.pg.SetSchedState(schedKeyLastTaskCreate, strconv.FormatInt(maxID, 10))
+	sc.advanceWatermarkLogged(schedKeyLastTaskCreate, last, advanced)
 }
 
 // fireToolCalls fires on_tool_call triggers for tool calls (tool_result rows) above
@@ -411,47 +482,61 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 	}
 	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastToolCall), 10, 64)
 	events, err := sc.pg.NewToolCallsSince(last)
-	if err != nil || len(events) == 0 {
+	if err != nil {
+		log.Printf("[scheduler] new tool calls since %d: %v", last, err)
+		return
+	}
+	if len(events) == 0 {
 		return
 	}
 	// Advance the watermark even with no active trigger — see fireFindings.
-	maxID := last
+	// SV-4: only past fully enqueued events.
+	advanced := last
 	dedupToolFire := map[string]bool{}
+events:
 	for _, e := range events {
-		if e.NodeID > maxID {
-			maxID = e.NodeID
-		}
-		if len(want) == 0 {
-			continue
-		}
-		// A failed finding write or mobile handoff has nothing to trigger downstream.
-		if e.ToolIsErr && (e.Tool == "report_finding" || e.Tool == "request_mobile_pentest" || e.Tool == requestDeepReconToolName) {
-			continue
-		}
-		errTag := ""
-		if e.ToolIsErr {
-			errTag = "[error] "
-		}
-		msgCtx := fmt.Sprintf("\n\n[This run was triggered by a tool call]\nTool: %s\nInput: %s\nOutput: %s%s",
-			e.Tool, trunc(e.ToolInput, 1500), errTag, trunc(e.ToolOutput, 1500))
-		for _, tr := range want {
-			if !containsFold(tr.ToolNames, e.Tool) {
-				continue
-			}
-			// Collapse duplicate request_mobile_pentest triggers for the same task
-			// arriving in the same poll window so two mobile-pentest agents never
-			// race over the same cloud device.
-			if (strings.EqualFold(e.Tool, "request_mobile_pentest") || strings.EqualFold(e.Tool, requestDeepReconToolName)) && e.TaskID > 0 {
-				dk := fmt.Sprintf("%s|%s|%d", tr.AgentKey, strings.ToLower(e.Tool), e.TaskID)
-				if dedupToolFire[dk] {
-					continue
+		enqueued := true
+		if len(want) > 0 {
+			// A failed finding write or mobile handoff has nothing to trigger downstream.
+			if e.ToolIsErr && (e.Tool == "report_finding" || e.Tool == "request_mobile_pentest" || e.Tool == requestDeepReconToolName) {
+				enqueued = true
+			} else {
+				errTag := ""
+				if e.ToolIsErr {
+					errTag = "[error] "
 				}
-				dedupToolFire[dk] = true
+				msgCtx := fmt.Sprintf("\n\n[This run was triggered by a tool call]\nTool: %s\nInput: %s\nOutput: %s%s",
+					e.Tool, trunc(e.ToolInput, 1500), errTag, trunc(e.ToolOutput, 1500))
+				for _, tr := range want {
+					if !containsFold(tr.ToolNames, e.Tool) {
+						continue
+					}
+					// Collapse duplicate request_mobile_pentest triggers for the same task
+					// arriving in the same poll window so two mobile-pentest agents never
+					// race over the same cloud device.
+					if (strings.EqualFold(e.Tool, "request_mobile_pentest") || strings.EqualFold(e.Tool, requestDeepReconToolName)) && e.TaskID > 0 {
+						dk := fmt.Sprintf("%s|%s|%d", tr.AgentKey, strings.ToLower(e.Tool), e.TaskID)
+						if dedupToolFire[dk] {
+							continue
+						}
+						dedupToolFire[dk] = true
+					}
+					if !sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("tool trigger · %s · task#%d", e.Tool, e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal) {
+						enqueued = false
+						break
+					}
+				}
 			}
-			sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("tool trigger · %s · task#%d", e.Tool, e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal)
+		}
+		if !enqueued {
+			log.Printf("[scheduler] tool-call event %d not fully enqueued; watermark stays at %d", e.NodeID, advanced)
+			break events
+		}
+		if e.NodeID > advanced {
+			advanced = e.NodeID
 		}
 	}
-	_ = sc.pg.SetSchedState(schedKeyLastToolCall, strconv.FormatInt(maxID, 10))
+	sc.advanceWatermarkLogged(schedKeyLastToolCall, last, advanced)
 }
 
 // containsFold reports whether name is in set (case-insensitive).
@@ -473,8 +558,27 @@ func trunc(s string, max int) string {
 	return string(r[:max]) + fmt.Sprintf("…(truncated, %d characters total)", len(r))
 }
 
+// setStateLogged persists scheduler state and logs failures instead of
+// swallowing them (SV-17): a failed watermark write otherwise looks exactly
+// like progress and the next tick silently re-fires or loses events.
+func (sc *Scheduler) setStateLogged(key, val string) {
+	if err := sc.pg.SetSchedState(key, val); err != nil {
+		log.Printf("[scheduler] SetSchedState(%s=%s): %v", key, val, err)
+	}
+}
+
+// advanceWatermarkLogged persists a watermark only when it actually moved.
+func (sc *Scheduler) advanceWatermarkLogged(key string, last, advanced int64) {
+	if advanced > last {
+		sc.setStateLogged(key, strconv.FormatInt(advanced, 10))
+	}
+}
+
 func (sc *Scheduler) mustState(key string) string {
-	v, _ := sc.pg.GetSchedState(key)
+	v, err := sc.pg.GetSchedState(key)
+	if err != nil {
+		log.Printf("[scheduler] GetSchedState(%s): %v", key, err)
+	}
 	return v
 }
 

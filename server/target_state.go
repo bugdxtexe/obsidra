@@ -45,16 +45,20 @@ func (e *Engine) startTargetStateMonitor(ctx context.Context, t *Task) {
 	if t == nil || e == nil {
 		return
 	}
-	if _, loaded := e.targetStateStarted.LoadOrStore(t.ID, true); loaded {
+	// SV-8: check deleting BEFORE claiming the one-shot slot, mirroring
+	// startDeadlineCoordinator. Claiming first burned the slot forever when
+	// the first call raced a delete that was later aborted.
+	e.deleteMu.RLock()
+	if e.IsDeleting(t.ID) {
+		e.deleteMu.RUnlock()
 		return
 	}
-	e.deleteMu.RLock()
-	deleting := e.IsDeleting(t.ID)
-	e.deleteMu.RUnlock()
-	if deleting {
+	if _, loaded := e.targetStateStarted.LoadOrStore(t.ID, true); loaded {
+		e.deleteMu.RUnlock()
 		return
 	}
 	rt := e.registerTaskRoutines(ctx, t.ID, 1)
+	e.deleteMu.RUnlock()
 	runTaskRoutine(rt, func(loopCtx context.Context) { e.targetStateLoop(loopCtx, t) })
 }
 

@@ -106,6 +106,52 @@ type taskLifecycleState struct {
 	CompanyIDs    []int64
 	CategoryID    *int64
 	CategoryName  string
+	// SV-5: Goal, TimeoutSeconds and the jump-host pair joined the guarded
+	// snapshot. They were mutated/read across goroutines as bare fields
+	// (goals.go, engine_timeout.go, manager metadata writes vs dto reads),
+	// racing the codebase's own snapshot invariant. Post-publication
+	// writers/readers on the touched paths go through these accessors;
+	// construction-time field writes before publication are unchanged.
+	Goal            string
+	TimeoutSeconds  int
+	JumpHost        string
+	JumpPasswordEnc string
+}
+
+// goalText returns the task goal under the lifecycle lock (SV-5).
+func (t *Task) goalText() string {
+	if t == nil {
+		return ""
+	}
+	return t.lifecycleSnapshot().Goal
+}
+
+// setGoalText replaces the task goal under the lifecycle lock (SV-5).
+func (t *Task) setGoalText(goal string) {
+	t.updateLifecycle(func(s *taskLifecycleState) { s.Goal = goal })
+}
+
+// timeoutSeconds returns the configured wall-clock budget under the lock.
+func (t *Task) timeoutSeconds() int {
+	if t == nil {
+		return 0
+	}
+	return t.lifecycleSnapshot().TimeoutSeconds
+}
+
+// setTimeoutSeconds replaces the configured budget under the lock (SV-5).
+func (t *Task) setTimeoutSeconds(seconds int) {
+	t.updateLifecycle(func(s *taskLifecycleState) { s.TimeoutSeconds = seconds })
+}
+
+// jumpSnapshot returns the jump-host pair atomically under the lock (SV-5):
+// readers must never observe a new host with the previous host's password.
+func (t *Task) jumpSnapshot() (host, passwordEnc string) {
+	if t == nil {
+		return "", ""
+	}
+	snap := t.lifecycleSnapshot()
+	return snap.JumpHost, snap.JumpPasswordEnc
 }
 
 func (t *Task) lifecycleSnapshot() taskLifecycleState {
@@ -119,20 +165,24 @@ func (t *Task) lifecycleSnapshot() taskLifecycleState {
 
 func (t *Task) lifecycleSnapshotLocked() taskLifecycleState {
 	return taskLifecycleState{
-		Name:          t.Name,
-		PinnedAt:      t.PinnedAt,
-		Status:        t.Status,
-		Paused:        t.Paused,
-		Queued:        t.Queued,
-		QueuedAt:      t.QueuedAt,
-		QueueMode:     t.QueueMode,
-		CompletedAt:   t.CompletedAt,
-		FirstRunAt:    t.FirstRunAt,
-		DeadlineAt:    t.DeadlineAt,
-		SourceTaskIDs: append([]int64(nil), t.SourceTaskIDs...),
-		CompanyIDs:    append([]int64(nil), t.CompanyIDs...),
-		CategoryID:    cloneInt64Ptr(t.CategoryID),
-		CategoryName:  t.CategoryName,
+		Name:            t.Name,
+		PinnedAt:        t.PinnedAt,
+		Status:          t.Status,
+		Paused:          t.Paused,
+		Queued:          t.Queued,
+		QueuedAt:        t.QueuedAt,
+		QueueMode:       t.QueueMode,
+		CompletedAt:     t.CompletedAt,
+		FirstRunAt:      t.FirstRunAt,
+		DeadlineAt:      t.DeadlineAt,
+		SourceTaskIDs:   append([]int64(nil), t.SourceTaskIDs...),
+		CompanyIDs:      append([]int64(nil), t.CompanyIDs...),
+		CategoryID:      cloneInt64Ptr(t.CategoryID),
+		CategoryName:    t.CategoryName,
+		Goal:            t.Goal,
+		TimeoutSeconds:  t.TimeoutSeconds,
+		JumpHost:        t.JumpHost,
+		JumpPasswordEnc: t.JumpPasswordEnc,
 	}
 }
 
@@ -157,6 +207,10 @@ func (t *Task) updateLifecycle(update func(*taskLifecycleState)) {
 	t.CompanyIDs = append(t.CompanyIDs[:0], state.CompanyIDs...)
 	t.CategoryID = cloneInt64Ptr(state.CategoryID)
 	t.CategoryName = state.CategoryName
+	t.Goal = state.Goal
+	t.TimeoutSeconds = state.TimeoutSeconds
+	t.JumpHost = state.JumpHost
+	t.JumpPasswordEnc = state.JumpPasswordEnc
 	t.lifecycleMu.Unlock()
 }
 
@@ -495,7 +549,10 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		m.globalProxy = strings.TrimSpace(v)
 	}
 	if m.traffic != nil {
-		m.traffic.SetUpstreamFailOpen(true)
+		// TR-2: do NOT enable upstream fail-open on the main recorder. When a
+		// global proxy is configured, an unhealthy upstream must fail closed
+		// (error), never silently dial direct from the host IP. With no proxy
+		// configured, traffic dials direct anyway.
 		if err := m.traffic.SetUpstreamProxy(m.globalProxy); err != nil {
 			log.Printf("[proxy] global proxy %q is invalid, ignored: %v", m.globalProxy, err)
 		}
@@ -1049,14 +1106,14 @@ func (m *Manager) UpdateTaskMetadata(taskID string, patch pgdb.TaskPatch) (*Task
 	if task == nil {
 		return nil, nil
 	}
+	// SV-5: jump host/password move under lifecycleMu with the rest of the
+	// lifecycle state; the bare m.mu-guarded writes raced dto/jump readers.
 	task.updateLifecycle(func(state *taskLifecycleState) {
 		state.Name = updated.Name
 		state.PinnedAt = unixOrZero(updated.PinnedAt)
+		state.JumpHost = updated.JumpHost
+		state.JumpPasswordEnc = updated.JumpPasswordEnc
 	})
-	m.mu.Lock()
-	task.JumpHost = updated.JumpHost
-	task.JumpPasswordEnc = updated.JumpPasswordEnc
-	m.mu.Unlock()
 	return task, nil
 }
 
@@ -1542,7 +1599,7 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 	m.mu.RLock()
 	timeout := 0
 	if t := m.tasks[id]; t != nil {
-		timeout = t.TimeoutSeconds
+		timeout = t.timeoutSeconds()
 	}
 	m.mu.RUnlock()
 	var dl *time.Time

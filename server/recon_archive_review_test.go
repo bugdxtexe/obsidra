@@ -65,7 +65,10 @@ func newReconArchiveServerFixture(t *testing.T, label string) reconArchiveServer
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	s := New(ctx, m, dataDir, dataDir, dataDir)
+	s, err := New(ctx, m, dataDir, dataDir, dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
 	s.archiveWG.Wait()
 	<-s.side.done
 	// The background workers are stopped, but the direct archive call still needs

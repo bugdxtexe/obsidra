@@ -18,10 +18,16 @@ import (
 //   4 wait for running workers to drain (bounded by grace) → 5 final planner round → 6 set the terminal state (guarded)
 
 const (
-	settleDrainGrace           = 90 * time.Second // cap on waiting for workers to settle gracefully; beyond it, hard cancel
 	deadlinePollInterval       = 2 * time.Second  // poll interval while the deadline is unstamped or the LLM is not ready
 	deadlineMaxSleep           = 30 * time.Second // longest single sleep (so the terminal state is re-checked periodically)
 	finalPlannerWaitMaxRetries = 5                // cap on waiting for planner availability during final settlement (~10s)
+)
+
+// settleDrainGrace caps waiting for workers to settle gracefully; beyond it,
+// hard cancel (SV-6). Vars so tests can shorten the bounded waits.
+var (
+	settleDrainGrace    = 90 * time.Second
+	settleHardDrainWait = 10 * time.Second // bounded post-hard-cancel wait for inflight==0 before aborting settlement
 )
 
 // finalPlannerWaitInterval is a var so tests can shorten the bounded planner wait.
@@ -134,7 +140,7 @@ func (e *Engine) clockCtx(base context.Context, t *Task, final bool) context.Con
 // still get settled after their deadline even without live planner/worker loops.
 func (e *Engine) startDeadlineCoordinator(ctx context.Context, t *Task) {
 	e.rememberRootCtx(ctx)
-	if t == nil || t.TimeoutSeconds <= 0 {
+	if t == nil || t.timeoutSeconds() <= 0 {
 		return
 	}
 	e.deleteMu.RLock()
@@ -202,15 +208,39 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	// 4 Wait for the running worker/planner to drain (running runs enter settlement on their own thanks to the clamped MaxDuration);
 	// if not drained past grace → hard cancel the task's exec ctx (the settling-aware branch classifies it correctly).
 	hardStop := time.Now().Add(settleDrainGrace)
+	hardCancelled := false
 	for e.inflightCount(t.ID) > 0 {
 		if time.Now().After(hardStop) {
 			log.Printf("[deadline] task %s drain timed out (%s), hard-cancelling the running run", t.ID, settleDrainGrace)
 			e.cancelExec(t.ID, agent.AbortSettleDrainTimeout)
+			hardCancelled = true
 			_ = sleepCtx(ctx, 3*time.Second) // give the worker branch a moment to persist/classify
 			break
 		}
 		if sleepCtx(ctx, 500*time.Millisecond) {
 			return // the engine is shutting down
+		}
+	}
+	if hardCancelled && e.inflightCount(t.ID) > 0 {
+		// SV-6: the hard cancel did not actually drain the workers. Running
+		// the final planner round (and the terminal CAS) against still-live
+		// workers races their settlement writes. Wait a bounded further
+		// interval for a real drain; if workers are still stuck, abort this
+		// settlement instead of proceeding — clear the gates and restart
+		// the coordinator so the (already passed) deadline re-settles on a
+		// fresh grace window rather than wedging or corrupting state.
+		drainDeadline := time.Now().Add(settleHardDrainWait)
+		for e.inflightCount(t.ID) > 0 && time.Now().Before(drainDeadline) {
+			if sleepCtx(ctx, 100*time.Millisecond) {
+				return // the engine is shutting down
+			}
+		}
+		if e.inflightCount(t.ID) > 0 {
+			log.Printf("[deadline] task %s still has %d in-flight operation(s) after hard cancel + %s; aborting settlement for a coordinator retry", t.ID, e.inflightCount(t.ID), settleHardDrainWait)
+			e.settling.Delete(t.ID)
+			e.coordStarted.Delete(t.ID)
+			e.startDeadlineCoordinator(ctx, t)
+			return
 		}
 	}
 
@@ -301,7 +331,7 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 		Summary: fmt.Sprintf("task timeout settlement · final judgement (round %d)", e.nextPlannerRound(t.ID))})
 	tTaskID, _ := strconv.ParseInt(t.ID, 10, 64)
 	e.BeginLLMCall(t.ID)
-	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.Goal, t.drainTriggers(), emit)
+	met, reason, err := planner.Plan(fctx, tTaskID, e.m.assets, t.Store, t.goalText(), t.drainTriggers(), emit)
 	e.EndLLMCall(t.ID)
 	if err != nil {
 		log.Printf("[deadline] task %s final planning failed: %v", t.ID, err)
@@ -337,11 +367,30 @@ func (e *Engine) ExtendTaskTimeout(taskID string, extendSeconds, absoluteSeconds
 	if err != nil {
 		return 0, 0, err
 	}
+	prevTimeout := t.timeoutSeconds()
+	prevDeadline := e.taskDeadline(t)
 	timeout, deadline, err := e.m.pg.UpdateTaskTimeout(taskIDNum, extendSeconds, absoluteSeconds)
 	if err != nil {
 		return 0, 0, fmt.Errorf("update timeout: %w", err)
 	}
-	t.TimeoutSeconds = timeout
+	// SV-13: settlement may have begun while the PG update was in flight
+	// (the pre-check above is stale by now). Extending a settling/terminal
+	// task's deadline would resurrect its budget under a running
+	// settlement. Roll the PG row and the in-memory deadline back and
+	// refuse; the operator can resume/revive explicitly instead.
+	if e.isSettling(taskID) || isTerminalStatus(e.m.TaskStatus(taskID)) {
+		if _, _, rollbackErr := e.m.pg.UpdateTaskTimeout(taskIDNum, 0, prevTimeout); rollbackErr != nil {
+			log.Printf("[deadline] task %s extend rollback to %ds failed (settlement raced the update): %v", taskID, prevTimeout, rollbackErr)
+		}
+		t.setTimeoutSeconds(prevTimeout)
+		if prevDeadline > 0 {
+			e.deadline.Store(t.ID, prevDeadline)
+		} else {
+			e.deadline.Delete(t.ID)
+		}
+		return 0, 0, fmt.Errorf("task began settling at its previous deadline while the budget update was in flight; extension refused and rolled back")
+	}
+	t.setTimeoutSeconds(timeout)
 	var deadlineUnix int64
 	if deadline != nil {
 		deadlineUnix = deadline.Unix()

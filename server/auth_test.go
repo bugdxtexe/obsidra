@@ -434,3 +434,51 @@ func TestEpochRevokedFailsClosedOnGarbage(t *testing.T) {
 		})
 	}
 }
+
+// FE-1/FE-2: query credentials are accepted on streaming routes only, and
+// single-use tickets bind to the validated JWT instead of embedding it.
+func TestExtractTokenQueryOnlyOnStreamPaths(t *testing.T) {
+	mk := func(target string) *http.Request { return httptest.NewRequest(http.MethodGet, target, nil) }
+	if got := extractToken(mk("/api/tasks?token=jwt123")); got != "" {
+		t.Fatalf("non-stream ?token= accepted: %q", got)
+	}
+	if got := extractToken(mk("/api/exploration/activity/stream?task=1&token=jwt123")); got != "jwt123" {
+		t.Fatalf("stream ?token= = %q, want jwt123", got)
+	}
+	r := mk("/api/tasks?token=jwt123")
+	r.Header.Set("Authorization", "Bearer headerTok")
+	if got := extractToken(r); got != "headerTok" {
+		t.Fatalf("header precedence = %q, want headerTok", got)
+	}
+	ticket := globalSseTickets.issue("ticketTok")
+	if ticket == "" {
+		t.Fatal("issue returned empty ticket")
+	}
+	if got := extractToken(mk("/api/logs/stream?ticket=" + ticket)); got != "ticketTok" {
+		t.Fatalf("stream ?ticket= = %q, want ticketTok", got)
+	}
+	if got := extractToken(mk("/api/logs/stream?ticket=" + ticket)); got != "" {
+		t.Fatalf("ticket replayed: %q, want single-use", got)
+	}
+	if got := extractToken(mk("/api/tasks?ticket=" + globalSseTickets.issue("x"))); got != "" {
+		t.Fatalf("non-stream ?ticket= accepted: %q", got)
+	}
+}
+
+func TestSetSessionCookieHttpOnly(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/auth/login", nil)
+	setSessionCookie(rec, req, "abc.def.ghi")
+	var found *http.Cookie
+	for _, c := range rec.Result().Cookies() {
+		if c.Name == sessionCookieName {
+			found = c
+		}
+	}
+	if found == nil {
+		t.Fatal("session cookie not set")
+	}
+	if !found.HttpOnly || found.Path != "/" || found.Value != "abc.def.ghi" {
+		t.Fatalf("cookie = %+v, want HttpOnly Path=/ with token value", found)
+	}
+}

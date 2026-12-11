@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/rand"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"math/big"
@@ -195,18 +196,130 @@ func (s *Server) sessionRevoked(iat int64) (revoked bool, err error) {
 	return epochRevoked(raw, ok, iat), nil
 }
 
-// extractToken reads the JWT from Authorization: Bearer header,
-// explicit ?token= query param (used by SSE/MJPEG/H.264 streams), or obsidra_token cookie.
-// Explicit ?token= takes precedence over an ambient browser cookie so a stale cookie
-// never overrides a fresh localStorage token on <img>/EventSource requests.
-func extractToken(r *http.Request) string {
+// sessionCookieName is the HttpOnly session cookie set at login/init (FE-1).
+// The JWT also still returns in the login JSON body for non-browser API
+// clients, but the web UI keeps it in memory only — JS-readable storage was
+// the XSS exfiltration path.
+const sessionCookieName = "obsidra_token"
+
+func setSessionCookie(w http.ResponseWriter, r *http.Request, tok string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    tok,
+		Path:     "/",
+		MaxAge:   int(jwtTTL / time.Second),
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+	})
+}
+
+func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https",
+	})
+}
+
+// isStreamPath reports whether a ?token=/?ticket= credential is acceptable
+// for this route. Long-lived JWTs in URLs leak to logs/history, so query
+// credentials are restricted to the streaming endpoints that cannot set
+// headers (EventSource/<img>/H.264); everything else uses header or cookie.
+func isStreamPath(p string) bool {
+	switch {
+	case strings.HasPrefix(p, "/api/exploration/activity/stream"),
+		strings.HasPrefix(p, "/api/logs/stream"),
+		strings.HasPrefix(p, "/api/side-questions/"),
+		strings.HasPrefix(p, "/api/mobile/device/stream"),
+		strings.HasPrefix(p, "/api/mobile/device/h264"),
+		strings.HasPrefix(p, "/api/mobile/device/screenshot"):
+		return true
+	}
+	return false
+}
+
+// sseTicketStore issues single-use, 60-second tickets bound to a validated
+// JWT, so cross-origin dev-mode SSE (direct :8787, cookies not sent by
+// EventSource) never needs the long-lived JWT in the URL.
+type sseTicketEntry struct {
+	token   string
+	expires time.Time
+}
+
+type sseTicketStore struct {
+	mu      sync.Mutex
+	tickets map[string]sseTicketEntry
+}
+
+var globalSseTickets = &sseTicketStore{tickets: make(map[string]sseTicketEntry)}
+
+func (s *sseTicketStore) issue(token string) string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		return ""
+	}
+	id := hex.EncodeToString(b)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	for k, e := range s.tickets {
+		if now.After(e.expires) {
+			delete(s.tickets, k)
+		}
+	}
+	s.tickets[id] = sseTicketEntry{token: token, expires: now.Add(60 * time.Second)}
+	return id
+}
+
+func (s *sseTicketStore) consume(id string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.tickets[id]
+	if !ok {
+		return "", false
+	}
+	delete(s.tickets, id)
+	if time.Now().After(e.expires) {
+		return "", false
+	}
+	return e.token, true
+}
+
+// tokenFromHeaderOrCookie reads the JWT without consulting the query string;
+// used by the self-validating /api/auth/me and /api/auth/sse-ticket handlers.
+func tokenFromHeaderOrCookie(r *http.Request) string {
 	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
 		return strings.TrimPrefix(h, "Bearer ")
 	}
-	if q := r.URL.Query().Get("token"); q != "" {
-		return q
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
+		return c.Value
 	}
-	if c, err := r.Cookie("obsidra_token"); err == nil && c.Value != "" {
+	return ""
+}
+
+// extractToken reads the JWT from Authorization: Bearer header, the
+// HttpOnly session cookie, or — on streaming routes only — a single-use
+// ?ticket= (preferred) or legacy ?token= query credential.
+func extractToken(r *http.Request) string {
+	if tok := tokenFromHeaderOrCookie(r); tok != "" && r.Header.Get("Authorization") != "" {
+		return tok
+	}
+	if isStreamPath(r.URL.Path) {
+		if t := r.URL.Query().Get("ticket"); t != "" {
+			if tok, ok := globalSseTickets.consume(t); ok {
+				return tok
+			}
+		}
+		if q := r.URL.Query().Get("token"); q != "" {
+			return q
+		}
+	}
+	if c, err := r.Cookie(sessionCookieName); err == nil && c.Value != "" {
 		return c.Value
 	}
 	return ""
@@ -265,6 +378,59 @@ func (s *Server) authStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"initialized": hash != ""})
 }
 
+// validatedSessionToken resolves and validates the caller's JWT from the
+// header or HttpOnly cookie (never the query string), returning the token
+// string. Used by the self-validating handlers under the /api/auth/ prefix,
+// which requireAuth exempts.
+func (s *Server) validatedSessionToken(w http.ResponseWriter, r *http.Request) (string, bool) {
+	tok := tokenFromHeaderOrCookie(r)
+	iat, ok := jwtIssuedAt(tok, s.jwtKey)
+	if !ok {
+		writeErr(w, 401, "unauthorized")
+		return "", false
+	}
+	pg := s.pg(w)
+	if pg == nil {
+		return "", false
+	}
+	revoked, err := s.sessionRevoked(iat)
+	if err != nil {
+		writeErr(w, 503, errDataSourceUnavailable)
+		return "", false
+	}
+	if revoked {
+		writeErr(w, 401, "session expired, sign in again")
+		return "", false
+	}
+	return tok, true
+}
+
+// GET /api/auth/me — session probe for the browser (FE-1): after a reload the
+// web UI holds no in-memory token, so it asks the HttpOnly cookie who it is
+// instead of trusting JS-readable storage.
+func (s *Server) authMe(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.validatedSessionToken(w, r); !ok {
+		return
+	}
+	writeJSON(w, 200, map[string]any{"username": "obsidra", "subject": "obsidra"})
+}
+
+// POST /api/auth/sse-ticket — mint a single-use 60s ticket bound to the
+// caller's validated JWT for cross-origin dev-mode EventSource URLs (FE-2),
+// so the long-lived JWT never has to ride in a query string.
+func (s *Server) authSseTicket(w http.ResponseWriter, r *http.Request) {
+	tok, ok := s.validatedSessionToken(w, r)
+	if !ok {
+		return
+	}
+	ticket := globalSseTickets.issue(tok)
+	if ticket == "" {
+		writeErr(w, 500, "failed to generate ticket")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ticket": ticket, "expires_in": 60})
+}
+
 // POST /api/auth/init — sets the password for the first time; rejected if already set.
 func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -321,6 +487,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "failed to generate token")
 		return
 	}
+	setSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
 
@@ -413,6 +580,9 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
+	// Rotation revoked every outstanding token including the caller's
+	// cookie session; clear it so the client re-authenticates cleanly.
+	clearSessionCookie(w, r)
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
@@ -539,5 +709,6 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "failed to generate token")
 		return
 	}
+	setSessionCookie(w, r, tok)
 	writeJSON(w, 200, map[string]any{"token": tok})
 }

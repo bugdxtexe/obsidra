@@ -514,9 +514,9 @@ func browserSessionTrafficGate(action string, row browserLeaseRow, stack *browse
 
 // browserSessionArgs is the tool's whole input surface.
 type browserSessionArgs struct {
-	Action   string            `json:"action"`
-	Engine   string            `json:"engine"`
-	LeaseID  int64             `json:"lease_id"`
+	Action      string            `json:"action"`
+	Engine      string            `json:"engine"`
+	LeaseID     int64             `json:"lease_id"`
 	URL         string            `json:"url"`
 	Download    bool              `json:"download"`
 	Fill        map[string]string `json:"fill"`
@@ -547,11 +547,11 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 			"profile_slot": map[string]any{"type": "string", "description": "open only: optional isolated profile slot (e.g. account-a, account-b, unauth) so Account A, Account B, and unauthenticated flows keep separate concurrent cookie/storage jars"},
 			"proxy_policy": map[string]any{"type": "string", "enum": []string{"capture-proxy", "direct"}, "description": "open only: default capture-proxy when recording is active; use direct for normal-TLS login on strict bot/Cloudflare walls, then checkpoint and switch to capture-proxy"},
 			"lease_id":     map[string]any{"type": "integer", "description": "the lease to operate on, as returned by open (required for every action except open); it must belong to the current task"},
-			"url":      map[string]any{"type": "string", "description": "navigate only: the http or https target"},
-			"download": map[string]any{"type": "boolean", "description": "navigate only: the request is a file download, which always requires explicit approval"},
-			"fill":     map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "navigate only: form fields to fill after the page loads (selector -> value); a sensitive action that requires explicit approval"},
-			"token":    map[string]any{"type": "string", "description": "navigate only: the one-use authorization token an approved sensitive request returned"},
-			"har":      map[string]any{"type": "string", "description": "har only: the externally captured HAR JSON to import into recorded traffic"},
+			"url":          map[string]any{"type": "string", "description": "navigate only: the http or https target"},
+			"download":     map[string]any{"type": "boolean", "description": "navigate only: the request is a file download, which always requires explicit approval"},
+			"fill":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "navigate only: form fields to fill after the page loads (selector -> value); a sensitive action that requires explicit approval"},
+			"token":        map[string]any{"type": "string", "description": "navigate only: the one-use authorization token an approved sensitive request returned"},
+			"har":          map[string]any{"type": "string", "description": "har only: the externally captured HAR JSON to import into recorded traffic"},
 		}, "action"),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var args browserSessionArgs
@@ -832,11 +832,11 @@ func (s *Server) browserSessionOpenLease(ctx context.Context, runInfo agent.RunI
 	// the awaiting transition and the pause command owns the blocked one.
 	if row.status != pgdb.BrowserLeaseStatusAwaitingApproval && row.status != pgdb.BrowserLeaseStatusBlocked {
 		if report.Degraded && row.status != pgdb.BrowserLeaseStatusDegraded {
-			_ = s.m.PG().BrowserLeases().SetStatus(row.id, pgdb.BrowserLeaseStatusDegraded,
+			_ = setBrowserLeaseStatusOwned(s.m.PG(), row.id, pgdb.BrowserLeaseStatusDegraded,
 				fmt.Sprintf("identity audit degraded: %d warnings", len(report.Warnings)))
 			row.status = pgdb.BrowserLeaseStatusDegraded
 		} else if !report.Degraded && row.status == pgdb.BrowserLeaseStatusDegraded {
-			_ = s.m.PG().BrowserLeases().SetStatus(row.id, pgdb.BrowserLeaseStatusActive, "identity audit is consistent again")
+			_ = setBrowserLeaseStatusOwned(s.m.PG(), row.id, pgdb.BrowserLeaseStatusActive, "identity audit is consistent again")
 			row.status = pgdb.BrowserLeaseStatusActive
 		}
 	}
@@ -1397,10 +1397,10 @@ func (s *Server) browserSessionAuditIdentity(ctx context.Context, runInfo agent.
 	}
 	if row.status != pgdb.BrowserLeaseStatusAwaitingApproval && row.status != pgdb.BrowserLeaseStatusBlocked {
 		if report.Degraded && row.status != pgdb.BrowserLeaseStatusDegraded {
-			_ = s.m.PG().BrowserLeases().SetStatus(row.id, pgdb.BrowserLeaseStatusDegraded,
+			_ = setBrowserLeaseStatusOwned(s.m.PG(), row.id, pgdb.BrowserLeaseStatusDegraded,
 				fmt.Sprintf("identity audit degraded: %d warnings", len(report.Warnings)))
 		} else if !report.Degraded && row.status == pgdb.BrowserLeaseStatusDegraded {
-			_ = s.m.PG().BrowserLeases().SetStatus(row.id, pgdb.BrowserLeaseStatusActive, "identity audit is consistent again")
+			_ = setBrowserLeaseStatusOwned(s.m.PG(), row.id, pgdb.BrowserLeaseStatusActive, "identity audit is consistent again")
 		}
 	}
 	return browserSessionJSON(map[string]any{
@@ -1533,7 +1533,7 @@ func (s *Server) browserSessionPauseResume(ctx context.Context, runInfo agent.Ru
 			"action": action, "lease_id": row.id, "status": row.status,
 		}, false)
 	}
-	if err := s.m.PG().BrowserLeases().SetStatus(row.id, status, verb+" by browser_session"); err != nil {
+	if err := setBrowserLeaseStatusOwned(s.m.PG(), row.id, status, verb+" by browser_session"); err != nil {
 		return browserSessionError(action, "the browser lease could not be "+verb), nil
 	}
 	return browserSessionJSON(map[string]any{

@@ -177,6 +177,20 @@ func (m *Manager) BrowserNavigationGate(taskID int64) browser.NavigationGate {
 	})
 }
 
+// setBrowserLeaseStatusOwned moves a lease through SetStatusOwned (DB-17):
+// the owner predicate is looked up from the lease row itself because the
+// approval-flow closures and browser_session sites only carry the lease ID
+// (session sites already verified task ownership, but the owner column is
+// the authority the DB checks). A missing lease surfaces the lookup error
+// instead of silently matching no row.
+func setBrowserLeaseStatusOwned(pg *pgdb.DB, leaseID int64, status, detail string) error {
+	var owner string
+	if err := pg.QueryRow(`SELECT owner FROM browser_leases WHERE id=$1`, leaseID).Scan(&owner); err != nil {
+		return fmt.Errorf("browser lease %d owner lookup: %w", leaseID, err)
+	}
+	return pg.BrowserLeases().SetStatusOwned(leaseID, owner, status, detail)
+}
+
 // browserApprovalFlowDeps wires the approval flow's narrow surfaces over the
 // lease store and the real intercept approval queue. The enqueue creates the
 // same pending row the approvals page decides; it never blocks a worker.
@@ -197,13 +211,13 @@ func browserApprovalFlowDeps(pg *pgdb.DB, key []byte) browser.ApprovalFlowDeps {
 			return browser.LeaseState{Found: true, Status: status, AwaitingOperation: awaiting}, nil
 		},
 		AwaitApproval: func(leaseID int64, operationID string) error {
-			return leases.SetStatus(leaseID, pgdb.BrowserLeaseStatusAwaitingApproval, operationID)
+			return setBrowserLeaseStatusOwned(pg, leaseID, pgdb.BrowserLeaseStatusAwaitingApproval, operationID)
 		},
 		ClearApproval: func(leaseID int64, detail string) error {
-			return leases.SetStatus(leaseID, pgdb.BrowserLeaseStatusActive, detail)
+			return setBrowserLeaseStatusOwned(pg, leaseID, pgdb.BrowserLeaseStatusActive, detail)
 		},
 		BlockLease: func(leaseID int64, detail string) error {
-			return leases.SetStatus(leaseID, pgdb.BrowserLeaseStatusBlocked, detail)
+			return setBrowserLeaseStatusOwned(pg, leaseID, pgdb.BrowserLeaseStatusBlocked, detail)
 		},
 		ConsumeApproval: leases.ConsumeApproval,
 		EnqueueApproval: func(ctx context.Context, operationID, action string, metadata json.RawMessage) (int64, error) {

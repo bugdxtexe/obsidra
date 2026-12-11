@@ -173,6 +173,10 @@ func (m *Manager) StartTaskJump(taskID int64, raw, password string) error {
 		}
 		return fmt.Errorf("jump capture proxy: %w", err)
 	}
+	// TR-13: associate this secondary with the task so it applies the task's
+	// (and the main instance's) host policies from the shared registry —
+	// jump proxies previously got none.
+	tr.SetPolicyTaskID(taskID)
 	if err := tr.SetUpstreamProxy(upstream.String()); err != nil {
 		tr.Close()
 		if sshClient != nil {
@@ -205,6 +209,8 @@ func (m *Manager) StopTaskJump(taskID int64) {
 	j := m.jumps[taskID]
 	delete(m.jumps, taskID)
 	m.jumpMu.Unlock()
+	// TR-13: drop this task's shared policy registrations with the proxy.
+	traffic.ClearSharedHostPolicies(taskID)
 	if j == nil {
 		return
 	}
@@ -247,14 +253,18 @@ func (m *Manager) CloseJumps() {
 // ensureTaskJump starts the task's jump proxy lazily if it is configured and not
 // running (covers process restarts and tasks resumed from the DB).
 func (s *Server) ensureTaskJump(t *Task) {
-	if t == nil || strings.TrimSpace(t.JumpHost) == "" {
+	if t == nil {
+		return
+	}
+	jumpHost, jumpPasswordEnc := t.jumpSnapshot()
+	if strings.TrimSpace(jumpHost) == "" {
 		return
 	}
 	if _, _, ok := s.m.TaskProxy(int64Of(t.ID)); ok {
 		return
 	}
-	password := decryptJumpPassword(s.jumpKey, t.JumpPasswordEnc)
-	if err := s.m.StartTaskJump(int64Of(t.ID), t.JumpHost, password); err != nil {
+	password := decryptJumpPassword(s.jumpKey, jumpPasswordEnc)
+	if err := s.m.StartTaskJump(int64Of(t.ID), jumpHost, password); err != nil {
 		log.Printf("[jump] task %s: %v", t.ID, err)
 	}
 }
