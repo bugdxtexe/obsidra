@@ -8,9 +8,43 @@ import (
 
 // ---------- scheduler_events (SV-4 outbox) ----------
 
+// defaultSchedulerClaimLease is the claim lease applied when
+// ClaimSchedulerEvent is called with a non-positive lease (SV-4, schema
+// v50). It matches the 60-second stale-claim window in
+// pendingSchedulerEventsQuery, so a default-claimed row reappears in
+// pending exactly when its lease lapses.
+const defaultSchedulerClaimLease = 60 * time.Second
+
+// schedulerClaimLease resolves a caller-supplied lease: non-positive
+// means the default.
+func schedulerClaimLease(lease time.Duration) time.Duration {
+	if lease <= 0 {
+		return defaultSchedulerClaimLease
+	}
+	return lease
+}
+
+// claimSchedulerEventQuery atomically claims one unfired event: it stamps
+// claimed_at=now() only when the row is unclaimed or its previous claim's
+// lease has expired, so exactly one competing consumer wins (SV-4).
+const claimSchedulerEventQuery = `UPDATE scheduler_events SET claimed_at=now()
+WHERE key=$1 AND fired_at IS NULL AND (claimed_at IS NULL OR claimed_at < now() - $2::interval)`
+
+// pendingSchedulerEventsQuery drains unfired, unclaimed-or-stale events
+// oldest-first: a fresh claim hides its row from other consumers until
+// the 60-second lease lapses (SV-4).
+const pendingSchedulerEventsQuery = `SELECT key, kind, payload, created_at FROM scheduler_events
+WHERE fired_at IS NULL AND (claimed_at IS NULL OR claimed_at < now() - interval '60 seconds')
+ORDER BY created_at, key LIMIT $1`
+
+// markSchedulerEventFiredQuery stamps both fired_at (the GC and pending
+// semantics) and claimed_at (the firing consumer's claim, SV-4).
+const markSchedulerEventFiredQuery = `UPDATE scheduler_events SET fired_at=now(), claimed_at=now() WHERE key=$1`
+
 // SchedulerEvent is one pending row of the scheduler outbox
-// (scheduler_events, schema v49): a producer enqueues it by key, a consumer
-// drains PendingSchedulerEvents and then marks it fired (or deletes it).
+// (scheduler_events, schema v49; claimed_at added in v50): a producer
+// enqueues it by key, a consumer drains PendingSchedulerEvents and then
+// marks it fired (or deletes it).
 type SchedulerEvent struct {
 	Key       string
 	Kind      string
@@ -40,17 +74,37 @@ ON CONFLICT (key) DO NOTHING`, key, kind, payload)
 	return n == 1, nil
 }
 
-// PendingSchedulerEvents returns unfired outbox events (fired_at IS NULL)
-// oldest-first (created_at, then key as a deterministic tie-break for rows
-// stamped in the same transaction) up to limit. limit <= 0 means
+// ClaimSchedulerEvent atomically claims one unfired outbox event for
+// lease (default 60s when lease <= 0) by stamping claimed_at=now() —
+// but only when the event is unclaimed or its previous claim has expired.
+// It reports whether this caller won the claim: (false, nil) means
+// another consumer holds a fresh lease, the event already fired, or no
+// such key exists. The single UPDATE makes the win/lose decision atomic
+// across replicas, closing the double-fire window where two consumers
+// both drain the same pending row (SV-4).
+func (d *DB) ClaimSchedulerEvent(key string, lease time.Duration) (bool, error) {
+	res, err := d.Exec(claimSchedulerEventQuery, key, schedulerClaimLease(lease).String())
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
+// PendingSchedulerEvents returns unfired, unclaimed-or-stale outbox
+// events oldest-first (created_at, then key as a deterministic tie-break
+// for rows stamped in the same transaction) up to limit: fired rows and
+// rows under a fresh claim lease are excluded. limit <= 0 means
 // schedEventBatchLimit (1000, the same drain bound the scheduler watermark
 // queries use): a large backlog drains over successive polls.
 func (d *DB) PendingSchedulerEvents(limit int) ([]SchedulerEvent, error) {
 	if limit <= 0 {
 		limit = schedEventBatchLimit
 	}
-	rows, err := d.Query(`SELECT key, kind, payload, created_at FROM scheduler_events
-WHERE fired_at IS NULL ORDER BY created_at, key LIMIT $1`, limit)
+	rows, err := d.Query(pendingSchedulerEventsQuery, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -66,12 +120,13 @@ WHERE fired_at IS NULL ORDER BY created_at, key LIMIT $1`, limit)
 	return out, rows.Err()
 }
 
-// MarkSchedulerEventFired stamps fired_at=now() on one outbox event so it
+// MarkSchedulerEventFired stamps fired_at=now() (and claimed_at=now(), so
+// the firing consumer's claim is on record) on one outbox event so it
 // leaves PendingSchedulerEvents. Marking an already-fired event re-stamps
 // it. It returns an error when no event with the key exists, so a mistyped
 // or already-deleted key cannot pass silently.
 func (d *DB) MarkSchedulerEventFired(key string) error {
-	res, err := d.Exec(`UPDATE scheduler_events SET fired_at=now() WHERE key=$1`, key)
+	res, err := d.Exec(markSchedulerEventFiredQuery, key)
 	if err != nil {
 		return err
 	}

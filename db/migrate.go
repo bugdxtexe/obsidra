@@ -27,7 +27,7 @@ import (
 // database (a new column, constraint, index or trigger, or a data backfill) and bump
 // schemaVersion. Even a new CREATE TABLE IF NOT EXISTS needs a bump: a database created
 // before it must run the script once more to get the table.
-const schemaVersion = 49 // 47: integrity constraints (findings status/severity/verification/poe CHECKs + duplicate_of FK, audit_chain UNIQUE(prev_hash), exclusions UNIQUE, task_scope payload CHECK, goal_proofs/oob_hits/cold_reviews FKs, coverage-history outcome CHECK, escalation parent CHECK), pg_trgm + GIN indexes, sync-trigger provenance fix; 48: findings verification CHECK also allows legacy '' (unset, e.g. pre-column archive restores); 49: scheduler_events outbox table (SV-4)
+const schemaVersion = 50 // 47: integrity constraints (findings status/severity/verification/poe CHECKs + duplicate_of FK, audit_chain UNIQUE(prev_hash), exclusions UNIQUE, task_scope payload CHECK, goal_proofs/oob_hits/cold_reviews FKs, coverage-history outcome CHECK, escalation parent CHECK), pg_trgm + GIN indexes, sync-trigger provenance fix; 48: findings verification CHECK also allows legacy '' (unset, e.g. pre-column archive restores); 49: scheduler_events outbox table (SV-4); 50: scheduler_events.claimed_at claim lease (SV-4)
 // 46: factory_metrics on task_reviews + evidence-gated target_learnings + finding_cold_reviews
 // 45: hypotheses close/reopen lifecycle columns (close_reason, new_evidence, reopen_reason)
 // 44: capability_gates + seeded_principals (generic authz provenance)
@@ -138,7 +138,8 @@ func applySchemaMigration(ctx context.Context, conn *sql.Conn) error {
 		return fmt.Errorf("set migration lock_timeout: %w", err)
 	}
 	defer func() {
-		_, _ = conn.ExecContext(context.Background(), `RESET lock_timeout`)
+		_, err := conn.ExecContext(context.Background(), `RESET lock_timeout`)
+		logDiscarded("migrate RESET lock_timeout", err)
 	}()
 	if err := applySchemaWithRetry(ctx, conn, time.Sleep); err != nil {
 		return err

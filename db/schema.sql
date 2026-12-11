@@ -1367,13 +1367,19 @@ CREATE TABLE IF NOT EXISTS scheduler_state (
 -- dedupe); a consumer drains PendingSchedulerEvents (fired_at IS NULL,
 -- oldest first), then MarkSchedulerEventFired stamps it or
 -- DeleteSchedulerEvent removes it. No pre-clean: the table is new in v49,
--- so no pre-existing row can violate anything.
+-- so no pre-existing row can violate anything. v50 adds claimed_at: a
+-- consumer claims an event atomically (ClaimSchedulerEvent stamps
+-- claimed_at=now() only when unclaimed or the prior claim's lease has
+-- expired), and PendingSchedulerEvents hides fresh-claimed rows until
+-- their 60-second lease lapses — closing the two-consumer double-fire
+-- window. Existing rows get claimed_at NULL = unclaimed.
 CREATE TABLE IF NOT EXISTS scheduler_events (
     key        TEXT PRIMARY KEY,
     kind       TEXT NOT NULL DEFAULT '',
     payload    TEXT NOT NULL DEFAULT '',
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    fired_at   TIMESTAMPTZ
+    fired_at   TIMESTAMPTZ,
+    claimed_at TIMESTAMPTZ
 );
 -- ALTER pattern for a database where a partial/earlier build already
 -- created the table with fewer columns (no-op on a fresh v49 database).
@@ -1381,6 +1387,7 @@ ALTER TABLE scheduler_events ADD COLUMN IF NOT EXISTS kind       TEXT NOT NULL D
 ALTER TABLE scheduler_events ADD COLUMN IF NOT EXISTS payload    TEXT NOT NULL DEFAULT '';
 ALTER TABLE scheduler_events ADD COLUMN IF NOT EXISTS created_at TIMESTAMPTZ NOT NULL DEFAULT now();
 ALTER TABLE scheduler_events ADD COLUMN IF NOT EXISTS fired_at   TIMESTAMPTZ;
+ALTER TABLE scheduler_events ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_scheduler_events_pending ON scheduler_events(created_at) WHERE fired_at IS NULL;
 
 -- =====================================================================

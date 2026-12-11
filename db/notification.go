@@ -259,7 +259,8 @@ func RecordNotificationEventTx(ctx context.Context, tx *sql.Tx, kind string, fin
 		return false
 	}
 	// Release the savepoint so a long transaction does not accumulate useless savepoints.
-	_, _ = tx.ExecContext(ctx, `RELEASE SAVEPOINT notify_event`)
+	_, relErr := tx.ExecContext(ctx, `RELEASE SAVEPOINT notify_event`)
+	logDiscarded(fmt.Sprintf("RecordNotificationEventTx RELEASE SAVEPOINT notify_event finding=%d", findingID), relErr)
 	return true
 }
 

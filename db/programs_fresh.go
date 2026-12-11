@@ -424,14 +424,18 @@ func scanScopeLog(rows interface {
 		}
 		if len(before) > 0 {
 			var a ScopeAttrs
-			if json.Unmarshal(before, &a) == nil {
+			if err := json.Unmarshal(before, &a); err == nil {
 				e.Before = &a
+			} else {
+				dec.note(err)
 			}
 		}
 		if len(after) > 0 {
 			var a ScopeAttrs
-			if json.Unmarshal(after, &a) == nil {
+			if err := json.Unmarshal(after, &a); err == nil {
 				e.After = &a
+			} else {
+				dec.note(err)
 			}
 		}
 		if len(fields) > 0 {

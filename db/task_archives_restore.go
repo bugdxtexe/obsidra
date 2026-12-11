@@ -918,7 +918,9 @@ func remapArchiveAssetReferences(tables map[string]json.RawMessage, mapping map[
 				}
 			}
 		}
-		out[table], _ = json.Marshal(rows)
+		data, mErr := json.Marshal(rows)
+		logDiscarded(fmt.Sprintf("remapArchiveAssetReferences marshal table=%s", table), mErr)
+		out[table] = data
 	}
 	var rows []map[string]any
 	var err error
@@ -975,7 +977,9 @@ func remapArchiveAssetReferences(tables map[string]json.RawMessage, mapping map[
 				container[key] = values
 			}
 		}
-		out[table], _ = json.Marshal(rows)
+		data, mErr := json.Marshal(rows)
+		logDiscarded(fmt.Sprintf("remapArchiveAssetReferences marshal table=%s", table), mErr)
+		out[table] = data
 	}
 	return out, nil
 }

@@ -135,7 +135,8 @@ func (s *ExplorationStore) lockBrowserImport(trafficID string) (func(), error) {
 		return nil, err
 	}
 	return func() {
-		_, _ = conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1,$2)`, browserImportLockNamespace, key)
+		_, err := conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1,$2)`, browserImportLockNamespace, key)
+		logDiscarded(fmt.Sprintf("lockBrowserImport pg_advisory_unlock traffic_id=%s", trafficID), err)
 		_ = conn.Close()
 	}, nil
 }

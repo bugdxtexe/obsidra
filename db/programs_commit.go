@@ -130,7 +130,8 @@ func recordProgramNotificationTx(ctx context.Context, tx *sql.Tx, n ProgramNotif
 		}
 		return
 	}
-	_, _ = tx.ExecContext(ctx, `RELEASE SAVEPOINT program_notify`)
+	_, relErr := tx.ExecContext(ctx, `RELEASE SAVEPOINT program_notify`)
+	logDiscarded(fmt.Sprintf("recordProgramNotificationTx RELEASE SAVEPOINT program_notify kind=%s", n.Kind), relErr)
 }
 
 // scopeAttrs is the attribute snapshot stored around a scope change.

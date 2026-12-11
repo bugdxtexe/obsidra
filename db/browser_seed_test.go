@@ -34,14 +34,29 @@ func TestBrowserSeedDockerfilePinsPlaywright(t *testing.T) {
 			t.Fatalf("the npm/Playwright install still uses @latest; pin exact versions: %s", strings.TrimSpace(line))
 		}
 	}
+	// Pass-5 (IN-23): the npm globals moved to exact registry tarballs frozen
+	// in docker/npm-globals-package.json + lockfile (integrity-verified by
+	// `npm ci` at image build). Assert the pins there, not in the Dockerfile.
+	manifestRaw, err := os.ReadFile("../docker/npm-globals-package.json")
+	if err != nil {
+		t.Fatalf("read npm globals manifest: %v", err)
+	}
 	for _, pin := range []string{
-		"@playwright/mcp@0.0.83",
-		"@playwright/cli@0.1.24",
-		"playwright@1.64.0-alpha-1790635538000",
+		"@playwright/mcp/-/mcp-0.0.83.tgz",
+		"@playwright/cli/-/cli-0.1.24.tgz",
+		"playwright/-/playwright-1.64.0-alpha-1790635538000.tgz",
+		"@mobilenext/mobile-mcp/-/mobile-mcp-1.0.20.tgz",
 	} {
-		if !strings.Contains(dockerfile, pin) {
-			t.Fatalf("Dockerfile missing pinned dependency %q", pin)
+		if !strings.Contains(string(manifestRaw), pin) {
+			t.Fatalf("npm globals manifest missing pinned tarball %q", pin)
 		}
+	}
+	lockRaw, err := os.ReadFile("../docker/npm-globals-lock.json")
+	if err != nil {
+		t.Fatalf("read npm globals lockfile: %v", err)
+	}
+	if !strings.Contains(string(lockRaw), `"integrity"`) {
+		t.Fatal("npm globals lockfile carries no integrity hashes")
 	}
 	if !strings.Contains(dockerfile, "/opt/google/chrome/chrome") || !strings.Contains(dockerfile, "ln -s") {
 		t.Fatal("Dockerfile must link the installed Playwright Chromium at /opt/google/chrome/chrome")
