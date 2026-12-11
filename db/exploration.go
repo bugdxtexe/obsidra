@@ -641,83 +641,85 @@ func (s *ExplorationStore) CancelIntent(id int64) (IntentCleanup, error) {
 		return out, err
 	}
 
-	// Load all graph nodes (to judge protection) and edges (to compute downward reachability + parent
-	// sets). Graph size is tiny for real tasks.
+	// Exclusive cascade, computed in SQL by frontier expansion (DB-16).
+	// The old implementation loaded EVERY node and edge of the exploration
+	// into memory and iterated to a fixed point in Go — O(N·E) per cancel on
+	// large graphs, inside the delete transaction. Now each round asks the
+	// database for the next frontier only: downward neighbours (yields /
+	// derived_from) of the current frontier that are not protected (goal /
+	// origin fact) and whose EVERY parent edge (any rel — a digest-covered
+	// member thus has a digest parent and is kept) already lies in the
+	// deletion set. A candidate whose parent is itself a candidate this
+	// round is deferred and picked up by the next round, which is exactly
+	// the old fixed point, one depth level per query.
+	delSet := map[int64]bool{id: true}
+	delArr := []int64{id}
+	frontier := []int64{id}
+	for len(frontier) > 0 {
+		rows, err := tx.Query(`
+SELECT DISTINCT e.dst_id
+FROM exploration_edges e
+JOIN exploration_nodes n ON n.id = e.dst_id AND n.exploration_id = $1
+WHERE e.exploration_id = $1
+  AND e.rel IN ($4, $5)
+  AND e.src_id = ANY($2::bigint[])
+  AND NOT (e.dst_id = ANY($3::bigint[]))
+  AND NOT (n.kind = $6 OR (n.kind = $7 AND n.state = $8))
+  AND NOT EXISTS (
+    SELECT 1 FROM exploration_edges p
+    WHERE p.exploration_id = $1 AND p.dst_id = e.dst_id
+      AND NOT (p.src_id = ANY($3::bigint[]))
+  )`, s.expID, frontier, delArr, RelYields, RelDerivedFrom, KindGoal, KindFact, StateOrigin)
+		if err != nil {
+			return out, err
+		}
+		var next []int64
+		for rows.Next() {
+			var nid int64
+			if err := rows.Scan(&nid); err != nil {
+				rows.Close()
+				return out, err
+			}
+			next = append(next, nid)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return out, err
+		}
+		rows.Close()
+		if len(next) == 0 {
+			break
+		}
+		for _, nid := range next {
+			if !delSet[nid] {
+				delSet[nid] = true
+				delArr = append(delArr, nid)
+			}
+		}
+		frontier = next
+	}
+
+	// Bucket by type (only the deletion set's kinds are loaded now).
 	kind := map[int64]string{}
-	protected := map[int64]bool{}
-	nrows, err := tx.Query(`SELECT id, kind, state FROM exploration_nodes WHERE exploration_id=$1`, s.expID)
+	krows, err := tx.Query(`SELECT id, kind FROM exploration_nodes WHERE exploration_id=$1 AND id = ANY($2::bigint[])`, s.expID, delArr)
 	if err != nil {
 		return out, err
 	}
-	for nrows.Next() {
+	for krows.Next() {
 		var nid int64
-		var k, st string
-		if err := nrows.Scan(&nid, &k, &st); err != nil {
-			nrows.Close()
+		var k string
+		if err := krows.Scan(&nid, &k); err != nil {
+			krows.Close()
 			return out, err
 		}
 		kind[nid] = k
-		if k == KindGoal || (k == KindFact && st == StateOrigin) {
-			protected[nid] = true // the goal and the task's root fact never go with an intent deletion
-		}
 	}
-	nrows.Close()
-	if err := nrows.Err(); err != nil {
+	krows.Close()
+	if err := krows.Err(); err != nil {
 		return out, err
 	}
-
-	parentsOf := map[int64][]int64{} // dst -> src of every edge pointing at it (any rel, covers included: a digest-covered member thus has a digest parent and is kept)
-	downOf := map[int64][]int64{}    // src -> downward neighbours along yields/derived_from
-	erows, err := tx.Query(`SELECT src_id, rel, dst_id FROM exploration_edges WHERE exploration_id=$1`, s.expID)
-	if err != nil {
-		return out, err
-	}
-	for erows.Next() {
-		var src, dst int64
-		var rel string
-		if err := erows.Scan(&src, &rel, &dst); err != nil {
-			erows.Close()
-			return out, err
-		}
-		parentsOf[dst] = append(parentsOf[dst], src)
-		if rel == RelYields || rel == RelDerivedFrom {
-			downOf[src] = append(downOf[src], dst)
-		}
-	}
-	erows.Close()
-	if err := erows.Err(); err != nil {
-		return out, err
-	}
-
-	// Exclusive cascade: expand downward from the intent; a node joins the deletion set iff it is not
-	// protected and every one of its parents is already in the set (i.e. it has no other way in besides
-	// the deleted nodes). Iterate to a fixed point.
-	del := map[int64]bool{id: true}
-	for changed := true; changed; {
-		changed = false
-		for src := range del {
-			for _, dst := range downOf[src] {
-				if del[dst] || protected[dst] {
-					continue
-				}
-				exclusive := true
-				for _, p := range parentsOf[dst] {
-					if !del[p] {
-						exclusive = false
-						break
-					}
-				}
-				if exclusive {
-					del[dst] = true
-					changed = true
-				}
-			}
-		}
-	}
-
-	// Bucket by type.
 	var ids, intentIDs, findingIDs []int64
-	for nid := range del {
+	for _, nid := range delArr {
 		ids = append(ids, nid)
 		switch kind[nid] {
 		case KindIntent:

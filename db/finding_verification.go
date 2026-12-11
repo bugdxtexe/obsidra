@@ -46,10 +46,14 @@ func (d *DB) SetFindingVerification(findingID int64, status string, poe int, not
 	if n == 0 {
 		return ErrFindingNotFound
 	}
-	_ = d.AppendFindingEvent(FindingEvent{
+	// DB-5: the audit event is part of the write contract — surface failures
+	// instead of swallowing them (the caller can retry the whole set).
+	if err := d.AppendFindingEvent(FindingEvent{
 		FindingID: findingID, Kind: "verification", Actor: "system",
 		Field: "verification", NewValue: fmt.Sprintf("%s/L%d", status, poe), Note: note,
-	})
+	}); err != nil {
+		return fmt.Errorf("record verification event for finding %d: %w", findingID, err)
+	}
 	return nil
 }
 

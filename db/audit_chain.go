@@ -24,13 +24,22 @@ import (
 // chainGenesis is the fixed prev_hash of the first link ever appended.
 const chainGenesis = "OBSIDRA-AUDIT-CHAIN-GENESIS"
 
-// auditChainMu serializes every write that extends the chain: read the tail
-// hash, compute the next link, append it, as one critical section. This is
-// correct for one process, which is the deployment (a single Go binary with one
-// connection pool). If several server replicas ever write the same database,
-// this needs a database-level serialization point instead, or concurrent
-// writers could read the same tail and fork the chain.
+// auditChainMu serializes every write that extends the chain within one
+// process: read the tail hash, compute the next link, append it, as one
+// critical section.
+//
+// DB-2: the mutex alone forks the chain when two replicas share a database
+// (both read the same tail, both append with the same prev_hash). The real
+// serialization point is now database-level: appendAuditChain takes
+// pg_advisory_xact_lock(auditChainLockKey) inside the caller's transaction, so
+// cross-process writers queue on the tail read, and the UNIQUE(prev_hash)
+// index (schema v47) turns any residual race into a retryable 23505 instead
+// of a permanently forked chain. The mutex stays as an in-process fast path.
 var auditChainMu sync.Mutex
+
+// auditChainLockKey is the pg_advisory_xact_lock key serializing chain appends
+// across processes (see auditChainMu).
+const auditChainLockKey int64 = 7337741011
 
 // ChainLink is one immutable audit_chain_log row.
 type ChainLink struct {
@@ -77,7 +86,14 @@ func chainHash(prevHash string, fields ...string) string {
 // appendAuditChain appends one link inside tx, so it commits atomically with
 // whatever state transition the caller is making terminal. The caller must hold
 // auditChainMu. pendingID == 0 is stored as NULL.
+//
+// DB-2: the advisory transaction lock is taken FIRST, before the tail read, so
+// two replicas can never read the same tail concurrently — the second waits
+// until the first commits (xact lock releases at commit/rollback).
 func appendAuditChain(tx *sql.Tx, l ChainLink) error {
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, auditChainLockKey); err != nil {
+		return err
+	}
 	var tail sql.NullString
 	err := tx.QueryRow(`SELECT hash FROM audit_chain_log ORDER BY id DESC LIMIT 1`).Scan(&tail)
 	if err != nil && err != sql.ErrNoRows {
@@ -106,19 +122,39 @@ func appendAuditChain(tx *sql.Tx, l ChainLink) error {
 
 // AppendAuditChain appends one link in its own transaction, for a caller that is
 // not already inside one for another reason.
+//
+// DB-2: retries a few times on 23505 (UNIQUE(prev_hash)) — with the advisory
+// lock this should be unreachable, but a writer that somehow raced the tail
+// read gets a fresh transaction and a fresh tail instead of a forked chain.
 func (d *DB) AppendAuditChain(l ChainLink) error {
 	auditChainMu.Lock()
 	defer auditChainMu.Unlock()
 
-	tx, err := d.Begin()
-	if err != nil {
-		return err
+	const maxAttempts = 5
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		tx, err := d.Begin()
+		if err != nil {
+			return err
+		}
+		if err := appendAuditChain(tx, l); err != nil {
+			lastErr = err
+			_ = tx.Rollback()
+			if isUniqueViolation(err) && attempt+1 < maxAttempts {
+				continue
+			}
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			lastErr = err
+			if isUniqueViolation(err) && attempt+1 < maxAttempts {
+				continue
+			}
+			return err
+		}
+		return nil
 	}
-	defer tx.Rollback() //nolint:errcheck
-	if err := appendAuditChain(tx, l); err != nil {
-		return err
-	}
-	return tx.Commit()
+	return lastErr
 }
 
 // VerifyAuditChain walks every link in id order and recomputes it from its own

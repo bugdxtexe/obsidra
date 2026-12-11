@@ -174,8 +174,8 @@ WHERE NOT EXISTS (
 			// programs): a wildcard rule like *.cursor.sh + excluded host
 			// authenticator.cursor.sh would otherwise allow the excluded host!
 			if _, err := tx.Exec(`INSERT INTO task_scope_exclusion (task_id, domain, reason, source)
-SELECT $1,$2,$3,'program'
-WHERE NOT EXISTS (SELECT 1 FROM task_scope_exclusion WHERE task_id=$1 AND domain=$2)`,
+VALUES ($1,$2,$3,'program')
+ON CONFLICT (task_id, lower(domain)) DO NOTHING`,
 				taskID, domain, fmt.Sprintf("program exclusion %s", a.identifier)); err != nil {
 				return 0, err
 			}

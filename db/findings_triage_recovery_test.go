@@ -31,7 +31,7 @@ VALUES($1, $2, 'idor', 'recovery probe', 'high', 's', 'e', 'test', $3, now() - i
 		return id
 	}
 	inWindow := insert("pending", 20*time.Minute)
-	insert("accepted", 20*time.Minute)
+	insert("confirmed", 20*time.Minute)
 	insert("pending", 5*time.Hour)
 	t.Cleanup(func() { d.Exec(`DELETE FROM findings WHERE task_id=$1`, task.ID) })
 

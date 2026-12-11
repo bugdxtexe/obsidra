@@ -816,6 +816,89 @@ func (s *AssetStore) TaskAllowsHostAuthorized(taskID int64, host string) (bool, 
 	return s.taskAllowsHost(taskID, host, true)
 }
 
+// authorizedScopeSnapshot is a one-load copy of a task's authorized scope
+// rows for loops that check MANY hosts (DB-15: the wide-scope portfolio used
+// to re-run taskAllowsHost — full scope scan plus per-company/icp subqueries —
+// once per host). Pure row kinds (root_domain, subdomain/dependency, ip/cidr,
+// keyword glob) evaluate in memory exactly as taskAllowsHost does; if any
+// company/icp row (which needs asset-table lookups) is present, or there are
+// no rows at all (the declared==0 target-parsing fallback), decided is false
+// and callers must fall back to TaskAllowsHostAuthorized per host.
+type authorizedScopeSnapshot struct {
+	decided bool
+	rows    []struct {
+		kind, domain, value, network string
+	}
+}
+
+func (s *AssetStore) authorizedScopeSnapshot(taskID int64) (*authorizedScopeSnapshot, error) {
+	snap := &authorizedScopeSnapshot{decided: true}
+	rows, err := s.db.Query(`SELECT kind, COALESCE(domain,''), COALESCE(value,''), COALESCE(net::text,'')
+FROM task_scope WHERE task_id=$1 AND COALESCE(source,'') <> 'auto'`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r struct{ kind, domain, value, network string }
+		if err := rows.Scan(&r.kind, &r.domain, &r.value, &r.network); err != nil {
+			return nil, err
+		}
+		if r.kind == "company" || r.kind == "icp" {
+			snap.decided = false // needs asset-table lookups; per-host fallback
+			continue
+		}
+		snap.rows = append(snap.rows, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(snap.rows) == 0 {
+		snap.decided = false // declared==0 fallback lives in taskAllowsHost
+	}
+	return snap, nil
+}
+
+// allowsHost evaluates the snapshot for one host with the same pure rules as
+// taskAllowsHost. Only meaningful when decided is true.
+func (snap *authorizedScopeSnapshot) allowsHost(host string) bool {
+	trimmed := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if trimmed == "" {
+		return false
+	}
+	for _, r := range snap.rows {
+		switch r.kind {
+		case "root_domain":
+			candidate := strings.ToLower(strings.TrimSuffix(r.domain, "."))
+			if candidate != "" && (trimmed == candidate || strings.HasSuffix(trimmed, "."+candidate)) {
+				return true
+			}
+		case "subdomain", "dependency":
+			candidate := strings.ToLower(strings.TrimSuffix(r.domain, "."))
+			if candidate != "" && trimmed == candidate {
+				return true
+			}
+		case "ip", "cidr":
+			if r.network == "" {
+				continue
+			}
+			if address, parseErr := netip.ParseAddr(trimmed); parseErr == nil {
+				if prefix, prefixErr := netip.ParsePrefix(r.network); prefixErr == nil && prefix.Contains(address) {
+					return true
+				}
+			}
+		case "keyword":
+			if r.value == "" || strings.ContainsAny(r.value, " \t") || !strings.Contains(r.value, ".") {
+				continue
+			}
+			if ok, matchErr := path.Match(r.value, trimmed); matchErr == nil && ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *AssetStore) taskAllowsHost(taskID int64, host string, authorizedOnly bool) (bool, error) {
 	trimmed := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
 	if trimmed == "" {
@@ -1031,9 +1114,12 @@ func (s *AssetStore) AddScopeExclusion(taskID int64, domain, reason, source stri
 	if source == "" {
 		source = "policy"
 	}
+	// DB-19: ON CONFLICT against uq_task_scope_exclusion_task_domain
+	// (task_id, lower(domain)) — race-free idempotence, replacing the
+	// NOT EXISTS pre-check that two concurrent writers could both pass.
 	_, err := s.db.Exec(`INSERT INTO task_scope_exclusion (task_id, domain, reason, source)
-SELECT $1, $2, $3, $4
-WHERE NOT EXISTS (SELECT 1 FROM task_scope_exclusion WHERE task_id=$1 AND LOWER(domain)=$2)`,
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (task_id, lower(domain)) DO NOTHING`,
 		taskID, d, reason, source)
 	return err
 }

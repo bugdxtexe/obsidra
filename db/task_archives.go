@@ -193,15 +193,17 @@ func (d *DB) ListTaskArchives(search, state string, page, size int) (TaskArchive
 	}
 	search = strings.TrimSpace(search)
 	state = strings.TrimSpace(state)
-	where := `WHERE ($1='' OR task_id::text ILIKE '%'||$1||'%' OR task_name ILIKE '%'||$1||'%' OR task_description ILIKE '%'||$1||'%')
+	// DB-14: escape the search value so %/_ in user input match literally.
+	escapedSearch := escapeLikePattern(search)
+	where := `WHERE ($1='' OR task_id::text ILIKE '%'||$1||'%' ESCAPE '\' OR task_name ILIKE '%'||$1||'%' ESCAPE '\' OR task_description ILIKE '%'||$1||'%' ESCAPE '\')
 AND ($2='' OR state=$2)`
 	var out TaskArchivePage
 	out.Page, out.Size = page, size
-	if err := d.QueryRow(`SELECT count(*) FROM task_archives `+where, search, state).Scan(&out.Total); err != nil {
+	if err := d.QueryRow(`SELECT count(*) FROM task_archives `+where, escapedSearch, state).Scan(&out.Total); err != nil {
 		return out, err
 	}
 	rows, err := d.Query(`SELECT `+taskArchiveCols+` FROM task_archives `+where+`
-ORDER BY COALESCE(archived_at, requested_at) DESC, id DESC LIMIT $3 OFFSET $4`, search, state, size, (page-1)*size)
+ORDER BY COALESCE(archived_at, requested_at) DESC, id DESC LIMIT $3 OFFSET $4`, escapedSearch, state, size, (page-1)*size)
 	if err != nil {
 		return out, err
 	}

@@ -394,13 +394,13 @@ func (d *DB) ListBountyPrograms(f ProgramFilter) ([]BountyProgram, error) {
 			GROUP BY program_id
 		) f ON f.program_id = p.id
 		WHERE ($1 = '' OR p.platform = $1)
-		  AND ($2 = '' OR p.name ILIKE '%' || $2 || '%' OR p.handle ILIKE '%' || $2 || '%')
+		  AND ($2 = '' OR p.name ILIKE '%' || $2 || '%' ESCAPE '\' OR p.handle ILIKE '%' || $2 || '%' ESCAPE '\')
 		  AND ($3 = '' OR p.submission_state = $3)
 		  AND (NOT $4 OR p.offers_bounties)
 		  AND (NOT $5 OR p.company_id IS NOT NULL)
 		  AND (NOT $6 OR COALESCE(f.fresh_count, 0) > 0)
 		ORDER BY `+qualifyOrder(order)+` LIMIT $7 OFFSET $8`,
-		f.Platform, strings.TrimSpace(f.Query), f.SubmissionState, f.BountiesOnly, f.LinkedOnly, f.FreshOnly, f.Limit, f.Offset)
+		f.Platform, escapeLikePattern(strings.TrimSpace(f.Query)), f.SubmissionState, f.BountiesOnly, f.LinkedOnly, f.FreshOnly, f.Limit, f.Offset)
 	if err != nil {
 		return nil, err
 	}

@@ -329,7 +329,7 @@ func (f FindingFilter) where() (string, []any) {
 		conds = append(conds, fmt.Sprintf("f.asset_ids @> ANY($%d::jsonb[])", len(args)))
 	}
 	if query := strings.TrimSpace(f.Query); query != "" {
-		escaped := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(query)
+		escaped := escapeLikePattern(query)
 		args = append(args, "%"+escaped+"%")
 		placeholder := fmt.Sprintf("$%d", len(args))
 		conds = append(conds, fmt.Sprintf(`(
@@ -835,8 +835,17 @@ func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
 	if !ValidFindingStatus(status) {
 		return 0, fmt.Errorf("invalid finding status %q", status)
 	}
+	// DB-5: the read-check-write runs in one transaction with the UPDATE gated
+	// on the status we read (WHERE status = expected) and the audit event in
+	// the SAME transaction — a concurrent writer can neither slip a transition
+	// past the gate nor leave a status change with no event row.
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
 	var current, verification, report string
-	err := d.QueryRow(`SELECT status, COALESCE(verification_status,''), COALESCE(report,'') FROM findings WHERE id=$1`, id).
+	err = tx.QueryRow(`SELECT status, COALESCE(verification_status,''), COALESCE(report,'') FROM findings WHERE id=$1 FOR UPDATE`, id).
 		Scan(&current, &verification, &report)
 	if err == sql.ErrNoRows {
 		return 0, nil
@@ -850,21 +859,61 @@ func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
 	if err := validateFindingTransition(status, verification, report); err != nil {
 		return 0, err
 	}
-	res, err := d.Exec(`UPDATE findings SET status=$1 WHERE id=$2`, status, id)
+	res, err := tx.Exec(`UPDATE findings SET status=$1 WHERE id=$2 AND status=$3`, status, id, current)
 	if err != nil {
 		return 0, err
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return n, err
+		return 0, err
 	}
-	if n > 0 {
-		_ = d.AppendFindingEvent(FindingEvent{
-			FindingID: id, Kind: "status_change", Actor: "system",
-			FromStatus: current, ToStatus: status,
-		})
+	if n != 1 {
+		return 0, ErrFindingTransitionConflict
+	}
+	if err := appendFindingEventTx(context.Background(), tx, FindingEvent{
+		FindingID: id, Kind: "status_change", Actor: "system",
+		FromStatus: current, ToStatus: status,
+	}); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	return n, nil
+}
+
+// ErrFindingTransitionConflict is returned when a gated status transition
+// loses a concurrent race: the row's status moved between the read and the
+// conditional UPDATE (DB-5). Callers should re-read and retry themselves.
+var ErrFindingTransitionConflict = errors.New("finding status changed concurrently; retry the transition")
+
+// ErrDuplicateCycle is returned when a duplicate_of link would create a cycle
+// (A duplicate-of B duplicate-of A …) or point a finding at itself (DB-5).
+var ErrDuplicateCycle = errors.New("duplicate_of would create a cycle or self-reference")
+
+// duplicateChainReaches walks the duplicate_of chain starting at startID
+// (following each row's own duplicate_of) and reports whether it reaches
+// targetID within maxHops. Runs inside tx. A missing row ends the walk.
+func duplicateChainReaches(ctx context.Context, tx *sql.Tx, startID, targetID int64) (bool, error) {
+	const maxHops = 32
+	cur := startID
+	for hops := 0; hops < maxHops && cur > 0; hops++ {
+		if cur == targetID {
+			return true, nil
+		}
+		var next sql.NullInt64
+		if err := tx.QueryRowContext(ctx, `SELECT duplicate_of FROM findings WHERE id=$1`, cur).Scan(&next); err != nil {
+			if err == sql.ErrNoRows {
+				return false, nil
+			}
+			return false, err
+		}
+		if !next.Valid {
+			return false, nil
+		}
+		cur = next.Int64
+	}
+	return cur == targetID, nil
 }
 
 // FindFindingCandidates returns global findings of the same vulnerability class,
@@ -937,17 +986,8 @@ func (d *DB) SetFindingTriageWithEvidence(id int64, status, reason string, missi
 	if !ValidFindingStatus(status) {
 		return 0, fmt.Errorf("invalid finding status %q", status)
 	}
-	var current, verification, report string
-	err := d.QueryRow(`SELECT status, COALESCE(verification_status,''), COALESCE(report,'') FROM findings WHERE id=$1`, id).
-		Scan(&current, &verification, &report)
-	if err == sql.ErrNoRows {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, err
-	}
-	if err := validateFindingTransition(status, verification, report); err != nil {
-		return 0, err
+	if duplicateOf == id && duplicateOf != 0 {
+		return 0, ErrDuplicateCycle
 	}
 	missingJSON := "[]"
 	if len(missing) > 0 {
@@ -958,29 +998,62 @@ func (d *DB) SetFindingTriageWithEvidence(id int64, status, reason string, missi
 	if actor == "" {
 		actor = "triager"
 	}
-	res, err := d.Exec(`UPDATE findings SET status=$1, acceptance_reason=$2,
-duplicate_of=NULLIF($3,0), missing_evidence=$5::jsonb, triage_actor=$6, triage_at=now() WHERE id=$4`,
-		status, reason, duplicateOf, id, missingJSON, actor)
+	// DB-5: gated transition + event in one transaction (see SetFindingStatus).
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var current, verification, report string
+	err = tx.QueryRow(`SELECT status, COALESCE(verification_status,''), COALESCE(report,'') FROM findings WHERE id=$1 FOR UPDATE`, id).
+		Scan(&current, &verification, &report)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if err := validateFindingTransition(status, verification, report); err != nil {
+		return 0, err
+	}
+	if duplicateOf > 0 {
+		reaches, cerr := duplicateChainReaches(context.Background(), tx, duplicateOf, id)
+		if cerr != nil {
+			return 0, cerr
+		}
+		if reaches {
+			return 0, ErrDuplicateCycle
+		}
+	}
+	res, err := tx.Exec(`UPDATE findings SET status=$1, acceptance_reason=$2,
+duplicate_of=NULLIF($3,0), missing_evidence=$5::jsonb, triage_actor=$6, triage_at=now() WHERE id=$4 AND status=$7`,
+		status, reason, duplicateOf, id, missingJSON, actor, current)
 	if err != nil {
 		return 0, err
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
-		return n, err
+		return 0, err
 	}
-	if n > 0 {
-		ev := FindingEvent{
-			FindingID: id, Kind: "triage", Actor: "triager",
-			FromStatus: current, ToStatus: status, Note: reason,
-		}
-		if duplicateOf > 0 {
-			ev.Field = "duplicate_of"
-			ev.NewValue = strconv.FormatInt(duplicateOf, 10)
-		}
-		_ = d.AppendFindingEvent(ev)
-		if current != status {
-			d.emitFindingTriageStatusNotification(id, current, status)
-		}
+	if n != 1 {
+		return 0, ErrFindingTransitionConflict
+	}
+	ev := FindingEvent{
+		FindingID: id, Kind: "triage", Actor: "triager",
+		FromStatus: current, ToStatus: status, Note: reason,
+	}
+	if duplicateOf > 0 {
+		ev.Field = "duplicate_of"
+		ev.NewValue = strconv.FormatInt(duplicateOf, 10)
+	}
+	if err := appendFindingEventTx(context.Background(), tx, ev); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if current != status {
+		d.emitFindingTriageStatusNotification(id, current, status)
 	}
 	if duplicateOf > 0 && status == FindingDuplicate {
 		d.mergeDuplicateIntoCanonical(id, duplicateOf)
@@ -1123,14 +1196,22 @@ func (d *DB) SetFindingReportByNodeID(nodeID int64, report string) (int64, error
 // col and jsonKey MUST be trusted constants (they are interpolated into SQL) — never
 // pass user input.
 func (d *DB) setFindingCol(id int64, col, jsonKey, val string) (int64, error) {
+	// DB-5: update + node-payload sync + audit event in one transaction; an
+	// event failure now rolls the field change back instead of leaving an
+	// unaudited mutation behind (the old code swallowed it with `_ =`).
+	tx, err := d.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
 	var oldValue string
-	if err := d.QueryRow(`SELECT COALESCE(`+col+`,'') FROM findings WHERE id=$1`, id).Scan(&oldValue); err == sql.ErrNoRows {
+	if err := tx.QueryRow(`SELECT COALESCE(`+col+`,'') FROM findings WHERE id=$1 FOR UPDATE`, id).Scan(&oldValue); err == sql.ErrNoRows {
 		return 0, nil
 	} else if err != nil {
 		return 0, err
 	}
 	var nodeID *int64
-	err := d.QueryRow(`UPDATE findings SET `+col+`=$1 WHERE id=$2 RETURNING node_id`, val, id).Scan(&nodeID)
+	err = tx.QueryRow(`UPDATE findings SET `+col+`=$1 WHERE id=$2 RETURNING node_id`, val, id).Scan(&nodeID)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
@@ -1138,22 +1219,35 @@ func (d *DB) setFindingCol(id int64, col, jsonKey, val string) (int64, error) {
 		return 0, err
 	}
 	if nodeID != nil {
-		_, _ = d.Exec(`UPDATE exploration_nodes
+		// Node-payload sync stays best-effort (the findings row is the
+		// projection of record); the audit event below is not.
+		_, _ = tx.Exec(`UPDATE exploration_nodes
 			SET payload = jsonb_set(payload, '{`+jsonKey+`}', to_jsonb($1::text))
 			WHERE id = $2`, val, *nodeID)
 	}
 	if oldValue != val {
-		_ = d.AppendFindingEvent(FindingEvent{
+		if err := appendFindingEventTx(context.Background(), tx, FindingEvent{
 			FindingID: id, Kind: "field_change", Actor: "system", Field: col,
 			OldValue: oldValue, NewValue: val,
-		})
+		}); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	return 1, nil
 }
 
 // SetFindingSeverity updates one finding's severity (+ node payload sync). Returns
 // rows affected (0 when no finding has that id).
+//
+// DB-5: validates against the canonical severity set before touching the DB
+// ("" clears to the legacy empty severity). Previously any string was stored.
 func (d *DB) SetFindingSeverity(id int64, severity string) (int64, error) {
+	if severity != "" && !ValidSeverity(severity) {
+		return 0, fmt.Errorf("invalid finding severity %q", severity)
+	}
 	return d.setFindingCol(id, "severity", "severity", severity)
 }
 

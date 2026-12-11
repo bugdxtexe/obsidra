@@ -455,19 +455,47 @@ func IsNoiseCanonicalPath(pathTpl string) bool {
 	return false
 }
 
+// IngestDropReason explains why an ingest was dropped without being an error
+// (DB-11). Previously every drop returned (0, nil) — indistinguishable from a
+// successful upsert that happened to return no id — so silent surface loss was
+// invisible to callers and operators.
+type IngestDropReason string
+
+const (
+	IngestDropNone            IngestDropReason = ""                    // ingested (route id returned)
+	IngestDropInvalidTask     IngestDropReason = "invalid_task"        // nil DB or taskID <= 0
+	IngestDropInvalidURL      IngestDropReason = "invalid_url"         // unparseable URL / no host / no path
+	IngestDropNoisePath       IngestDropReason = "noise_path"          // static-asset/WAF/sitemap noise path
+	IngestDropOutOfScope      IngestDropReason = "out_of_scope"        // host not in the task's authorized scope
+	IngestDropScopeLookupFail IngestDropReason = "scope_lookup_failed" // scope store errored (fail-closed skip)
+)
+
 // IngestCanonicalEndpointWithAuth upserts one canonical_routes row with its
 // observed auth_scheme (never downgrading a concrete auth scheme to unknown/none,
 // and promoting distinct concrete schemes to multi) and all derived canonical_inputs.
+//
+// Kept for compatibility with server/agent callers: drops return (0, nil).
+// New db-internal callers should use IngestCanonicalEndpointWithAuthResult to
+// observe WHY a drop happened (DB-11).
 func (d *DB) IngestCanonicalEndpointWithAuth(ctx context.Context, taskID int64, assetID *int64, rawURL, method, source string, params []map[string]any, authScheme string) (int64, error) {
+	id, _, err := d.IngestCanonicalEndpointWithAuthResult(ctx, taskID, assetID, rawURL, method, source, params, authScheme)
+	return id, err
+}
+
+// IngestCanonicalEndpointWithAuthResult is IngestCanonicalEndpointWithAuth
+// plus the typed drop reason. On success reason is IngestDropNone and id is
+// the canonical_routes id. A drop is (0, reason, nil); a real failure is
+// (0, reason-so-far, err).
+func (d *DB) IngestCanonicalEndpointWithAuthResult(ctx context.Context, taskID int64, assetID *int64, rawURL, method, source string, params []map[string]any, authScheme string) (int64, IngestDropReason, error) {
 	if d == nil || taskID <= 0 {
-		return 0, nil
+		return 0, IngestDropInvalidTask, nil
 	}
 	authority, pathTpl, inputs := DeriveCanonicalRouteAndInputs(rawURL, method, params)
 	if authority == "" || pathTpl == "" {
-		return 0, nil
+		return 0, IngestDropInvalidURL, nil
 	}
 	if IsNoiseCanonicalPath(pathTpl) {
-		return 0, nil
+		return 0, IngestDropNoisePath, nil
 	}
 	if as := d.Assets(); as != nil {
 		// Fail closed (DB-1): a failed scope lookup skips the ingest like a
@@ -477,8 +505,9 @@ func (d *DB) IngestCanonicalEndpointWithAuth(ctx context.Context, taskID int64, 
 		if !scopeDecisionAllows(allowed, lookupErr) {
 			if lookupErr != nil {
 				log.Printf("[canonical] task %d: skipped ingest of %s: scope lookup failed: %v", taskID, stripHostPort(authority), lookupErr)
+				return 0, IngestDropScopeLookupFail, nil
 			}
-			return 0, nil
+			return 0, IngestDropOutOfScope, nil
 		}
 	}
 	method = strings.ToUpper(strings.TrimSpace(method))
@@ -515,8 +544,13 @@ SET asset_id = COALESCE(EXCLUDED.asset_id, canonical_routes.asset_id),
     last_seen_at = now()
 RETURNING id`, taskID, assetID, authority, method, pathTpl, authScheme, string(srcJSON)).Scan(&routeID)
 	if err != nil {
-		return 0, err
+		return 0, IngestDropNone, err
 	}
+	// DB-11: aggregate per-input failures into ONE log line per ingest instead
+	// of one line per failed input (a poisoned batch used to spam the log and
+	// still look like success to the caller).
+	inputFailures := 0
+	var firstInputErr error
 	for _, in := range inputs {
 		if _, ierr := d.ExecContext(ctx, `
 INSERT INTO canonical_inputs(task_id, route_id, location, param_name, inferred_type, is_object_id, is_state_token)
@@ -526,11 +560,17 @@ SET is_object_id = canonical_inputs.is_object_id OR EXCLUDED.is_object_id,
     is_state_token = canonical_inputs.is_state_token OR EXCLUDED.is_state_token,
     last_seen_at = now()`,
 			taskID, routeID, in.Location, in.ParamName, in.InferredType, in.IsObjectID, in.IsStateToken); ierr != nil {
-			log.Printf("[db] canonical_inputs upsert failed (task=%d route=%d loc=%s param=%s): %v",
-				taskID, routeID, in.Location, in.ParamName, ierr)
+			inputFailures++
+			if firstInputErr == nil {
+				firstInputErr = ierr
+			}
 		}
 	}
-	return routeID, nil
+	if inputFailures > 0 {
+		log.Printf("[db] canonical_inputs upsert failed for %d/%d input(s) (task=%d route=%d): first error: %v",
+			inputFailures, len(inputs), taskID, routeID, firstInputErr)
+	}
+	return routeID, IngestDropNone, nil
 }
 
 // RecordObservation writes a deduplicated per-response observation into the

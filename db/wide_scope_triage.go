@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/url"
@@ -9,6 +10,15 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+)
+
+// DB-15 portfolio load caps: the portfolio view is a ranking aid, not an
+// export — bounding what it loads keeps a pathological task (100k findings /
+// hosts) from making every planner turn pay for the full graph.
+const (
+	maxPortfolioHosts    = 5000
+	maxPortfolioAssets   = 5000
+	maxPortfolioFindings = 2000
 )
 
 // WildcardHostScore summarizes one host (or collapsed host cluster) across
@@ -512,6 +522,12 @@ func (d *DB) ListWildcardHostPortfolio(ctx context.Context, taskID int64) (*Wild
 		if cur, ok := byHost[h]; ok {
 			return cur
 		}
+		// DB-15: cap the in-memory host set; a pathological task (100k hosts)
+		// must not make the portfolio build unbounded. Hosts beyond the cap
+		// are dropped from THIS view only (routes/assets stay in the DB).
+		if len(byHost) >= maxPortfolioHosts {
+			return nil
+		}
 		item := &WildcardHostScore{Authority: h}
 		byHost[h] = item
 		return item
@@ -570,18 +586,23 @@ GROUP BY lower(r.authority)`, taskID)
 	rows.Close()
 
 	// 2. Task-linked assets (subdomains, root domains, HTTP services with status/tech/title).
+	// DB-15: bounded load, and asset id -> host is retained for finding
+	// attribution via asset links (step 6) instead of text substring scans.
+	assetHostByID := map[int64]string{}
 	aRows, err := d.QueryContext(ctx, `
-SELECT a.type, COALESCE(a.domain,''), COALESCE(a.url,''), COALESCE(a.status_code, 0),
+SELECT a.id, a.type, COALESCE(a.domain,''), COALESCE(a.url,''), COALESCE(a.status_code, 0),
        COALESCE(a.page_title,''), COALESCE(a.technologies, '{}'::text[])
 FROM task_asset_links l
 JOIN assets a ON a.id = l.asset_id
-WHERE l.task_id = $1 AND a.type IN ('root_domain','subdomain','service')`, taskID)
+WHERE l.task_id = $1 AND a.type IN ('root_domain','subdomain','service')
+ORDER BY a.id LIMIT $2`, taskID, maxPortfolioAssets)
 	if err == nil {
 		for aRows.Next() {
+			var assetID int64
 			var typ, dom, rawURL, title string
 			var status int
 			var techs stringArray
-			if aRows.Scan(&typ, &dom, &rawURL, &status, &title, &techs) != nil {
+			if aRows.Scan(&assetID, &typ, &dom, &rawURL, &status, &title, &techs) != nil {
 				continue
 			}
 			host := dom
@@ -589,6 +610,9 @@ WHERE l.task_id = $1 AND a.type IN ('root_domain','subdomain','service')`, taskI
 				if u, uerr := url.Parse(rawURL); uerr == nil {
 					host = u.Hostname()
 				}
+			}
+			if h := strings.ToLower(strings.TrimSuffix(stripHostPort(host), ".")); h != "" {
+				assetHostByID[assetID] = h
 			}
 			cur := ensureHost(host)
 			if cur == nil {
@@ -706,23 +730,54 @@ WHERE task_id = $1 AND position('/' in surface) = 0`, taskID)
 		vRows.Close()
 	}
 
-	// 6. Confirmed findings per host (best-effort match against known hosts in name/summary).
+	// 6. Confirmed findings per host.
+	// DB-15: attribute via the finding's asset links first (asset_ids ->
+	// assetHostByID) — exact, O(findings x assets-per-finding). The old code
+	// did an O(hosts x findings) substring scan over name+summary text. The
+	// text fallback remains ONLY for findings with no resolvable asset link.
+	// The load is capped so a task with 100k findings cannot blow up memory.
 	fRows, err := d.QueryContext(ctx, `
-SELECT lower(COALESCE(name,'') || ' ' || COALESCE(summary,''))
+SELECT COALESCE(asset_ids,'[]'::jsonb)::text, lower(COALESCE(name,'') || ' ' || COALESCE(summary,''))
 FROM findings
-WHERE task_id = $1 AND status = 'confirmed'`, taskID)
+WHERE task_id = $1 AND status = 'confirmed'
+ORDER BY id DESC LIMIT $2`, taskID, maxPortfolioFindings)
 	if err == nil {
-		var texts []string
+		type findingText struct {
+			assetIDs []int64
+			text     string
+		}
+		var findings []findingText
 		for fRows.Next() {
-			var txt string
-			if fRows.Scan(&txt) == nil && txt != "" {
-				texts = append(texts, txt)
+			var aidsJSON, txt string
+			if fRows.Scan(&aidsJSON, &txt) != nil {
+				continue
 			}
+			var ft findingText
+			ft.text = txt
+			_ = json.Unmarshal([]byte(aidsJSON), &ft.assetIDs)
+			findings = append(findings, ft)
 		}
 		fRows.Close()
-		for host, cur := range byHost {
-			for _, txt := range texts {
-				if strings.Contains(txt, host) {
+		for _, ft := range findings {
+			attributed := map[string]bool{}
+			for _, aid := range ft.assetIDs {
+				if host, ok := assetHostByID[aid]; ok {
+					attributed[host] = true
+				}
+			}
+			if len(attributed) > 0 {
+				for host := range attributed {
+					if cur, ok := byHost[host]; ok {
+						cur.ConfirmedFindings++
+					}
+				}
+				continue
+			}
+			if ft.text == "" {
+				continue
+			}
+			for host, cur := range byHost {
+				if strings.Contains(ft.text, host) {
 					cur.ConfirmedFindings++
 				}
 			}
@@ -731,6 +786,16 @@ WHERE task_id = $1 AND status = 'confirmed'`, taskID)
 
 	// Filter unauthorized/excluded hosts and determine primary vs secondary root domains.
 	as := d.Assets()
+	// DB-15: snapshot the authorized scope ONCE for the whole loop instead of
+	// re-scanning task_scope (plus company/icp subqueries) per host. When the
+	// snapshot cannot decide (company/icp rows or no declared rows), fall
+	// back to the per-host authoritative check below.
+	var scopeSnap *authorizedScopeSnapshot
+	if as != nil {
+		if snap, snapErr := as.authorizedScopeSnapshot(taskID); snapErr == nil {
+			scopeSnap = snap
+		}
+	}
 	rootCounts := map[string]int{}
 	for rd, c := range scopeRootCounts {
 		rootCounts[rd] += c
@@ -748,7 +813,13 @@ WHERE task_id = $1 AND status = 'confirmed'`, taskID)
 		}
 		if as != nil {
 			// Fail closed (DB-1): a failed lookup skips the host like a denial.
-			ok, lookupErr := as.TaskAllowsHostAuthorized(taskID, hostOnly)
+			var ok bool
+			var lookupErr error
+			if scopeSnap != nil && scopeSnap.decided {
+				ok = scopeSnap.allowsHost(hostOnly)
+			} else {
+				ok, lookupErr = as.TaskAllowsHostAuthorized(taskID, hostOnly)
+			}
 			if !scopeDecisionAllows(ok, lookupErr) {
 				if lookupErr != nil {
 					log.Printf("[wide-scope] task %d: skipped %s: scope lookup failed: %v", taskID, hostOnly, lookupErr)

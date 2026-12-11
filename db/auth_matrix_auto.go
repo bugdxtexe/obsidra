@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"hash/fnv"
 	"log"
 	"strings"
 )
@@ -41,6 +42,88 @@ type ObservedObjectItem struct {
 	ExchangeID string `json:"source_exchange_id,omitempty"`
 }
 
+// genericPrincipalCap is the maximum number of unnamed (generic-label)
+// active principals per (task, role) before new fingerprints reuse an
+// existing principal instead of minting another row (DB-10).
+const genericPrincipalCap = 8
+
+// genericPrincipalLockKey derives the advisory-lock key serializing generic
+// principal mints for one (task, role). Collisions only cost concurrency.
+func genericPrincipalLockKey(taskID int64, roleLabel string) int64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(strings.ToLower(roleLabel)))
+	key := int64(h.Sum64() ^ uint64(taskID)*0x9e3779b97f4a7c15)
+	if key == 0 {
+		key = 7337741012
+	}
+	return key
+}
+
+func tailFP(fp string) string {
+	if len(fp) > 6 {
+		return fp[len(fp)-6:]
+	}
+	return fp
+}
+
+// upsertGenericPrincipal atomically (one tx + advisory xact lock) enforces
+// the generic-principal cap: at/over the cap it reuses the exact fingerprint
+// row if present, else the most recent active generic principal; under the
+// cap it inserts (ON CONFLICT touch) as before. Returns (id, isNew, reused).
+func (d *DB) upsertGenericPrincipal(ctx context.Context, taskID int64, authFP, roleLabel, principalLabel, authScheme, host string, rank int) (int64, bool, bool, error) {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, false, false, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, genericPrincipalLockKey(taskID, roleLabel)); err != nil {
+		return 0, false, false, err
+	}
+	role := utf8Clean(roleLabel)
+	var genericCount int
+	var existingID int64
+	if err := tx.QueryRowContext(ctx, `
+SELECT COUNT(*), COALESCE(MAX(id), 0)
+FROM test_principals
+WHERE task_id = $1 AND role_label = $2 AND tenant_label LIKE 'principal_%' AND session_status = 'active'`,
+		taskID, role).Scan(&genericCount, &existingID); err != nil {
+		return 0, false, false, err
+	}
+	if genericCount >= genericPrincipalCap && existingID > 0 {
+		var exactID int64
+		if err := tx.QueryRowContext(ctx, `SELECT id FROM test_principals WHERE task_id=$1 AND vault_account_id=$2 LIMIT 1`, taskID, authFP).Scan(&exactID); err == nil && exactID > 0 {
+			if err := tx.Commit(); err != nil {
+				return 0, false, false, err
+			}
+			return exactID, false, true, nil
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, false, false, err
+		}
+		return existingID, false, true, nil
+	}
+	metaBytes, _ := json.Marshal(map[string]string{
+		"auth_scheme": authScheme,
+		"fingerprint": authFP,
+		"host":        host,
+	})
+	var pid int64
+	var isNew bool
+	if err := tx.QueryRowContext(ctx, `
+INSERT INTO test_principals (task_id, vault_account_id, role_label, tenant_label, privilege_rank, auth_headers, session_status, last_verified_at)
+VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'active', now())
+ON CONFLICT (task_id, tenant_label, role_label, vault_account_id)
+DO UPDATE SET last_verified_at = now(), session_status = 'active'
+RETURNING id, (xmax = 0)`,
+		taskID, authFP, role, utf8Clean(principalLabel), rank, string(metaBytes)).Scan(&pid, &isNew); err != nil {
+		return 0, false, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, false, err
+	}
+	return pid, isNew, false, nil
+}
+
 // RecordTrafficAuthArtifact idempotently upserts a traffic-observed principal and its
 // observed object IDs into test_principals and observed_objects, and plans cross-principal
 // auth_matrix_cells for object-ID routes on that task when >= 1 principal exists.
@@ -75,21 +158,23 @@ func (d *DB) RecordTrafficAuthArtifact(
 		// Prevent session/CSRF cookie rotation from minting 200+ duplicate generic
 		// principal rows on one task: once 8 unnamed fingerprints exist for a role,
 		// reuse the most recent active generic principal instead of exploding the table.
+		//
+		// DB-10: the cap check + insert now run in ONE transaction under a
+		// per-(task,role) pg_advisory_xact_lock. The old count-then-insert on
+		// separate statements raced: N concurrent workers each saw count<8 and
+		// all minted, blowing past the cap. The advisory lock serializes the
+		// generic-principal decision per task+role across processes.
 		if isGenericLabel {
-			var existingID int64
-			var genericCount int
-			_ = d.QueryRowContext(ctx, `
-SELECT COUNT(*), COALESCE(MAX(id), 0)
-FROM test_principals
-WHERE task_id = $1 AND role_label = $2 AND tenant_label LIKE 'principal_%' AND session_status = 'active'`,
-				taskID, utf8Clean(roleLabel)).Scan(&genericCount, &existingID)
-			if genericCount >= 8 && existingID > 0 {
-				var exactID int64
-				if d.QueryRowContext(ctx, `SELECT id FROM test_principals WHERE task_id=$1 AND vault_account_id=$2 LIMIT 1`, taskID, authFP).Scan(&exactID) == nil && exactID > 0 {
-					principalID = &exactID
-				} else {
-					principalID = &existingID
-				}
+			pid, isNew, reused, capErr := d.upsertGenericPrincipal(ctx, taskID, authFP, roleLabel, principalLabel, authScheme, host, rank)
+			if capErr != nil {
+				return 0, 0, 0, capErr
+			}
+			principalID = &pid
+			if isNew {
+				principalsAdded++
+			}
+			if reused {
+				log.Printf("[auth-matrix] generic principal cap reached for task=%d role=%s: reusing principal %d (dropped mint for fingerprint …%s)", taskID, roleLabel, pid, tailFP(authFP))
 			}
 		}
 		if principalID == nil {
@@ -167,9 +252,14 @@ RETURNING id, (xmax = 0)`,
 
 func (d *DB) planMatrixCellsForHost(ctx context.Context, taskID int64, host string, objectIDs []int64) int {
 	// Load active principals for this task.
+	// DB-10: privilege-diverse + recency-ordered selection instead of the
+	// oldest 12 forever (which permanently froze out any principal minted
+	// after the first dozen). Highest privilege first, then most recently
+	// verified, so every planned matrix spans the roles that matter.
 	pRows, err := d.QueryContext(ctx, `
 SELECT id, task_id, vault_account_id, role_label, tenant_label, privilege_rank, session_status
-FROM test_principals WHERE task_id = $1 AND session_status = 'active' ORDER BY id LIMIT 12`, taskID)
+FROM test_principals WHERE task_id = $1 AND session_status = 'active'
+ORDER BY privilege_rank DESC, last_verified_at DESC NULLS LAST, id DESC LIMIT 12`, taskID)
 	if err != nil {
 		return 0
 	}
@@ -210,6 +300,7 @@ ORDER BY r.id DESC LIMIT 20`, taskID, stripHostPort(host))
 	}
 
 	planned := 0
+	dropped := 0 // DB-10: surface aggregate drop count instead of per-cell log spam
 	for _, oid := range objectIDs {
 		var obj ObservedObject
 		if d.QueryRowContext(ctx, `SELECT id, task_id, object_type, object_identifier, owner_principal_id, tenant_label FROM observed_objects WHERE id=$1`, oid).
@@ -222,23 +313,25 @@ ORDER BY r.id DESC LIMIT 20`, taskID, stripHostPort(host))
 				if cell.Relation == "owner" {
 					continue // only queue cross-principal / unauthenticated authorization tests
 				}
+				// DB-10: ON CONFLICT DO NOTHING against the identity unique
+				// index is race-free; the old NOT EXISTS check let two
+				// concurrent planners both insert and collide on the index.
 				res, ierr := d.ExecContext(ctx, `
 INSERT INTO auth_matrix_cells (task_id, route_id, object_id, actor_principal_id, relation, verdict)
-SELECT $1::bigint, $2::bigint, $3::bigint, $4::bigint, $5::text, 'untested'
-WHERE NOT EXISTS (
-  SELECT 1 FROM auth_matrix_cells
-  WHERE task_id=$1::bigint AND route_id=$2::bigint
-    AND COALESCE(object_id, 0::bigint) = COALESCE($3::bigint, 0::bigint)
-    AND COALESCE(actor_principal_id, 0::bigint) = COALESCE($4::bigint, 0::bigint)
-    AND relation=$5::text
-)`, taskID, cell.RouteID, cell.ObjectID, cell.ActorPrincipalID, cell.Relation)
+VALUES ($1::bigint, $2::bigint, $3::bigint, $4::bigint, $5::text, 'untested')
+ON CONFLICT (route_id, COALESCE(object_id, 0), COALESCE(actor_principal_id, 0), relation) DO NOTHING`,
+					taskID, cell.RouteID, cell.ObjectID, cell.ActorPrincipalID, cell.Relation)
 				if ierr != nil {
+					dropped++
 					log.Printf("[auth-matrix] insert cell task=%d route=%d relation=%s failed: %v", taskID, cell.RouteID, cell.Relation, ierr)
 				} else if n, _ := res.RowsAffected(); n > 0 {
 					planned++
 				}
 			}
 		}
+	}
+	if dropped > 0 {
+		log.Printf("[auth-matrix] task=%d: planned %d cell(s), dropped %d cell insert(s) on error", taskID, planned, dropped)
 	}
 	return planned
 }

@@ -42,45 +42,61 @@ func ParseMissingEvidence(reason string) []string {
 // default empty values are touched.
 func BackfillTriageVerdicts(ctx context.Context, conn *sql.Conn) (int64, error) {
 	var missingUpdated int64
-	rows, err := conn.QueryContext(ctx, `
+	// DB-6: batched drain. Each batch updates rows out of the selection
+	// (missing_evidence leaves '[]'), so re-querying without OFFSET walks the
+	// backlog in bounded chunks instead of loading every legacy row at once.
+	const batchSize = 500
+	const maxBatches = 10000 // safety bound: 5M rows
+	for batch := 0; batch < maxBatches; batch++ {
+		rows, err := conn.QueryContext(ctx, `
 SELECT id, COALESCE(acceptance_reason,'') FROM findings
-WHERE missing_evidence = '[]'::jsonb AND acceptance_reason LIKE '%Missing evidence:%'`)
-	if err != nil {
-		return 0, err
-	}
-	type item struct {
-		id     int64
-		reason string
-	}
-	var todo []item
-	for rows.Next() {
-		var it item
-		if err := rows.Scan(&it.id, &it.reason); err != nil {
-			rows.Close()
-			return 0, err
-		}
-		todo = append(todo, it)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return 0, err
-	}
-	rows.Close()
-	for _, it := range todo {
-		parsed := ParseMissingEvidence(it.reason)
-		if len(parsed) == 0 {
-			continue
-		}
-		payload, mErr := json.Marshal(parsed)
-		if mErr != nil {
-			continue
-		}
-		if _, err := conn.ExecContext(ctx,
-			`UPDATE findings SET missing_evidence=$1::jsonb WHERE id=$2 AND missing_evidence='[]'::jsonb`,
-			string(payload), it.id); err != nil {
+WHERE missing_evidence = '[]'::jsonb AND acceptance_reason LIKE '%Missing evidence:%'
+ORDER BY id LIMIT $1`, batchSize)
+		if err != nil {
 			return missingUpdated, err
 		}
-		missingUpdated++
+		type item struct {
+			id     int64
+			reason string
+		}
+		var todo []item
+		for rows.Next() {
+			var it item
+			if err := rows.Scan(&it.id, &it.reason); err != nil {
+				rows.Close()
+				return missingUpdated, err
+			}
+			todo = append(todo, it)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return missingUpdated, err
+		}
+		rows.Close()
+		if len(todo) == 0 {
+			break
+		}
+		updatedThisBatch := int64(0)
+		for _, it := range todo {
+			parsed := ParseMissingEvidence(it.reason)
+			if len(parsed) == 0 {
+				continue
+			}
+			payload, mErr := json.Marshal(parsed)
+			if mErr != nil {
+				continue
+			}
+			if _, err := conn.ExecContext(ctx,
+				`UPDATE findings SET missing_evidence=$1::jsonb WHERE id=$2 AND missing_evidence='[]'::jsonb`,
+				string(payload), it.id); err != nil {
+				return missingUpdated, err
+			}
+			updatedThisBatch++
+		}
+		missingUpdated += updatedThisBatch
+		if len(todo) < batchSize || updatedThisBatch == 0 {
+			break
+		}
 	}
 
 	// Who/when: the triage event already records the actor and the moment the verdict was

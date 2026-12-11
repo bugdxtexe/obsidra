@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -109,32 +110,81 @@ type DB struct {
 	masterKey []byte
 }
 
+// validDBNameRe is the only shape ensureDatabase will interpolate into a
+// CREATE DATABASE statement (DB-7): a plain SQL identifier. Anything else
+// (hyphens, quotes, semicolons, leading digits) is rejected loudly instead of
+// being string-concatenated into DDL — a crafted DSN previously turned this
+// helper into an injection primitive ("x\"; DROP DATABASE ...").
+var validDBNameRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
+
+func validateDBName(name string) error {
+	if !validDBNameRe.MatchString(name) {
+		return fmt.Errorf("invalid database name %q: must match ^[a-zA-Z_][a-zA-Z0-9_]*$", name)
+	}
+	return nil
+}
+
+// quoteIdent renders a validated identifier as a quoted SQL identifier. The
+// regex above already excludes quotes, but doubling is kept defence-in-depth.
+func quoteIdent(name string) string {
+	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
+}
+
+// isDuplicateDatabase reports PostgreSQL 42P04 (duplicate_database): another
+// instance created the database between our existence check and CREATE.
+func isDuplicateDatabase(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "42P04"
+}
+
+// isUniqueViolation reports PostgreSQL 23505 (unique_violation).
+func isUniqueViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	return errors.As(err, &pgErr) && pgErr.Code == "23505"
+}
+
 // ensureDatabase connects to the postgres system database and creates the target
 // database if it does not exist. dsn must be a postgres:// URL.
+//
+// DB-7: errors are no longer swallowed. An unparseable DSN, an invalid
+// database name, or an unreachable admin database fails Open loudly here
+// instead of surfacing later as an unrelated ping error.
 func ensureDatabase(dsn string) error {
 	u, err := url.Parse(dsn)
 	if err != nil {
-		return nil // unparseable DSN — let the normal Open fail with a clear error
+		return fmt.Errorf("parse DSN for ensureDatabase: %w", err)
 	}
 	dbName := strings.TrimPrefix(u.Path, "/")
 	if dbName == "" || dbName == "postgres" {
 		return nil
+	}
+	if err := validateDBName(dbName); err != nil {
+		return err
 	}
 	// connect to the postgres maintenance database instead
 	adminDSN := *u
 	adminDSN.Path = "/postgres"
 	admin, err := sql.Open("pgx", adminDSN.String())
 	if err != nil {
-		return nil // best-effort; let Open surface the real error
+		return fmt.Errorf("open admin connection for ensureDatabase: %w", err)
 	}
 	defer admin.Close()
 	if err := admin.Ping(); err != nil {
-		return nil
+		return fmt.Errorf("ping admin database for ensureDatabase: %w", err)
 	}
 	var exists bool
-	_ = admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists)
+	if err := admin.QueryRow(`SELECT true FROM pg_database WHERE datname=$1`, dbName).Scan(&exists); err != nil && err != sql.ErrNoRows {
+		return fmt.Errorf("check database %q exists: %w", dbName, err)
+	}
 	if !exists {
-		if _, err := admin.Exec(`CREATE DATABASE "` + dbName + `"`); err != nil {
+		// format('%I') would quote the identifier server-side; CREATE DATABASE
+		// cannot take bind parameters, so the validated+quoted identifier is
+		// interpolated (validateDBName's regex makes this injection-proof,
+		// and quoteIdent doubles any stray quote as defence-in-depth).
+		if _, err := admin.Exec(`CREATE DATABASE ` + quoteIdent(dbName)); err != nil {
+			if isDuplicateDatabase(err) {
+				return nil // a concurrent instance created it first: success
+			}
 			return fmt.Errorf("create database %q: %w", dbName, err)
 		}
 	}

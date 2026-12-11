@@ -5,6 +5,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -173,7 +174,14 @@ func (d Database) buildDSN() string {
 	}
 	ssl := d.SSLMode
 	if ssl == "" {
-		ssl = "disable"
+		// DB-8: a remote database must not silently downgrade to plaintext.
+		// Loopback keeps the historical disable default (local dev PG rarely
+		// has TLS); every non-loopback host defaults to require.
+		if isLoopbackHost(host) {
+			ssl = "disable"
+		} else {
+			ssl = "require"
+		}
 	}
 	u := url.URL{
 		Scheme: "postgres",
@@ -191,11 +199,27 @@ func (d Database) buildDSN() string {
 	return u.String()
 }
 
+// isLoopbackHost reports whether host (bare hostname or IP, no port) is a
+// loopback target: "localhost", a loopback IP literal (127.0.0.0/8, ::1), or
+// empty (buildDSN substitutes 127.0.0.1 before this is consulted).
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(strings.ToLower(host))
+	if h == "localhost" || h == "" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
 // String is a redacted view of the resolved DSN (password masked) for logging.
 func Redact(dsn string) string {
 	u, err := url.Parse(dsn)
 	if err != nil {
-		return dsn
+		// DB-8: an unparseable DSN may still carry a password; never echo it
+		// back into logs. The mask is the only safe answer.
+		return "***"
 	}
 	if u.User != nil {
 		if _, hasPw := u.User.Password(); hasPw {

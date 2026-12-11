@@ -2753,3 +2753,183 @@ CREATE TABLE IF NOT EXISTS finding_cold_reviews (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_finding_cold_reviews_finding ON finding_cold_reviews(finding_id, role, id DESC);
+
+-- =====================================================================
+-- S47. Integrity constraints, pg_trgm indexes & provenance fixes (v47, DB-2/5/6/14/19/20/21)
+-- =====================================================================
+-- Every constraint below is preceded by a pre-clean of rows that would
+-- violate it (DB-6: adding a unique index/constraint on dirty data bricks
+-- the startup retry loop). All statements are idempotent (DROP CONSTRAINT
+-- IF EXISTS + ADD, CREATE ... IF NOT EXISTS) so a crashed/retried migration
+-- converges. Constraint creation runs under the migration lock_timeout.
+
+-- DB-14: trigram indexes for the ILIKE-heavy search paths (assets DSL,
+-- findings queue, bounty program search). pg_trgm is a trusted extension
+-- (PG13+): the database owner can create it without superuser.
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+CREATE INDEX IF NOT EXISTS idx_assets_domain_trgm ON assets USING gin (domain gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_assets_url_trgm ON assets USING gin (url gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_assets_app_name_trgm ON assets USING gin (app_name gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_assets_page_title_trgm ON assets USING gin (page_title gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_findings_name_trgm ON findings USING gin (name gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_findings_summary_trgm ON findings USING gin (summary gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_findings_vulnclass_trgm ON findings USING gin (vulnclass gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_bounty_programs_name_trgm ON bounty_programs USING gin (name gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_bounty_programs_handle_trgm ON bounty_programs USING gin (handle gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_tasks_description_trgm ON tasks USING gin (description gin_trgm_ops);
+CREATE INDEX IF NOT EXISTS idx_task_archives_name_trgm ON task_archives USING gin (task_name gin_trgm_ops);
+
+-- DB-2: at most one link may extend a given prev_hash. With the advisory
+-- xact lock in appendAuditChain this is defence-in-depth: a forked tail now
+-- surfaces as a retryable 23505 instead of a permanently forked chain.
+-- (No pre-clean: duplicate prev_hashes mean the chain already forked;
+-- failing loudly is correct — there is no safe silent dedupe.)
+CREATE UNIQUE INDEX IF NOT EXISTS uq_audit_chain_prev_hash ON audit_chain_log(prev_hash);
+
+-- DB-5: findings integrity. Pre-clean first, then CHECKs + duplicate_of FK.
+UPDATE findings SET status='pending'
+WHERE status NOT IN ('pending','in_progress','confirmed','resolved','fixed','false_positive','ignored','duplicate','risk_accepted','needs_evidence','needs_review','quarantined');
+UPDATE findings SET severity=''
+WHERE severity NOT IN ('','critical','high','medium','low','informational','info');
+UPDATE findings SET verification_status='unverified' WHERE verification_status='';
+UPDATE findings SET verification_status='unverified'
+WHERE verification_status NOT IN ('unverified','verified','blocked','not_assessed','false_positive');
+UPDATE findings SET poe_level=0 WHERE poe_level < 0;
+UPDATE findings SET poe_level=4 WHERE poe_level > 4;
+UPDATE findings SET duplicate_of=NULL WHERE duplicate_of = id;
+UPDATE findings SET duplicate_of=NULL
+WHERE duplicate_of IS NOT NULL AND NOT EXISTS (SELECT 1 FROM findings p WHERE p.id = findings.duplicate_of);
+ALTER TABLE findings DROP CONSTRAINT IF EXISTS ck_findings_status;
+ALTER TABLE findings ADD CONSTRAINT ck_findings_status
+    CHECK (status IN ('pending','in_progress','confirmed','resolved','fixed','false_positive','ignored','duplicate','risk_accepted','needs_evidence','needs_review','quarantined'));
+ALTER TABLE findings DROP CONSTRAINT IF EXISTS ck_findings_severity;
+ALTER TABLE findings ADD CONSTRAINT ck_findings_severity
+    CHECK (severity IN ('','critical','high','medium','low','informational','info'));
+ALTER TABLE findings DROP CONSTRAINT IF EXISTS ck_findings_verification;
+ALTER TABLE findings ADD CONSTRAINT ck_findings_verification
+    CHECK (verification_status IN ('','unverified','verified','blocked','not_assessed','false_positive'));
+ALTER TABLE findings DROP CONSTRAINT IF EXISTS ck_findings_poe;
+ALTER TABLE findings ADD CONSTRAINT ck_findings_poe CHECK (poe_level BETWEEN 0 AND 4);
+ALTER TABLE findings DROP CONSTRAINT IF EXISTS ck_findings_duplicate_not_self;
+ALTER TABLE findings ADD CONSTRAINT ck_findings_duplicate_not_self
+    CHECK (duplicate_of IS NULL OR duplicate_of <> id);
+ALTER TABLE findings DROP CONSTRAINT IF EXISTS fk_findings_duplicate_of;
+ALTER TABLE findings ADD CONSTRAINT fk_findings_duplicate_of
+    FOREIGN KEY (duplicate_of) REFERENCES findings(id) ON DELETE SET NULL;
+
+-- DB-19: exclusions are unique per (task, lower(domain)); dedupe keeping the
+-- earliest row before creating the index.
+DELETE FROM task_scope_exclusion a
+USING task_scope_exclusion b
+WHERE a.task_id = b.task_id AND lower(a.domain) = lower(b.domain) AND a.id > b.id;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_task_scope_exclusion_task_domain
+    ON task_scope_exclusion(task_id, lower(domain));
+
+-- DB-19: task_scope payload CHECK mirroring company_scope (exactly the kind's
+-- payload channel populated, others NULL). Pre-clean deletes malformed rows
+-- (they authorize nothing sane — every reader keys payload off kind).
+DELETE FROM task_scope ts WHERE NOT (
+    (ts.kind = 'company' AND ts.company_id IS NOT NULL AND ts.domain IS NULL AND ts.net IS NULL AND ts.value IS NULL)
+    OR (ts.kind IN ('root_domain','subdomain','dependency') AND ts.domain IS NOT NULL AND ts.company_id IS NULL AND ts.net IS NULL AND ts.value IS NULL)
+    OR (ts.kind IN ('ip','cidr') AND ts.net IS NOT NULL AND ts.company_id IS NULL AND ts.domain IS NULL AND ts.value IS NULL)
+    OR (ts.kind IN ('icp','keyword') AND ts.value IS NOT NULL AND ts.company_id IS NULL AND ts.domain IS NULL AND ts.net IS NULL)
+);
+ALTER TABLE task_scope DROP CONSTRAINT IF EXISTS ck_task_scope_payload;
+ALTER TABLE task_scope ADD CONSTRAINT ck_task_scope_payload CHECK (
+    (kind = 'company' AND company_id IS NOT NULL AND domain IS NULL AND net IS NULL AND value IS NULL)
+    OR (kind IN ('root_domain','subdomain','dependency') AND domain IS NOT NULL AND company_id IS NULL AND net IS NULL AND value IS NULL)
+    OR (kind IN ('ip','cidr') AND net IS NOT NULL AND company_id IS NULL AND domain IS NULL AND value IS NULL)
+    OR (kind IN ('icp','keyword') AND value IS NOT NULL AND company_id IS NULL AND domain IS NULL AND net IS NULL)
+);
+
+-- DB-19: coverage history outcome CHECK, mirroring coverage_ledger. Invalid
+-- historical outcomes are normalized to needs_follow_up (visible, not lost).
+UPDATE coverage_ledger_history SET outcome='needs_follow_up'
+WHERE outcome NOT IN ('reported','no_issue_found','ruled_out','not_applicable','needs_follow_up');
+ALTER TABLE coverage_ledger_history DROP CONSTRAINT IF EXISTS ck_coverage_ledger_history_outcome;
+ALTER TABLE coverage_ledger_history ADD CONSTRAINT ck_coverage_ledger_history_outcome
+    CHECK (outcome IN ('reported','no_issue_found','ruled_out','not_applicable','needs_follow_up'));
+
+-- DB-19: goal_proofs referential integrity. Orphan proofs (node/exploration
+-- already gone) are deleted first — a proof whose evidence node no longer
+-- exists proves nothing. ON DELETE CASCADE: intent cancellation deleting a
+-- proof's nodes removes the now-meaningless proof with them.
+DELETE FROM goal_proofs gp WHERE NOT EXISTS (SELECT 1 FROM explorations e WHERE e.id = gp.exploration_id);
+DELETE FROM goal_proofs gp WHERE NOT EXISTS (SELECT 1 FROM exploration_nodes n WHERE n.id = gp.goal_node_id);
+DELETE FROM goal_proofs gp WHERE NOT EXISTS (SELECT 1 FROM exploration_nodes n WHERE n.id = gp.evidence_node_id);
+ALTER TABLE goal_proofs DROP CONSTRAINT IF EXISTS fk_goal_proofs_exploration;
+ALTER TABLE goal_proofs ADD CONSTRAINT fk_goal_proofs_exploration
+    FOREIGN KEY (exploration_id) REFERENCES explorations(id) ON DELETE CASCADE;
+ALTER TABLE goal_proofs DROP CONSTRAINT IF EXISTS fk_goal_proofs_goal_node;
+ALTER TABLE goal_proofs ADD CONSTRAINT fk_goal_proofs_goal_node
+    FOREIGN KEY (goal_node_id) REFERENCES exploration_nodes(id) ON DELETE CASCADE;
+ALTER TABLE goal_proofs DROP CONSTRAINT IF EXISTS fk_goal_proofs_evidence_node;
+ALTER TABLE goal_proofs ADD CONSTRAINT fk_goal_proofs_evidence_node
+    FOREIGN KEY (evidence_node_id) REFERENCES exploration_nodes(id) ON DELETE CASCADE;
+
+-- DB-19: oob_hits.task_id was a bare BIGINT duplicating the token's task.
+DELETE FROM oob_hits h WHERE NOT EXISTS (SELECT 1 FROM tasks t WHERE t.id = h.task_id);
+ALTER TABLE oob_hits DROP CONSTRAINT IF EXISTS fk_oob_hits_task;
+ALTER TABLE oob_hits ADD CONSTRAINT fk_oob_hits_task
+    FOREIGN KEY (task_id) REFERENCES tasks(id) ON DELETE CASCADE;
+
+-- DB-19: cold-review duplicate_of FK + verdict CHECK. No writer exists yet
+-- (v46 table), so the verdict check enforces non-empty today; the writing
+-- lane must adopt a fixed verdict vocabulary and tighten this CHECK then.
+DELETE FROM finding_cold_reviews WHERE btrim(verdict) = '';
+UPDATE finding_cold_reviews SET duplicate_of=NULL WHERE duplicate_of = finding_id;
+UPDATE finding_cold_reviews cr SET duplicate_of=NULL
+WHERE cr.duplicate_of IS NOT NULL AND NOT EXISTS (SELECT 1 FROM findings f WHERE f.id = cr.duplicate_of);
+ALTER TABLE finding_cold_reviews DROP CONSTRAINT IF EXISTS ck_cold_reviews_verdict;
+ALTER TABLE finding_cold_reviews ADD CONSTRAINT ck_cold_reviews_verdict
+    CHECK (char_length(btrim(verdict)) > 0);
+ALTER TABLE finding_cold_reviews DROP CONSTRAINT IF EXISTS ck_cold_reviews_duplicate_not_self;
+ALTER TABLE finding_cold_reviews ADD CONSTRAINT ck_cold_reviews_duplicate_not_self
+    CHECK (duplicate_of IS NULL OR duplicate_of <> finding_id);
+ALTER TABLE finding_cold_reviews DROP CONSTRAINT IF EXISTS fk_cold_reviews_duplicate_of;
+ALTER TABLE finding_cold_reviews ADD CONSTRAINT fk_cold_reviews_duplicate_of
+    FOREIGN KEY (duplicate_of) REFERENCES findings(id) ON DELETE SET NULL;
+
+-- DB-21: an escalation can never be its own parent.
+UPDATE finding_escalations SET parent_finding=NULL WHERE parent_finding = finding_id;
+ALTER TABLE finding_escalations DROP CONSTRAINT IF EXISTS ck_finding_escalations_parent_not_self;
+ALTER TABLE finding_escalations ADD CONSTRAINT ck_finding_escalations_parent_not_self
+    CHECK (parent_finding IS NULL OR parent_finding <> finding_id);
+
+-- DB-20: the assets.task_ids sync trigger must only delete provenance rows IT
+-- owns (source='system'). It previously deleted every link not in the new
+-- task_ids array, wiping manual/agent/legacy provenance on any task_ids
+-- rewrite. Manual provenance now survives array rewrites.
+CREATE OR REPLACE FUNCTION sync_task_asset_links() RETURNS trigger AS $$
+BEGIN
+    INSERT INTO task_asset_links(task_id, asset_id, source, source_summary)
+    SELECT task.id, NEW.id, 'system', 'linked automatically while the task was running'
+    FROM unnest(NEW.task_ids) AS requested(task_id)
+    JOIN tasks task ON task.id=requested.task_id AND task.deleted_at IS NULL
+    ON CONFLICT (task_id, asset_id) DO NOTHING;
+
+    DELETE FROM task_asset_links link
+    WHERE link.asset_id=NEW.id
+      AND link.source='system'
+      AND NOT (link.task_id=ANY(NEW.task_ids));
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+-- DB-20: soft-deleting a task clears its asset links (all provenance): rows
+-- pointing at a deleted task are noise for every reader, and the FK cascade
+-- only fires on hard DELETE. System links re-derive from assets.task_ids on
+-- the next asset write if the task is ever un-deleted; manual provenance is
+-- re-declared by the caller.
+CREATE OR REPLACE FUNCTION clear_task_asset_links_on_soft_delete() RETURNS trigger AS $$
+BEGIN
+    IF OLD.deleted_at IS NULL AND NEW.deleted_at IS NOT NULL THEN
+        DELETE FROM task_asset_links WHERE task_id = NEW.id;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_tasks_softdelete_clear_links ON tasks;
+CREATE TRIGGER trg_tasks_softdelete_clear_links
+    AFTER UPDATE OF deleted_at ON tasks
+    FOR EACH ROW EXECUTE FUNCTION clear_task_asset_links_on_soft_delete();

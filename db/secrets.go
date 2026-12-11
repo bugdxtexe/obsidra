@@ -144,12 +144,21 @@ func (d *DB) sealJSON(raw json.RawMessage) (json.RawMessage, error) {
 
 // openJSON reverses sealJSON. A JSON object or array is a plaintext config from
 // before the key existed and is returned unchanged.
+//
+// DB-23: a value that LOOKS sealed (a JSON string starting with the enc:v1:
+// prefix, or a truncated quoted form of one) but fails to open is an error —
+// returning the corrupt ciphertext as if it were the config silently breaks
+// the credential. Plaintext objects/arrays still pass through.
 func (d *DB) openJSON(raw json.RawMessage) (json.RawMessage, error) {
 	if len(raw) == 0 {
 		return raw, nil
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err != nil {
+		trimmed := strings.TrimSpace(string(raw))
+		if strings.HasPrefix(trimmed, `"`+sealedSecretPrefix) {
+			return nil, fmt.Errorf("decode sealed JSON secret: %w", err)
+		}
 		return raw, nil
 	}
 	if !isSealed(s) {
@@ -322,10 +331,13 @@ func (d *DB) EncryptPlaintextSecrets() (int, error) {
 		if err != nil {
 			return n, fmt.Errorf("seal setting %s: %w", r.key, err)
 		}
-		if _, err := d.Exec(`UPDATE settings SET value=$2, updated_at=now() WHERE key=$1 AND value=$3`, r.key, sealed, r.value); err != nil {
+		res, err := d.Exec(`UPDATE settings SET value=$2, updated_at=now() WHERE key=$1 AND value=$3`, r.key, sealed, r.value)
+		if err != nil {
 			return n, fmt.Errorf("update setting %s: %w", r.key, err)
 		}
-		n++
+		if affected, rerr := res.RowsAffected(); rerr == nil && affected == 1 {
+			n++
+		}
 	}
 	for _, r := range channelsTodo {
 		sealed, err := sealSecret(d.masterKey, r.config)
@@ -336,10 +348,18 @@ func (d *DB) EncryptPlaintextSecrets() (int, error) {
 		if err != nil {
 			return n, err
 		}
-		if _, err := d.Exec(`UPDATE notification_channels SET config=$2::jsonb WHERE id=$1`, r.id, string(encoded)); err != nil {
+		// DB-23: CAS on the config we read — an unconditional UPDATE would
+		// overwrite an operator edit made between the read and this write
+		// with a sealed copy of the stale config. Count only rows actually
+		// resealed (a lost CAS race means the row changed; a later pass or
+		// the next SaveNotificationChannel will seal the current value).
+		res, err := d.Exec(`UPDATE notification_channels SET config=$2::jsonb WHERE id=$1 AND config::text=$3`, r.id, string(encoded), r.config)
+		if err != nil {
 			return n, fmt.Errorf("update notification channel %d: %w", r.id, err)
 		}
-		n++
+		if affected, rerr := res.RowsAffected(); rerr == nil && affected == 1 {
+			n++
+		}
 	}
 
 	for _, r := range credentialsTodo {
@@ -347,20 +367,26 @@ func (d *DB) EncryptPlaintextSecrets() (int, error) {
 		if err != nil {
 			return n, fmt.Errorf("seal task credential %d: %w", r.id, err)
 		}
-		if _, err := d.Exec(`UPDATE task_credentials SET password=$2 WHERE id=$1 AND password=$3`, r.id, sealed, r.password); err != nil {
+		res, err := d.Exec(`UPDATE task_credentials SET password=$2 WHERE id=$1 AND password=$3`, r.id, sealed, r.password)
+		if err != nil {
 			return n, fmt.Errorf("update task credential %d: %w", r.id, err)
 		}
-		n++
+		if affected, rerr := res.RowsAffected(); rerr == nil && affected == 1 {
+			n++
+		}
 	}
 	for _, p := range todo {
 		sealed, err := sealSecret(d.masterKey, p.plain)
 		if err != nil {
 			return n, fmt.Errorf("seal profile %d: %w", p.id, err)
 		}
-		if _, err := d.Exec(`UPDATE llm_profiles SET api_key=$2 WHERE id=$1 AND api_key=$3`, p.id, sealed, p.plain); err != nil {
+		res, err := d.Exec(`UPDATE llm_profiles SET api_key=$2 WHERE id=$1 AND api_key=$3`, p.id, sealed, p.plain)
+		if err != nil {
 			return n, fmt.Errorf("update profile %d: %w", p.id, err)
 		}
-		n++
+		if affected, rerr := res.RowsAffected(); rerr == nil && affected == 1 {
+			n++
+		}
 	}
 	if n > 0 {
 		log.Printf("[secrets] encrypted %d plaintext secret(s) at rest", n)

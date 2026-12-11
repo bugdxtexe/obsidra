@@ -328,6 +328,15 @@ RETURNING id`, taskID, assetID).Scan(&detachedID)
 	if err != nil {
 		return false, err
 	}
+	if detachedID == assetID {
+		// DB-20: the sync trigger now only rewrites source='system' links to
+		// preserve manual provenance across generic task_ids rewrites, so an
+		// explicit detach must remove the provenance link itself regardless
+		// of source. Idempotent: a missing row is not an error.
+		if _, err := s.db.Exec(`DELETE FROM task_asset_links WHERE task_id=$1 AND asset_id=$2`, taskID, assetID); err != nil {
+			return false, err
+		}
+	}
 	return detachedID == assetID, nil
 }
 

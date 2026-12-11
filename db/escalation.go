@@ -28,6 +28,48 @@ func ValidEscalationStatus(s string) bool {
 	return false
 }
 
+// ErrInvalidEscalationParent is returned when an escalation names itself (or a
+// zero finding) as its parent finding (DB-21).
+var ErrInvalidEscalationParent = errors.New("escalation parent finding must differ from the finding itself")
+
+// ErrEscalationTransitionRefused is returned when a status transition is not
+// in the guard table (DB-21), e.g. resurrecting an already-escalated record.
+var ErrEscalationTransitionRefused = errors.New("escalation status transition refused")
+
+// escalationTransitionAllowed is the DB-21 guard table. `escalated` is
+// terminal (the chain attempt concluded; a new attempt is a new record flow,
+// not a resurrection). `not_escalatable -> candidate` is the deliberate
+// reopen-for-new-capability path (ReopenEscalationsForNewCapability).
+func escalationTransitionAllowed(from, to string) bool {
+	switch from {
+	case EscalationNotEvaluated:
+		switch to {
+		case EscalationCandidateStatus, EscalationNotEscalatable, EscalationNeedsEvidence:
+			return true
+		}
+	case EscalationCandidateStatus:
+		switch to {
+		case EscalationRunning, EscalationNeedsEvidence, EscalationNotEscalatable, EscalationEscalated:
+			return true
+		}
+	case EscalationRunning:
+		switch to {
+		case EscalationEscalated, EscalationNeedsEvidence, EscalationCandidateStatus, EscalationNotEscalatable:
+			return true
+		}
+	case EscalationNeedsEvidence:
+		switch to {
+		case EscalationCandidateStatus, EscalationRunning, EscalationNotEscalatable, EscalationEscalated:
+			return true
+		}
+	case EscalationNotEscalatable:
+		return to == EscalationCandidateStatus
+	case EscalationEscalated:
+		return false
+	}
+	return false
+}
+
 type FindingEscalation struct {
 	FindingID        int64     `json:"finding_id"`
 	Status           string    `json:"status"`
@@ -65,6 +107,11 @@ func (d *DB) UpsertFindingEscalation(e *FindingEscalation) error {
 	if e == nil || e.FindingID <= 0 {
 		return ErrFindingNotFound
 	}
+	// DB-21: a finding can never be its own escalation parent (the schema
+	// CHECK enforces it too; reject here so the error is meaningful).
+	if e.ParentFinding == e.FindingID {
+		return ErrInvalidEscalationParent
+	}
 	if e.Status == "" {
 		e.Status = EscalationNotEvaluated
 	}
@@ -89,8 +136,30 @@ func (d *DB) SetFindingEscalationStatus(findingID int64, status, result string) 
 	if !ValidEscalationStatus(status) {
 		return ErrInvalidEscalationStatus
 	}
-	_, err := d.Exec(`UPDATE finding_escalations SET status=$2,result=$3,updated_at=now() WHERE finding_id=$1`, findingID, status, result)
-	return err
+	// DB-21: read the current status, apply the transition guard table, and
+	// update conditionally on the status we read. A missing escalation row
+	// (0 rows affected) is an error now, not a silent no-op.
+	var current string
+	err := d.QueryRow(`SELECT status FROM finding_escalations WHERE finding_id=$1`, findingID).Scan(&current)
+	if err == sql.ErrNoRows {
+		return ErrFindingNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if current != status && !escalationTransitionAllowed(current, status) {
+		return ErrEscalationTransitionRefused
+	}
+	res, err := d.Exec(`UPDATE finding_escalations SET status=$2,result=$3,updated_at=now() WHERE finding_id=$1 AND status=$4`, findingID, status, result, current)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrEscalationTransitionRefused
+	}
+	return nil
 }
 
 // ReopenEscalationsForNewCapability unlocks up to maxReopen non-critical findings on

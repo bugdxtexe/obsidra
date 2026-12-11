@@ -189,12 +189,43 @@ func (s *ReconStore) Start(run ReconRun) (ReconRun, error) {
 	if run.StartedAt != nil {
 		startedAt = *run.StartedAt
 	}
-	return scanReconRun(s.db.QueryRow(`INSERT INTO recon_source_runs(
+	insert := func() (ReconRun, error) {
+		return scanReconRun(s.db.QueryRow(`INSERT INTO recon_source_runs(
  task_id,source,target,status,cursor,counts,last_error,started_at,finished_at)
 VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7,$8,$9) RETURNING `+reconRunColumns,
-		reconNullableID(run.TaskID), run.Source, run.Target, run.Status, cursor, counts,
-		run.LastError, startedAt, run.FinishedAt,
-	))
+			reconNullableID(run.TaskID), run.Source, run.Target, run.Status, cursor, counts,
+			run.LastError, startedAt, run.FinishedAt,
+		))
+	}
+	created, err := insert()
+	if err == nil {
+		return created, nil
+	}
+	if !isUniqueViolation(err) {
+		return ReconRun{}, err
+	}
+	// DB-22: a crashed predecessor left an active (finished_at IS NULL) run
+	// holding the partial-unique slot forever — every retry 23505'd. Supersede
+	// only STALE active runs: an expired lease, or a never-claimed run started
+	// long ago (5x ReconRunLease). A fresh active run still rejects the second
+	// Start with the original unique violation — superseding a live owner
+	// would fence its in-flight commits away. The superseded run's lease is
+	// cleared; DB-3 fencing stops a still-live zombie owner from committing
+	// against it afterwards.
+	res, serr := s.db.Exec(`UPDATE recon_source_runs
+SET status='superseded', finished_at=now(), lease_owner='', lease_until=NULL,
+    last_error='superseded by a newer run'
+WHERE task_id IS NOT DISTINCT FROM $1 AND source=$2 AND target=$3 AND finished_at IS NULL
+  AND (lease_until < now()
+       OR (lease_until IS NULL AND started_at < now() - interval '10 minutes'))`,
+		reconNullableID(run.TaskID), run.Source, run.Target)
+	if serr != nil {
+		return ReconRun{}, fmt.Errorf("recon start supersede stale run: %w", serr)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ReconRun{}, err
+	}
+	return insert()
 }
 
 func (s *ReconStore) Current(taskID *int64, source, target string) (*ReconRun, error) {
@@ -231,6 +262,53 @@ WHERE id=$1`, run.ID, run.Status, run.LastError, finishedAt)
 	}
 	if count, err := res.RowsAffected(); err != nil || count != 1 {
 		return errors.New("recon finish: run was not updated")
+	}
+	return nil
+}
+
+// ErrReconLeaseLost is returned when a fenced commit/finish finds the run's
+// lease owned by someone else or expired (DB-3): the caller is a stale owner
+// (its process paused past the lease, or the run was superseded/took over)
+// and must stop instead of writing.
+var ErrReconLeaseLost = errors.New("recon run lease no longer held by this owner")
+
+// reconLeaseValid is the pure DB-3 fencing predicate: the caller owns the
+// lease and it has not expired. An unclaimed run (leaseOwner == "") never
+// validates for a fenced write — claim first.
+func reconLeaseValid(owner, leaseOwner string, leaseUntil, now time.Time) bool {
+	if owner == "" || leaseOwner == "" || owner != leaseOwner {
+		return false
+	}
+	return leaseUntil.After(now)
+}
+
+// FinishFenced is Finish plus DB-3 lease fencing: the run must still be
+// leased to owner (lease_until > now) and unfinished, else ErrReconLeaseLost.
+// The recon runner (traffic lane) should call this with its ClaimRun owner.
+func (s *ReconStore) FinishFenced(run ReconRun, owner string) error {
+	if run.ID <= 0 {
+		return errors.New("recon finish: invalid run id")
+	}
+	owner = strings.TrimSpace(owner)
+	if owner == "" {
+		return errors.New("recon finish: owner is required for a fenced finish")
+	}
+	if run.Status == "" {
+		run.Status = "done"
+	}
+	finishedAt := time.Now().UTC()
+	if run.FinishedAt != nil {
+		finishedAt = *run.FinishedAt
+	}
+	res, err := s.db.Exec(`UPDATE recon_source_runs
+SET status=$2,last_error=$3,finished_at=$4
+WHERE id=$1 AND lease_owner=$5 AND lease_until > now() AND finished_at IS NULL`,
+		run.ID, run.Status, run.LastError, finishedAt, owner)
+	if err != nil {
+		return fmt.Errorf("recon finish: %w", err)
+	}
+	if count, err := res.RowsAffected(); err != nil || count != 1 {
+		return ErrReconLeaseLost
 	}
 	return nil
 }
@@ -293,7 +371,28 @@ func (s *ReconStore) Upsert(obs Observation) (Observation, error) {
 
 // CommitBatch locks an unfinished run and writes all observations and the next
 // checkpoint in one transaction. Invalid or late rows leave evidence and cursor unchanged.
+//
+// Deprecated unfenced form: it cannot tell a stale owner (paused past its
+// lease, run taken over or superseded) from the current lease holder. The
+// recon runner should migrate to CommitBatchFenced (DB-3, traffic lane); this
+// form remains for compatibility and performs no lease check.
 func (s *ReconStore) CommitBatch(runID int64, observations []Observation, nextCursor, counts map[string]any) error {
+	return s.commitBatch(runID, "", observations, nextCursor, counts)
+}
+
+// CommitBatchFenced is CommitBatch with DB-3 lease fencing: the run's
+// lease_owner must equal owner and lease_until must be in the future,
+// checked under the row lock inside the same transaction, else
+// ErrReconLeaseLost and nothing is written.
+func (s *ReconStore) CommitBatchFenced(runID int64, owner string, observations []Observation, nextCursor, counts map[string]any) error {
+	owner = strings.TrimSpace(owner)
+	if owner == "" {
+		return errors.New("recon commit: owner is required for a fenced commit")
+	}
+	return s.commitBatch(runID, owner, observations, nextCursor, counts)
+}
+
+func (s *ReconStore) commitBatch(runID int64, owner string, observations []Observation, nextCursor, counts map[string]any) error {
 	if runID <= 0 {
 		return errors.New("recon commit: invalid run id")
 	}
@@ -312,11 +411,22 @@ func (s *ReconStore) CommitBatch(runID int64, observations []Observation, nextCu
 	defer tx.Rollback() //nolint:errcheck
 	var runTaskID sql.NullInt64
 	var finishedAt sql.NullTime
-	if err := tx.QueryRow(`SELECT task_id,finished_at FROM recon_source_runs WHERE id=$1 FOR UPDATE`, runID).Scan(&runTaskID, &finishedAt); err != nil {
+	var leaseOwner string
+	var leaseUntil sql.NullTime
+	if err := tx.QueryRow(`SELECT task_id,finished_at,lease_owner,lease_until FROM recon_source_runs WHERE id=$1 FOR UPDATE`, runID).Scan(&runTaskID, &finishedAt, &leaseOwner, &leaseUntil); err != nil {
 		return fmt.Errorf("recon commit run: %w", err)
 	}
 	if finishedAt.Valid {
 		return errors.New("recon commit: run is already finished")
+	}
+	if owner != "" {
+		until := time.Time{}
+		if leaseUntil.Valid {
+			until = leaseUntil.Time
+		}
+		if !reconLeaseValid(owner, leaseOwner, until, time.Now()) {
+			return ErrReconLeaseLost
+		}
 	}
 	for _, obs := range observations {
 		if !observationTaskMatches(obs.TaskID, runTaskID) {

@@ -843,6 +843,68 @@ type MCPServer struct {
 	Tools     []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
 }
 
+// sealMCPEnvJSON seals each string VALUE of an MCP env JSON object with the
+// enc:v1: prefix (DB-4), keeping the JSONB-object shape so existing readers
+// that expect map[string]string keep working after opening. Without a master
+// key the document is stored unchanged (historical plaintext behaviour).
+// Non-object documents and non-string values pass through untouched.
+func (d *DB) sealMCPEnvJSON(raw []byte) ([]byte, error) {
+	if len(raw) == 0 || !d.HasMasterKey() {
+		return raw, nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return raw, nil // not a JSON object: leave for the column to reject/handle
+	}
+	changed := false
+	for k, v := range obj {
+		s, ok := v.(string)
+		if !ok || s == "" || isSealed(s) {
+			continue
+		}
+		sealed, err := sealSecret(d.masterKey, s)
+		if err != nil {
+			return nil, fmt.Errorf("seal mcp env value %s: %w", k, err)
+		}
+		obj[k] = sealed
+		changed = true
+	}
+	if !changed {
+		return raw, nil
+	}
+	return json.Marshal(obj)
+}
+
+// openMCPEnvJSON reverses sealMCPEnvJSON. Values without the enc:v1: prefix
+// are legacy plaintext and pass through (backward compatible read); a sealed
+// value that fails to open is an error, never silently served as ciphertext.
+func (d *DB) openMCPEnvJSON(raw []byte) ([]byte, error) {
+	if len(raw) == 0 {
+		return raw, nil
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return raw, nil
+	}
+	changed := false
+	for k, v := range obj {
+		s, ok := v.(string)
+		if !ok || !isSealed(s) {
+			continue
+		}
+		plain, err := openSecret(d.masterKey, s)
+		if err != nil {
+			return nil, fmt.Errorf("open mcp env value %s: %w", k, err)
+		}
+		obj[k] = plain
+		changed = true
+	}
+	if !changed {
+		return raw, nil
+	}
+	return json.Marshal(obj)
+}
+
 func (d *DB) ListMCP() ([]*MCPServer, error) {
 	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure FROM mcp_servers ORDER BY id`)
 	if err != nil {
@@ -856,7 +918,12 @@ func (d *DB) ListMCP() ([]*MCPServer, error) {
 			rows.Close()
 			return nil, err
 		}
-		m.Args, m.Env = json.RawMessage(args), json.RawMessage(env)
+		openedEnv, err := d.openMCPEnvJSON(env)
+		if err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("mcp server %s env: %w", m.Name, err)
+		}
+		m.Args, m.Env = json.RawMessage(args), json.RawMessage(openedEnv)
 		out = append(out, &m)
 	}
 	if err := rows.Err(); err != nil {
@@ -940,13 +1007,20 @@ func (d *DB) SaveMCP(m *MCPServer) (int64, error) {
 	if env == "" {
 		env = "{}"
 	}
+	// DB-4: seal env values at rest (transparent to callers: ListMCP opens
+	// them back to a plain map[string]string env document).
+	sealedEnv, err := d.sealMCPEnvJSON([]byte(env))
+	if err != nil {
+		return 0, err
+	}
+	env = string(sealedEnv)
 	if m.ID == 0 {
 		var id int64
 		err := d.QueryRow(`INSERT INTO mcp_servers(name,transport,command,args,env,url,enabled,insecure) VALUES ($1,$2,NULLIF($3,''),$4,$5,NULLIF($6,''),$7,$8) RETURNING id`,
 			m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure).Scan(&id)
 		return id, err
 	}
-	_, err := d.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8 WHERE id=$9`,
+	_, err = d.Exec(`UPDATE mcp_servers SET name=$1,transport=$2,command=NULLIF($3,''),args=$4,env=$5,url=NULLIF($6,''),enabled=$7,insecure=$8 WHERE id=$9`,
 		m.Name, m.Transport, m.Command, args, env, m.URL, m.Enabled, m.Insecure, m.ID)
 	return m.ID, err
 }

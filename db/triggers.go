@@ -144,6 +144,37 @@ ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value`, key, value)
 	return err
 }
 
+// SetSchedStateIfCurrent advances a scheduler watermark only if the stored
+// value still equals expected (DB-18 CAS). Expected "" means "key absent":
+// the insert wins only when no row exists. Returns false (no error) when a
+// concurrent replica already advanced the watermark — the caller must then
+// re-read and re-decide instead of double-firing. This is the helper the
+// server scheduler should use in place of blind SetSchedState writes
+// (server/ wiring is another lane's job; see the pass report).
+func (d *DB) SetSchedStateIfCurrent(key, expected, value string) (bool, error) {
+	var res sql.Result
+	var err error
+	if expected == "" {
+		res, err = d.Exec(`INSERT INTO scheduler_state(key,value) VALUES ($1,$2)
+ON CONFLICT (key) DO NOTHING`, key, value)
+	} else {
+		res, err = d.Exec(`UPDATE scheduler_state SET value=$3 WHERE key=$1 AND value=$2`, key, expected, value)
+	}
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
+}
+
+// schedEventBatchLimit bounds one New*Since drain (DB-18). The scheduler
+// advances its watermark to the last returned id and polls again, so a large
+// backlog drains over successive polls instead of one unbounded query.
+const schedEventBatchLimit = 1000
+
 // ---------- event queries (cross-exploration, for the scheduler) ----------
 
 // TaskEvent is a finding/goal event carrying the owning task's info, used to
@@ -169,7 +200,7 @@ func (d *DB) NewFindingsSince(lastID int64) ([]TaskEvent, error) {
 SELECT n.id, t.id, t.description, t.goal, n.payload
 FROM exploration_nodes n JOIN tasks t ON t.exploration_id = n.exploration_id
 WHERE n.kind='finding' AND n.id > $1 AND t.deleted_at IS NULL
-ORDER BY n.id`, lastID)
+ORDER BY n.id LIMIT $2`, lastID, schedEventBatchLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -195,7 +226,7 @@ func (d *DB) TimedOutTasksSince(lastID int64) ([]TaskEvent, error) {
 	rows, err := d.Query(`
 SELECT id, description, goal FROM tasks
 WHERE status='timeout' AND deleted_at IS NULL AND id > $1
-ORDER BY id`, lastID)
+ORDER BY id LIMIT $2`, lastID, schedEventBatchLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +251,7 @@ func (d *DB) NewTasksSince(lastID int64) ([]TaskEvent, error) {
 	rows, err := d.Query(`
 SELECT id, description, goal FROM tasks
 WHERE deleted_at IS NULL AND id > $1
-ORDER BY id`, lastID)
+ORDER BY id LIMIT $2`, lastID, schedEventBatchLimit)
 	if err != nil {
 		return nil, err
 	}
@@ -251,7 +282,7 @@ FROM activity r
 JOIN tasks t ON t.exploration_id = r.exploration_id
 LEFT JOIN activity u ON u.exploration_id = r.exploration_id AND u.tool_use_id = r.tool_use_id AND u.kind='tool_use'
 WHERE r.kind='tool_result' AND r.id > $1 AND r.tool <> '' AND t.deleted_at IS NULL
-ORDER BY r.id`, lastID)
+ORDER BY r.id LIMIT $2`, lastID, schedEventBatchLimit)
 	if err != nil {
 		return nil, err
 	}

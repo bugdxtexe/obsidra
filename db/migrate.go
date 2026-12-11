@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"time"
@@ -25,7 +27,8 @@ import (
 // database (a new column, constraint, index or trigger, or a data backfill) and bump
 // schemaVersion. Even a new CREATE TABLE IF NOT EXISTS needs a bump: a database created
 // before it must run the script once more to get the table.
-const schemaVersion = 46 // 46: factory_metrics on task_reviews + evidence-gated target_learnings + finding_cold_reviews
+const schemaVersion = 48 // 47: integrity constraints (findings status/severity/verification/poe CHECKs + duplicate_of FK, audit_chain UNIQUE(prev_hash), exclusions UNIQUE, task_scope payload CHECK, goal_proofs/oob_hits/cold_reviews FKs, coverage-history outcome CHECK, escalation parent CHECK), pg_trgm + GIN indexes, sync-trigger provenance fix; 48: findings verification CHECK also allows legacy '' (unset, e.g. pre-column archive restores)
+// 46: factory_metrics on task_reviews + evidence-gated target_learnings + finding_cold_reviews
 // 45: hypotheses close/reopen lifecycle columns (close_reason, new_evidence, reopen_reason)
 // 44: capability_gates + seeded_principals (generic authz provenance)
 // 41: canonical_routes, canonical_inputs, test_principals, observed_objects, auth_matrix_cells, hypotheses
@@ -60,6 +63,40 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
 )`
 
+// migrationLockTimeout bounds how long DDL waits for a table lock before
+// failing (DB-6): without it a migration either blocks every other process
+// indefinitely behind ACCESS EXCLUSIVE locks or deadlocks into the retry loop.
+// 30s is long enough for ordinary concurrent transactions to drain.
+const migrationLockTimeout = "30s"
+
+// schemaChecksum is the SHA-256 of the embedded schema.sql this binary
+// carries (DB-6). Recording it per version makes an edited schema.sql without
+// a version bump visible: the stored checksum for the current version will
+// not match a binary whose schema.sql was edited silently.
+func schemaChecksum() string {
+	h := sha256.Sum256([]byte(schemaSQL))
+	return hex.EncodeToString(h[:])
+}
+
+// ensureSchemaChecksumColumn adds the checksum column to a ledger created by
+// an older binary. It checks information_schema first so the steady-state
+// path (already at schemaVersion) performs no DDL at all.
+func ensureSchemaChecksumColumn(ctx context.Context, conn *sql.Conn) error {
+	var exists bool
+	if err := conn.QueryRowContext(ctx, `
+SELECT EXISTS (SELECT 1 FROM information_schema.columns
+WHERE table_name='schema_migrations' AND column_name='checksum')`).Scan(&exists); err != nil {
+		return fmt.Errorf("check schema_migrations.checksum: %w", err)
+	}
+	if exists {
+		return nil
+	}
+	if _, err := conn.ExecContext(ctx, `ALTER TABLE schema_migrations ADD COLUMN IF NOT EXISTS checksum TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("add schema_migrations.checksum: %w", err)
+	}
+	return nil
+}
+
 // applySchemaMigration runs the schema DDL only when the database is behind.
 //
 // The caller must already hold the schema-migration advisory lock (see
@@ -70,13 +107,39 @@ func applySchemaMigration(ctx context.Context, conn *sql.Conn) error {
 	if _, err := conn.ExecContext(ctx, schemaMigrationsDDL); err != nil {
 		return fmt.Errorf("create schema_migrations: %w", err)
 	}
+	if err := ensureSchemaChecksumColumn(ctx, conn); err != nil {
+		return err
+	}
 	var stored int
 	if err := conn.QueryRowContext(ctx, `SELECT COALESCE(max(version), 0) FROM schema_migrations`).Scan(&stored); err != nil {
 		return fmt.Errorf("read schema version: %w", err)
 	}
-	if stored >= schemaVersion {
+	if stored > schemaVersion {
+		// DB-6 downgrade guard: a newer database than this binary understands
+		// must fail loudly. Silently running an older schema over it (the old
+		// stored>=version early-return) diverges the two silently.
+		return fmt.Errorf("database schema version %d is newer than this binary's schema version %d: refusing to run (downgrade guard) — upgrade the binary or restore that database", stored, schemaVersion)
+	}
+	// DB-6: record/compare the schema.sql checksum for the version we run.
+	// A mismatch at the SAME version means schema.sql was edited without a
+	// bump (or the database was migrated by a different build): warn loudly
+	// in the log; the recorded value takes over on the next real migration.
+	if stored == schemaVersion {
+		var recorded string
+		_ = conn.QueryRowContext(ctx, `SELECT COALESCE(checksum,'') FROM schema_migrations WHERE version=$1`, stored).Scan(&recorded)
+		if recorded != "" && recorded != schemaChecksum() {
+			log.Printf("[migrate] WARNING: schema.sql checksum mismatch at version %d (stored %s…, binary %s…): schema.sql was likely edited without bumping schemaVersion", stored, recorded[:minInt(12, len(recorded))], schemaChecksum()[:12])
+		}
 		return nil // steady state: no DDL, no table locks
 	}
+	// Bound lock waits for the whole migration on this pinned connection, then
+	// restore the session default before the connection returns to the pool.
+	if _, err := conn.ExecContext(ctx, `SET lock_timeout = '`+migrationLockTimeout+`'`); err != nil {
+		return fmt.Errorf("set migration lock_timeout: %w", err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.Background(), `RESET lock_timeout`)
+	}()
 	if err := applySchemaWithRetry(ctx, conn, time.Sleep); err != nil {
 		return err
 	}
@@ -97,7 +160,7 @@ func applySchemaMigration(ctx context.Context, conn *sql.Conn) error {
 	} else if n > 0 {
 		log.Printf("[migrate] shortened %d finding title(s) recorded before the title rule", n)
 	}
-	if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, schemaVersion); err != nil {
+	if _, err := conn.ExecContext(ctx, `INSERT INTO schema_migrations (version, checksum) VALUES ($1, $2)`, schemaVersion, schemaChecksum()); err != nil {
 		return fmt.Errorf("record schema version: %w", err)
 	}
 	return nil

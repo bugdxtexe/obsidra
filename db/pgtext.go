@@ -5,6 +5,19 @@ import (
 	"strings"
 )
 
+// escapeLikePattern backslash-escapes LIKE/ILIKE metacharacters (DB-14) so a
+// user-supplied search value can never act as a wildcard: \ -> \\, % -> \%,
+// _ -> \_. Pair with ESCAPE '\' (PostgreSQL's default) in the query.
+func escapeLikePattern(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+// likeContains builds the "%value%" pattern argument for a substring ILIKE
+// on an already-escaped-as-literal value.
+func likeContains(s string) string {
+	return "%" + escapeLikePattern(s) + "%"
+}
+
 // stringArray scans a Postgres text[] value delivered by pgx stdlib through
 // database/sql, where arrays arrive in their text form ("{idor,ssrf}") instead
 // of decoding into a slice. canonical_surface_matrix returned the raw scan error
