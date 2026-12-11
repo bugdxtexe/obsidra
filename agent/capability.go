@@ -481,3 +481,16 @@ func (t *ToolSet) autoRecordCapabilities(provingNodeID int64, summary, detail, v
 	}
 	return added
 }
+
+// AutoRecordCapabilitiesForFinding re-drives capability auto-extraction for a
+// finding whose triage status just became deliverable. Fresh filings are
+// pending, so the filing-time auto-record intentionally records nothing
+// (AG-1 fail-closed gate); the server triage-confirmation path calls this
+// after marking a finding accepted. Best-effort: returns the count added.
+func AutoRecordCapabilitiesForFinding(ts *db.ExplorationStore, taskID, provingNodeID int64, summary, detail, vulnClass string) int {
+	if ts == nil || provingNodeID <= 0 {
+		return 0
+	}
+	t := &ToolSet{ts: ts, taskID: taskID}
+	return t.autoRecordCapabilities(provingNodeID, summary, detail, vulnClass, "observed", true, nil, nil)
+}

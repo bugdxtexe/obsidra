@@ -72,6 +72,26 @@ func TestPollLoopResetOnWriteAndOnError(t *testing.T) {
 	}
 }
 
+// Repeated identical error results interleaved with sleep are also a poll
+// loop (e.g. spinning on a sandbox refusal); a changing error is progress.
+func TestPollLoopDetectedOnRepeatedIdenticalErrors(t *testing.T) {
+	d := newPollLoopDetector()
+	poll := `{"command":"curl -s https://target.test/status"}`
+	sleep := `{"command":"sleep 5"}`
+	out := "Error: sandbox requested (uid 20055) but server euid is 501, not root; refusing to run unconfined"
+	var detected bool
+	for i := 0; i < 4 && !detected; i++ {
+		d.onToolUse("s"+string(rune('a'+i)), "Bash", sleep)
+		d.onToolUse("p"+string(rune('a'+i)), "Bash", poll)
+		if d.onToolResult("p"+string(rune('a'+i)), out, true) {
+			detected = true
+		}
+	}
+	if !detected {
+		t.Fatal("repeated identical error polls with sleep must be detected as a poll loop")
+	}
+}
+
 func TestWorkerExecuteCancelsOnPollLoop(t *testing.T) {
 	oldAug := CurrentToolAugment()
 	oldRes := CurrentToolResolve()

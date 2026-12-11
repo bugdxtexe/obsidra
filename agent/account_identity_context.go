@@ -18,10 +18,11 @@ import "obsidra/account"
 // mode so ordinary tasks pay nothing, and fails closed: an unreadable identity or family
 // renders nothing rather than inventing a mode the store did not confirm.
 func testAccountIdentityBlock(taskID int64) string {
-	if taskID <= 0 || AccountIdentityForTask == nil {
+	identityForTask := CurrentAccountIdentityForTask()
+	if taskID <= 0 || identityForTask == nil {
 		return ""
 	}
-	mode, err := AccountIdentityForTask(taskID)
+	mode, err := identityForTask(taskID)
 	if err != nil {
 		return ""
 	}
@@ -30,8 +31,8 @@ func testAccountIdentityBlock(taskID int64) string {
 		return ""
 	}
 	family := account.AliasFamilyHackerOne
-	if AccountAliasFamilyForTask != nil {
-		if selected, ferr := AccountAliasFamilyForTask(taskID); ferr == nil {
+	if aliasFamilyForTask := CurrentAccountAliasFamilyForTask(); aliasFamilyForTask != nil {
+		if selected, ferr := aliasFamilyForTask(taskID); ferr == nil {
 			if parsed, nerr := account.NormalizeAliasFamily(selected); nerr == nil {
 				family = parsed
 			}

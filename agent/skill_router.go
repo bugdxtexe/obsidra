@@ -72,7 +72,7 @@ func loadSkillCatalogIndex(root string) []skillCatalogMeta {
 		}
 		head := string(raw)
 		if len(head) > 1024 {
-			head = head[:1024]
+			head = runeBoundaryHead(head, 1024)
 		}
 		// Keep frontmatter (or first 512 bytes) for fast, low-noise keyword scoring.
 		if strings.HasPrefix(head, "---") {
@@ -80,7 +80,7 @@ func loadSkillCatalogIndex(root string) []skillCatalogMeta {
 				head = head[3 : 3+end]
 			}
 		} else if len(head) > 512 {
-			head = head[:512]
+			head = runeBoundaryHead(head, 512)
 		}
 		hay := strings.ToLower(strings.ReplaceAll(slug, "-", " ") + " " + head)
 		idx = append(idx, skillCatalogMeta{Slug: slug, Haystack: hay})
@@ -283,7 +283,7 @@ func loadSkillDigest(root, slug string, maxChars int) string {
 		return ""
 	}
 	if maxChars > 0 && len(text) > maxChars {
-		cut := text[:maxChars]
+		cut := runeBoundaryHead(text, maxChars)
 		if nl := strings.LastIndexByte(cut, '\n'); nl > maxChars/2 {
 			cut = cut[:nl]
 		}
@@ -331,6 +331,45 @@ func routeWorkerSkillsBlock(intent *db.Node) string {
 	return sb.String()
 }
 
+// segmentTokens splits a path template, authority, or content type into
+// lowercase alphanumeric segment tokens (AG-9): matching is segment-wise, so
+// "/returns-policy" yields {returns, policy} — never the substring "return" —
+// and "author.example.com" yields {author, example, com}, never "auth".
+func segmentTokens(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, tok := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	}) {
+		if tok != "" {
+			out[tok] = true
+		}
+	}
+	return out
+}
+
+// segmentMatch reports whether any wanted token appears as a whole segment
+// token. Plain plurals tolerate ("webhooks" matches "webhook"), except the
+// strict tokens return/next/plan which require exact segment equality —
+// their plural/derived forms (returns, planet) are the classic false hits.
+func segmentMatch(tokens map[string]bool, wants ...string) bool {
+	for _, w := range wants {
+		if tokens[w] {
+			return true
+		}
+		switch w {
+		case "return", "next", "plan":
+			continue
+		}
+		if tokens[w+"s"] {
+			return true
+		}
+		if strings.HasSuffix(w, "s") && tokens[w[:len(w)-1]] {
+			return true
+		}
+	}
+	return false
+}
+
 // RecommendUntestedClasses inspects observed canonical routes for a task and returns
 // modern high-EV bug-bounty classes that fit observed target signals yet have not
 // been covered across matching routes/hosts.
@@ -342,6 +381,15 @@ func RecommendUntestedClasses(routes []db.CanonicalRoute, dispatched map[string]
 // (when present) and distinct matching hosts (when inputs are absent), so dispatching
 // a class once on one host never suppresses recommendations for untouched hosts/routes.
 func RecommendUntestedClassesForSurface(routes []db.CanonicalRoute, inputs []db.CanonicalInput, dispatched map[string]int) []map[string]string {
+	return RecommendUntestedClassesForSurfaceDispatched(routes, inputs, dispatched, nil)
+}
+
+// RecommendUntestedClassesForSurfaceDispatched is RecommendUntestedClassesForSurface
+// with per-host dispatched counts (dispatchedByHost[class][host]): an
+// input-less matching route stays recommendable until its own host has a
+// dispatch for the class (AG-9). A nil dispatchedByHost falls back to the
+// legacy global-count comparison against distinct matching hosts.
+func RecommendUntestedClassesForSurfaceDispatched(routes []db.CanonicalRoute, inputs []db.CanonicalInput, dispatched map[string]int, dispatchedByHost map[string]map[string]int) []map[string]string {
 	if len(routes) == 0 {
 		return nil
 	}
@@ -358,65 +406,52 @@ func RecommendUntestedClassesForSurface(routes []db.CanonicalRoute, inputs []db.
 	}
 
 	for _, r := range routes {
-		p := strings.ToLower(r.PathTemplate)
-		a := strings.ToLower(r.Authority)
+		seg := segmentTokens(r.PathTemplate)
+		host := segmentTokens(r.Authority)
 		m := strings.ToUpper(r.Method)
-		ct := strings.ToLower(r.ContentType)
+		ct := segmentTokens(r.ContentType)
+		mutating := m == "POST" || m == "PUT" || m == "PATCH"
 
-		if strings.Contains(p, "oauth") || strings.Contains(p, "authorize") || strings.Contains(p, "callback") || strings.Contains(p, "sso") || strings.Contains(p, "oidc") || strings.Contains(a, "auth") {
+		if segmentMatch(seg, "oauth", "authorize", "callback", "sso", "oidc") || segmentMatch(host, "auth") {
 			recordMatch("oauth-oidc", r)
 		}
-		if strings.Contains(p, "graphql") || strings.Contains(ct, "graphql") {
+		if segmentMatch(seg, "graphql") || segmentMatch(ct, "graphql") {
 			recordMatch("graphql", r)
 		}
-		if (m == "POST" || m == "PUT" || m == "PATCH") &&
-			(strings.Contains(p, "transfer") || strings.Contains(p, "redeem") || strings.Contains(p, "coupon") ||
-				strings.Contains(p, "billing") || strings.Contains(p, "credit") || strings.Contains(p, "checkout") ||
-				strings.Contains(p, "invite") || strings.Contains(p, "enrol") || strings.Contains(p, "claim") || strings.Contains(p, "order")) {
+		if mutating && segmentMatch(seg, "transfer", "redeem", "coupon", "billing", "credit", "checkout", "invite", "enrol", "claim", "order") {
 			recordMatch("race-condition", r)
 		}
-		if (m == "PUT" || m == "PATCH" || m == "POST") &&
-			(strings.Contains(p, "profile") || strings.Contains(p, "account") || strings.Contains(p, "user") ||
-				strings.Contains(p, "member") || strings.Contains(p, "org") || strings.Contains(p, "team") || strings.Contains(p, "settings")) {
+		if mutating && segmentMatch(seg, "profile", "account", "user", "member", "org", "team", "settings") {
 			recordMatch("mass-assignment", r)
 		}
-		if strings.Contains(p, "upload") || strings.Contains(p, "import") || strings.Contains(p, "avatar") || strings.Contains(p, "attachment") || strings.Contains(ct, "multipart") {
+		if segmentMatch(seg, "upload", "import", "avatar", "attachment") || segmentMatch(ct, "multipart") {
 			recordMatch("file-upload", r)
 		}
-		if strings.Contains(a, "cdn") || strings.Contains(a, "cloudfront") || strings.Contains(a, "vercel") || strings.Contains(a, "fastly") || strings.Contains(p, "/static") || strings.Contains(p, "/assets") {
+		if segmentMatch(host, "cdn", "cloudfront", "vercel", "fastly") || segmentMatch(seg, "static", "assets") {
 			recordMatch("cache-poisoning", r)
 		}
-		if strings.Contains(p, "redirect") || strings.Contains(p, "return") || strings.Contains(p, "next") || strings.Contains(p, "login") {
+		if segmentMatch(seg, "redirect", "return", "next", "login") {
 			recordMatch("open-redirect", r)
 		}
-		if strings.Contains(p, "{") || strings.Contains(p, "/users/") || strings.Contains(p, "/orders/") ||
-			strings.Contains(p, "/orgs/") || strings.Contains(p, "/projects/") || strings.Contains(p, "/tenants/") ||
-			strings.Contains(p, "/invoices/") || strings.Contains(p, "/stores/") {
+		if strings.Contains(r.PathTemplate, "{") || segmentMatch(seg, "users", "orders", "orgs", "projects", "tenants", "invoices", "stores") {
 			recordMatch("idor", r)
 		}
-		if strings.Contains(p, "billing") || strings.Contains(p, "payment") || strings.Contains(p, "checkout") ||
-			strings.Contains(p, "subscription") || strings.Contains(p, "plan") || strings.Contains(p, "quota") ||
-			strings.Contains(p, "credit") || strings.Contains(p, "refund") || strings.Contains(p, "price") {
+		if segmentMatch(seg, "billing", "payment", "checkout", "subscription", "plan", "quota", "credit", "refund", "price") {
 			recordMatch("payment-bypass", r)
 		}
-		if strings.Contains(p, "webhook") || strings.Contains(p, "fetch") || strings.Contains(p, "proxy") ||
-			strings.Contains(p, "import") || strings.Contains(p, "export") || strings.Contains(p, "pdf") ||
-			strings.Contains(p, "render") || strings.Contains(p, "preview") {
+		if segmentMatch(seg, "webhook", "fetch", "proxy", "import", "export", "pdf", "render", "preview") {
 			recordMatch("ssrf", r)
 		}
-		if strings.Contains(p, "saml") || strings.Contains(p, "assertion") {
+		if segmentMatch(seg, "saml", "assertion") {
 			recordMatch("saml", r)
 		}
-		if strings.Contains(p, "/ws") || strings.Contains(p, "socket") {
+		if segmentMatch(seg, "ws", "socket") {
 			recordMatch("websocket", r)
 		}
-		if strings.Contains(p, "/ai") || strings.Contains(p, "/assistant") || strings.Contains(p, "/copilot") ||
-			strings.Contains(p, "/sidekick") || strings.Contains(p, "/chat") || strings.Contains(p, "/llm") ||
-			strings.Contains(p, "/completions") || strings.Contains(p, "/agent") {
+		if segmentMatch(seg, "ai", "assistant", "copilot", "sidekick", "chat", "llm", "completions", "agent") {
 			recordMatch("prompt-injection", r)
 		}
-		if strings.Contains(p, "search") || strings.Contains(p, "filter") || strings.Contains(p, "query") ||
-			strings.Contains(p, "report") || strings.Contains(p, "sort") {
+		if segmentMatch(seg, "search", "filter", "query", "report", "sort") {
 			recordMatch("sqli", r)
 		}
 	}
@@ -434,27 +469,44 @@ func RecommendUntestedClassesForSurface(routes []db.CanonicalRoute, inputs []db.
 		if len(rs) == 0 {
 			return false, 0
 		}
-		// When canonical inputs exist for matching routes, trust per-input tested_classes.
-		sawInputs := false
+		// Per-input tested_classes are ground truth where inputs exist; a
+		// matching route with NO canonical inputs is still untested surface
+		// (AG-9) — it stays recommendable until its own host is dispatched
+		// for the class (per-host sets) or, in legacy global-count mode,
+		// until the dispatch count covers every distinct matching host.
 		untestedInputs := 0
 		hosts := map[string]bool{}
+		inputlessHosts := map[string]bool{}
 		for _, r := range rs {
-			if h := strings.ToLower(strings.TrimSpace(r.Authority)); h != "" {
+			h := strings.ToLower(strings.TrimSpace(r.Authority))
+			if h != "" {
 				hosts[h] = true
 			}
 			if ins := inputsByRoute[r.ID]; len(ins) > 0 {
-				sawInputs = true
 				for _, in := range ins {
 					if !inputHasClass(in, class) {
 						untestedInputs++
 					}
 				}
+			} else {
+				inputlessHosts[h] = true
 			}
 		}
-		if sawInputs {
-			return untestedInputs > 0, untestedInputs
+		if untestedInputs > 0 {
+			return true, untestedInputs
 		}
-		// Without canonical inputs, require at least one dispatch per distinct matching host.
+		if len(inputlessHosts) == 0 {
+			return false, 0
+		}
+		if dispatchedByHost != nil {
+			rem := 0
+			for h := range inputlessHosts {
+				if dispatchedByHost[class][h] == 0 {
+					rem++
+				}
+			}
+			return rem > 0, rem
+		}
 		targetCount := len(hosts)
 		if targetCount < 1 {
 			targetCount = 1

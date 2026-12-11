@@ -91,9 +91,13 @@ func (d *pollLoopDetector) onToolResult(toolUseID, output string, isError bool) 
 	defer d.mu.Unlock()
 	sig, ok := d.pending[toolUseID]
 	delete(d.pending, toolUseID)
-	if !ok || isError {
+	if !ok {
 		return false
 	}
+	// Identical repeated ERROR results count as poll repeats too (GD-14
+	// fallout): with fail-closed sandboxing a poll can spin on the same
+	// refusal forever, which is the same loop pathology. A *changing* error
+	// still resets below via the hash mismatch. (isError no longer gates.)
 	normOut := strings.TrimSpace(untrustedFenceRe.ReplaceAllString(output, ""))
 	h := sha256.Sum256([]byte(normOut))
 	respHash := hex.EncodeToString(h[:])

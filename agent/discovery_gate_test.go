@@ -50,7 +50,7 @@ func TestRecordCoverageRequiresFiveCheckDiscoveryArtifactBeforeRouteExhaustion(t
 		"risk_area": "route_discovery",
 		"outcome": "no_issue_found",
 		"discovery_artifact": {
-			"wordlist_run": {"wordlist": "skills/api-recon/wordlists/api.txt", "entries_tested": 120},
+			"wordlist_run": {"wordlist": "skills/api-recon/wordlists/api.txt", "entries_tested": 120, "traffic_ids": ["tx-wordlist-1"]},
 			"nested_paths": []
 		}
 	}`), nil)
@@ -64,7 +64,7 @@ func TestRecordCoverageRequiresFiveCheckDiscoveryArtifactBeforeRouteExhaustion(t
 		"risk_area": "route_discovery",
 		"outcome": "no_issue_found",
 		"discovery_artifact": {
-			"wordlist_run": {"wordlist": "skills/api-recon/wordlists/api.txt", "entries_tested": 500, "discovered": ["/api/v1/contacts"]},
+			"wordlist_run": {"wordlist": "skills/api-recon/wordlists/api.txt", "entries_tested": 500, "discovered": ["/api/v1/contacts"], "traffic_ids": ["tx-wordlist-1", "tx-wordlist-2"]},
 			"nested_paths": ["/api/v1/contacts/{id}", "/api/v1/contacts/{id}/notes"],
 			"parameters_tested": ["id", "q", "limit"],
 			"method_matrix": ["GET", "POST", "PUT", "DELETE"],

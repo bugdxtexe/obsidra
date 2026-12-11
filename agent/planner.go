@@ -42,7 +42,10 @@ func plannerRoundBudget(tc TaskClock) (time.Duration, bool) {
 // assets, judges whether the task goal is met, and emits 0..N exploration intents
 // into the frontier. It is the sole intent generator.
 type Planner struct {
-	findingRecorder   FindingRecorder
+	findingRecorder FindingRecorder
+	// captureEnabledFn reports traffic-capture state for the capture-off
+	// finding downgrade; nil = unknown = allow (AG-15).
+	captureEnabledFn  func() bool
 	prov              llm.Provider
 	model             string
 	tx                *transcript.Store                      // raw LLM conversation persistence (nil = off)
@@ -67,6 +70,11 @@ type Planner struct {
 	exchangeVerifier  ExchangeVerifier                       // verifies traffic_id exists before admitting a learning
 	oob               OOBCollaborator                        // out-of-band collaborator; nil = oob tools not offered
 	lessonsBlock      string                                 // code-owned RSI lesson block; empty = off
+
+	// cfgMu guards the per-run resolver funcs toggled live from settings
+	// (windowFn, nonStreamingFn, noaEnabledFn, maxTokensFn, injectConstraints):
+	// setters lock, readers snapshot the func under the read lock (AG-5).
+	cfgMu sync.RWMutex
 
 	// todos keeps ONE plan-scratchpad per task (keyed by exploration id) so the
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
@@ -99,7 +107,11 @@ func (p *Planner) nextRound(expID int64) int {
 	return p.roundCounts[expID]
 }
 
-func (p *Planner) SetCompactionWindowResolver(fn func() int) { p.windowFn = fn }
+func (p *Planner) SetCompactionWindowResolver(fn func() int) {
+	p.cfgMu.Lock()
+	p.windowFn = fn
+	p.cfgMu.Unlock()
+}
 
 // SetHuntMemory wires cross-task memory into the planner, so directions are generated with
 // knowledge of what already worked or was exhausted on these hosts.
@@ -123,29 +135,58 @@ func (p *Planner) SetCompactor(c *Compactor) { p.compactor = c }
 
 // SetNonStreaming wires a resolver deciding whether runs use the non-streaming
 // model path (true = non-streaming). nil/unset = streaming (default).
-func (p *Planner) SetNonStreaming(fn func() bool) { p.nonStreamingFn = fn }
+func (p *Planner) SetNonStreaming(fn func() bool) {
+	p.cfgMu.Lock()
+	p.nonStreamingFn = fn
+	p.cfgMu.Unlock()
+}
 
-func (p *Planner) nonStreaming() bool { return p.nonStreamingFn != nil && p.nonStreamingFn() }
+func (p *Planner) nonStreaming() bool {
+	p.cfgMu.RLock()
+	fn := p.nonStreamingFn
+	p.cfgMu.RUnlock()
+	return fn != nil && fn()
+}
 
 // SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
 // context-compression mechanism. nil/unset = off (built-in compaction). Read per
 // run so the settings toggle takes effect without rebuilding the agent.
-func (p *Planner) SetNoaEnabled(fn func() bool) { p.noaEnabledFn = fn }
+func (p *Planner) SetNoaEnabled(fn func() bool) {
+	p.cfgMu.Lock()
+	p.noaEnabledFn = fn
+	p.cfgMu.Unlock()
+}
+
+func (p *Planner) noaResolver() func() bool {
+	p.cfgMu.RLock()
+	defer p.cfgMu.RUnlock()
+	return p.noaEnabledFn
+}
 
 // SetMaxTokens wires a resolver for the per-reply output cap. nil/unset or 0 =
 // send no cap and let the endpoint decide. Read per run, like nonStreaming.
-func (p *Planner) SetMaxTokens(fn func() int) { p.maxTokensFn = fn }
+func (p *Planner) SetMaxTokens(fn func() int) {
+	p.cfgMu.Lock()
+	p.maxTokensFn = fn
+	p.cfgMu.Unlock()
+}
 
 func (p *Planner) maxTokens() int {
-	if p.maxTokensFn == nil {
+	p.cfgMu.RLock()
+	fn := p.maxTokensFn
+	p.cfgMu.RUnlock()
+	if fn == nil {
 		return 0
 	}
-	return p.maxTokensFn()
+	return fn()
 }
 
 func (p *Planner) compactionWindow() int {
-	if p.windowFn != nil {
-		return p.windowFn()
+	p.cfgMu.RLock()
+	fn := p.windowFn
+	p.cfgMu.RUnlock()
+	if fn != nil {
+		return fn()
 	}
 	return p.window
 }
@@ -167,10 +208,19 @@ func (p *Planner) SetWebSearch(o WebSearchOpts) { p.webSearch = o }
 // SetConstraintInject wires a resolver deciding whether this task's operation
 // constraints get injected into the planner system prompt. Read per round so the
 // settings toggle takes effect without rebuilding the agent. nil = inject (default).
-func (p *Planner) SetConstraintInject(fn func() bool) { p.injectConstraints = fn }
+func (p *Planner) SetConstraintInject(fn func() bool) {
+	p.cfgMu.Lock()
+	p.injectConstraints = fn
+	p.cfgMu.Unlock()
+}
 
 // wantConstraints reports whether constraint injection is enabled (default yes).
-func (p *Planner) wantConstraints() bool { return p.injectConstraints == nil || p.injectConstraints() }
+func (p *Planner) wantConstraints() bool {
+	p.cfgMu.RLock()
+	fn := p.injectConstraints
+	p.cfgMu.RUnlock()
+	return fn == nil || fn()
+}
 
 // todoFor returns the task's persistent planning todo store, creating it on first
 // use and hydrating from PostgreSQL when ts is available. Shared across all of this
@@ -662,6 +712,17 @@ func plannerSystem(goal, dataDir, workDir string) string {
 	return body + evGuidance + escalationGuidance + artifactSpec(workDir) + untrustedDataRules + jsGuidance + humanNamingGuidance
 }
 
+// plannerStallNote is the post-round hard-floor check (AG-15): the floor was
+// prompt-only, so a no-op round with an empty frontier ended silently and the
+// task stalled. A stall is an empty frontier (no active intent), open goals,
+// no intent created this round, and the goal not met this round.
+func plannerStallNote(hasActive, goalsOpen bool, intentsCreated int, goalMet bool) string {
+	if goalMet || hasActive || !goalsOpen || intentsCreated > 0 {
+		return ""
+	}
+	return "planner stall: frontier is empty, goals are still open, and this round created no intent - the task makes no progress until a new direction is dispatched or the goals are closed exhausted"
+}
+
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution
 // steps (so users can see how it reads the situation and judges goals — the
 // planner is the intent generator and was previously a black box). Returns whether
@@ -681,6 +742,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	tsx.SetTargetLearningStore(p.learningStore, p.exchangeVerifier)
 	tsx.SetOOB(p.oob)
 	tsx.SetFindingRecorder(p.findingRecorder)
+	tsx.SetCaptureEnabled(p.captureEnabledFn)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
@@ -817,7 +879,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	// Experimental feature: when on, noa takes over context compression (archives consolidated under <workDir>/noa/<SessionID>, persisted).
 	noaSession := fmt.Sprintf("exp%d-planner", expID)
-	enableNoa(&opts, p.noaEnabledFn, p.workDir, noaSession, noaWarn(noaSession))
+	enableNoa(&opts, p.noaResolver(), p.workDir, noaSession, noaWarn(noaSession))
 	// The situation (recently finished intents + the full graph) is now concatenated into this round's user input (see input below). The user message also carries the
 	// instructions + cross-wake-up todos (a todo is the model's own planning scratchpad, regenerable, so it belongs in user).
 	// The opener comes in two forms depending on whether this round has a concrete change: with a change → point at the [actual changes] block below; without one
@@ -853,6 +915,31 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	reason = tsx.Reason
 	if reason == "" {
 		reason = strings.TrimSpace(roundText)
+	}
+	// Post-round stall surfacing (AG-15): if the round produced no intent
+	// while the frontier is empty and goals remain open, say so loudly
+	// (activity + log + reason note) instead of ending silently. The
+	// forced re-wake itself is the engine's seam (server-side); the note in
+	// the returned reason is what it keys on.
+	if ts != nil && !tsx.GoalMet {
+		if active, aerr := ts.HasActiveIntent(); aerr == nil && !active {
+			if open, oerr := ts.HasOpenGoal(); oerr == nil {
+				if note := plannerStallNote(active, open, tsx.intentsCreated, tsx.GoalMet); note != "" {
+					log.Printf("[planner-stall] exp=%d task=%d: %s", expID, taskID, note)
+					act := db.Activity{Worker: "planner", Kind: "text", Summary: "Planner stall detected", Detail: note}
+					if emit != nil {
+						emit(act)
+					} else {
+						_, _ = ts.AppendActivity(act)
+					}
+					if reason != "" {
+						reason += "\n[" + note + "; forced re-wake required]"
+					} else {
+						reason = note
+					}
+				}
+			}
+		}
 	}
 	return tsx.GoalMet, reason, err
 }

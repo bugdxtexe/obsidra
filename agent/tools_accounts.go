@@ -282,8 +282,8 @@ func newObsidraTestAccountTool(deps accountToolDependencies) actool.CoreTool {
 	}
 	if deps.loadConfig == nil {
 		deps.loadConfig = func() (account.Config, error) {
-			if AccountConfigLoader != nil {
-				return AccountConfigLoader()
+			if fn := CurrentAccountConfigLoader(); fn != nil {
+				return fn()
 			}
 			_, emailEnvPath, err := account.DefaultPaths()
 			if err != nil {
@@ -298,26 +298,29 @@ func newObsidraTestAccountTool(deps accountToolDependencies) actool.CoreTool {
 	}
 	if deps.identityForTask == nil {
 		deps.identityForTask = func(taskID int64) (string, error) {
-			if AccountIdentityForTask == nil {
+			fn := CurrentAccountIdentityForTask()
+			if fn == nil {
 				return account.IdentityDefault, nil
 			}
-			return AccountIdentityForTask(taskID)
+			return fn(taskID)
 		}
 	}
 	if deps.researcherAliases == nil {
 		deps.researcherAliases = func() (map[string]string, error) {
-			if AccountResearcherAliases == nil {
+			fn := CurrentAccountResearcherAliases()
+			if fn == nil {
 				return nil, errors.New("the researcher alias base addresses are not configured")
 			}
-			return AccountResearcherAliases()
+			return fn()
 		}
 	}
 	if deps.aliasFamilyForTask == nil {
 		deps.aliasFamilyForTask = func(taskID int64) (string, error) {
-			if AccountAliasFamilyForTask == nil {
+			fn := CurrentAccountAliasFamilyForTask()
+			if fn == nil {
 				return account.AliasFamilyHackerOne, nil
 			}
-			return AccountAliasFamilyForTask(taskID)
+			return fn(taskID)
 		}
 	}
 	if deps.mailboxFor == nil {
@@ -338,10 +341,11 @@ func newObsidraTestAccountTool(deps accountToolDependencies) actool.CoreTool {
 	}
 	if deps.authorize == nil {
 		deps.authorize = func(ctx context.Context, action string, metadata json.RawMessage) acperm.Decision {
-			if AuthorizeAccountAction == nil {
+			fn := CurrentAuthorizeAccountAction()
+			if fn == nil {
 				return acperm.Denied("no engagement authorization provider is configured")
 			}
-			return AuthorizeAccountAction(ctx, action, metadata)
+			return fn(ctx, action, metadata)
 		}
 	}
 	runtime := &accountToolRuntime{deps: deps}
@@ -430,7 +434,7 @@ func newObsidraTestAccountTool(deps accountToolDependencies) actool.CoreTool {
 				// installed: "not configured" is a wiring state, not a
 				// denial, and caching it would block a later legitimate
 				// approval (or an operator flipping auto-approve on).
-				denialCacheOn := AuthorizeAccountAction != nil
+				denialCacheOn := CurrentAuthorizeAccountAction() != nil
 				if denialCacheOn {
 					if msg := accountDenialFresh(ctx, input); msg != "" {
 						return accountToolError(msg)
@@ -480,7 +484,7 @@ func (r *accountToolRuntime) recordOutcome(ctx context.Context, in accountToolIn
 			message = runErr.Error()
 		}
 		if len(message) > 300 {
-			message = message[:300]
+			message = runeBoundaryHead(message, 300)
 		}
 		event.Error = message
 	}
@@ -1186,7 +1190,7 @@ func (r *accountToolRuntime) verify(ctx context.Context, in accountToolInput) (a
 	// from the stored record instead of trusted from the caller: Bugcrowd's forward-bot
 	// rewrites To: to this mailbox and leaves the alias only in the subject.
 	//
-	// On a wired instance (AccountResearcherAliases installed) the family map is required, not
+	// On a wired instance (researcher aliases provider installed) the family map is required, not
 	// a convenience: a relay account verified with exact To: matching can never succeed, and
 	// its failure would read as "no verification mail" (a configuration conclusion) instead of
 	// a refused contract. That silent downgrade hit every Bugcrowd verify whose bases could
@@ -1194,16 +1198,17 @@ func (r *accountToolRuntime) verify(ctx context.Context, in accountToolInput) (a
 	// all, so both are refused rather than guessed. Bare tool sets keep exact-recipient
 	// behavior.
 	if record.Provider == "imap" {
+		aliasesWired := CurrentAccountResearcherAliases() != nil
 		bases, basesErr := r.aliases()
 		switch {
 		case basesErr != nil:
-			if AccountResearcherAliases != nil {
+			if aliasesWired {
 				return accountToolError("the researcher alias families could not be read; refusing to verify an alias account without its delivery contract")
 			}
 		default:
 			family, famErr := account.FamilyForAlias(bases, record.Email)
 			if famErr != nil {
-				if AccountResearcherAliases != nil {
+				if aliasesWired {
 					return accountToolError("the account address does not belong to a configured researcher alias family; refusing to guess its delivery contract")
 				}
 			} else if account.RelayRewritesRecipient(family) {

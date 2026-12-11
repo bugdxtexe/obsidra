@@ -56,11 +56,12 @@ func (t *ToolSet) analyzeImage() actool.CoreTool {
 			}
 			// Ask before the bytes move. A denied call never reaches the provider, so the
 			// prompt is a real gate and not a notification after the fact.
-			if AuthorizeVisionAnalysis == nil {
+			authorizeVision := CurrentAuthorizeVisionAnalysis()
+			if authorizeVision == nil {
 				return actool.Errorf("analyze_image needs an approval workflow, which is not available in this run; reason from the captured HTML and traffic instead"), nil
 			}
 			meta, _ := json.Marshal(map[string]string{"path": path, "question": question})
-			if decision := AuthorizeVisionAnalysis(ctx, meta); decision.Behavior != permission.Allow {
+			if decision := authorizeVision(ctx, meta); decision.Behavior != permission.Allow {
 				reason := strings.TrimSpace(decision.Message)
 				if reason == "" {
 					reason = "the operator did not approve sending this image to the vision provider"

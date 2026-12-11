@@ -64,6 +64,11 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
 	findingRecorder FindingRecorder
+	// captureEnabledFn reports whether traffic capture is on for this run.
+	// Nil means "unknown" and is treated as enabled (permissive back-compat
+	// for bare tool sets); the server wires the real capture state so
+	// capture-off HTTP findings downgrade instead of filing confirmed (AG-15).
+	captureEnabledFn func() bool
 	// visionAnalyze, when set, lets the model read a screenshot: it returns a text summary
 	// from a separate vision profile, so image bytes never enter the main model history.
 	visionAnalyze func(ctx context.Context, imagePath, question string) (string, error)
@@ -101,6 +106,9 @@ type ToolSet struct {
 	GoalMet   bool
 	Reason    string
 	writes    WriteCounts
+	// intentsCreated counts successful add_intent writes this run, for the
+	// planner post-round stall check (AG-15).
+	intentsCreated int
 	// killWork, if set, terminates a running work by intent id (engine callback,
 	// wired by the planner). nil = the kill_work tool reports unavailable.
 	killWork func(intentID int64) error
@@ -623,6 +631,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	var cachedPortfolio *db.WildcardHostPortfolio
 	{
 		classCounts := map[string]int{}
+		dispatchedByHost := map[string]map[string]int{}
 		for _, n := range all {
 			var ip map[string]any
 			if json.Unmarshal(n.Payload, &ip) != nil {
@@ -652,6 +661,17 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 			if cls != "" {
 				classCounts[cls]++
+				// Per-host dispatched sets (AG-9): hosts named in the intent
+				// summary mark that host as dispatched for the class, so an
+				// untouched host keeps its recommendation.
+				if summary, _ := ip["summary"].(string); summary != "" {
+					for _, h := range extractDiscoveryClaimHosts(summary) {
+						if dispatchedByHost[cls] == nil {
+							dispatchedByHost[cls] = map[string]int{}
+						}
+						dispatchedByHost[cls][h]++
+					}
+				}
 			}
 		}
 		if len(classCounts) > 0 {
@@ -668,7 +688,11 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 			if t.ts != nil && t.ts.DB() != nil && t.taskID > 0 {
 				if routes, inputs, _, rerr := t.ts.DB().ListTaskCanonicalSurface(context.Background(), t.taskID, 150); rerr == nil && len(routes) > 0 {
-					if recs := RecommendUntestedClassesForSurface(routes, inputs, classCounts); len(recs) > 0 {
+					var byHost map[string]map[string]int
+					if len(dispatchedByHost) > 0 {
+						byHost = dispatchedByHost
+					}
+					if recs := RecommendUntestedClassesForSurfaceDispatched(routes, inputs, classCounts, byHost); len(recs) > 0 {
 						classCov["recommended_untested_classes"] = recs
 					}
 				}
@@ -1830,6 +1854,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				}
 				ids[i] = id
 				createdAny = true
+				t.intentsCreated++
 			}
 
 			// The human dispatched an intent directly through the main agent → if the task is already done (the goalless branch with no open goals),
@@ -2219,6 +2244,12 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
+		// Capture-off HTTP downgrade (AG-15): with capture disabled no HTTP
+		// proof can ever be recorded or verified, so an unbound HTTP finding
+		// files as needs_evidence (a candidate), never as confirmed. The
+		// capture-off prompt guidance alone did not enforce this.
+		captureDowngrade := !t.captureEnabled() && len(refs) == 0 && !nonHTTPFindingClass(a.VulnClass)
+		const captureOffNote = "capture is off, so this HTTP finding has no recorded traffic to verify its proof; recorded as needs_evidence (candidate) instead of confirmed. Re-run the decisive request with capture enabled and bind the traffic, or record file/command-output proof via record_artifact_receipt."
 		// The acceptance standard runs before the write, not after: a class no platform
 		// pays for is quarantined at filing time (kept, releasable, never in the report),
 		// and an upgradeable class carries its upgrade condition in the tool result so the
@@ -2268,7 +2299,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 				})
 			}
 		}
-		if TriageAgentEnabled {
+		if CurrentTriageAgentEnabled() {
 			// The triager decides the status; host keyword gates must not.
 			input.Status = db.FindingPending
 			input.AcceptanceReason = ""
@@ -2276,6 +2307,10 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		} else if blocked {
 			input.Status = db.FindingQuarantined
 			input.AcceptanceReason = acceptanceReason
+		}
+		if captureDowngrade && !blocked {
+			input.Status = db.FindingNeedsEvidence
+			input.AcceptanceReason = captureOffNote
 		}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
@@ -2326,6 +2361,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			if result.AcceptanceNote == "" {
 				result.AcceptanceNote = acceptanceReason + ". The finding was recorded so nothing is lost, but it is quarantined: it is excluded from the report and the push alerts until an operator releases it. Do not report this class again; spend the budget on a class the program pays for."
 			}
+		} else if captureDowngrade {
+			result.AcceptanceStatus = db.FindingNeedsEvidence
+			result.AcceptanceNote = captureOffNote
 		}
 		if len(recorded.Traffic.Bindings) == 0 {
 			result.EvidenceStatus = "not_bound"
@@ -2337,6 +2375,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		raw, _ := json.Marshal(result)
 		if blocked {
 			return actool.Text(fmt.Sprintf("finding recorded as QUARANTINED: %d\n%s", recorded.NodeID, raw)), nil
+		}
+		if captureDowngrade {
+			return actool.Text(fmt.Sprintf("finding recorded as NEEDS_EVIDENCE (capture off): %d\n%s", recorded.NodeID, raw)), nil
 		}
 		return actool.Text(fmt.Sprintf("finding recorded: %d\n%s", recorded.NodeID, raw)), nil
 	})

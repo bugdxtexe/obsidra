@@ -493,7 +493,7 @@ func clipBody(s string) string {
 	}
 	const max = 4096
 	if len(s) > max {
-		return s[:max] + fmt.Sprintf("... (truncated, %d bytes total)", len(s))
+		return runeBoundaryHead(s, max) + fmt.Sprintf("... (truncated, %d bytes total)", len(s))
 	}
 	return s
 }

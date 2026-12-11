@@ -127,7 +127,7 @@ func (u *unwrappingSpyHook) InnerHooks() harness.HookRunner { return u.inner }
 func TestSubprobeIsolatesParentHooksAndPreparesTaskRunDir(t *testing.T) {
 	workDir := t.TempDir()
 	runDir := ensureRunDir(workDir, 88, 12)
-	probeTool := readTool("subprobe_ping", "ping", obj(nil), func(context.Context, json.RawMessage) (actool.Result, error) {
+	probeTool := readTool("node_detail", "ping", obj(nil), func(context.Context, json.RawMessage) (actool.Result, error) {
 		return actool.Text("pong"), nil
 	})
 
@@ -135,7 +135,7 @@ func TestSubprobeIsolatesParentHooksAndPreparesTaskRunDir(t *testing.T) {
 		var turn atomic.Int32
 		prov := captureUsageProvider{stream: func(_ context.Context, yield func(llm.StreamEvent, error) bool) {
 			if turn.Add(1) == 1 {
-				yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: "sp-1", ToolName: "subprobe_ping"}, nil)
+				yield(llm.StreamEvent{Type: llm.SEToolUseStart, ToolID: "sp-1", ToolName: "node_detail"}, nil)
 				yield(llm.StreamEvent{Type: llm.SEToolInputJSON, Text: `{}`}, nil)
 				yield(llm.StreamEvent{Type: llm.SEMessageDelta, StopReason: "tool_use"}, nil)
 				return

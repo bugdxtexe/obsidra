@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	actool "obsidra-sdk/tool"
@@ -28,14 +29,14 @@ func (t *ToolSet) recordCoverage() actool.CoreTool {
 	return t.writeExpTool("record_coverage",
 		"Record what you examined on a surface for one risk class (use the goal's vulnclass as risk_area when it applies), including negative results, so an absent finding is never read as a clean target. "+
 			"outcome=no_issue_found needs evidence; ruled_out/not_applicable need reason. keep surface short (host + path, under 500 chars). "+
-			"Declaring a route space exhausted requires a complete discovery_artifact with all 5 checks (wordlist_run entries_tested>=50, nested_paths, parameters_tested, method_matrix, static_docs_js_reviewed); a shallow 404 on root nouns is not exhaustive.",
+			"Declaring a route space exhausted requires a complete discovery_artifact with all 5 checks (wordlist_run entries_tested>=50 backed by traffic_ids or tool_output_refs from the run, nested_paths, parameters_tested, method_matrix, static_docs_js_reviewed); a shallow 404 on root nouns is not exhaustive.",
 		obj(map[string]any{
 			"surface":            str("what was examined: a URL, endpoint, parameter, host or feature (short: host + path)"),
 			"risk_area":          str("risk class, e.g. sqli, xss, idor"),
 			"outcome":            map[string]any{"type": "string", "enum": []string{db.OutcomeReported, db.OutcomeNoIssueFound, db.OutcomeRuledOut, db.OutcomeNotApplicable, db.OutcomeNeedsFollowUp}, "description": "result for this surface and risk class"},
 			"evidence":           str("required for no_issue_found: a fact id, intent id or traffic id that shows the test"),
 			"reason":             str("required for ruled_out and not_applicable: why"),
-			"discovery_artifact": map[string]any{"type": "object", "description": "required when declaring a route space exhausted: {wordlist_run:{wordlist,entries_tested,discovered}, nested_paths:[...], parameters_tested:[...], method_matrix:[...], static_docs_js_reviewed:[...]}"},
+			"discovery_artifact": map[string]any{"type": "object", "description": "required when declaring a route space exhausted: {wordlist_run:{wordlist,entries_tested,discovered,traffic_ids:[real exchange IDs proving the run],tool_output_refs:[ids of the tool outputs behind the count]}, nested_paths:[...], parameters_tested:[...], method_matrix:[...], static_docs_js_reviewed:[...]}"},
 		}, "surface", "risk_area", "outcome"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.coverageDisabled {
@@ -74,6 +75,15 @@ func (t *ToolSet) recordCoverage() actool.CoreTool {
 				}
 				if missing := raw.DiscoveryArtifact.MissingChecks(); len(missing) > 0 {
 					return actool.Errorf("discovery_artifact incomplete; missing: " + strings.Join(missing, "; ")), nil
+				}
+				// Cited traffic IDs must exist when a verifier is wired: a
+				// self-attested run cannot cite invented exchanges (AG-6).
+				if t.exchangeVerifier != nil {
+					for _, ref := range nonEmptyTrimmed(raw.DiscoveryArtifact.WordlistRun.TrafficIDs) {
+						if !t.exchangeVerifier(ctx, ref) {
+							return actool.Errorf(fmt.Sprintf("discovery_artifact traffic_id %q does not exist; cite real traffic/exchange IDs from the wordlist run or tool_output_refs instead", ref)), nil
+						}
+					}
 				}
 				if strings.TrimSpace(e.Evidence) == "" {
 					e.Evidence = raw.DiscoveryArtifact.CompactSummary()

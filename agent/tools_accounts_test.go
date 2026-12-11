@@ -1500,10 +1500,11 @@ func TestAccountVerifyExtractsHostLinkWhenLinkRegexOmitted(t *testing.T) {
 			ID:      "msg-html-1",
 			To:      []string{"agent@mail.example"},
 			Subject: "Confirm your account",
+			// GD-20 (account lane): extraction no longer guesses the action
+			// link among several distinct host links (always ambiguous), so
+			// this fixture carries the single host verification link.
 			HTML: `<html><body>
-				<a href="https://target.example/">Home</a>
 				<a href="https://target.example/auth/verify?token=xyz987654">Verify Account</a>
-				<footer>© 2026 Target Corp. <a href="https://target.example/privacy">Privacy</a></footer>
 			</body></html>`,
 		},
 	}

@@ -82,8 +82,8 @@ func WrapupTurnsDefault(agentKey string) int {
 // resolveWrapup returns the effective wrap-up prompt: the DB override (if set and
 // non-empty) over the built-in default.
 func resolveWrapup(agentKey string) string {
-	if WrapupOverride != nil {
-		if t, ok := WrapupOverride(agentKey); ok && strings.TrimSpace(t) != "" {
+	if fn := CurrentWrapupOverride(); fn != nil {
+		if t, ok := fn(agentKey); ok && strings.TrimSpace(t) != "" {
 			return t
 		}
 	}
@@ -93,8 +93,8 @@ func resolveWrapup(agentKey string) string {
 // resolveWrapupTurns returns the effective wrap-up turn budget: a positive DB
 // override over the built-in per-agent default.
 func resolveWrapupTurns(agentKey string) int {
-	if WrapupMaxTurnsOverride != nil {
-		if v, ok := WrapupMaxTurnsOverride(agentKey); ok && v > 0 {
+	if fn := CurrentWrapupMaxTurnsOverride(); fn != nil {
+		if v, ok := fn(agentKey); ok && v > 0 {
 			return v
 		}
 	}
@@ -148,8 +148,8 @@ func TaskTimeoutWrapupDefault(agentKey string) string {
 // string means this agent has no task-timeout prompt (not worker/planner), in which
 // case the caller should fall back to the per-run prompt.
 func resolveTaskTimeoutWrapup(agentKey string) string {
-	if WrapupTaskTimeoutOverride != nil {
-		if t, ok := WrapupTaskTimeoutOverride(agentKey); ok && strings.TrimSpace(t) != "" {
+	if fn := CurrentWrapupTaskTimeoutOverride(); fn != nil {
+		if t, ok := fn(agentKey); ok && strings.TrimSpace(t) != "" {
 			return t
 		}
 	}
@@ -157,8 +157,8 @@ func resolveTaskTimeoutWrapup(agentKey string) string {
 }
 
 func resolveTaskTimeoutTurns(agentKey string) int {
-	if WrapupTaskTimeoutTurnsOverride != nil {
-		if v, ok := WrapupTaskTimeoutTurnsOverride(agentKey); ok && v > 0 {
+	if fn := CurrentWrapupTaskTimeoutTurnsOverride(); fn != nil {
+		if v, ok := fn(agentKey); ok && v > 0 {
 			return v
 		}
 	}
@@ -253,7 +253,7 @@ func ScanStrandedRunDirArtifacts(runDir string, maxAge time.Duration) []Stranded
 		}
 		snip := strings.TrimSpace(text)
 		if len(snip) > 360 {
-			snip = snip[:360] + "..."
+			snip = runeBoundaryHead(snip, 360) + "..."
 		}
 		snip, _ = jsanalysis.RedactText(snip)
 		out = append(out, StrandedArtifact{
@@ -288,7 +288,7 @@ func harvestStrandedRunDirArtifacts(ts *db.ExplorationStore, intentID int64, run
 	text := fmt.Sprintf("Auto-recovered high-signal artifact(s) left in intent %d working dir (%s) at budget/deadline wrap-up: %s",
 		intentID, runDir, strings.Join(parts, " | "))
 	if len(text) > 1500 {
-		text = text[:1500] + "..."
+		text = runeBoundaryHead(text, 1500) + "..."
 	}
 	_, _ = ts.AddNode(db.KindHint, map[string]any{
 		"text":            text,

@@ -15,10 +15,16 @@ import (
 const MinDiscoveryWordlistEntries = 50
 
 // DiscoveryWordlistRun captures criterion (a): at least one curated wordlist run.
+// EntriesTested alone is a model-supplied integer, so check (a) also requires
+// evidence refs backing the count: TrafficIDs (traffic/exchange IDs recorded
+// for the run) or ToolOutputRefs (identifiers of the tool outputs that
+// produced the count). AG-6: a bare self-attested number proves nothing.
 type DiscoveryWordlistRun struct {
-	Wordlist      string   `json:"wordlist"`
-	EntriesTested int      `json:"entries_tested"`
-	Discovered    []string `json:"discovered,omitempty"`
+	Wordlist       string   `json:"wordlist"`
+	EntriesTested  int      `json:"entries_tested"`
+	Discovered     []string `json:"discovered,omitempty"`
+	TrafficIDs     []string `json:"traffic_ids,omitempty"`
+	ToolOutputRefs []string `json:"tool_output_refs,omitempty"`
 }
 
 // DiscoveryArtifact captures the 5 mandatory quality checks before a route space
@@ -33,8 +39,9 @@ type DiscoveryArtifact struct {
 
 func (a DiscoveryArtifact) MissingChecks() []string {
 	var missing []string
-	if strings.TrimSpace(a.WordlistRun.Wordlist) == "" || a.WordlistRun.EntriesTested < MinDiscoveryWordlistEntries {
-		missing = append(missing, fmt.Sprintf("(a) wordlist_run with non-empty wordlist and entries_tested >= %d", MinDiscoveryWordlistEntries))
+	if strings.TrimSpace(a.WordlistRun.Wordlist) == "" || a.WordlistRun.EntriesTested < MinDiscoveryWordlistEntries ||
+		(len(nonEmptyTrimmed(a.WordlistRun.TrafficIDs)) == 0 && len(nonEmptyTrimmed(a.WordlistRun.ToolOutputRefs)) == 0) {
+		missing = append(missing, fmt.Sprintf("(a) wordlist_run with non-empty wordlist, entries_tested >= %d, and evidence refs backing the count (traffic_ids or tool_output_refs)", MinDiscoveryWordlistEntries))
 	}
 	if len(nonEmptyTrimmed(a.NestedPaths)) == 0 {
 		missing = append(missing, "(b) nested_paths under discovered routes")
@@ -62,9 +69,11 @@ func nonEmptyTrimmed(items []string) []string {
 }
 
 func (a DiscoveryArtifact) CompactSummary() string {
-	return fmt.Sprintf("wordlist=%s(%d) nested=%d params=%d methods=%s docs_js=%d",
+	refs := len(nonEmptyTrimmed(a.WordlistRun.TrafficIDs)) + len(nonEmptyTrimmed(a.WordlistRun.ToolOutputRefs))
+	return fmt.Sprintf("wordlist=%s(%d,refs=%d) nested=%d params=%d methods=%s docs_js=%d",
 		strings.TrimSpace(a.WordlistRun.Wordlist),
 		a.WordlistRun.EntriesTested,
+		refs,
 		len(nonEmptyTrimmed(a.NestedPaths)),
 		len(nonEmptyTrimmed(a.ParametersTested)),
 		strings.Join(nonEmptyTrimmed(a.MethodMatrix), ","),
@@ -171,41 +180,23 @@ func decodeDiscoveryCoverageNode(n *db.Node) (storedDiscoveryCoverage, bool) {
 	return storedDiscoveryCoverage{surface: strings.ToLower(strings.TrimSpace(p.Surface)), host: host, art: *p.Artifact}, true
 }
 
-func hasCompleteDiscoveryCoverageForClaim(ts *db.ExplorationStore, claimText string) bool {
-	if ts == nil {
-		return false
-	}
-	nodes, err := ts.ListByKind(db.KindFact, 500)
-	if err != nil {
-		return false
-	}
-	var complete []storedDiscoveryCoverage
-	for _, n := range nodes {
-		if sc, ok := decodeDiscoveryCoverageNode(n); ok && len(sc.art.MissingChecks()) == 0 {
-			complete = append(complete, sc)
-		}
-	}
-	if len(complete) == 0 {
-		return false
-	}
-	claimHosts := extractDiscoveryClaimHosts(claimText)
+// discoveryCoverageMatches reports whether complete artifacts cover every
+// claimed host. Matching is exact host equality (AG-6): a hostless claim
+// matches only a hostless artifact — never any host's artifact — and a
+// claimed host never matches a hostless artifact or a different host.
+func discoveryCoverageMatches(complete []storedDiscoveryCoverage, claimHosts []string) bool {
 	if len(claimHosts) == 0 {
-		if desc, goal, rerr := ts.Root(); rerr == nil {
-			claimHosts = extractDiscoveryClaimHosts(desc + " " + goal)
+		for _, sc := range complete {
+			if sc.host == "" {
+				return true
+			}
 		}
+		return false
 	}
-	if len(claimHosts) == 0 {
-		return true
-	}
-	claimLower := strings.ToLower(strings.TrimSpace(claimText))
 	for _, targetHost := range claimHosts {
 		matched := false
 		for _, sc := range complete {
 			if sc.host != "" && sc.host == targetHost {
-				matched = true
-				break
-			}
-			if sc.surface != "" && (sc.surface == targetHost || strings.Contains(claimLower, sc.surface)) {
 				matched = true
 				break
 			}
@@ -215,6 +206,49 @@ func hasCompleteDiscoveryCoverageForClaim(ts *db.ExplorationStore, claimText str
 		}
 	}
 	return true
+}
+
+// completeDiscoveryCoverage paginates the fact ledger (newest first) collecting
+// complete discovery artifacts, instead of the old fixed 500-row scan that
+// lost artifacts on long tasks. The page budget bounds the worst case.
+func completeDiscoveryCoverage(ts *db.ExplorationStore) []storedDiscoveryCoverage {
+	const pageSize = 500
+	const maxPages = 20 // 10k facts worst case
+	var complete []storedDiscoveryCoverage
+	var before int64
+	for page := 0; page < maxPages; page++ {
+		nodes, hasMore, err := ts.ListByKindPage(db.KindFact, before, pageSize)
+		if err != nil {
+			return complete
+		}
+		for _, n := range nodes {
+			if sc, ok := decodeDiscoveryCoverageNode(n); ok && len(sc.art.MissingChecks()) == 0 {
+				complete = append(complete, sc)
+			}
+			before = n.ID
+		}
+		if !hasMore || len(nodes) == 0 {
+			break
+		}
+	}
+	return complete
+}
+
+func hasCompleteDiscoveryCoverageForClaim(ts *db.ExplorationStore, claimText string) bool {
+	if ts == nil {
+		return false
+	}
+	claimHosts := extractDiscoveryClaimHosts(claimText)
+	if len(claimHosts) == 0 {
+		if desc, goal, rerr := ts.Root(); rerr == nil {
+			claimHosts = extractDiscoveryClaimHosts(desc + " " + goal)
+		}
+	}
+	complete := completeDiscoveryCoverage(ts)
+	if len(complete) == 0 {
+		return false
+	}
+	return discoveryCoverageMatches(complete, claimHosts)
 }
 
 func recordDiscoveryCoverageFact(ts *db.ExplorationStore, intentID int64, surface string, art DiscoveryArtifact) (int64, error) {
@@ -250,5 +284,5 @@ func missingDiscoveryCoverageErrorForClaim(ts *db.ExplorationStore, claimText st
 	if len(hosts) > 0 {
 		scopeNote = fmt.Sprintf(" matching target host/surface %s", strings.Join(hosts, ", "))
 	}
-	return fmt.Errorf("route space cannot be declared exhausted without a complete record_coverage discovery_artifact%s covering all 5 checks: (a) wordlist_run (entries_tested >= %d), (b) nested_paths under discovered routes, (c) parameters_tested, (d) method_matrix, (e) static_docs_js_reviewed; a shallow 404 on root nouns is not exhaustive", scopeNote, MinDiscoveryWordlistEntries)
+	return fmt.Errorf("route space cannot be declared exhausted without a complete record_coverage discovery_artifact%s covering all 5 checks: (a) wordlist_run (entries_tested >= %d with traffic_ids/tool_output_refs backing the count), (b) nested_paths under discovered routes, (c) parameters_tested, (d) method_matrix, (e) static_docs_js_reviewed; a shallow 404 on root nouns is not exhaustive", scopeNote, MinDiscoveryWordlistEntries)
 }

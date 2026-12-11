@@ -239,37 +239,90 @@ func (c *Compactor) major(ctx context.Context, ts *db.ExplorationStore) {
 		}
 		toCreate = append(toCreate, b)
 	}
-	// Supersede stale digests FIRST (atomic drop of their covers edges) so a member
-	// is never covered by both an old and a new digest (§5.1 one-member-one-digest).
+	// (Supersede happens after the folds below — see staleDigestsToSupersede.)
+	// Fold FIRST, supersede after (AG-10): the old code superseded stale
+	// digests before compressing their replacements, so a failed LLM call
+	// left those members with NO covering digest at all. AddDigest does not
+	// forbid a transient double cover (CoveredMembers dedupes to the lowest
+	// digest id), so folding first is safe: members stay covered throughout,
+	// and a stale digest whose members include a failed fold is kept.
+	failedMembers := map[int64]bool{}
+	for _, b := range toCreate {
+		if !c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active)) {
+			for _, m := range b.Members {
+				failedMembers[m] = true
+			}
+		}
+	}
+	if stale := staleDigestsToSupersede(active, desired, failedMembers); len(stale) > 0 {
+		if err := ts.SupersedeDigests(stale); err != nil {
+			log.Printf("[compaction] supersede exp=%d: %v", ts.ID(), err)
+		}
+	}
+}
+
+// staleDigestsToSupersede lists active digests no longer desired whose
+// members were all folded successfully (none in failedMembers).
+func staleDigestsToSupersede(active []*db.Node, desired map[string]bool, failedMembers map[int64]bool) []int64 {
 	var stale []int64
 	for _, d := range active {
 		sig, _ := digestSigGen(d)
-		if !desired[sig] {
+		if desired[sig] {
+			continue
+		}
+		keep := false
+		for _, m := range digestMemberIDs(d) {
+			if failedMembers[m] {
+				keep = true
+				break
+			}
+		}
+		if !keep {
 			stale = append(stale, d.ID)
 		}
 	}
-	if err := ts.SupersedeDigests(stale); err != nil {
-		log.Printf("[compaction] supersede exp=%d: %v", ts.ID(), err)
+	return stale
+}
+
+// memberVersionsChanged reports whether any member's content version differs
+// between the grouping-time read and the commit-time re-read (AG-10).
+func memberVersionsChanged(members []int64, before, after map[int64]int) bool {
+	for _, m := range members {
+		bv, bok := before[m]
+		av, aok := after[m]
+		if !bok || !aok || bv != av {
+			return true
+		}
 	}
-	for _, b := range toCreate {
-		c.foldBlock(ctx, ts, g, b, nodeByID, cvers, c.generationFor(b, active))
-	}
+	return false
 }
 
 // foldBlock compresses one block and writes its digest — with a commit-time
 // liveness recheck (§ concurrency): between grouping and write the graph may have
 // changed, so any member that has since gone hot (revived) is dropped from the
-// covers set. If the block dissolves below K it is skipped.
-func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) {
+// covers set. If the block dissolves below K it is skipped. Content versions
+// are re-read at commit (AG-10): a member edited since grouping aborts the
+// fold rather than digesting stale text under a fresh signature. Reports
+// whether the digest was written, so major can defer superseding stale
+// digests whose replacements failed.
+func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *coldGraph, b block, nodeByID map[int64]*db.Node, cvers map[int64]int, generation int) bool {
 	body, err := c.compress(ctx, g, b, nodeByID)
 	if err != nil {
 		log.Printf("[compaction] compress exp=%d block=%v: %v", ts.ID(), b.Members, err)
-		return
+		return false
 	}
 	// Re-read fresh state and drop any member that revived while we compressed.
 	fresh, _, err := loadColdGraph(ts)
 	if err != nil {
-		return
+		return false
+	}
+	freshVers, verr := ts.ContentVersions()
+	if verr != nil {
+		log.Printf("[compaction] content versions exp=%d: %v", ts.ID(), verr)
+		return false
+	}
+	if memberVersionsChanged(b.Members, cvers, freshVers) {
+		return false // a member changed under us — next round re_derives grouping + body
 	}
 	freshHot := fresh.hotSet()
 	members := make([]int64, 0, len(b.Members))
@@ -279,13 +332,15 @@ func (c *Compactor) foldBlock(ctx context.Context, ts *db.ExplorationStore, g *c
 		}
 	}
 	if len(members) < c.params.K {
-		return // block revived out from under us — leave those nodes hot, don't fold
+		return false // block revived out from under us — leave those nodes hot, don't fold
 	}
 	final := block{Members: members, Anchors: b.Anchors}
-	payload := digestPayload(body, final, nodeByID, generation, blockSignature(final, cvers))
+	payload := digestPayload(body, final, nodeByID, generation, blockSignature(final, freshVers))
 	if _, err := ts.AddDigest(payload, members); err != nil {
 		log.Printf("[compaction] add digest exp=%d: %v", ts.ID(), err)
+		return false
 	}
+	return true
 }
 
 // generationFor computes a digest's re-digest generation (§1): 1 for a fresh fold; for a major
@@ -337,19 +392,40 @@ func (c *Compactor) finish(expID int64) {
 
 // --- helpers: db ↔ coldgraph ---
 
-// loadColdGraph reads the exploration's nodes + edges and builds the cold-graph
-// view plus an id→node index (for summaries/payload during compression).
+// Cold-graph load bounds (AG-10): maintain() runs synchronously on the
+// planner hot path, so the graph load is paginated and hard-capped instead of
+// the old unbounded 1<<30-row pull. Past the caps the view is truncated (and
+// logged) — compaction of the visible prefix still works; the tail simply
+// stays unfolded until the graph shrinks or the caps are raised.
+const (
+	maxColdGraphNodes = 20_000
+	maxColdGraphEdges = 40_000
+)
+
+// loadColdGraph reads the exploration's nodes + edges (paginated, bounded)
+// and builds the cold-graph view plus an id→node index (for
+// summaries/payload during compression).
 func loadColdGraph(ts *db.ExplorationStore) (*coldGraph, map[int64]*db.Node, error) {
-	// Compaction must see the WHOLE graph, not the default row caps — pass a very
-	// high limit so the LIMIT clause is effectively unbounded for real task sizes.
-	const allRows = 1 << 30
-	nodes, err := ts.Nodes(allRows)
+	var nodes []*db.Node
+	for page := 1; len(nodes) < maxColdGraphNodes; page++ {
+		batch, total, err := ts.NodesPage(db.NodeFilter{Asc: true}, page, 200)
+		if err != nil {
+			return nil, nil, err
+		}
+		nodes = append(nodes, batch...)
+		if len(batch) == 0 || len(nodes) >= total {
+			break
+		}
+	}
+	if len(nodes) >= maxColdGraphNodes {
+		log.Printf("[compaction] cold graph node load capped at %d (exp=%d); older/newer tail excluded this round", maxColdGraphNodes, ts.ID())
+	}
+	edges, err := ts.Edges(maxColdGraphEdges)
 	if err != nil {
 		return nil, nil, err
 	}
-	edges, err := ts.Edges(allRows)
-	if err != nil {
-		return nil, nil, err
+	if len(edges) >= maxColdGraphEdges {
+		log.Printf("[compaction] cold graph edge load capped at %d (exp=%d)", maxColdGraphEdges, ts.ID())
 	}
 	cgNodes := make([]cgNode, 0, len(nodes))
 	byID := make(map[int64]*db.Node, len(nodes))
@@ -459,10 +535,97 @@ func nodeConfidence(n *db.Node) string {
 	return ""
 }
 
+// compressionInputMaxRunes caps one summarizer call's input (~3-4k tokens):
+// blocks larger than this are chunked member-by-member (AG-10) instead of
+// overflowing the small summarizer with a mega-block.
+const compressionInputMaxRunes = 12_000
+
+// nodeCompressionExtra renders a member's clipped detail, evidence, and
+// traffic refs for the §4 input (AG-10: digests built from one-line summaries
+// alone dropped the evidence and IDs a planner needs to trust a conclusion).
+func nodeCompressionExtra(n *db.Node) string {
+	if n == nil {
+		return ""
+	}
+	var p map[string]any
+	if json.Unmarshal(n.Payload, &p) != nil {
+		return ""
+	}
+	var parts []string
+	if d, ok := p["detail"].(string); ok && strings.TrimSpace(d) != "" {
+		parts = append(parts, "detail: "+clipChainStr(d, 600))
+	}
+	switch ev := p["evidence"].(type) {
+	case string:
+		if strings.TrimSpace(ev) != "" {
+			parts = append(parts, "evidence: "+clipChainStr(ev, 400))
+		}
+	case map[string]any: // finding payloads carry evidence as {by, poc}
+		if poc, ok := ev["poc"].(string); ok && strings.TrimSpace(poc) != "" {
+			parts = append(parts, "evidence: "+clipChainStr(poc, 400))
+		}
+	}
+	if refs := trafficRefsFromPayload(p); len(refs) > 0 {
+		parts = append(parts, "traffic_refs: "+strings.Join(refs, ","))
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return " | " + strings.Join(parts, " | ")
+}
+
+// trafficRefsFromPayload extracts traffic/exchange IDs from a node payload's
+// traffic_refs value (strings, or ref objects carrying traffic_id/id).
+func trafficRefsFromPayload(p map[string]any) []string {
+	raw, ok := p["traffic_refs"].([]any)
+	if !ok {
+		return nil
+	}
+	var refs []string
+	for _, item := range raw {
+		switch v := item.(type) {
+		case string:
+			if strings.TrimSpace(v) != "" {
+				refs = append(refs, strings.TrimSpace(v))
+			}
+		case map[string]any:
+			for _, key := range []string{"traffic_id", "snapshot_id", "id"} {
+				if s, ok := v[key].(string); ok && strings.TrimSpace(s) != "" {
+					refs = append(refs, strings.TrimSpace(s))
+					break
+				}
+			}
+		}
+		if len(refs) >= 20 {
+			break
+		}
+	}
+	return refs
+}
+
+// compressionMemberLine renders one member row; shared by the input builder
+// and the chunk sizer so both measure exactly the same text.
+func compressionMemberLine(m int64, n *db.Node) string {
+	kind := "fact"
+	if n != nil && n.Kind == db.KindIntent {
+		kind = "intent"
+	}
+	state := ""
+	if n != nil {
+		state = n.State
+	}
+	line := fmt.Sprintf("- #%d [%s/%s] %s", m, kind, state, nodeSummary(n))
+	if conf := nodeConfidence(n); conf != "" {
+		line += fmt.Sprintf(" (confidence=%s)", conf)
+	}
+	return line + nodeCompressionExtra(n)
+}
+
 // buildCompressionInput renders the connected sub-graph for the §4 prompt:
-// member nodes (summary + id + kind + state + confidence), the internal blood
-// edges among members, and — for a §3.1 shared-parent group — the anchor parents
-// as context ("shared parent #p"), which are NOT members.
+// member nodes (summary + clipped detail/evidence/traffic refs + id + kind +
+// state + confidence), the internal blood edges among members, and — for a
+// §3.1 shared-parent group — the anchor parents as context ("shared parent
+// #p"), which are NOT members.
 func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) string {
 	memberSet := make(map[int64]bool, len(b.Members))
 	for _, m := range b.Members {
@@ -471,20 +634,7 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 	var sb strings.Builder
 	sb.WriteString("[Member nodes (to compress)]:\n")
 	for _, m := range b.Members {
-		n := nodeByID[m]
-		kind := "fact"
-		if n != nil && n.Kind == db.KindIntent {
-			kind = "intent"
-		}
-		state := ""
-		if n != nil {
-			state = n.State
-		}
-		line := fmt.Sprintf("- #%d [%s/%s] %s", m, kind, state, nodeSummary(n))
-		if conf := nodeConfidence(n); conf != "" {
-			line += fmt.Sprintf(" (confidence=%s)", conf)
-		}
-		sb.WriteString(line)
+		sb.WriteString(compressionMemberLine(m, nodeByID[m]))
 		sb.WriteByte('\n')
 	}
 	// internal edges among members
@@ -516,10 +666,62 @@ func buildCompressionInput(g *coldGraph, b block, nodeByID map[int64]*db.Node) s
 	return sb.String()
 }
 
+// chunkBlockForCompression splits a block into member chunks whose rendered
+// §4 inputs each stay under compressionInputMaxRunes (AG-10). Anchors ride
+// along on every chunk as context. A single member larger than the cap forms
+// its own chunk (its fields are already clipped).
+func chunkBlockForCompression(b block, nodeByID map[int64]*db.Node) []block {
+	if len(b.Members) == 0 {
+		return nil
+	}
+	var chunks []block
+	var cur []int64
+	curRunes := 0
+	flush := func() {
+		if len(cur) > 0 {
+			chunks = append(chunks, block{Members: cur, Anchors: b.Anchors})
+			cur = nil
+			curRunes = 0
+		}
+	}
+	for _, m := range b.Members {
+		lineRunes := len([]rune(compressionMemberLine(m, nodeByID[m]))) + 1
+		if len(cur) > 0 && curRunes+lineRunes > compressionInputMaxRunes {
+			flush()
+		}
+		cur = append(cur, m)
+		curRunes += lineRunes
+	}
+	flush()
+	return chunks
+}
+
 // compress runs the §4 body LLM call on one block. Uses the same model the agent
-// runs on; thinking disabled (a pure summarization step).
+// runs on; thinking disabled (a pure summarization step). Mega-blocks are
+// chunked (AG-10): each chunk is compressed separately and the chunk bodies
+// joined, so no single call sees an unbounded block.
 func (c *Compactor) compress(ctx context.Context, g *coldGraph, b block, nodeByID map[int64]*db.Node) (string, error) {
-	input := buildCompressionInput(g, b, nodeByID)
+	chunks := chunkBlockForCompression(b, nodeByID)
+	if len(chunks) == 0 {
+		return c.tryCompress(ctx, buildCompressionInput(g, b, nodeByID))
+	}
+	if len(chunks) == 1 {
+		return c.tryCompress(ctx, buildCompressionInput(g, chunks[0], nodeByID))
+	}
+	var bodies []string
+	for _, chunk := range chunks {
+		body, err := c.tryCompress(ctx, buildCompressionInput(g, chunk, nodeByID))
+		if err != nil {
+			return "", err
+		}
+		bodies = append(bodies, body)
+	}
+	return strings.Join(bodies, "\n\n"), nil
+}
+
+// tryCompress runs one summarizer call (with the empty-retry escalation) on a
+// single rendered input.
+func (c *Compactor) tryCompress(ctx context.Context, input string) (string, error) {
 	// A summarizer call can come back 200-with-no-text: a provider hiccup, a reasoning
 	// model that spent a tight output budget on thinking, or a gateway silently
 	// substituting/refusing. Observed live as four consecutive

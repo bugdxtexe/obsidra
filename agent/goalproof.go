@@ -7,9 +7,12 @@ import (
 	"obsidra/db"
 )
 
-// proofGateVerdict decides whether an evidence node may prove a goal. It exists because
-// completion is the one decision that stops all hunting: without a gate any fact can prove
-// any goal, and the task ends on the planner's own say-so while the scope is untested.
+// proofGateVerdictWithExhaustion decides whether an evidence node may prove a goal
+// (AG-17: the former proofGateVerdict wrapper was dead in production — only
+// tests called it — so production and tests now share this one entry point).
+// It exists because completion is the one decision that stops all hunting:
+// without a gate any fact can prove any goal, and the task ends on the
+// planner's own say-so while the scope is untested.
 //
 // The gate is deliberately narrow so it cannot stall an honest task:
 //   - a goal that names a vulnerability class needs a finding, not a fact, and the finding
@@ -21,11 +24,6 @@ import (
 //     view itself, so the gate stays silent there instead of inventing a failure.
 //
 // An empty verdict means the proof is acceptable.
-func proofGateVerdict(goalVulnClass, evidenceKind, findingStatus string, coverage *db.Coverage, minCoveragePct float64) string {
-	return proofGateVerdictWithExhaustion(goalVulnClass, evidenceKind, findingStatus, coverage, minCoveragePct, false, 0)
-}
-
-// proofGateVerdictWithExhaustion evaluates whether an evidence node may close a goal.
 // When exhausted is false (default), a class goal requires a deliverable confirmed
 // finding. When exhausted is true, a class goal may be closed with a negative-summary
 // fact only if no open/running intents remain and in-scope coverage is complete.
@@ -195,20 +193,14 @@ func checkFindingMeetsGoalBar(goalText, successCriteria, goalMinSev, goalVulnCla
 	return ""
 }
 
-// completionBlockReason is the exhaustive-hunt completion gate. Bug bounty does not end
-// because the planner feels done: while in-scope assets are untested or queued work is
-// still open, marking the last goal met would cancel live hunting. The caller checks this
-// only at a completion point (last goal, or goal_met), so ordinary per-goal proofs are
-// unaffected.
-func completionBlockReason(openIntents int, coverage *db.Coverage, coverageDisabled bool) string {
-	return completionBlockReasonWithRunning(openIntents, 0, coverage, coverageDisabled)
-}
-
-func completionBlockReasonWithRunning(openIntents, runningIntents int, coverage *db.Coverage, coverageDisabled bool) string {
-	return completionBlockReasonFull(openIntents, runningIntents, coverage, coverageDisabled, nil)
-}
-
-// completionBlockReasonFull is the full completion gate: open/running
+// completionBlockReasonFull is the exhaustive-hunt completion gate (AG-17:
+// the former completionBlockReason/WithRunning wrappers were dead in
+// production — only tests called them — so production and tests now share
+// this one entry point). Bug bounty does not end because the planner feels
+// done: while in-scope assets are untested or queued work is still open,
+// marking the last goal met would cancel live hunting. The caller checks
+// this only at a completion point (last goal, or goal_met), so ordinary
+// per-goal proofs are unaffected. The gate: open/running
 // intents, incomplete coverage (unless the task disabled coverage), and
 // high/critical findings still parked in quarantined/needs-evidence. The
 // stuck-high leg applies regardless of coverageDisabled — evidence quality

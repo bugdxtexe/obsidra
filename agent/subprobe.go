@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"obsidra-sdk/agentcore"
 	"obsidra-sdk/harness"
@@ -29,6 +30,38 @@ const (
 
 // SubprobeRunner executes one bounded fast-tier sub-chore and returns compact text.
 type SubprobeRunner func(ctx context.Context, task string, maxDur time.Duration) (string, error)
+
+// subprobeAllowedTools is the explicit allowlist of tools a subprobe may use
+// (AG-12). The old denylist removed only six names, so subprobes inherited
+// every graph write (record_capability, insert_assets, ingest_*, checkpoints)
+// and the credential tool (obsidra_test_account, whose reveal action discloses
+// secrets) while being labeled read-only chores. Allowlisting inverts that:
+// unknown/future tools are excluded by default, and only shell/file reads
+// confined to the subprobe dir plus read-only domain/recall/traffic reads
+// pass. Bash stays because the chores (bundle mining, endpoint fuzzing) are
+// shell work — which is exactly why spawn_subprobe itself is NOT read-only.
+var subprobeAllowedTools = map[string]bool{
+	"Bash": true, "Read": true, "LS": true, "Glob": true, "Grep": true,
+	"list_findings": true, "list_assets": true, "list_facts": true,
+	"graph_overview": true, "node_detail": true, "list_goals": true,
+	"get_worker_trace": true, "search_all_worker_traces": true, "get_worker_output": true,
+	"honeypot_check": true, "canonical_surface_matrix": true, "knowledge_lookup": true,
+	"expand_digest":  true,
+	"traffic_search": true, "traffic_get": true, "traffic_blob": true,
+	"js_inventory": true,
+	"hunt_memory":  true, "recall_learnings": true, "oob_hits": true,
+}
+
+// subprobeTools filters a parent tool list down to the subprobe allowlist.
+func subprobeTools(base []actool.CoreTool) []actool.CoreTool {
+	out := make([]actool.CoreTool, 0, len(base))
+	for _, t := range base {
+		if t != nil && subprobeAllowedTools[t.Name()] {
+			out = append(out, t)
+		}
+	}
+	return out
+}
 
 // NewSubprobeTool constructs the bounded spawn_subprobe tool with default
 // chain_lead limits (max 2 concurrent, max 6 total).
@@ -52,14 +85,23 @@ func NewSubprobeToolWithLimits(runner SubprobeRunner, maxConcurrent, maxTotal in
 		active int
 		total  int
 	)
-	return readTool(
-		"spawn_subprobe",
-		fmt.Sprintf("Offload a noisy, bounded sub-chore (bundle mining, endpoint/param fuzzing, bypass matrix, or single-endpoint check) to a fast 1–4 minute sub-probe so raw command dumps do not pollute your main reasoning context. Hard caps: max %d concurrent, max %d total for this run. Returns a concise summary (<=2500 chars).", maxConcurrent, maxTotal),
-		obj(map[string]any{
+	// NOT read-only (AG-12 honesty): the runner executes a shell sub-agent
+	// confined to the subprobe dir, so schedulers must not treat this as a
+	// harmless read. (The subprobe's own tool list is allowlist-filtered to
+	// reads + Bash; see subprobeAllowedTools.)
+	return actool.Build(actool.Spec{
+		Name:        "spawn_subprobe",
+		Description: fmt.Sprintf("Offload a noisy, bounded sub-chore (bundle mining, endpoint/param fuzzing, bypass matrix, or single-endpoint check) to a fast 1–4 minute sub-probe so raw command dumps do not pollute your main reasoning context. Hard caps: max %d concurrent, max %d total for this run. Returns a concise summary (<=2500 chars).", maxConcurrent, maxTotal),
+		Schema: obj(map[string]any{
 			"task":    str("concrete, self-contained sub-chore description (target URL/file + exact question to answer + expected compact output)"),
 			"minutes": map[string]any{"type": "integer", "description": "timebox in minutes (1-4, default 3)"},
 		}, "task"),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+		ReadOnly:   func(json.RawMessage) bool { return false },
+		Concurrent: func(json.RawMessage) bool { return true },
+		Permissions: func(context.Context, json.RawMessage, permission.Context) permission.Decision {
+			return permission.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
 			var a struct {
 				Task    string `json:"task"`
 				Minutes int    `json:"minutes"`
@@ -110,12 +152,12 @@ func NewSubprobeToolWithLimits(runner SubprobeRunner, maxConcurrent, maxTotal in
 				return actool.Errorf(fmt.Sprintf("subprobe #%d failed: %v", seq, err)), nil
 			}
 			out = strings.TrimSpace(out)
-			if len(out) > subprobeMaxOutputLen {
-				out = out[:subprobeMaxOutputLen] + "\n...(subprobe output truncated to keep chain_lead context clean)"
+			if utf8.RuneCountInString(out) > subprobeMaxOutputLen {
+				out = string([]rune(out)[:subprobeMaxOutputLen]) + "\n...(subprobe output truncated to keep chain_lead context clean)"
 			}
 			return actool.Text(fmt.Sprintf("[subprobe #%d result]\n%s", seq, out)), nil
 		},
-	)
+	})
 }
 
 // innerHooksProvider is optionally implemented by wrapper hooks (such as the
@@ -140,17 +182,10 @@ func (w *Worker) buildSubprobeRunner(taskID int64, runDir string, hooks harness.
 		seqMu.Unlock()
 		PrepareTaskRunDir(w.workDir, taskID, subDir)
 
-		// Give subprobes only safe execution/read tools (never let subprobes mutate
-		// goals or recursively spawn subprobes).
-		var subTools []actool.CoreTool
-		for _, t := range baseTools {
-			switch t.Name() {
-			case "spawn_subprobe", "prove_goal", "goal_met", "add_intent", "report_finding", "update_finding_escalation":
-				continue
-			default:
-				subTools = append(subTools, t)
-			}
-		}
+		// Subprobes get only the explicit allowlist (AG-12): execution/read
+		// tools for bounded chores, never graph writes, credential tools, or
+		// recursive spawning.
+		subTools := subprobeTools(baseTools)
 		subTools = WrapSinglePageOutputBudget(subTools, filepath.Join(subDir, ".tool-spill"), DefaultSinglePageToolBytes)
 
 		sysPrompt := "You are a fast, bounded sub-probe spawned by a chain_lead security operator. Execute ONLY the requested sub-chore within your timebox, using the recording proxy and authorized scope. Return a concise, factual summary (exact URLs, status codes, traffic IDs, discovered routes/tokens/bypasses, or exact negative evidence) under 2000 characters. Do not wander outside the sub-chore."

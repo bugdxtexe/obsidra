@@ -21,6 +21,8 @@ import (
 // autonomous intent-generation loop (that is the planner's job).
 type MainAgent struct {
 	findingRecorder FindingRecorder
+	// captureEnabledFn reports traffic-capture state; nil = unknown = allow (AG-15).
+	captureEnabledFn func() bool
 	// visionAnalyze is the server-wired image analysis lane (nil = analyze_image is not offered).
 	visionAnalyze  func(ctx context.Context, imagePath, question string) (string, error)
 	prov           llm.Provider
@@ -140,6 +142,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	tsx.SetOOB(m.oob)
 	tsx.SetVisionAnalyzer(m.visionAnalyze)
 	tsx.SetFindingRecorder(m.findingRecorder)
+	tsx.SetCaptureEnabled(m.captureEnabledFn)
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}

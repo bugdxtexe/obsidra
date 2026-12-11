@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"obsidra-sdk/llm"
 	"obsidra-sdk/permission"
@@ -106,9 +107,43 @@ func (w *singlePageTool) CheckPermissions(ctx context.Context, in json.RawMessag
 	return w.inner.CheckPermissions(ctx, in, pc)
 }
 
+// runeBoundaryHead clips s to at most n bytes without splitting a UTF-8
+// rune (AG-16): byte-based truncation otherwise emitted invalid UTF-8 and
+// mid-JSON fragments.
+func runeBoundaryHead(s string, n int) string {
+	if n >= len(s) {
+		return s
+	}
+	head := s[:n]
+	for len(head) > 0 && !utf8.ValidString(head) {
+		head = head[:len(head)-1]
+	}
+	return head
+}
+
+// runeBoundaryTail keeps the last at most n bytes of s on a rune boundary.
+func runeBoundaryTail(s string, n int) string {
+	if n >= len(s) {
+		return s
+	}
+	tail := s[len(s)-n:]
+	for len(tail) > 0 && !utf8.ValidString(tail) {
+		tail = tail[1:]
+	}
+	return tail
+}
+
+// withText replaces a result's text, preserving its error/extra annotations.
+func withText(res actool.Result, text string) actool.Result {
+	out := actool.Text(text)
+	out.IsError = res.IsError
+	out.Extra = res.Extra
+	return out
+}
+
 func (w *singlePageTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 	res, err := w.inner.Call(ctx, input, tc)
-	if err != nil || res.IsError || len(res.Content) == 0 {
+	if err != nil || len(res.Content) == 0 {
 		return res, err
 	}
 	// Only transform pure text blocks (leave images/binary untouched).
@@ -133,7 +168,9 @@ func (w *singlePageTool) Call(ctx context.Context, input json.RawMessage, tc *ac
 	shortHash := hex.EncodeToString(sum[:6])
 
 	// 1. Consecutive unchanged-poll delta collapse for eligible read/poll tools.
-	if isDeltaEligibleTool(w.inner.Name()) && len(raw) > 256 {
+	// Error results skip the collapse (a repeating error can still be
+	// changing underneath) but NOT the size budget below (AG-16).
+	if !res.IsError && isDeltaEligibleTool(w.inner.Name()) && len(raw) > 256 {
 		if w.deltaGuard.checkAndUpdate(w.inner.Name(), input, shortHash) {
 			collapsed := fmt.Sprintf("[delta: unchanged since previous identical %s call (%d bytes, sha256=%s) — 0 new entries; do not re-poll without new target activity]",
 				w.inner.Name(), len(raw), shortHash)
@@ -144,7 +181,7 @@ func (w *singlePageTool) Call(ctx context.Context, input json.RawMessage, tc *ac
 	// 2. Single-page ceiling with byte-exact spill-to-disk pointer.
 	if len(raw) <= w.maxBytes {
 		if untrustedTargetTools[w.inner.Name()] {
-			return actool.Text(WrapUntrustedTargetData(w.inner.Name(), raw)), nil
+			return withText(res, WrapUntrustedTargetData(w.inner.Name(), raw)), nil
 		}
 		return res, nil
 	}
@@ -152,7 +189,7 @@ func (w *singlePageTool) Call(ctx context.Context, input json.RawMessage, tc *ac
 	if untrustedTargetTools[w.inner.Name()] {
 		spilled = WrapUntrustedTargetData(w.inner.Name(), spilled)
 	}
-	return actool.Text(spilled), nil
+	return withText(res, spilled), nil
 }
 
 // SpillOversizedOutput writes the complete byte-exact text to spillDir and returns
@@ -171,15 +208,18 @@ func SpillOversizedOutput(raw, spillDir, toolName, shortHash string, maxBytes in
 	}
 	spillNote := fmt.Sprintf("[output capped at %d bytes; original was %d bytes]", maxBytes, len(raw))
 	if strings.TrimSpace(spillDir) != "" {
-		if err := os.MkdirAll(spillDir, 0o700); err == nil {
-			fname := fmt.Sprintf("%s-%s.txt", safeTool, shortHash)
-			fullPath := filepath.Join(spillDir, fname)
-			if err := os.WriteFile(fullPath, []byte(raw), 0o600); err == nil {
-				inheritParentSandboxOwner(spillDir, fullPath)
-				totalLines := strings.Count(raw, "\n") + 1
-				spillNote = fmt.Sprintf("[single-page budget: full %d bytes (%d lines) saved byte-exact to %s — inspect slices with Read/grep instead of re-running]",
-					len(raw), totalLines, fullPath)
-			}
+		fname := fmt.Sprintf("%s-%s.txt", safeTool, shortHash)
+		fullPath := filepath.Join(spillDir, fname)
+		// A failed spill must name the path and error (AG-16): silently
+		// degrading to a bare cap note reads as clean truncation when the
+		// full output was actually lost.
+		switch err := spillErr(spillDir, fullPath, raw); {
+		case err != nil:
+			spillNote = fmt.Sprintf("[output capped at %d bytes; original was %d bytes; spill to %s failed: %v]", maxBytes, len(raw), fullPath, err)
+		default:
+			totalLines := strings.Count(raw, "\n") + 1
+			spillNote = fmt.Sprintf("[single-page budget: full %d bytes (%d lines) saved byte-exact to %s — inspect slices with Read/grep instead of re-running]",
+				len(raw), totalLines, fullPath)
 		}
 	}
 	headLen := (maxBytes * 7) / 10
@@ -187,5 +227,16 @@ func SpillOversizedOutput(raw, spillDir, toolName, shortHash string, maxBytes in
 	if headLen+tailLen >= len(raw) {
 		return raw
 	}
-	return raw[:headLen] + "\n\n... " + spillNote + " ...\n\n" + raw[len(raw)-tailLen:]
+	return runeBoundaryHead(raw, headLen) + "\n\n... " + spillNote + " ...\n\n" + runeBoundaryTail(raw, tailLen)
+}
+
+func spillErr(spillDir, fullPath, raw string) error {
+	if err := os.MkdirAll(spillDir, 0o700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(fullPath, []byte(raw), 0o600); err != nil {
+		return err
+	}
+	inheritParentSandboxOwner(spillDir, fullPath)
+	return nil
 }

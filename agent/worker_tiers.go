@@ -2,6 +2,7 @@ package agent
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"time"
 
@@ -39,6 +40,35 @@ func NormalizeIntentTier(raw string) IntentTier {
 	}
 }
 
+// chainCueRe matches multi-step chain language at a word boundary. The old
+// substring "escalate " needed a trailing space, so a bare "escalate" or
+// "escalate:" summary missed (AG-11).
+var chainCueRe = regexp.MustCompile(`\b(multi-hop|multi-stage|chain into|escalat\w*)`)
+
+// chainNegationPhrases veto chain inference for the whole summary: the
+// planner explicitly ruling OUT escalation must not be keyword-promoted.
+var chainNegationPhrases = []string{
+	"do not escalate", "don't escalate", "never escalate", "not escalate",
+	"no escalation", "do not chain", "no multi-hop", "not multi-hop",
+	"no multi-stage", "not multi-stage", "single-hop only",
+}
+
+// tierTextHasChainCue reports whether the (lowercased) summary carries a
+// non-negated chain cue.
+func tierTextHasChainCue(low string) bool {
+	for _, phrase := range chainNegationPhrases {
+		if strings.Contains(low, phrase) {
+			return false
+		}
+	}
+	for _, loc := range chainCueRe.FindAllStringIndex(low, -1) {
+		if !goalMentionNegated(low, loc[0], loc[1]-loc[0]) {
+			return true
+		}
+	}
+	return false
+}
+
 // ResolveIntentTier determines the execution tier for an intent from its explicit
 // payload tier field and class-agnostic structural work-shape cues (escalation
 // finding, continuation checkpoint, priority/grounded/cost_units, scout profiling,
@@ -66,8 +96,15 @@ func ResolveIntentTierWithStore(ts *db.ExplorationStore, intent *db.Node) Intent
 	if json.Unmarshal(intent.Payload, &p) != nil {
 		return TierStandard
 	}
-	if t := NormalizeIntentTier(p.Tier); t != "" {
-		return t
+	// Structured tier is authoritative (AG-11): a present tier field decides
+	// the tier on its own — valid values normalize, anything else (including
+	// an explicit "standard" the planner set to override keyword inference)
+	// resolves to standard instead of falling through to summary heuristics.
+	if strings.TrimSpace(p.Tier) != "" {
+		if t := NormalizeIntentTier(p.Tier); t != "" {
+			return t
+		}
+		return TierStandard
 	}
 	// Strong structural chain signals (class-agnostic): continuation checkpoint,
 	// escalation finding, high-priority grounded lead, or declared multi-step cost.
@@ -78,6 +115,11 @@ func ResolveIntentTierWithStore(ts *db.ExplorationStore, intent *db.Node) Intent
 		return TierChainLead
 	}
 	low := strings.ToLower(p.Summary)
+	// Chain cues before scout cues (AG-11): a summary carrying both shapes is
+	// a chain lead that happens to start with profiling, not a 4-minute scout.
+	if tierTextHasChainCue(low) {
+		return TierChainLead
+	}
 	if strings.Contains(low, "delta-scout") || strings.Contains(low, "4-minute scout") ||
 		strings.Contains(low, "scout only") || strings.Contains(low, "profile host") ||
 		strings.HasPrefix(strings.TrimSpace(low), "scout ") {
@@ -91,15 +133,13 @@ func ResolveIntentTierWithStore(ts *db.ExplorationStore, intent *db.Node) Intent
 		strings.Contains(low, "needs_evidence") {
 		return TierCandidatePrereq
 	}
-	if strings.Contains(low, "multi-hop") || strings.Contains(low, "multi-stage") ||
-		strings.Contains(low, "chain into") || strings.Contains(low, "escalate ") {
-		return TierChainLead
-	}
 	// Graph-parent auto-promotion: if this intent derives from a chain checkpoint,
 	// a verified capability, or an existing finding, promote to chain_lead automatically
 	// without requiring the planner to remember magic phrases or tier="chain_lead".
 	if ts != nil && intent.ID > 0 {
-		if edges, err := ts.Edges(2000); err == nil {
+		// Targeted parent-edge query (AG-11): only edges touching this intent,
+		// not a fixed 2000-edge scan that missed parents on large tasks.
+		if edges, err := ts.EdgesTouching([]int64{intent.ID}); err == nil {
 			hasNonOriginParent := false
 			for _, e := range edges {
 				if e.To != intent.ID || e.Rel != db.RelDerivedFrom {
@@ -165,7 +205,10 @@ func buildCanonicalIntentPayloadFields(it intentItem) map[string]any {
 	if iid := pid(it.InputID); iid > 0 {
 		out["input_id"] = iid
 	}
-	if tier := NormalizeIntentTier(it.Tier); tier != "" && tier != TierStandard {
+	// Persist even an explicit standard (AG-11): structured tier is
+	// authoritative, and omitting "standard" let keyword inference override
+	// a planner's deliberate standard choice.
+	if tier := NormalizeIntentTier(it.Tier); tier != "" {
 		out["tier"] = string(tier)
 	}
 	if it.ContinuationCheckpointID > 0 {
@@ -187,8 +230,8 @@ func TierBudget(tier IntentTier, defaultRunTimeout time.Duration, modelWindow in
 		return 4 * time.Minute, win, llmpool.PreferenceFast
 	case TierChainLead:
 		dur := defaultRunTimeout
-		if dur > 0 && dur < 35*time.Minute {
-			dur = 35 * time.Minute
+		if dur <= 0 || dur < 35*time.Minute {
+			dur = 35 * time.Minute // AG-11: zero clamps UP to the tier default, not unlimited
 		}
 		win := 128_000
 		if modelWindow > 0 && modelWindow < win {
@@ -200,8 +243,8 @@ func TierBudget(tier IntentTier, defaultRunTimeout time.Duration, modelWindow in
 		return dur, win, llmpool.PreferenceDefault
 	case TierCandidatePrereq:
 		dur := defaultRunTimeout
-		if dur > 0 && dur < 25*time.Minute {
-			dur = 25 * time.Minute
+		if dur <= 0 || dur < 25*time.Minute {
+			dur = 25 * time.Minute // AG-11: zero clamps UP to the tier default, not unlimited
 		}
 		win := 96_000
 		if modelWindow > 0 && modelWindow < win {

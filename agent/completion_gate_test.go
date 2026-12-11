@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"errors"
 	"strings"
 	"testing"
 
@@ -17,29 +18,29 @@ func TestCompletionBlockReason(t *testing.T) {
 	done := &db.Coverage{Denominator: 10, Tested: 10, Pct: gatePct(1)}
 	noScope := &db.Coverage{Denominator: 0}
 
-	if got := completionBlockReason(0, open, false); got == "" {
+	if got := completionBlockReasonFull(0, 0, open, false, nil); got == "" {
 		t.Fatal("open coverage must block completion")
 	}
-	if got := completionBlockReason(3, done, false); got == "" {
+	if got := completionBlockReasonFull(3, 0, done, false, nil); got == "" {
 		t.Fatal("open intents must block completion")
 	}
-	if got := completionBlockReason(0, done, false); got != "" {
+	if got := completionBlockReasonFull(0, 0, done, false, nil); got != "" {
 		t.Fatalf("covered scope should allow completion, got %q", got)
 	}
-	if got := completionBlockReason(0, open, true); got != "" {
+	if got := completionBlockReasonFull(0, 0, open, true, nil); got != "" {
 		t.Fatalf("coverage-disabled task should not be blocked by coverage, got %q", got)
 	}
-	if got := completionBlockReason(0, noScope, false); got != "" {
+	if got := completionBlockReasonFull(0, 0, noScope, false, nil); got != "" {
 		t.Fatalf("empty denominator (scope not anchored) should not invent a failure, got %q", got)
 	}
 }
 
 func TestCompletionBlockReasonBlocksWhileRunningIntentsRemain(t *testing.T) {
 	done := &db.Coverage{Denominator: 10, Tested: 10, Pct: gatePct(1)}
-	if got := completionBlockReasonWithRunning(0, 2, done, false); got == "" {
+	if got := completionBlockReasonFull(0, 2, done, false, nil); got == "" {
 		t.Fatal("running sibling intents must block completion so active workers are not cancelled prematurely")
 	}
-	if got := completionBlockReasonWithRunning(0, 0, done, false); got != "" {
+	if got := completionBlockReasonFull(0, 0, done, false, nil); got != "" {
 		t.Fatalf("0 open and 0 running intents with full coverage should allow completion, got %q", got)
 	}
 }
@@ -66,5 +67,30 @@ func TestCompletionBlockReasonFullStuckHigh(t *testing.T) {
 	// Open intents still outrank the stuck-high leg.
 	if got := completionBlockReasonFull(2, 0, done, false, stuck); got == "" {
 		t.Fatal("open intents must block completion")
+	}
+}
+
+// Behavior through the production wiring (AG-17): ToolSet.completionBlock
+// composes the injected data-source seams the way prove_goal/goal_met call
+// it, including fail-closed on lookup errors — not just the pure gate table.
+func TestCompletionBlockThroughToolSet(t *testing.T) {
+	full := &db.Coverage{Denominator: 10, Tested: 10, Pct: gatePct(1)}
+	ts := &ToolSet{}
+	ts.countOpenIntentsFn = func() (int, error) { return 0, nil }
+	ts.countRunningIntentsFn = func() (int, error) { return 2, nil }
+	ts.taskCoverageFn = func() (*db.Coverage, error) { return full, nil }
+	ts.stuckHighFn = func() ([]db.StuckFinding, error) { return nil, nil }
+	if got := ts.completionBlock(); !strings.Contains(got, "running") {
+		t.Fatalf("running siblings must block via completionBlock, got %q", got)
+	}
+
+	ts.countRunningIntentsFn = func() (int, error) { return 0, nil }
+	if got := ts.completionBlock(); got != "" {
+		t.Fatalf("drained + covered must allow completion, got %q", got)
+	}
+
+	ts.taskCoverageFn = func() (*db.Coverage, error) { return nil, errors.New("coverage store down") }
+	if got := ts.completionBlock(); !strings.Contains(got, "cannot verify completion") {
+		t.Fatalf("coverage lookup failure must fail closed, got %q", got)
 	}
 }

@@ -177,7 +177,8 @@ func (t *ToolSet) mapSurface() actool.CoreTool {
 		}, "url"),
 		ReadOnly: func(json.RawMessage) bool { return false },
 		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			if SurfaceFetch == nil {
+			surfaceFetch := CurrentSurfaceFetch()
+			if surfaceFetch == nil {
 				return actool.Errorf("map_surface is not available: no egress fetcher is configured"), nil
 			}
 			if t.as == nil || t.taskID <= 0 {
@@ -194,7 +195,7 @@ func (t *ToolSet) mapSurface() actool.CoreTool {
 				ok, err := t.as.TaskAllowsHostAuthorized(t.taskID, host)
 				return err == nil && ok
 			}
-			summary, groups, err := mineSurface(ctx, args.URL, args.MaxBundles, SurfaceFetch, allow)
+			summary, groups, err := mineSurface(ctx, args.URL, args.MaxBundles, surfaceFetch, allow)
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
@@ -204,9 +205,20 @@ func (t *ToolSet) mapSurface() actool.CoreTool {
 				if len(g.Specs) > 0 {
 					for _, sp := range g.Specs {
 						rawURL := "https://" + g.Host + sp.Path
-						method := sp.Method
+						method := strings.TrimSpace(sp.Method)
 						if method == "" {
-							method = "GET"
+							// Unevidenced method: never invent GET (AG-15).
+							// Register canonical-only with the method left
+							// empty and skip the endpoint-asset write (which
+							// requires a method); the summary says so. Note
+							// the db canonical layer currently defaults an
+							// empty method to GET internally — that seam is
+							// db-owned (see report), agent-side we pass empty.
+							if t.ts != nil && t.ts.DB() != nil {
+								_, _ = t.ts.DB().IngestCanonicalEndpoint(ctx, t.taskID, nil, rawURL, "", "js_bundle", sp.Params)
+							}
+							summary.Skipped = append(summary.Skipped, rawURL+" (method unevidenced; canonical-only, no endpoint asset)")
+							continue
 						}
 						aid, uerr := t.as.UpsertEndpoint(db.UpsertEndpointReq{
 							URL: rawURL, Method: method, Params: sp.Params, TaskID: t.taskID,

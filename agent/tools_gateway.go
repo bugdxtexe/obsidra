@@ -19,12 +19,12 @@ var SurfaceFetchHeaders func(ctx context.Context, rawURL string, headers map[str
 // fetchGatewayProbe executes one gateway probe using SurfaceFetchHeaders when wired,
 // falling back to SurfaceFetch (without custom headers) when SurfaceFetchHeaders is nil.
 func fetchGatewayProbe(ctx context.Context, rawURL string, headers map[string]string) (status int, body []byte, respHeaders map[string][]string, err error) {
-	if SurfaceFetchHeaders != nil {
-		status, _, body, respHeaders, err = SurfaceFetchHeaders(ctx, rawURL, headers)
+	if fetch := CurrentSurfaceFetchHeaders(); fetch != nil {
+		status, _, body, respHeaders, err = fetch(ctx, rawURL, headers)
 		return status, body, respHeaders, err
 	}
-	if SurfaceFetch != nil {
-		status, _, body, err = SurfaceFetch(ctx, rawURL)
+	if fetch := CurrentSurfaceFetch(); fetch != nil {
+		status, _, body, err = fetch(ctx, rawURL)
 		return status, body, nil, err
 	}
 	return 0, nil, nil, fmt.Errorf("no egress fetcher is configured")
@@ -48,7 +48,7 @@ func (t *ToolSet) probeGateway() actool.CoreTool {
 		}, "host", "paths"),
 		ReadOnly: func(json.RawMessage) bool { return false },
 		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
-			if SurfaceFetchHeaders == nil && SurfaceFetch == nil {
+			if CurrentSurfaceFetchHeaders() == nil && CurrentSurfaceFetch() == nil {
 				return actool.Errorf("probe_gateway is not available: no egress fetcher is configured"), nil
 			}
 			if t.as == nil || t.taskID <= 0 {

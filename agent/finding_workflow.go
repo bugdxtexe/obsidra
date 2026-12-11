@@ -16,7 +16,8 @@ const findingIDGuidance = "\n\n**Finding ID conventions**: finding_id is the sta
 var FindingTrafficBindingEnabled func() bool
 
 func findingTrafficBindingEnabled() bool {
-	return FindingTrafficBindingEnabled != nil && FindingTrafficBindingEnabled()
+	fn := CurrentFindingTrafficBindingEnabled()
+	return fn != nil && fn()
 }
 
 // Applied after ToolResolve: user descriptions and prompts remain intact, while

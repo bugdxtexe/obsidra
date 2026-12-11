@@ -34,7 +34,7 @@ func TestProofGateVerdict(t *testing.T) {
 		{"no coverage view and quota set stays silent", "", db.KindFact, "", nil, 50, ""},
 	}
 	for _, c := range case_ {
-		got := proofGateVerdict(c.goalClass, c.evKind, c.findStatus, c.cov, c.minPct)
+		got := proofGateVerdictWithExhaustion(c.goalClass, c.evKind, c.findStatus, c.cov, c.minPct, false, 0)
 		if c.wantIssue == "" {
 			if got != "" {
 				t.Errorf("%s: expected acceptance, got %q", c.name, got)
@@ -50,9 +50,9 @@ func TestProofGateVerdict(t *testing.T) {
 // A gate message has to tell the model what to do instead, not just refuse.
 func TestProofGateMessagesAreActionable(t *testing.T) {
 	for _, issue := range []string{
-		proofGateVerdict("sql injection", db.KindFact, "", nil, 0),
-		proofGateVerdict("", db.KindFinding, db.FindingQuarantined, nil, 0),
-		proofGateVerdict("", db.KindFact, "", &db.Coverage{Denominator: 10, Tested: 1, Pct: pct(10)}, 90),
+		proofGateVerdictWithExhaustion("sql injection", db.KindFact, "", nil, 0, false, 0),
+		proofGateVerdictWithExhaustion("", db.KindFinding, db.FindingQuarantined, nil, 0, false, 0),
+		proofGateVerdictWithExhaustion("", db.KindFact, "", &db.Coverage{Denominator: 10, Tested: 1, Pct: pct(10)}, 90, false, 0),
 	} {
 		if !strings.Contains(issue, "record") && !strings.Contains(issue, "test") && !strings.Contains(issue, "operator") {
 			t.Errorf("issue %q must suggest a next step", issue)

@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -8,6 +10,18 @@ import (
 
 	"obsidra/db"
 )
+
+// chainOppID builds a collision-free opportunity ID from the full identity of
+// both chain halves (AG-8): prefix plus a short hash of every identifying
+// part, so two real chains that share a verb/object/holder fragment never
+// collide and silently drop each other.
+func chainOppID(prefix string, parts ...any) string {
+	h := sha256.New()
+	for _, p := range parts {
+		fmt.Fprintf(h, "%v\x00", p)
+	}
+	return prefix + "-" + hex.EncodeToString(h.Sum(nil)[:6])
+}
 
 // ChainOpportunity is a deterministic, ranked multi-hop escalation candidate linking a
 // held primitive or finding (Step 1 postcondition) to a concrete target consumer,
@@ -87,6 +101,19 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 	var prims []prim
 	classifyText := func(source, text string) {
 		low := strings.ToLower(text)
+		// AG-8: negative results mint no primitives. "No XSS found" used to
+		// synthesize an XSS chain at top score; reuse the capability
+		// ledger's negative markers so a dead end can never feed a chain.
+		for _, neg := range negativeCapabilityMarkers {
+			if strings.Contains(low, neg) {
+				return
+			}
+		}
+		for _, neg := range strongNegativeMarkers {
+			if strings.Contains(low, neg) {
+				return
+			}
+		}
 		// Use independent checks (not switch) so a multi-lead JS mining hint or
 		// fact carrying both postMessage + cloud-storage + secrets registers each primitive.
 		if strings.Contains(low, "open redirect") || strings.Contains(low, "open-redirect") || strings.Contains(low, "unvalidated redirect") {
@@ -128,11 +155,18 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 			Summary   string `json:"summary"`
 			Severity  string `json:"severity"`
 			VulnClass string `json:"vulnclass"`
+			Status    string `json:"status"`
 		}
 		_ = json.Unmarshal(f.Payload, &p)
 		sev := strings.ToLower(strings.TrimSpace(p.Severity))
 		if sev == "critical" {
 			continue // already maximum severity
+		}
+		// AG-8: a finding whose triage status is known and not deliverable
+		// (pending/quarantined/rejected/...) feeds no chains and no Stage-C
+		// pass. Empty status = unknown (pure input fixtures), allowed.
+		if st := strings.ToLower(strings.TrimSpace(p.Status)); st != "" && !db.DeliverableFindingStatus(st) {
+			continue
 		}
 		classifyText(fmt.Sprintf("finding#%d (%s/%s)", f.ID, sev, p.VulnClass), p.VulnClass+" "+p.Summary)
 		if sev == "medium" {
@@ -174,9 +208,9 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 		heldLabel := fmt.Sprintf("cap#%v: %v %v %v", held["id"], held["holder"], held["verb"], held["object"])
 		for _, req := range in.RequiredCapabilities {
 			reqText := strings.ToLower(fmt.Sprintf("%v %v %v", req["holder"], req["verb"], req["object"]))
-			if tokensOverlap(heldText, reqText) {
+			if tokensOverlap(heldText, reqText) || verbObjectOverlap(held, req) {
 				add(ChainOpportunity{
-					ID:             fmt.Sprintf("cap-req-%v-%v", held["id"], req["id"]),
+					ID:             chainOppID("cap-req", held["id"], held["holder"], held["verb"], held["object"], req["id"], req["holder"], req["verb"], req["object"]),
 					Pattern:        "held_capability_satisfies_required_step",
 					Score:          95,
 					ExpectedImpact: "Critical / Goal-Advancing Chain",
@@ -188,9 +222,9 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 		}
 		for _, gate := range in.CapabilityGates {
 			gateText := strings.ToLower(gate.GateCode + " " + gate.Principal + " " + gate.URLTemplate)
-			if tokensOverlap(heldText, gateText) {
+			if tokensOverlap(heldText, gateText) || capMatchesGateHost(held, gate) {
 				add(ChainOpportunity{
-					ID:             fmt.Sprintf("cap-gate-%v-%s", held["id"], gate.GateCode),
+					ID:             chainOppID("cap-gate", held["id"], held["holder"], held["verb"], held["object"], gate.Host, gate.GateCode, gate.Method, gate.URLTemplate, gate.Principal),
 					Pattern:        "held_capability_unlocks_gate",
 					Score:          93,
 					ExpectedImpact: "High / Critical Authorization Escalation",
@@ -209,7 +243,7 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 		case "redirect", "postmessage", "cors":
 			if len(oauthRoutes) > 0 {
 				add(ChainOpportunity{
-					ID:             "oauth-ato-" + pr.kind,
+					ID:             chainOppID("oauth-ato-"+pr.kind, pr.source, pr.text),
 					Pattern:        pr.kind + "_to_oauth_token_theft",
 					Score:          91,
 					ExpectedImpact: "Critical Account Takeover (OAuth code/token theft)",
@@ -220,7 +254,7 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 			}
 			if pr.kind == "cors" && len(mutatingRoutes) > 0 {
 				add(ChainOpportunity{
-					ID:             "cors-data-exfil",
+					ID:             chainOppID("cors-data-exfil", pr.source, pr.text),
 					Pattern:        "cors_reflection_to_authenticated_api_theft",
 					Score:          86,
 					ExpectedImpact: "High Account Data / API Key Theft",
@@ -232,7 +266,7 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 		case "xss":
 			if len(mutatingRoutes) > 0 {
 				add(ChainOpportunity{
-					ID:             "xss-to-ato",
+					ID:             chainOppID("xss-to-ato", pr.source, pr.text),
 					Pattern:        "client_exec_to_account_takeover",
 					Score:          89,
 					ExpectedImpact: "High / Critical 1-Click Account or Org Takeover",
@@ -252,7 +286,7 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 			}
 			if len(targets) > 0 {
 				add(ChainOpportunity{
-					ID:             pr.kind + "-internal-bypass",
+					ID:             chainOppID(pr.kind+"-internal-bypass", pr.source, pr.text),
 					Pattern:        pr.kind + "_to_internal_or_admin_reach",
 					Score:          92,
 					ExpectedImpact: "Critical Internal Service / Admin Bypass",
@@ -264,7 +298,7 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 		case "token_cred", "info_leak":
 			if len(adminRoutes) > 0 {
 				add(ChainOpportunity{
-					ID:             pr.kind + "-admin-pivot",
+					ID:             chainOppID(pr.kind+"-admin-pivot", pr.source, pr.text),
 					Pattern:        pr.kind + "_to_privileged_endpoint",
 					Score:          87,
 					ExpectedImpact: "High / Critical Cross-Tenant or Admin Escalation",
@@ -275,7 +309,7 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 			} else if len(in.CapabilityGates) > 0 {
 				g := in.CapabilityGates[0]
 				add(ChainOpportunity{
-					ID:             pr.kind + "-gate-pivot-" + g.GateCode,
+					ID:             chainOppID(pr.kind+"-gate-pivot", pr.source, pr.text, g.Host, g.GateCode, g.Method, g.URLTemplate),
 					Pattern:        pr.kind + "_to_capability_gate",
 					Score:          85,
 					ExpectedImpact: "High / Critical Gate Bypass",
@@ -286,7 +320,7 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 			}
 		case "cloud_bucket":
 			add(ChainOpportunity{
-				ID:             "cloud-storage-audit",
+				ID:             chainOppID("cloud-storage-audit", pr.source, pr.text),
 				Pattern:        "js_mined_cloud_storage_to_data_or_write_takeover",
 				Score:          84,
 				ExpectedImpact: "High Data Exposure / Stored XSS via Bucket Write",
@@ -315,9 +349,9 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 				continue
 			}
 			rcText := strings.ToLower(rcSummary + " " + fmt.Sprint(rc["object"]) + " " + fmt.Sprint(rc["verb"]))
-			if tokensOverlap(hcText, rcText) {
+			if tokensOverlap(hcText, rcText) || verbObjectOverlap(hc, rc) {
 				add(ChainOpportunity{
-					ID:             "cap-req-" + clipChainStr(verb+"-"+object, 40),
+					ID:             chainOppID("cap-req", hc["id"], hc["holder"], verb, object, summary, rc["id"], rc["holder"], rc["verb"], rc["object"], rcSummary),
 					Pattern:        "held_capability_satisfies_required_prerequisite",
 					Score:          91,
 					ExpectedImpact: "High / Critical Multi-Hop Chain Closure",
@@ -330,9 +364,9 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 		}
 		for _, g := range in.CapabilityGates {
 			gateText := strings.ToLower(g.GateCode + " " + g.Principal + " " + g.URLTemplate)
-			if tokensOverlap(hcText, gateText) {
+			if tokensOverlap(hcText, gateText) || capMatchesGateHost(hc, g) {
 				add(ChainOpportunity{
-					ID:             "cap-gate-" + g.GateCode + "-" + clipChainStr(verb, 24),
+					ID:             chainOppID("cap-gate", hc["id"], hc["holder"], verb, object, summary, g.Host, g.GateCode, g.Method, g.URLTemplate, g.Principal),
 					Pattern:        "held_capability_to_target_gate",
 					Score:          89,
 					ExpectedImpact: "High / Critical Authorization or Entitlement Gate Bypass",
@@ -357,36 +391,86 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 	return out
 }
 
-func tokensOverlap(a, b string) bool {
-	stop := map[string]bool{
-		"the": true, "and": true, "for": true, "with": true, "from": true, "user": true,
-		"read": true, "get": true, "post": true, "api": true, "http": true, "https": true,
-		"member": true, "session": true, "cap": true, "true": true, "false": true,
-	}
-	split := func(s string) map[string]bool {
-		m := map[string]bool{}
-		for _, tok := range strings.FieldsFunc(s, func(r rune) bool {
-			return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
-		}) {
-			if len(tok) >= 4 && !stop[tok] {
-				m[tok] = true
-			}
+// chainGenericTokens never count toward overlap: function words, transport
+// words, and the literal default object "target" (ExtractHeldCapabilities
+// stamps object="target" whenever no host was extracted, so every such pair
+// shared it and minted 95-score bogus chains, AG-8).
+var chainGenericTokens = map[string]bool{
+	"the": true, "and": true, "for": true, "with": true, "from": true, "user": true,
+	"read": true, "get": true, "post": true, "api": true, "http": true, "https": true,
+	"member": true, "session": true, "cap": true, "true": true, "false": true,
+	"target": true, "targets": true, "host": true, "hosts": true,
+	"holder": true, "verb": true, "object": true, "summary": true,
+}
+
+func chainTokenSet(s string) map[string]bool {
+	m := map[string]bool{}
+	for _, tok := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !(r >= 'a' && r <= 'z') && !(r >= '0' && r <= '9')
+	}) {
+		if len(tok) >= 4 && !chainGenericTokens[tok] {
+			m[tok] = true
 		}
-		return m
 	}
-	ma := split(a)
-	for tok := range split(b) {
+	return m
+}
+
+// tokensOverlap requires at least two shared non-generic tokens: one shared
+// token (classically the literal "target") is coincidence, not a chain (AG-8).
+func tokensOverlap(a, b string) bool {
+	ma := chainTokenSet(a)
+	shared := 0
+	for tok := range chainTokenSet(b) {
 		if ma[tok] {
-			return true
+			shared++
+			if shared >= 2 {
+				return true
+			}
 		}
 	}
 	return false
 }
 
+// capMatchesGateHost reports whether the held capability's object is exactly
+// the gate's host — a same-host capability against that host's gate is a
+// chain signal independent of token counting (AG-8).
+func capMatchesGateHost(cap map[string]any, gate db.CapabilityGateRow) bool {
+	host := strings.ToLower(strings.TrimSpace(gate.Host))
+	if host == "" {
+		return false
+	}
+	obj := strings.ToLower(strings.TrimSpace(fmt.Sprint(cap["object"])))
+	return obj == host
+}
+
+// verbObjectOverlap is the structured alternative to the token count: the two
+// capabilities share a non-generic token in their verbs AND one in their
+// objects.
+func verbObjectOverlap(a, b map[string]any) bool {
+	share := func(x, y string) bool {
+		mx := chainTokenSet(x)
+		for tok := range chainTokenSet(y) {
+			if mx[tok] {
+				return true
+			}
+		}
+		return false
+	}
+	return share(fmt.Sprint(a["verb"]), fmt.Sprint(b["verb"])) &&
+		share(fmt.Sprint(a["object"]), fmt.Sprint(b["object"]))
+}
+
 func clipChainStr(s string, maxLen int) string {
 	s = strings.TrimSpace(strings.ReplaceAll(s, "\n", " "))
-	if len(s) <= maxLen {
+	if maxLen <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxLen {
 		return s
 	}
-	return s[:maxLen-3] + "..."
+	if maxLen <= 3 {
+		return string(runes[:maxLen])
+	}
+	return string(runes[:maxLen-3]) + "..."
 }

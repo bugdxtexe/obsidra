@@ -61,18 +61,21 @@ type Worker struct {
 	// visionAnalyze is the server-wired image analysis lane (nil = analyze_image is not offered).
 	visionAnalyze   func(ctx context.Context, imagePath, question string) (string, error)
 	findingRecorder FindingRecorder
-	prov            llm.Provider
-	model           string
-	workDir         string
-	proxyAddr       string
-	proxyCACert     string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
-	uaSuffix        string            // program-required User-Agent suffix (e.g. "(h1)")
-	egressProxies   []string          // per-task egress proxy pool (empty = instance-wide pool)
-	webSearch       WebSearchOpts     // web_search tool backend selection (off by default)
-	tx              *transcript.Store // raw LLM conversation persistence (nil = off)
-	window          int               // context window in tokens (for compaction)
-	windowFn        func() int        // optional dynamic task-chain minimum
-	maxTurns        int               // max agent turns per run (0 = unlimited)
+	// captureEnabledFn reports traffic-capture state for the capture-off
+	// finding downgrade; nil = unknown = allow (AG-15).
+	captureEnabledFn func() bool
+	prov             llm.Provider
+	model            string
+	workDir          string
+	proxyAddr        string
+	proxyCACert      string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
+	uaSuffix         string            // program-required User-Agent suffix (e.g. "(h1)")
+	egressProxies    []string          // per-task egress proxy pool (empty = instance-wide pool)
+	webSearch        WebSearchOpts     // web_search tool backend selection (off by default)
+	tx               *transcript.Store // raw LLM conversation persistence (nil = off)
+	window           int               // context window in tokens (for compaction)
+	windowFn         func() int        // optional dynamic task-chain minimum
+	maxTurns         int               // max agent turns per run (0 = unlimited)
 	// runTimeout is the wall-clock budget for the main exploration of one intent
 	// (0 = unlimited). When it fires, the run is cut and a settlement round is
 	// forced so already-identified facts get written back instead of being lost.
@@ -107,6 +110,10 @@ type Worker struct {
 	// maxTokensFn resolves the per-reply output cap in tokens, on the same
 	// per-run basis. nil or 0 = send no cap and let the endpoint decide.
 	maxTokensFn func() int
+	// cfgMu guards the per-run resolver funcs toggled live from settings
+	// (windowFn, nonStreamingFn, freshContextFn, noaEnabledFn, maxTokensFn,
+	// injectConstraints): setters lock, readers snapshot (AG-5).
+	cfgMu sync.RWMutex
 	// notify / notifyHint wake the planner when worker tools like propose_hypothesis
 	// or record_capability write leads mid-run. Guarded by notifyMu for concurrent runs.
 	notifyMu   sync.RWMutex
@@ -198,39 +205,83 @@ func hasWorkerChatMessage(messages []llm.Message, requestID string) bool {
 // SetNonStreaming wires a resolver deciding whether runs use the non-streaming
 // model path (true = non-streaming). nil/unset = streaming (default). Read per
 // run so a profile or task-chain toggle takes effect without rebuilding.
-func (w *Worker) SetNonStreaming(fn func() bool) { w.nonStreamingFn = fn }
+func (w *Worker) SetNonStreaming(fn func() bool) {
+	w.cfgMu.Lock()
+	w.nonStreamingFn = fn
+	w.cfgMu.Unlock()
+}
 
 // SetFreshContext wires a resolver for fresh-context-per-intent runs: true =
 // skip transcript resume and start from a compact state pack instead. nil =
 // resume (default). Read per run so the toggle takes effect without rebuilding.
-func (w *Worker) SetFreshContext(fn func() bool) { w.freshContextFn = fn }
+func (w *Worker) SetFreshContext(fn func() bool) {
+	w.cfgMu.Lock()
+	w.freshContextFn = fn
+	w.cfgMu.Unlock()
+}
 
-func (w *Worker) freshContext() bool { return w.freshContextFn != nil && w.freshContextFn() }
+func (w *Worker) freshContext() bool {
+	w.cfgMu.RLock()
+	fn := w.freshContextFn
+	w.cfgMu.RUnlock()
+	return fn != nil && fn()
+}
 
-func (w *Worker) nonStreaming() bool { return w.nonStreamingFn != nil && w.nonStreamingFn() }
+func (w *Worker) nonStreaming() bool {
+	w.cfgMu.RLock()
+	fn := w.nonStreamingFn
+	w.cfgMu.RUnlock()
+	return fn != nil && fn()
+}
 
 // SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
 // context-compression mechanism. nil/unset = off (built-in compaction). Read per
 // run so the settings toggle takes effect without rebuilding the agent.
-func (w *Worker) SetNoaEnabled(fn func() bool) { w.noaEnabledFn = fn }
+func (w *Worker) SetNoaEnabled(fn func() bool) {
+	w.cfgMu.Lock()
+	w.noaEnabledFn = fn
+	w.cfgMu.Unlock()
+}
+
+func (w *Worker) noaResolver() func() bool {
+	w.cfgMu.RLock()
+	defer w.cfgMu.RUnlock()
+	return w.noaEnabledFn
+}
 
 // SetMaxTokens wires a resolver for the per-reply output cap. nil/unset or 0 =
 // send no cap and let the endpoint decide. Read per run, like nonStreaming.
-func (w *Worker) SetMaxTokens(fn func() int) { w.maxTokensFn = fn }
+func (w *Worker) SetMaxTokens(fn func() int) {
+	w.cfgMu.Lock()
+	w.maxTokensFn = fn
+	w.cfgMu.Unlock()
+}
 
 func (w *Worker) maxTokens() int {
-	if w.maxTokensFn == nil {
+	w.cfgMu.RLock()
+	fn := w.maxTokensFn
+	w.cfgMu.RUnlock()
+	if fn == nil {
 		return 0
 	}
-	return w.maxTokensFn()
+	return fn()
 }
 
 // SetConstraintInject wires a resolver deciding whether this task's operation
 // constraints get injected into the worker system prompt. nil = inject (default).
-func (w *Worker) SetConstraintInject(fn func() bool) { w.injectConstraints = fn }
+func (w *Worker) SetConstraintInject(fn func() bool) {
+	w.cfgMu.Lock()
+	w.injectConstraints = fn
+	w.cfgMu.Unlock()
+}
 
 // wantConstraints reports whether constraint injection is enabled (default yes).
-func (w *Worker) wantConstraints() bool { return w.injectConstraints == nil || w.injectConstraints() }
+func (w *Worker) wantConstraints() bool {
+	w.cfgMu.RLock()
+	fn := w.injectConstraints
+	w.cfgMu.RUnlock()
+	return fn == nil || fn()
+}
 
 // SetRunTimeout configures the per-intent wall-clock budget for the main
 // exploration (0 = unlimited). When it fires, the SDK settlement phase still runs
@@ -268,11 +319,18 @@ func defaultToolsExcept(exclude ...string) []actool.CoreTool {
 	return out
 }
 
-func (w *Worker) SetCompactionWindowResolver(fn func() int) { w.windowFn = fn }
+func (w *Worker) SetCompactionWindowResolver(fn func() int) {
+	w.cfgMu.Lock()
+	w.windowFn = fn
+	w.cfgMu.Unlock()
+}
 
 func (w *Worker) compactionWindow() int {
-	if w.windowFn != nil {
-		return w.windowFn()
+	w.cfgMu.RLock()
+	fn := w.windowFn
+	w.cfgMu.RUnlock()
+	if fn != nil {
+		return fn()
 	}
 	return w.window
 }
@@ -550,7 +608,12 @@ func renderWorkerGraphOverview(data map[string]any) string {
 	// duty boundary of "do only the intent you were given, don't chase uncovered points" → drop it from the worker view. data is this worker's
 	// own new map, so deleting the key does not affect the planner.
 	delete(data, "coverage")
-	b, err := json.Marshal(data)
+	// Same render budget as the planner's prefetched overview (AG-16):
+	// trimOverviewForRender caps lists, clips text fields, strips digest
+	// bodies, and drops detail sections past the budget — without it every
+	// worker launch embedded the full ~165KB overview.
+	trimmed, _ := trimOverviewForRender(data)
+	b, err := json.Marshal(trimmed)
 	if err != nil {
 		return "" // fall back silently: the worker just won't have the global context
 	}
@@ -591,6 +654,7 @@ func (w *Worker) ExecuteWithMessage(ctx context.Context, name string, taskID int
 func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.AssetStore, ts *db.ExplorationStore, intent *db.Node, hooks harness.HookRunner, emit func(db.Activity), enr EnrichTrigger, notifyFinding func(int64, string), requestID, message string) (harness.TerminalReason, WriteCounts, error) {
 	tsx := NewToolSet(ts, name)
 	tsx.SetFindingRecorder(w.findingRecorder)
+	tsx.SetCaptureEnabled(w.captureEnabledFn)
 	tsx.SetTaskID(taskID)
 	coverageEnabled := as == nil || as.CoverageEnabled(taskID)
 	tsx.SetCoverageEnabled(coverageEnabled)
@@ -803,7 +867,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 
 	// Experimental feature: when on, noa takes over context compression (archives consolidated under <workDir>/noa/<SessionID>, persisted).
 	noaSession := WorkerSessionID(explorationID(ts), intent.ID)
-	enableNoa(&opts, w.noaEnabledFn, w.workDir, noaSession, noaWarn(noaSession))
+	enableNoa(&opts, w.noaResolver(), w.workDir, noaSession, noaWarn(noaSession))
 	ctx = attachSideCapture(ctx, &opts)
 	s := agentcore.NewSession(opts)
 	defer s.Close() // release the session's background-task manager (temp dir + processes)
