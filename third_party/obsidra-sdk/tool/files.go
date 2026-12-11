@@ -45,6 +45,24 @@ func openRead(path string) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
+// writeFileNoFollow is the GD-15 write-side guard (files.go's counterpart to
+// openRead): it writes through an O_NOFOLLOW fd (see openFileNoFollow), so a
+// final-component symlink swapped in after resolvePathE cannot redirect the
+// write outside the checked path. Overwrite of a regular file and creation
+// of a new file keep os.WriteFile semantics; only the symlink follow is
+// removed. Parent-dir component swaps remain a documented residual.
+func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
+	f, err := openFileNoFollow(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
 // NewRead builds the Read tool: reads a file with cat -n style line numbers and
 // optional offset/limit.
 func NewRead() CoreTool {
@@ -212,7 +230,14 @@ func runWrite(_ context.Context, input json.RawMessage, tc *ToolContext) (Result
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
 	}
 	existed := false
-	if info, err := os.Stat(path); err == nil {
+	// Lstat, not Stat: a symlink final component is refused here for a clear
+	// message (dangling links included — Stat would miss those entirely).
+	// The race-proof half is writeFileNoFollow's O_NOFOLLOW open below; this
+	// check alone would still leave a check-to-open window.
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return Errorf(fmt.Sprintf("Error writing %s: refusing to write through a symlink: %s", in.FilePath, path)), nil
+		}
 		if info.IsDir() {
 			return Errorf(fmt.Sprintf("Error: %s is an existing directory, not a file.", in.FilePath)), nil
 		}
@@ -223,7 +248,7 @@ func runWrite(_ context.Context, input json.RawMessage, tc *ToolContext) (Result
 			return Errorf(fmt.Sprintf("Error creating directory: %v", err)), nil
 		}
 	}
-	if err := os.WriteFile(path, []byte(in.Content), 0o600); err != nil {
+	if err := writeFileNoFollow(path, []byte(in.Content), 0o600); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
 	}
 	OwnSandboxTree(path, tc.Env)
@@ -271,7 +296,20 @@ func runEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
-	data, err := openRead(path) // GD-15: open-then-verify
+	// GD-15 write side: read AND write through one O_RDWR|O_NOFOLLOW fd.
+	// The old flow (openRead, then a path-based WriteFile) followed a
+	// symlink swapped in between the read and the write; writing through
+	// the verified fd makes that swap harmless — we write the inode we
+	// read, never whatever the path names later.
+	f, err := openFileNoFollow(path, os.O_RDWR, 0o644)
+	if err != nil {
+		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
+	}
+	defer f.Close()
+	if err := verifyOpenedMatchesPath(f, path); err != nil {
+		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
+	}
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
@@ -289,7 +327,15 @@ func runEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	} else {
 		updated = strings.Replace(content, in.OldString, in.NewString, 1)
 	}
-	if err := os.WriteFile(path, []byte(updated), 0o644); err != nil {
+	// Truncate+write via the same fd (perm was only ever a create-time
+	// default; Edit requires an existing file, so mode is unchanged).
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
+	}
+	if err := f.Truncate(0); err != nil {
+		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
+	}
+	if _, err := f.Write([]byte(updated)); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
 	}
 	OwnSandboxTree(path, tc.Env)

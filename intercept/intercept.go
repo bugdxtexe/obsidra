@@ -23,6 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"obsidra/runctx"
 	"time"
 
 	"obsidra/db"
@@ -900,6 +902,16 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 	}
 
 	audit := auditFor(ctx, dec, input, "pending")
+	// FE-3: structured session linkage so approval clients never regex-parse
+	// agent_name/summary text to find the owning session.
+	if ri := runctx.From(ctx); ri.IntentID > 0 {
+		audit.IntentID = ri.IntentID
+		audit.SessionKey = fmt.Sprintf("intent:%d", ri.IntentID)
+	} else if convID != 0 {
+		audit.SessionKey = fmt.Sprintf("main:%d", convID)
+	} else if taskID != "" {
+		audit.SessionKey = "plan"
+	}
 	pendingID, err := i.db.CreateInterceptPending(ruleID, convID, taskID, agentName, toolName, input, dec.Message, audit)
 	if err != nil {
 		return false
@@ -915,11 +927,18 @@ func (i *Interceptor) HandleAsk(ctx context.Context, convID int64, dec Decision,
 		return saved.Status == "allowed" || (saved.Audit != nil && saved.Audit.EffectiveAction == "allow")
 	}
 
-	detail, _ := json.Marshal(map[string]any{
+	detailMap := map[string]any{
 		"pending_id": pendingID,
 		"tool":       toolName,
 		"input":      json.RawMessage(input),
-	})
+	}
+	if audit.IntentID > 0 {
+		detailMap["intent_id"] = audit.IntentID
+	}
+	if audit.SessionKey != "" {
+		detailMap["session_key"] = audit.SessionKey
+	}
+	detail, _ := json.Marshal(detailMap)
 	activity := db.Activity{
 		Kind:    "intercept_request",
 		Summary: fmt.Sprintf("tool %s requests approval (#%d)", toolName, pendingID),
