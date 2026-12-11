@@ -26,15 +26,30 @@ type captureContextKey struct{}
 //
 // The transport writes from the SDK's stream-reading goroutine while the Recorder
 // snapshots at stream end, so all state is mutex-guarded.
+// Capture caps (IN-12): a runaway provider body must not become a runaway
+// memory allocation or a giant TEXT row. Bytes past the per-attempt cap are
+// discarded (the caller still receives them) and the truncation is flagged
+// in the stored text and in Attempts(). Vars, not consts, so tests can
+// shrink them.
+var (
+	maxCaptureAttemptBytes int64 = 4 << 20
+	maxCaptureAttempts           = 8
+)
+
+// captureTruncatedMarker trails any capture that hit its cap.
+const captureTruncatedMarker = "…[capture truncated]"
+
 type Capture struct {
-	mu       sync.Mutex
-	request  string
-	attempts []*attempt
+	mu               sync.Mutex
+	request          string
+	requestTruncated bool
+	attempts         []*attempt
 }
 
 type attempt struct {
-	status int
-	body   strings.Builder
+	status    int
+	body      strings.Builder
+	truncated bool
 }
 
 // NewCapture returns a context carrying a fresh Capture, plus the Capture itself.
@@ -63,7 +78,12 @@ func (c *Capture) SetRequest(body string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.request == "" {
-		c.request = body
+		if maxCaptureAttemptBytes > 0 && int64(len(body)) > maxCaptureAttemptBytes {
+			c.request = body[:maxCaptureAttemptBytes]
+			c.requestTruncated = true
+		} else {
+			c.request = body
+		}
 	}
 }
 
@@ -76,6 +96,12 @@ func (c *Capture) TeeResponse(status int, rc io.ReadCloser) io.ReadCloser {
 	}
 	a := &attempt{status: status}
 	c.mu.Lock()
+	if maxCaptureAttempts > 0 && len(c.attempts) >= maxCaptureAttempts {
+		// Cap reached (IN-12): pass the body through uncaptured rather than
+		// growing the capture without bound across a retry storm.
+		c.mu.Unlock()
+		return rc
+	}
 	c.attempts = append(c.attempts, a)
 	c.mu.Unlock()
 	return &teeBody{rc: rc, c: c, a: a}
@@ -88,6 +114,9 @@ func (c *Capture) RawRequest() string {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.requestTruncated {
+		return c.request + "\n" + captureTruncatedMarker
+	}
 	return c.request
 }
 
@@ -105,7 +134,11 @@ func (c *Capture) RawResponse() string {
 	case 0:
 		return ""
 	case 1:
-		return c.attempts[0].body.String()
+		body := c.attempts[0].body.String()
+		if c.attempts[0].truncated {
+			body += "\n" + captureTruncatedMarker
+		}
+		return body
 	}
 	var b strings.Builder
 	for i, a := range c.attempts {
@@ -115,14 +148,18 @@ func (c *Capture) RawResponse() string {
 		if !strings.HasSuffix(body, "\n") {
 			b.WriteByte('\n')
 		}
+		if a.truncated {
+			b.WriteString(captureTruncatedMarker + "\n")
+		}
 	}
 	return b.String()
 }
 
 // Attempt is one HTTP round trip's status code and response bytes.
 type Attempt struct {
-	Status int
-	Body   string
+	Status    int
+	Body      string
+	Truncated bool // body hit the per-attempt capture cap and was cut (IN-12)
 }
 
 // Attempts returns every round trip in order. Unlike RawResponse — which drops
@@ -136,7 +173,11 @@ func (c *Capture) Attempts() []Attempt {
 	defer c.mu.Unlock()
 	out := make([]Attempt, 0, len(c.attempts))
 	for _, a := range c.attempts {
-		out = append(out, Attempt{Status: a.status, Body: a.body.String()})
+		body := a.body.String()
+		if a.truncated {
+			body += "\n" + captureTruncatedMarker
+		}
+		out = append(out, Attempt{Status: a.status, Body: body, Truncated: a.truncated})
 	}
 	return out
 }
@@ -153,7 +194,20 @@ func (t *teeBody) Read(p []byte) (int, error) {
 	n, err := t.rc.Read(p)
 	if n > 0 {
 		t.c.mu.Lock()
-		t.a.body.Write(p[:n])
+		if maxCaptureAttemptBytes > 0 {
+			remaining := maxCaptureAttemptBytes - int64(t.a.body.Len())
+			switch {
+			case remaining <= 0:
+				t.a.truncated = true
+			case int64(n) > remaining:
+				t.a.body.Write(p[:remaining])
+				t.a.truncated = true
+			default:
+				t.a.body.Write(p[:n])
+			}
+		} else {
+			t.a.body.Write(p[:n])
+		}
 		t.c.mu.Unlock()
 	}
 	return n, err

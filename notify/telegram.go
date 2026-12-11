@@ -48,6 +48,11 @@ func (telegramChannel) Validate(cfg map[string]any) error {
 		if err := validateHTTPURL(base); err != nil {
 			return fmt.Errorf("invalid API address: %w", err)
 		}
+		// IN-19: the bot token is appended to this base URL's path, so a
+		// cleartext non-loopback base would expose it on every request.
+		if err := requireHTTPSForNonLoopback(base, "Telegram API address (the bot token is sent to it)"); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -116,6 +116,14 @@ func (webhookChannel) Validate(cfg map[string]any) error {
 	if err := validateHTTPURL(raw); err != nil {
 		return fmt.Errorf("invalid target URL: %w", err)
 	}
+	// IN-19: custom headers on a generic webhook are where credentials live
+	// (Authorization, X-Api-Key, …). Over cleartext http to a non-loopback
+	// host they would be exposed, so any configured header requires https.
+	if headers := cfgMap(cfg, "headers"); len(headers) > 0 {
+		if err := requireHTTPSForNonLoopback(raw, "webhook with custom headers"); err != nil {
+			return err
+		}
+	}
 	if m := strings.ToUpper(cfgString(cfg, "method")); m != "" && m != http.MethodGet && m != http.MethodPost && m != http.MethodPut && m != http.MethodPatch {
 		return fmt.Errorf("unsupported method %s (allowed: GET/POST/PUT/PATCH)", m)
 	}

@@ -656,11 +656,18 @@ func (p *ProgramPoller) applyProgram(ctx context.Context, source programSource, 
 	in := pollInput{Snap: snap, Round: round, FetchScope: fetchScope, Now: now}
 	if fetchScope {
 		var (
-			scopes []programs.ScopeItem
-			err    error
+			scopes   []programs.ScopeItem
+			err      error
+			detail   programs.ScopeDetail
+			isDetail bool
 		)
+		// IN-20: completeness starts UNASSERTED. It becomes true only below,
+		// on a fully successful read whose source positively asserts it
+		// (detail.ScopeComplete/total, or a paginated/single read that ran to
+		// exhaustion with no truncation error).
+		in.ScopeComplete = false
 		if detailSrc, ok := source.(scopeDetailSource); ok {
-			var detail programs.ScopeDetail
+			isDetail = true
 			scopes, detail, err = detailSrc.FetchScopesWithDetail(ctx, snap.Handle)
 			if err == nil {
 				// The brief document is the only source of these fields for this
@@ -687,11 +694,10 @@ func (p *ProgramPoller) applyProgram(ctx context.Context, source programSource, 
 		} else {
 			scopes, err = source.FetchScopes(ctx, snap.Handle)
 		}
-		in.ScopeComplete = true
 		if errors.Is(err, programs.ErrScopeListingTruncated) {
 			// HackerOne stops structured-scope listings at 9999 records. Keep the pages
 			// already read, but never claim a new or removed asset from a partial list.
-			in.ScopeComplete = false
+			// ScopeComplete stays false (IN-20): a truncated read asserts nothing.
 			log.Printf("[programs] %s: scope listing truncated by the platform; keeping unlisted entries", snap.Handle)
 		} else if errors.Is(err, programs.ErrScopeUnavailable) {
 			// Unreadable documents (terms gate, moved shard, 404) must not be retried
@@ -702,6 +708,25 @@ func (p *ProgramPoller) applyProgram(ctx context.Context, source programSource, 
 			return fmt.Errorf("fetching scope: %w", err)
 		} else if err != nil {
 			return fmt.Errorf("fetching scope: %w", err)
+		}
+		// The read fully succeeded. Assert completeness positively (IN-20):
+		// a detail source must say so itself (with its total); a plain source
+		// asserts it by having paged/read to exhaustion without error —
+		// truncated reads returned ErrScopeListingTruncated above and never
+		// reach here with the flag set.
+		if !errors.Is(err, programs.ErrScopeListingTruncated) {
+			if isDetail {
+				if detail.ScopeComplete {
+					in.ScopeComplete = true
+					in.ScopeTotal = detail.ScopeTotal
+					if in.ScopeTotal != nil && *in.ScopeTotal != len(scopes) {
+						in.ScopeComplete = false
+						log.Printf("[programs] %s: scope total %d != read %d items; treating listing as incomplete", snap.Handle, *in.ScopeTotal, len(scopes))
+					}
+				}
+			} else {
+				in.ScopeComplete = true
+			}
 		}
 		if cerr := p.pg.ClearProgramScopeError(round.ID); cerr != nil {
 			log.Printf("[programs] %s: clearing scope backoff: %v", snap.Handle, cerr)

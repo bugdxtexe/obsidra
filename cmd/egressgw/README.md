@@ -7,9 +7,10 @@ be `http://` or `socks5://`; rotation is round-robin per request and a proxy use
 ## Env
 | var | default | meaning |
 |---|---|---|
-| `EGRESS_LISTEN` | `127.0.0.1:18080` | listen address |
+| `EGRESS_LISTEN` | `127.0.0.1:18080` | listen address (loopback by default) |
 | `EGRESS_UPSTREAMS` | required | comma-separated `http://user:pass@host:port` or `socks5://host:port` |
 | `EGRESS_COOLDOWN` | `30` | seconds an upstream is skipped after a failure |
+| `EGRESS_AUTH_TOKEN` | **required** | gateway password: clients send it as the `Proxy-Authorization` password (any username; `sticky-<key>` still pins a session). The gateway refuses to start without it and answers 407 otherwise. When every upstream is cooling it fails closed with 502 rather than dialing a known-bad exit. `https://` upstreams are reached over a TLS-wrapped CONNECT. |
 
 ## Free upstream: Tor
 Tor on the host, one or more SOCKS ports:

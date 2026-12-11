@@ -95,6 +95,137 @@ func redactMessages(messages []llm.Message) []llm.Message {
 	return redact(messages)
 }
 
+// stringRedactor, when set, scrubs a raw stored string directly. It is the
+// string-shaped sibling of messageRedactor: wire captures and error text are
+// not llm.Message values, so the message scrubber cannot be applied to them
+// as-is (IN-11).
+var stringRedactor func(string) string
+
+// SetStringRedactor installs the scrubber for raw captured strings (raw
+// request/response bodies, response text, error strings). When unset,
+// redactString derives string scrubbing from the message redactor instead.
+func SetStringRedactor(redact func(string) string) {
+	messageRedactorMu.Lock()
+	defer messageRedactorMu.Unlock()
+	stringRedactor = redact
+}
+
+// redactString scrubs one string with the installed scrubbers. An explicit
+// string redactor wins; otherwise the message redactor is applied to the
+// string wrapped in a synthetic text block, which handles redactors that
+// pattern-match text content.
+func redactString(s string) string {
+	if s == "" {
+		return s
+	}
+	messageRedactorMu.RLock()
+	strRedact := stringRedactor
+	msgRedact := messageRedactor
+	messageRedactorMu.RUnlock()
+	if strRedact != nil {
+		return strRedact(s)
+	}
+	if msgRedact == nil {
+		return s
+	}
+	wrapped := []llm.Message{{Role: llm.RoleUser, Content: []llm.ContentBlock{llm.TextBlock(s)}}}
+	out := msgRedact(wrapped)
+	if len(out) == 1 && len(out[0].Content) == 1 {
+		return out[0].Content[0].Text
+	}
+	return s
+}
+
+// withheldSecrets returns the payload fragments the installed message
+// redactor removes from messages: for each changed text field, the removed
+// middle (common-prefix/suffix diff) and the whole original field. These are
+// the exact strings that must also disappear from raw wire captures, where
+// the production (account) redactor would never see them as tool_result
+// blocks (IN-11).
+func withheldSecrets(messages []llm.Message) []string {
+	if len(messages) == 0 {
+		return nil
+	}
+	redacted := redactMessages(messages)
+	if len(redacted) != len(messages) {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []string
+	add := func(s string) {
+		if len(s) < 4 || seen[s] {
+			return
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	var walkBlocks func(orig, red []llm.ContentBlock)
+	walkBlocks = func(orig, red []llm.ContentBlock) {
+		for i := range orig {
+			if i >= len(red) {
+				break
+			}
+			for _, pair := range [][2]string{
+				{orig[i].Text, red[i].Text},
+				{orig[i].Thinking, red[i].Thinking},
+				{string(orig[i].Input), string(red[i].Input)},
+			} {
+				a, b := pair[0], pair[1]
+				if a == b || a == "" {
+					continue
+				}
+				add(removedMiddle(a, b))
+				add(a)
+			}
+			walkBlocks(orig[i].Content, red[i].Content)
+		}
+	}
+	for i := range messages {
+		walkBlocks(messages[i].Content, redacted[i].Content)
+	}
+	// Longest first, so a whole-field secret is replaced before a fragment
+	// of it could partially match.
+	sortStringsByLenDesc(out)
+	return out
+}
+
+func removedMiddle(orig, redacted string) string {
+	prefix := 0
+	for prefix < len(orig) && prefix < len(redacted) && orig[prefix] == redacted[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(orig)-prefix && suffix < len(redacted)-prefix &&
+		orig[len(orig)-1-suffix] == redacted[len(redacted)-1-suffix] {
+		suffix++
+	}
+	return orig[prefix : len(orig)-suffix]
+}
+
+func sortStringsByLenDesc(s []string) {
+	for i := 1; i < len(s); i++ {
+		for j := i; j > 0 && len(s[j]) > len(s[j-1]); j-- {
+			s[j], s[j-1] = s[j-1], s[j]
+		}
+	}
+}
+
+// scrubForStore applies every installed scrubber to one stored string: the
+// string/message redactor, then exact replacement of each withheld payload
+// fragment extracted from the request history (IN-11).
+func scrubForStore(s string, secrets []string) string {
+	if s == "" {
+		return s
+	}
+	s = redactString(s)
+	for _, secret := range secrets {
+		if len(secret) >= 4 {
+			s = strings.ReplaceAll(s, secret, "[withheld]")
+		}
+	}
+	return s
+}
+
 // Recorder wraps an llm.Provider and records every completion call.
 type Recorder struct {
 	inner llm.Provider
@@ -364,6 +495,21 @@ func (r *Recorder) recordUsage(taskID string, expID int64, worker, session strin
 // Keeping the write inside the owning task operation means task deletion can
 // drain calls and then remove records without a late async insert recreating one.
 func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error) {
+	rec := r.buildRecord(req, session, taskID, worker, reqBody, capt, start, text, thinking, usage, stopReason, streamErr)
+	if r.pg == nil {
+		return
+	}
+	if err := r.pg.InsertLLMRecord(rec); err != nil {
+		log.Printf("[llmrec] insert: %v", err)
+	}
+}
+
+// buildRecord assembles the row to store, scrubbing every free-text field
+// (IN-11): the normalized response text/thinking, the error string and the
+// raw wire captures all pass through the installed redactors plus the
+// withheld-payload fragments extracted from the request history. The
+// normalized request body (reqBody) was already redacted at serialization.
+func (r *Recorder) buildRecord(req llm.CompletionRequest, session, taskID, worker, reqBody string, capt *Capture, start time.Time, text, thinking string, usage llm.Usage, stopReason string, streamErr error) *db.LLMRecord {
 	latency := int(time.Since(start).Milliseconds())
 	status := "ok"
 	errMsg := ""
@@ -371,10 +517,11 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 		status = "error"
 		errMsg = streamErr.Error()
 	}
+	secrets := withheldSecrets(req.Messages)
 
-	// Build response body JSON.
+	// Build response body JSON from scrubbed text.
 	resp := map[string]any{
-		"text":        text,
+		"text":        scrubForStore(text, secrets),
 		"stop_reason": stopReason,
 		"usage": map[string]int{
 			"input_tokens":       usage.InputTokens,
@@ -384,21 +531,15 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 		},
 	}
 	if thinking != "" {
-		resp["thinking"] = thinking
+		resp["thinking"] = scrubForStore(thinking, secrets)
 	}
 	respBody, _ := json.Marshal(resp)
 
-	model := ""
-	if len(req.System) > 0 {
-		// model is not in CompletionRequest; use the configured model name
-	}
-	model = r.model
-
-	rec := &db.LLMRecord{
+	return &db.LLMRecord{
 		SessionID:    session,
 		TaskID:       taskID,
 		Worker:       worker,
-		Model:        model,
+		Model:        r.model,
 		ProfileName:  r.prof,
 		LatencyMs:    latency,
 		InputTokens:  usage.InputTokens,
@@ -406,18 +547,16 @@ func (r *Recorder) record(req llm.CompletionRequest, session, taskID, worker, re
 		CacheRead:    usage.CacheReadTokens,
 		CacheWrite:   usage.CacheWriteTokens,
 		Status:       status,
-		Error:        errMsg,
+		Error:        scrubForStore(errMsg, secrets),
 		RequestBody:  reqBody,
 		ResponseBody: string(respBody),
 		// Raw wire bodies; empty when the transport did not fill the Capture
 		// (e.g. a provider dialing through a client without the capture hook, or
-		// a call that failed before any HTTP request went out).
-		RawRequest:  capt.RawRequest(),
-		RawResponse: capt.RawResponse(),
-	}
-
-	if err := r.pg.InsertLLMRecord(rec); err != nil {
-		log.Printf("[llmrec] insert: %v", err)
+		// a call that failed before any HTTP request went out). Scrubbed with
+		// the same redactors before store (IN-11) — these are the fields that
+		// previously bypassed the message redactor entirely.
+		RawRequest:  scrubForStore(capt.RawRequest(), secrets),
+		RawResponse: scrubForStore(capt.RawResponse(), secrets),
 	}
 }
 

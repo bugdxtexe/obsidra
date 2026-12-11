@@ -21,11 +21,19 @@ import (
 
 const (
 	maxArchiveEntries   = 25000
-	maxEntryReadBytes   = 8 << 20
 	maxTotalScanBytes   = 48 << 20
 	maxAPIEndpoints     = 300
 	maxExtractedJSBytes = 12 << 20
 	maxExtractedJSFiles = 20
+)
+
+// maxEntryReadBytes caps one entry read; maxTotalReadBytes caps the TOTAL
+// bytes read across every entry of an archive (IN-29), so a decompression
+// bomb made of many individually-small entries is still bounded. Vars so
+// tests can shrink them.
+var (
+	maxEntryReadBytes int64 = 8 << 20
+	maxTotalReadBytes int64 = 256 << 20
 )
 
 // Options controls deterministic archive analysis.
@@ -114,7 +122,12 @@ func AnalyzeArchive(archivePath string, opts Options) (*MobileReport, error) {
 			if i >= 6 {
 				break
 			}
-			rawAPK, rerr := readZipEntryBounded(naf, 64<<20)
+			rawAPK, truncated, rerr := readZipEntryBounded(naf, 64<<20)
+			if truncated {
+				rep.TruncatedEntries = append(rep.TruncatedEntries, naf.Name)
+				rep.Warnings = append(rep.Warnings, "entry "+naf.Name+" truncated at 67108864 bytes; nested archive skipped")
+				continue
+			}
 			if rerr != nil || len(rawAPK) == 0 {
 				continue
 			}
@@ -161,6 +174,11 @@ type scanAccumulator struct {
 	permissions  map[string]bool
 	totalScanned int64
 	jsTotalBytes int
+	// totalReadBytes is every byte read from archive entries so far, charged
+	// against maxTotalReadBytes (IN-29); budgetWarned dedupes the warning.
+	totalReadBytes int64
+	budgetWarned   bool
+	truncatedSeen  map[string]bool
 }
 
 func newScanAccumulator() *scanAccumulator {
@@ -420,6 +438,53 @@ func (a *scanAccumulator) addSecret(kind, source, value string) {
 	}
 }
 
+// readEntry reads one entry under both its per-entry cap and the aggregate
+// per-archive budget (IN-29). The effective cap is whichever runs out first;
+// a cut read is recorded in rep.TruncatedEntries with a matching warning, so
+// a partial scan never masquerades as a complete one.
+func (a *scanAccumulator) readEntry(zf *zip.File, label string, rep *MobileReport, capBytes int64) ([]byte, bool) {
+	if a.truncatedSeen == nil {
+		a.truncatedSeen = map[string]bool{}
+	}
+	effective := capBytes
+	budgetCut := false
+	if maxTotalReadBytes > 0 {
+		remaining := maxTotalReadBytes - a.totalReadBytes
+		if remaining <= 0 {
+			if !a.budgetWarned {
+				a.budgetWarned = true
+				rep.Warnings = append(rep.Warnings, "archive read budget exhausted; remaining entries skipped")
+			}
+			return nil, false
+		}
+		if remaining < effective {
+			effective = remaining
+			budgetCut = true
+		}
+	}
+	raw, truncated, err := readZipEntryBounded(zf, effective)
+	if err != nil {
+		return nil, false
+	}
+	a.totalReadBytes += int64(len(raw))
+	if truncated {
+		if !a.truncatedSeen[label] {
+			a.truncatedSeen[label] = true
+			rep.TruncatedEntries = append(rep.TruncatedEntries, label)
+			why := "truncated"
+			if budgetCut {
+				why = "truncated by archive read budget"
+			}
+			rep.Warnings = append(rep.Warnings, "entry "+label+" "+why+" at "+fmt.Sprint(effective)+" bytes; analysis of this entry is partial")
+			if budgetCut && !a.budgetWarned {
+				a.budgetWarned = true
+				rep.Warnings = append(rep.Warnings, "archive read budget exhausted; remaining entries skipped")
+			}
+		}
+	}
+	return raw, true
+}
+
 func (a *scanAccumulator) inspectZipEntry(zf *zip.File, label string, rep *MobileReport) {
 	if zf.FileInfo().IsDir() {
 		return
@@ -437,7 +502,7 @@ func (a *scanAccumulator) inspectZipEntry(zf *zip.File, label string, rep *Mobil
 
 	// 1. AndroidManifest.xml (text XML or binary AXML).
 	if base == "androidmanifest.xml" {
-		if raw, err := readZipEntryBounded(zf, maxEntryReadBytes); err == nil {
+		if raw, ok := a.readEntry(zf, label, rep, maxEntryReadBytes); ok {
 			if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("<")) {
 				parseAndroidManifestXML(raw, label, rep, a)
 			} else {
@@ -449,7 +514,7 @@ func (a *scanAccumulator) inspectZipEntry(zf *zip.File, label string, rep *Mobil
 
 	// 2. Android network_security_config.xml
 	if strings.Contains(base, "network_security_config") && strings.HasSuffix(base, ".xml") {
-		if raw, err := readZipEntryBounded(zf, 2<<20); err == nil {
+		if raw, ok := a.readEntry(zf, label, rep, 2<<20); ok {
 			analyzeNetworkSecurityConfig(raw, label, a)
 		}
 		return
@@ -457,13 +522,13 @@ func (a *scanAccumulator) inspectZipEntry(zf *zip.File, label string, rep *Mobil
 
 	// 3. iOS Info.plist / entitlements
 	if base == "info.plist" && strings.Contains(lower, ".app/") {
-		if raw, err := readZipEntryBounded(zf, 2<<20); err == nil {
+		if raw, ok := a.readEntry(zf, label, rep, 2<<20); ok {
 			parseIOSInfoPlist(raw, label, rep, a)
 		}
 		return
 	}
 	if strings.HasSuffix(base, ".entitlements") || base == "embedded.mobileprovision" {
-		if raw, err := readZipEntryBounded(zf, 2<<20); err == nil {
+		if raw, ok := a.readEntry(zf, label, rep, 2<<20); ok {
 			analyzeIOSEntitlements(raw, label, a)
 		}
 		return
@@ -473,7 +538,7 @@ func (a *scanAccumulator) inspectZipEntry(zf *zip.File, label string, rep *Mobil
 	// If the bundle is compiled Hermes Bytecode (HBC), parse its string table
 	// directly instead of regexing packed binary bytes or feeding bytecode to jsanalysis.
 	if isEmbeddedHybridJS(lower, base) && len(rep.JSBundles) < maxExtractedJSFiles && a.jsTotalBytes < maxExtractedJSBytes {
-		if raw, err := readZipEntryBounded(zf, 24<<20); err == nil && len(raw) >= 64 {
+		if raw, ok := a.readEntry(zf, label, rep, 24<<20); ok && len(raw) >= 64 {
 			if IsHermesBytecode(raw) {
 				if strs, ver, ok := ExtractHermesStrings(raw); ok {
 					rep.FrameworkSignals = append(rep.FrameworkSignals, fmt.Sprintf("hermes_hbc_v%d (%d strings)", ver, len(strs)))
@@ -503,7 +568,7 @@ func (a *scanAccumulator) inspectZipEntry(zf *zip.File, label string, rep *Mobil
 		if strings.HasSuffix(base, ".dex") || strings.HasSuffix(base, ".dll") || strings.HasSuffix(base, ".blob") {
 			limit = 6 << 20
 		}
-		if raw, err := readZipEntryBounded(zf, limit); err == nil && len(raw) > 0 {
+		if raw, ok := a.readEntry(zf, label, rep, limit); ok && len(raw) > 0 {
 			a.totalScanned += int64(len(raw))
 			scanTextForMobileSignals(raw, label, a)
 		}
@@ -1043,6 +1108,7 @@ func finalizeReport(rep *MobileReport, a *scanAccumulator) {
 		"custom_headers":      len(rep.CustomHeaders),
 		"candidate_hosts":     len(rep.CandidateHosts),
 		"js_bundles":          len(rep.JSBundles),
+		"truncated_entries":   len(rep.TruncatedEntries),
 	}
 }
 
@@ -1054,11 +1120,21 @@ func cleanZipName(name string) string {
 	return clean
 }
 
-func readZipEntryBounded(zf *zip.File, maxBytes int64) ([]byte, error) {
+// readZipEntryBounded reads at most maxBytes and reports whether the entry
+// was truncated (IN-29): it reads one byte past the cap so "exactly at the
+// cap" is not confused with "cut".
+func readZipEntryBounded(zf *zip.File, maxBytes int64) ([]byte, bool, error) {
 	rc, err := zf.Open()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rc.Close()
-	return io.ReadAll(io.LimitReader(rc, maxBytes))
+	raw, err := io.ReadAll(io.LimitReader(rc, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return raw[:maxBytes], true, nil
+	}
+	return raw, false, nil
 }

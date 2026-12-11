@@ -99,6 +99,13 @@ type PolicyGateDeps struct {
 	// Settings reads the set-once global flow-host list and collaborator
 	// host. Nil means neither is declared.
 	Settings SettingsReader
+	// AllowPrivateNetwork mirrors the lease's AllowPrivateNetwork decision
+	// (IN-8): when false (the default), subresource requests to
+	// private/link-local/unspecified literal IPs are denied at the gate —
+	// engine containers sit on the DB network, so a page that can pull a
+	// subresource from 10.x/169.254.x is a browser-as-SSRF primitive. When
+	// true (an explicitly private-network lease), they proceed.
+	AllowPrivateNetwork bool
 }
 
 // PolicyGate is the production NavigationGate over a task's asset scope and
@@ -162,6 +169,15 @@ func (g *PolicyGate) Check(ctx context.Context, target *url.URL, kind string) (D
 		}
 		return Decision{Allowed: false, Outcome: OutcomeRedirectOutOfScope, Host: host}, nil
 	case KindSubresource:
+		// IN-8: a page-initiated subresource may be OBSERVED, but it must not
+		// become a read primitive into the container network. Private,
+		// link-local and unspecified literal targets are denied unless this
+		// lease explicitly allows private network access. (Hostname targets
+		// are not resolved here — the gate is pure — so this covers literal
+		// IPs, which is the shape an SSRF probe from page JS takes.)
+		if !g.deps.AllowPrivateNetwork && isBlockedSubresourceHost(host) {
+			return Decision{Allowed: false, Outcome: OutcomeDenied, Host: host}, nil
+		}
 		return Decision{Allowed: true, Outcome: OutcomeAllowed, Host: host}, nil
 	case KindDownload:
 		// A download is still a request the engine sends, so the asset gate
@@ -175,6 +191,28 @@ func (g *PolicyGate) Check(ctx context.Context, target *url.URL, kind string) (D
 	default:
 		return Decision{}, fmt.Errorf("browser policy: unknown request kind %q", kind)
 	}
+}
+
+// isBlockedSubresourceHost reports whether a (normalized) host is a literal
+// IP in a private, loopback, link-local, unspecified or multicast range.
+func isBlockedSubresourceHost(host string) bool {
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false // a hostname: the pure gate does not resolve it
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() ||
+		addr.IsUnspecified() || addr.IsMulticast() || addr.IsPrivate() {
+		return true
+	}
+	// CGNAT shared address space 100.64.0.0/10.
+	if addr.Is4() {
+		b := addr.As4()
+		if b[0] == 100 && b[1] >= 64 && b[1] <= 127 {
+			return true
+		}
+	}
+	return false
 }
 
 func (g *PolicyGate) inScope(target *url.URL) bool {
@@ -264,6 +302,20 @@ var sensitiveBrowserActions = map[string]bool{
 func SensitiveAction(tool string) bool {
 	return sensitiveBrowserActions[tool]
 }
+
+// autoApproveExcludedActions are sensitive actions browser_auto_approve must
+// NEVER mint tokens for (IN-9): arbitrary code execution and file upload are
+// session-takeover-shaped, so one operator flag (plus a prompt injection)
+// must not be able to turn them into unattended capabilities. They always
+// take the human APPROVAL_REQUIRED path.
+var autoApproveExcludedActions = map[string]bool{
+	"browser_evaluate":        true,
+	"browser_run_code_unsafe": true,
+	"browser_file_upload":     true,
+}
+
+// AutoApproveExcluded reports whether action is excluded from auto-approve.
+func AutoApproveExcluded(action string) bool { return autoApproveExcludedActions[action] }
 
 // --- Action authorization decisions --------------------------------------
 
@@ -474,6 +526,10 @@ type ApprovalFlowDeps struct {
 	// Lease ownership and navigation scope gates remain enforced; a genuine signed
 	// invocation token is still minted for the exact request fingerprint.
 	AutoApprove func(action string, metadata json.RawMessage) bool
+	// AuditAutoApprove, when non-nil, is called whenever the flow mints a
+	// token without a human decision (IN-9), so auto-mints leave an audit
+	// trail. Optional: wiring may leave it nil.
+	AuditAutoApprove func(action string, leaseID int64, operationID string)
 	// Now is the flow clock.
 	Now func() time.Time
 	// ApprovalWindow is how long an approval may stay pending before the
@@ -503,12 +559,23 @@ type pendingApproval struct {
 }
 
 // ApprovalFlow runs the non-blocking authorization flow for sensitive
-// browser actions. One instance serializes its asks; an ask never waits for
-// a human decision.
+// browser actions. One instance serializes asks PER LEASE (IN-30: 32 lock
+// stripes); an ask never waits for a human decision, and a slow lease-store
+// call for one lease no longer stalls authorization for every other lease.
 type ApprovalFlow struct {
-	deps    ApprovalFlowDeps
-	mu      sync.Mutex
+	deps ApprovalFlowDeps
+	// mu guards ONLY the pending map and is held for map operations, never
+	// across DB calls (IN-30).
+	mu      sync.RWMutex
 	pending map[string]*pendingApproval // operation id -> state
+	// stripes serialize Authorize calls per lease (leaseID % len). DB calls
+	// run under the lease's stripe, so same-lease asks stay serialized
+	// (the re-checks inside rely on it) while other leases proceed.
+	stripes [32]sync.Mutex
+}
+
+func (f *ApprovalFlow) leaseStripe(leaseID int64) *sync.Mutex {
+	return &f.stripes[uint64(leaseID)%uint64(len(f.stripes))]
 }
 
 // NewApprovalFlow validates the required surfaces and builds the flow.
@@ -560,15 +627,20 @@ func NewApprovalFlow(deps ApprovalFlowDeps) (*ApprovalFlow, error) {
 //     crashed predecessor) invalidates that operation: the re-request
 //     re-enters awaiting_approval with a fresh operation id.
 func (f *ApprovalFlow) Authorize(ctx context.Context, leaseID int64, action string, metadata json.RawMessage) ActionDecision {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-
 	if leaseID <= 0 {
 		return ActionDenied("browser action has no lease; sensitive browser actions are only available through a held lease")
 	}
+	// IN-30: serialize per lease, not globally. The stripe is held across
+	// this lease's DB calls (same-lease asks must not interleave), but other
+	// leases' authorizations proceed concurrently on their own stripes.
+	stripe := f.leaseStripe(leaseID)
+	stripe.Lock()
+	defer stripe.Unlock()
+
 	fingerprint := ApprovalRequestFingerprint(action, metadata)
 
-	if f.deps.AutoApprove != nil && f.deps.AutoApprove(action, metadata) {
+	// IN-9: excluded actions never auto-mint, whatever the setting says.
+	if f.deps.AutoApprove != nil && !AutoApproveExcluded(action) && f.deps.AutoApprove(action, metadata) {
 		state, err := f.deps.LoadLease(leaseID)
 		if err != nil || !state.Found {
 			return ActionDenied("browser lease is unavailable")
@@ -586,6 +658,10 @@ func (f *ApprovalFlow) Authorize(ctx context.Context, leaseID int64, action stri
 		token, err := MintInvocationToken(f.deps.Key, leaseID, operationID, action, fingerprint, f.deps.Now().Add(f.deps.TokenTTL))
 		if err != nil {
 			return ActionDenied("browser approval token could not be minted")
+		}
+		// IN-9: every token minted without a human decision is auditable.
+		if f.deps.AuditAutoApprove != nil {
+			f.deps.AuditAutoApprove(action, leaseID, operationID)
 		}
 		return ActionAllowedWithToken(token)
 	}
@@ -629,15 +705,21 @@ func (f *ApprovalFlow) Authorize(ctx context.Context, leaseID int64, action stri
 		_ = f.deps.ClearApproval(leaseID, "browser approval request could not be enqueued")
 		return ActionDenied("browser approval request could not be enqueued")
 	}
+	f.mu.Lock()
 	f.pending[operationID] = &pendingApproval{
 		operationID: operationID, leaseID: leaseID, action: action,
 		fingerprint: fingerprint, pendingID: pendingID, enqueuedAt: f.deps.Now(),
 	}
+	f.mu.Unlock()
 	return ActionApprovalRequired(operationID, "browser action requires explicit approval; the lease is awaiting approval")
 }
 
 // livePending returns the one ask this process holds for the lease, or nil.
+// It takes the map lock itself and never holds it across IO (IN-30); the
+// returned pendingApproval is immutable after publication.
 func (f *ApprovalFlow) livePending(leaseID int64) *pendingApproval {
+	f.mu.RLock()
+	defer f.mu.RUnlock()
 	for _, live := range f.pending {
 		if live.leaseID == leaseID {
 			return live
@@ -648,6 +730,8 @@ func (f *ApprovalFlow) livePending(leaseID int64) *pendingApproval {
 
 // forget drops one live ask from the registry.
 func (f *ApprovalFlow) forget(live *pendingApproval) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	delete(f.pending, live.operationID)
 }
 

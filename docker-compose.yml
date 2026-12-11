@@ -1,4 +1,31 @@
+# IN-4: docker-socket-proxy — the obsidra service talks to a restricted
+# Docker API proxy instead of holding the host socket read-write. Only the
+# sections the browser launcher needs are enabled (containers create/start/
+# inspect/remove via POST, images inspect-only, version/ping negotiation);
+# everything else (exec, volumes, networks, swarm, system prune) is refused
+# by the proxy. The proxy publishes NO ports and sits only on the internal
+# docker-control network, which browser engine containers (joined to the
+# default network only) cannot reach. Image digest pinning is deferred:
+# before production, resolve tecnativa/docker-socket-proxy:0.2.0 to a
+# sha256 digest (docker buildx imagetools inspect) and pin image: ...@sha256:.
 services:
+  docker-socket-proxy:
+    image: tecnativa/docker-socket-proxy:0.2.0
+    environment:
+      CONTAINERS: "1"
+      IMAGES: "1"
+      POST: "1"
+      VERSION: "1"
+      PING: "1"
+      INFO: "1"
+      # Everything else stays at the proxy's deny-by-default: AUTH, BUILD,
+      # COMMIT, EXEC, NETWORKS, VOLUMES, SYSTEM, SWARM, SECRETS, SERVICES…
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+    networks:
+      - docker-control
+    restart: unless-stopped
+
   postgres:
     # postgres:16-alpine, pinned by digest: a moved tag would silently swap the database
     image: postgres@sha256:81e77a4833487b8132fe4b00bedd39dc3f74b8641e387f19312a48f7de218c2e
@@ -53,6 +80,13 @@ services:
       OBSIDRA_PROGRAMS_PROXY_EXCLUDE: ${OBSIDRA_PROGRAMS_PROXY_EXCLUDE:-}
       # Browser engines: Obscura is the default. It runs as a per-lease container, so the
       # server needs the Docker CLI + socket and a service-network proxy address.
+      # IN-4: the docker CLI reaches the daemon through the socket-proxy
+      # (browser/launcher_docker_cli.go execs `docker` with the inherited
+      # env, and the docker CLI itself honours DOCKER_HOST — no launcher code
+      # change needed). Override OBSIDRA_DOCKER_HOST=unix:///var/run/docker.sock
+      # AND restore the direct socket volume below only as a break-glass
+      # fallback; the default is the restricted TCP proxy.
+      DOCKER_HOST: ${OBSIDRA_DOCKER_HOST:-tcp://docker-socket-proxy:2375}
       OBSIDRA_BROWSER_ENGINES: ${OBSIDRA_BROWSER_ENGINES:-obscura-cdp}
       OBSIDRA_OBSCURA_IMAGE: ${OBSIDRA_OBSCURA_IMAGE:-h4ckf0r0day/obscura@sha256:e70c2abc925f2194c9338762075432c69328032cae220d77393f1495e90c601a}
       OBSIDRA_BROWSER_NETWORK: ${OBSIDRA_BROWSER_NETWORK:-obsidra_default}
@@ -110,11 +144,24 @@ services:
       # per-task uids. That enforcement needs a uid-honouring filesystem, so on
       # macOS dev bind mounts it is advisory only (see EGRESS-HYGIENE.md).
       - ./skills:/app/skills
-      # Obscura launches one browser container per lease through the host Docker
-      # daemon. Agent commands run as per-task uids with no supplementary groups
-      # and cannot open this root:root 0660 socket.
-      - /var/run/docker.sock:/var/run/docker.sock
+      # IN-4: NO direct docker.sock mount any more. Obscura per-lease
+      # containers are launched through the docker-socket-proxy service
+      # (DOCKER_HOST above); a rw host socket in this root container was
+      # effectively host-root on any server/agent RCE. Break-glass fallback:
+      # uncomment the socket volume AND set
+      # OBSIDRA_DOCKER_HOST=unix:///var/run/docker.sock .
+      # - /var/run/docker.sock:/var/run/docker.sock
+    networks:
+      - default
+      - docker-control
     restart: unless-stopped
+
+networks:
+  # Internal-only control network: obsidra <-> docker-socket-proxy. No
+  # external route, and browser engine containers never join it (they join
+  # the default network via OBSIDRA_BROWSER_NETWORK).
+  docker-control:
+    internal: true
 
 volumes:
   pgdata:

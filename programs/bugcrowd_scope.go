@@ -39,6 +39,14 @@ type ScopeDetail struct {
 	BountyFetched      bool
 	OffersBounties     *bool
 	StartedAcceptingAt *time.Time
+	// ScopeComplete positively asserts the scope read is the program's whole
+	// scope (IN-20): a whole brief document (web) or the whole scope object
+	// (API) was read end-to-end. It is set only on a successful full read —
+	// never by default — so the poller can trust it for removal accounting.
+	ScopeComplete bool
+	// ScopeTotal is the source's own whole-scope count when it provides one;
+	// the poller treats the read as complete only when len(items) == ScopeTotal.
+	ScopeTotal *int
 }
 
 // FetchScopes implements the poller's programSource.
@@ -78,6 +86,11 @@ func (c *BugcrowdClient) fetchScopesWithDetailWeb(ctx context.Context, handle st
 	if dated, derr := c.dateFromVersions(ctx, handle, changelog, items, bugcrowdDateWindow, time.Now()); derr == nil {
 		items = dated
 	}
+	// IN-20: the whole brief document was read successfully above, so this
+	// positively asserts completeness for the items in it.
+	detail.ScopeComplete = true
+	total := len(items)
+	detail.ScopeTotal = &total
 	return items, detail, nil
 }
 

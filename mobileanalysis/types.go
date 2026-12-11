@@ -98,4 +98,8 @@ type MobileReport struct {
 	JSBundles      []ExtractedJSBundle `json:"js_bundles,omitempty"`
 	Counts         map[string]int      `json:"counts"`
 	Warnings       []string            `json:"warnings,omitempty"`
+	// TruncatedEntries names archive entries whose reads were cut at a size
+	// cap (per-entry or the aggregate budget) — their findings may be partial
+	// (IN-29).
+	TruncatedEntries []string `json:"truncated_entries,omitempty"`
 }

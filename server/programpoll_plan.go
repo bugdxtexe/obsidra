@@ -40,9 +40,14 @@ type pollInput struct {
 	Round programRound
 	// FetchScope is true when this round read the program's scope. Listing-only rounds
 	// only refresh state and policy.
-	FetchScope    bool
-	Scopes        []programs.ScopeItem
+	FetchScope bool
+	Scopes     []programs.ScopeItem
+	// ScopeComplete must be POSITIVELY asserted by the source (paged to
+	// exhaustion, whole document read, or ScopeTotal matched) — never
+	// defaulted true (IN-20). ScopeTotal, when set, is the source's own
+	// whole-scope count and overrides the flag unless it matches len(Scopes).
 	ScopeComplete bool
+	ScopeTotal    *int
 	// Stored holds every stored scope row including removed ones (only with FetchScope).
 	Stored []db.ProgramScopeRow
 	// PlatformChangedAt is when the platform says the program last changed (its own
@@ -209,23 +214,43 @@ func planProgramPoll(in pollInput) pollOutput {
 		if prev != nil {
 			reads = prev.ScopeEmptyReads
 		}
-		if neverSynced && len(in.Scopes) == 0 && reads+1 < 2 {
+		// IN-20: completeness is positively verified — a source total that
+		// does not match the read count overrides a Complete flag.
+		completeVerified := in.ScopeComplete && (in.ScopeTotal == nil || *in.ScopeTotal == len(in.Scopes))
+		emptyComplete := completeVerified && len(in.Scopes) == 0
+		consecutiveEmpty := reads
+		if emptyComplete {
+			consecutiveEmpty = reads + 1
+		}
+		if neverSynced && len(in.Scopes) == 0 && consecutiveEmpty < 2 {
 			// One empty first read is not trusted: see schema.sql scope_empty_reads.
-			n := reads + 1
-			update.ScopeEmptyReads = &n
+			// Only a positively-complete empty read advances the streak
+			// (IN-20); an incomplete empty answer proves nothing.
+			if emptyComplete {
+				n := consecutiveEmpty
+				update.ScopeEmptyReads = &n
+			}
 		} else {
 			opts := programs.SyncOptions{
-				Now:            now,
-				Baseline:       neverSynced,
-				ObserveUndated: neverSynced && !in.Round.Baseline,
-				LaunchedAt:     snap.StartedAcceptingAt,
-				Complete:       in.ScopeComplete,
+				Now:              now,
+				Baseline:         neverSynced,
+				ObserveUndated:   neverSynced && !in.Round.Baseline,
+				LaunchedAt:       snap.StartedAcceptingAt,
+				Complete:         completeVerified,
+				Total:            in.ScopeTotal,
+				PreviouslySynced: !neverSynced,
+				EmptyReads:       consecutiveEmpty,
 			}
 			p := programs.PlanScopeSync(storedScopes(in.Stored), in.Scopes, opts)
 			plan = &p
 			events = append(events, programs.ScopeEvents(p, in.Scopes)...)
 			synced = true
-			if reads != 0 {
+			if emptyComplete && !neverSynced {
+				// IN-21: keep the streak counting so the next complete-empty
+				// read reaches the removal threshold.
+				n := consecutiveEmpty
+				update.ScopeEmptyReads = &n
+			} else if reads != 0 {
 				zero := 0
 				update.ScopeEmptyReads = &zero
 			}

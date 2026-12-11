@@ -39,7 +39,16 @@ func TestRepriceUnknownFillsHistoricalRows(t *testing.T) {
 	}
 	insert("priced/model", nil, "")            // should be repriced
 	insert("priced/model", &known, "provider") // must not be overwritten
-	insert("still/unpriced", nil, "")          // no rate: stays unknown
+	// IN-17: a routed call is priced against its ACTUAL model, not the
+	// configured one — this row's configured model has no rate, its actual
+	// model does, and it must still be repriced.
+	if err := pg.InsertLLMUsage(&db.LLMUsage{
+		Model: "requested/unpriced", ActualModel: "priced/model",
+		InputTokens: 1_000_000, OutputTokens: 1_000_000, Status: "ok",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	insert("still/unpriced", nil, "") // no rate: stays unknown
 	if err := pg.InsertLLMUsage(&db.LLMUsage{
 		Model: "priced/model", InputTokens: 0, OutputTokens: 0, CostSource: CostSourceNoUsage, Status: "aborted",
 	}); err != nil {
@@ -60,8 +69,16 @@ func TestRepriceUnknownFillsHistoricalRows(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 1 {
-		t.Fatalf("repriced %d rows, want 1", n)
+	if n != 2 {
+		t.Fatalf("repriced %d rows, want 2 (direct + actual-model routed)", n)
+	}
+	// The routed row was priced at its actual model's rate (2 in + 4 out per M).
+	var routedCost *float64
+	if err := pg.QueryRow(`SELECT cost_usd FROM llm_usage WHERE model='requested/unpriced'`).Scan(&routedCost); err != nil {
+		t.Fatal(err)
+	}
+	if routedCost == nil || *routedCost < 5.99 || *routedCost > 6.01 {
+		t.Fatalf("actual-model repriced cost = %v, want 6", routedCost)
 	}
 	var cost *float64
 	var src string

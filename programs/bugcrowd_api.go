@@ -517,12 +517,17 @@ func (c *BugcrowdClient) fetchScopesWithDetailAPI(ctx context.Context, handle st
 	case "vulnerability disclosure":
 		offers = false
 	}
+	scopeTotal := len(items)
 	detail := ScopeDetail{
 		SubmissionState:    bugcrowdSubmissionState(eng.Attributes.State),
 		BountyTable:        table,
 		BountyFetched:      true,
 		OffersBounties:     &offers,
 		StartedAcceptingAt: bugcrowdAPITime(eng.Attributes.StartsAt),
+		// IN-20: the whole scope object was returned by this one read; assert
+		// completeness positively with its own count.
+		ScopeComplete: true,
+		ScopeTotal:    &scopeTotal,
 	}
 	if t := bugcrowdAPITime(scope.LastUpdatedAt); t != nil {
 		detail.LastChangedAt = t

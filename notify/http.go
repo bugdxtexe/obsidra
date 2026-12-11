@@ -38,31 +38,90 @@ import (
 // and without it the guard would block all of them.
 const AllowLocalTargetsEnv = "OBSIDRA_NOTIFY_ALLOW_LOCAL"
 
+// AllowPrivateTargetsEnv opts back into the pre-IN-18 behaviour for private
+// ranges ONLY (RFC1918, CGNAT 100.64/10, ULA, 0.0.0.0/8): legitimate
+// self-hosted relays on a LAN. It does not unlock loopback/link-local —
+// that remains AllowLocalTargetsEnv's separate opt-in.
+const AllowPrivateTargetsEnv = "OBSIDRA_NOTIFY_ALLOW_PRIVATE"
+
 func allowLocalTargets() bool {
 	v := strings.TrimSpace(os.Getenv(AllowLocalTargetsEnv))
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
-// isBlockedDialIP reports whether the target IP belongs to a range that is blocked by
-// default.
-//
-// Only loopback, link-local (including cloud metadata 169.254.169.254), unspecified and
-// multicast are rejected. RFC1918 private ranges are **not** rejected: an internal
-// self-hosted Mattermost or SMTP relay is a very common legitimate use, and blocking
-// them would make the feature unusable in real environments. The trade-off is
-// deliberate -- the guard has to stop genuinely sensitive targets without disabling
-// ordinary deployments.
+func allowPrivateTargets() bool {
+	v := strings.TrimSpace(os.Getenv(AllowPrivateTargetsEnv))
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+// isBlockedDialIP reports whether the target IP belongs to a range that is
+// blocked by default (IN-18): loopback, link-local (including cloud metadata
+// 169.254.169.254), unspecified and multicast, PLUS private ranges — RFC1918,
+// CGNAT (100.64/10), IPv6 ULA and the 0.0.0.0/8 "this host" block. Private
+// targets are reachable again only via the explicit
+// OBSIDRA_NOTIFY_ALLOW_PRIVATE=1 opt-in (see blockedDialIP); loopback &
+// friends only via OBSIDRA_NOTIFY_ALLOW_LOCAL=1. The classification itself is
+// env-free so it can be unit-tested directly.
 func isBlockedDialIP(ip net.IP) bool {
 	if ip == nil {
 		return true
 	}
-	// IPv4-mapped IPv6 (::ffff:127.0.0.1) must be reduced to IPv4 before the check,
-	// otherwise it bypasses it.
+	return isAlwaysBlockedIP(ip) || isPrivateIP(ip)
+}
+
+// normalizeDialIP reduces IPv4-mapped IPv6 to IPv4 before classification.
+func normalizeDialIP(ip net.IP) net.IP {
 	if v4 := ip.To4(); v4 != nil {
-		ip = v4
+		return v4
 	}
+	return ip
+}
+
+// isAlwaysBlockedIP is the hard set: blocked unless AllowLocalTargetsEnv.
+func isAlwaysBlockedIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	ip = normalizeDialIP(ip)
 	return ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
 		ip.IsInterfaceLocalMulticast() || ip.IsUnspecified() || ip.IsMulticast()
+}
+
+// isPrivateIP reports RFC1918 / CGNAT / ULA / 0.0.0.0/8 membership.
+func isPrivateIP(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	ip = normalizeDialIP(ip)
+	if v4 := ip.To4(); v4 != nil {
+		if v4[0] == 0 {
+			return true // 0.0.0.0/8 — "this network", never a real peer
+		}
+		// CGNAT shared address space 100.64.0.0/10: net.IP.IsPrivate does not
+		// include it, so check it explicitly (IN-18).
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return true
+		}
+	}
+	return ip.IsPrivate()
+}
+
+// blockedDialIP applies the env opt-ins on top of the classification and
+// returns which env would unlock the target, for error messages.
+func blockedDialIP(ip net.IP) (bool, string) {
+	if ip == nil {
+		return true, AllowLocalTargetsEnv
+	}
+	if allowLocalTargets() {
+		return false, ""
+	}
+	if isAlwaysBlockedIP(ip) {
+		return true, AllowLocalTargetsEnv
+	}
+	if isPrivateIP(ip) && !allowPrivateTargets() {
+		return true, AllowPrivateTargetsEnv
+	}
+	return false, ""
 }
 
 // blockInternalDial is the http.Transport dialer's Control hook; it checks the target
@@ -85,7 +144,10 @@ func blockInternalDial(_, address string, _ syscall.RawConn) error {
 	if ip == nil {
 		return fmt.Errorf("cannot resolve target address %q", host)
 	}
-	if isBlockedDialIP(ip) {
+	if blocked, env := blockedDialIP(ip); blocked {
+		if env == AllowPrivateTargetsEnv {
+			return fmt.Errorf("refusing to deliver to a private-network address %s (if delivering to an internal service is really intended, set %s=1)", ip, AllowPrivateTargetsEnv)
+		}
 		return fmt.Errorf("refusing to deliver to a loopback/link-local address %s (if delivering to a local service is really intended, set %s=1)", ip, AllowLocalTargetsEnv)
 	}
 	return nil
@@ -100,6 +162,11 @@ var notifyTransport = func() *http.Transport {
 		return &http.Transport{}
 	}
 	clone := t.Clone()
+	// IN-18: never honour HTTP(S)_PROXY from the environment. ProxyFromEnvironment
+	// would hand the connection to a configured proxy whose own dialer never
+	// runs blockInternalDial, silently bypassing the SSRF guard. Notifications
+	// go direct (see httpClient comment).
+	clone.Proxy = nil
 	clone.DialContext = (&net.Dialer{Timeout: 10 * time.Second, Control: blockInternalDial}).DialContext
 	return clone
 }()
@@ -195,19 +262,116 @@ func doJSON(ctx context.Context, method, url string, headers map[string]string, 
 	// 429 (rate limited) and 408 (timeout) are worth retrying; the other 4xx are
 	// configuration or permission problems where a retry is pointless.
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout {
-		return nil, fmt.Errorf("peer is rate limiting or timed out (HTTP %d): %s", resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("peer is rate limiting or timed out (HTTP %d): %s", resp.StatusCode, scrubSnippet(raw, url))
 	}
 	if resp.StatusCode >= 500 {
-		return nil, fmt.Errorf("peer service error (HTTP %d): %s", resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("peer service error (HTTP %d): %s", resp.StatusCode, scrubSnippet(raw, url))
 	}
-	return nil, Permanent(fmt.Errorf("peer rejected the request (HTTP %d): %s", resp.StatusCode, snippet(raw)))
+	return nil, Permanent(fmt.Errorf("peer rejected the request (HTTP %d): %s", resp.StatusCode, scrubSnippet(raw, url)))
 }
 
 // snippet squeezes the response body into one short line for error messages. A response
 // may contain newlines and lots of whitespace, and dropping it into last_error as-is would
-// wreck the delivery history layout.
+// wreck the delivery history layout. Any URL in the body is redacted to
+// scheme://host/… first (IN-18): peer error bodies frequently echo the
+// credential-bearing request URL back, and last_error is stored and served
+// by the delivery-history API.
 func snippet(raw []byte) string {
-	return OneLine(string(raw), 200)
+	return OneLine(redactURLsInText(string(raw)), 200)
+}
+
+// scrubSnippet is snippet() plus exact replacement of the destination URL's
+// own credential values, for error paths in doJSON where the target is known.
+func scrubSnippet(raw []byte, target string) string {
+	s := snippet(raw)
+	for _, secret := range urlCredentialValues(target) {
+		if len(secret) >= 6 {
+			s = strings.ReplaceAll(s, secret, "[redacted]")
+		}
+	}
+	return s
+}
+
+// urlCredentialValues extracts the credential-shaped values from a delivery
+// URL: userinfo password, sensitive query values, and hook/bot path segments.
+func urlCredentialValues(raw string) []string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return nil
+	}
+	var out []string
+	if u.User != nil {
+		if pw, ok := u.User.Password(); ok && pw != "" {
+			out = append(out, pw)
+		}
+	}
+	for key, values := range u.Query() {
+		switch strings.ToLower(key) {
+		case "access_token", "key", "token", "secret", "sign", "signature", "password", "api_key", "apikey":
+			out = append(out, values...)
+		}
+	}
+	segments := strings.Split(u.Path, "/")
+	for i, seg := range segments {
+		if seg == "hook" && i+1 < len(segments) && len(segments[i+1]) >= 8 {
+			out = append(out, segments[i+1])
+		}
+		if strings.HasPrefix(seg, "bot") && len(seg) > 12 {
+			out = append(out, seg)
+		}
+	}
+	return out
+}
+
+// urlHasCredentials reports whether a parsed URL carries credential material
+// (userinfo, a sensitive query parameter, or a hook-id path segment).
+func urlHasCredentials(u *url.URL) bool {
+	if u.User != nil {
+		return true
+	}
+	for key, values := range u.Query() {
+		switch strings.ToLower(key) {
+		case "access_token", "key", "token", "secret", "sign", "signature", "password", "api_key", "apikey":
+			for _, v := range values {
+				if v != "" {
+					return true
+				}
+			}
+		}
+	}
+	segments := strings.Split(u.Path, "/")
+	for i, seg := range segments {
+		if seg == "hook" && i+1 < len(segments) && segments[i+1] != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// isLoopbackHost reports whether a hostname is loopback (localhost or a
+// loopback IP literal). It is the IN-19 https exemption boundary.
+func isLoopbackHost(hostname string) bool {
+	if strings.EqualFold(hostname, "localhost") || strings.HasSuffix(strings.ToLower(hostname), ".localhost") {
+		return true
+	}
+	if ip := net.ParseIP(hostname); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// requireHTTPSForNonLoopback rejects a cleartext http URL to a non-loopback
+// host outright (IN-19), for callers whose credential travels outside the
+// URL itself (Telegram's token in the path, webhook Authorization headers).
+func requireHTTPSForNonLoopback(raw, what string) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("cannot parse %s (%s)", what, redactRequestTarget(raw))
+	}
+	if strings.EqualFold(u.Scheme, "http") && !isLoopbackHost(u.Hostname()) {
+		return fmt.Errorf("%s over cleartext http to a non-loopback host would expose credentials; https is required", what)
+	}
+	return nil
 }
 
 // redactRequestTarget squeezes a delivery address into "scheme://host/…" for error

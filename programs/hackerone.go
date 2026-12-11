@@ -23,16 +23,19 @@ const (
 	defaultHackerOneGraphQLURL = "https://hackerone.com/graphql"
 	hackerOneUserAgent         = requestpolicy.DefaultAssessmentUserAgent
 	hackerOnePageSize          = 100
-	// hackerOneMaxPages is a defensive stop: a broken links.next chain must not
-	// spin forever and hammer the platform.
-	hackerOneMaxPages      = 200
-	hackerOneMaxAttempts   = 3
-	hackerOneMaxRetryAfter = 60 * time.Second
+	hackerOneMaxAttempts       = 3
+	hackerOneMaxRetryAfter     = 60 * time.Second
 	// hackerOneSnippetBytes caps how much of an error body reaches an error
 	// string, so a misbehaving proxy cannot flood the logs.
 	hackerOneSnippetBytes = 200
 	hackerOneMaxBodyBytes = 8 << 20
 )
+
+// hackerOneMaxPages is a defensive stop: a broken links.next chain must not
+// spin forever and hammer the platform. It is a variable so tests can shrink
+// it; hitting it is reported as ErrScopeListingTruncated (IN-20), never as a
+// complete listing.
+var hackerOneMaxPages = 200
 
 // hackerOneRetryBase is the backoff when the platform sends no Retry-After
 // header: 2s for the first retry, then 4s. It is a variable so tests can shrink
@@ -370,7 +373,11 @@ func fetchPages[T any](ctx context.Context, c *HackerOneClient, firstURL string)
 	next := firstURL
 	for page := 0; next != ""; page++ {
 		if page >= hackerOneMaxPages {
-			break
+			// IN-20: stopping at the defensive page cap with a next link
+			// still pending is a TRUNCATED listing. Returning nil here used
+			// to let the poller treat a partial scope as complete and delete
+			// every asset past the cap after two misses.
+			return items, fmt.Errorf("%w: pagination stopped after %d pages with more pending", ErrScopeListingTruncated, hackerOneMaxPages)
 		}
 		body, err := c.do(ctx, http.MethodGet, next, nil, true)
 		if err != nil {
@@ -522,6 +529,11 @@ func (c *HackerOneClient) FetchScopes(ctx context.Context, handle string) ([]Sco
 		var httpErr *httpError
 		if errors.As(err, &httpErr) && strings.Contains(httpErr.Detail, "maximum of 9999 records") {
 			return items, fmt.Errorf("%w: %v", ErrScopeListingTruncated, err)
+		}
+		if errors.Is(err, ErrScopeListingTruncated) {
+			// Defensive page cap (IN-20): keep the pages read, but the
+			// listing is partial and must never be treated as complete.
+			return items, err
 		}
 		return nil, err
 	}

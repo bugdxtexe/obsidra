@@ -102,7 +102,7 @@ func evidenceScreenshotTool() tool {
 	return tool{
 		name:        "screenshot_evidence",
 		description: "Render a captured HTTP request/response pair (finding_id+binding_id or traffic_id) into a pixel-faithful Caido Screenshot Mode 2x retina PNG (CodeMirror line numbers, Caido HTTP syntax colors, URL bar, hidden noise headers, blur/opaque/replace redactions, highlight/rectangle marks, tight crop) returned inline.",
-		scope:       ScopeRead,
+		scope:       ScopeEvidenceRead, // IN-7: dedicated scope, never plain read
 		schema: objectSchema(
 			`"finding_id":{"type":"integer","description":"Standalone finding ID (pair with binding_id; omit when using traffic_id)"}` +
 				`,"binding_id":{"type":"integer","description":"Traffic binding ID on the finding (optional; defaults to first proof binding)"}` +
@@ -111,7 +111,7 @@ func evidenceScreenshotTool() tool {
 				`,"width_mode":{"type":"string","enum":["full","a4","letter","pixel"],"description":"Content width preset: full (1280px, default), a4 (595px), letter (612px), or pixel"}` +
 				`,"width":{"type":"integer","description":"Viewport width in px when width_mode=pixel (480..1920)"}` +
 				`,"headers_to_hide":{"type":"array","items":{"type":"string"},"description":"Header names to hide (prefix with ! to force-show)"}` +
-				`,"redact":{"type":"boolean","description":"Blur/redact Authorization, Cookie, Set-Cookie, and API-key header values"}` +
+				`,"redact":{"type":"boolean","description":"Blur/redact Authorization, Cookie, Set-Cookie, and API-key header values (default true)"}` +
 				`,"redact_mode":{"type":"string","enum":["blur","opaque","replace"],"description":"Redaction style (default blur)"}` +
 				`,"highlight":{"type":"array","items":{"type":"string"},"description":"Proof markers to highlight inside headers and bodies"}` +
 				`,"show_timestamp":{"type":"boolean","description":"Show capture timestamp in footer (default false)"}` +
@@ -127,6 +127,20 @@ func evidenceScreenshotTool() tool {
 				if err := json.Unmarshal(args, &in); err != nil {
 					return nil, fmt.Errorf("invalid screenshot_evidence arguments")
 				}
+				// IN-7: Redact defaults TRUE. The bool field cannot distinguish
+				// "absent" from "false", so presence in the raw arguments
+				// decides: omitted → redact; explicit false → honoured (the
+				// caller already holds the dedicated evidence_read scope).
+				var rawArgs map[string]json.RawMessage
+				if err := json.Unmarshal(args, &rawArgs); err == nil {
+					if _, present := rawArgs["redact"]; !present {
+						in.Redact = true
+					}
+				} else {
+					in.Redact = true
+				}
+			} else {
+				in.Redact = true
 			}
 			if in.FindingID <= 0 && strings.TrimSpace(in.TrafficID) == "" {
 				return nil, fmt.Errorf("either finding_id or traffic_id is required")

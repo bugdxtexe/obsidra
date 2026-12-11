@@ -25,22 +25,69 @@ var (
 	breakerMaxConcurrency   = 4
 )
 
+// breakerMaxEntries bounds the process-wide registry (IN-28): a long-lived
+// process polling many distinct server configurations (rotating endpoints or
+// header sets) must not accumulate a breaker per identity forever. At the
+// cap, inserting a new entry evicts the least-recently-used one. A var so
+// tests can shrink it.
+var breakerMaxEntries = 256
+
 // breakers is process-wide on purpose: server/ builds a fresh Client every
 // discovery and poll round, so a per-Client breaker would forget each failure and
 // a worker fleet would keep hammering the same dead server. Keying by identity
-// also makes the in-flight cap cover the whole process.
-var breakers sync.Map // map[string]*breaker
+// also makes the in-flight cap cover the whole process. The map is guarded by
+// breakersMu and breakerOrder tracks recency (front = least recently used).
+var (
+	breakersMu   sync.Mutex
+	breakers     = map[string]*breaker{}
+	breakerOrder []string
+)
 
 // breakerFor returns the shared breaker for one server configuration, creating it
 // on first use. Every client that keeps the same name, endpoint and headers for a
 // server therefore shares its health state and in-flight cap.
 func breakerFor(server, endpoint string, headers map[string]string) *breaker {
 	key := breakerKey(server, endpoint, headers)
-	if existing, ok := breakers.Load(key); ok {
-		return existing.(*breaker)
+	breakersMu.Lock()
+	defer breakersMu.Unlock()
+	if existing, ok := breakers[key]; ok {
+		breakerTouchLocked(key)
+		return existing
 	}
-	created, _ := breakers.LoadOrStore(key, newBreaker(breakerFailureThreshold, breakerCooldown, breakerMaxConcurrency))
-	return created.(*breaker)
+	created := newBreaker(breakerFailureThreshold, breakerCooldown, breakerMaxConcurrency)
+	breakers[key] = created
+	breakerOrder = append(breakerOrder, key)
+	for breakerMaxEntries > 0 && len(breakers) > breakerMaxEntries {
+		oldest := breakerOrder[0]
+		breakerOrder = breakerOrder[1:]
+		delete(breakers, oldest)
+	}
+	return created
+}
+
+// breakerTouchLocked marks key most-recently-used. Callers hold breakersMu.
+func breakerTouchLocked(key string) {
+	for i, k := range breakerOrder {
+		if k == key {
+			breakerOrder = append(breakerOrder[:i:i], breakerOrder[i+1:]...)
+			break
+		}
+	}
+	breakerOrder = append(breakerOrder, key)
+}
+
+// resetBreakersForTest clears the registry. Test-only seam.
+func resetBreakersForTest() {
+	breakersMu.Lock()
+	defer breakersMu.Unlock()
+	breakers = map[string]*breaker{}
+	breakerOrder = nil
+}
+
+func breakerCountForTest() int {
+	breakersMu.Lock()
+	defer breakersMu.Unlock()
+	return len(breakers)
 }
 
 // breakerKey identifies one server configuration. Credentials decide

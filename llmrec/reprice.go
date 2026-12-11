@@ -22,8 +22,11 @@ func RepriceUnknown(pg *db.DB, since time.Time) (int64, error) {
 	// Never re-estimate a call that had no billable usage (a failed/aborted call is not
 	// "priced 0.00"), and never guess over a call whose provider bill can be fetched by
 	// its generation id: provider-reported cost is exact, an estimate is not.
-	rows, err := pg.Query(`SELECT DISTINCT model FROM llm_usage
-WHERE cost_usd IS NULL AND model IS NOT NULL
+	// Price against the model that actually served the call when the provider
+	// reported one (IN-17): COALESCE(actual_model, model). Grouping by the
+	// configured model alone repriced routed calls at the wrong model's rate.
+	rows, err := pg.Query(`SELECT DISTINCT COALESCE(NULLIF(actual_model,''), model) AS pricing_model FROM llm_usage
+WHERE cost_usd IS NULL AND COALESCE(NULLIF(actual_model,''), model) IS NOT NULL
   AND COALESCE(cost_source,'') <> 'no_usage'
   AND COALESCE(generation_id,'') = ''
   AND ts >= $1`, since)
@@ -51,14 +54,17 @@ WHERE cost_usd IS NULL AND model IS NOT NULL
 			continue // still unpriced: leave it unknown rather than guess
 		}
 		// The same formula Cost() applies, in SQL so history is fixed in one statement.
+		// The miss term excludes BOTH cached subsets (read and write are subsets
+		// of input_tokens), and the write term is clamped to what remains after
+		// the read subset (IN-17).
 		res, err := pg.Exec(`
 UPDATE llm_usage SET
-  cost_usd = (GREATEST(input_tokens - LEAST(cache_read, input_tokens), 0) * $2
+  cost_usd = (GREATEST(input_tokens - LEAST(cache_read, input_tokens) - LEAST(cache_write, GREATEST(input_tokens - LEAST(cache_read, input_tokens), 0)), 0) * $2
             + LEAST(cache_read, input_tokens) * $3
-            + cache_write * $4
+            + LEAST(cache_write, GREATEST(input_tokens - LEAST(cache_read, input_tokens), 0)) * $4
             + output_tokens * $5) / 1000000.0,
   cost_source = $6
-WHERE cost_usd IS NULL AND model = $1 AND ts >= $7
+WHERE cost_usd IS NULL AND COALESCE(NULLIF(actual_model,''), model) = $1 AND ts >= $7
   AND COALESCE(cost_source,'') <> 'no_usage'
   AND COALESCE(generation_id,'') = ''`,
 			m, rate.InputPerM, rate.CacheReadPerM, rate.CacheWritePerM, rate.OutputPerM, source, since)

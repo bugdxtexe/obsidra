@@ -24,13 +24,20 @@ const (
 	mcpTokenScopeRead       = "read"
 	mcpTokenScopeTaskCtrl   = "task_control"
 	mcpTokenScopeTaskCreate = "task_create"
+	// mcpTokenScopeEvidenceRead gates screenshot_evidence on the MCP endpoint
+	// (IN-7): rendering a finding/traffic pair can carry credential material,
+	// so it is a separately mintable scope and is NOT implied by read. The
+	// token persists scopes as strings, so this value must match
+	// mcpserver.ScopeEvidenceRead.
+	mcpTokenScopeEvidenceRead = "evidence_read"
 )
 
 // mcpSupportedScopes is the closed set a token may carry.
 var mcpSupportedScopes = map[string]bool{
-	mcpTokenScopeRead:       true,
-	mcpTokenScopeTaskCtrl:   true,
-	mcpTokenScopeTaskCreate: true,
+	mcpTokenScopeRead:         true,
+	mcpTokenScopeTaskCtrl:     true,
+	mcpTokenScopeTaskCreate:   true,
+	mcpTokenScopeEvidenceRead: true,
 }
 
 func hashMCPToken(token string) string {
@@ -113,7 +120,7 @@ func (s *Server) mcpCreateToken(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, sc := range scopes {
 		if !mcpSupportedScopes[sc] {
-			writeErr(w, 400, "unknown scope: "+sc+" (supported: read, task_control, task_create)")
+			writeErr(w, 400, "unknown scope: "+sc+" (supported: read, task_control, task_create, evidence_read)")
 			return
 		}
 	}
@@ -175,6 +182,12 @@ func (s *Server) mcpRevokeToken(w http.ResponseWriter, r *http.Request) {
 
 // mcpBackend implements mcpserver.Backend against the PostgreSQL store. It is
 // read only by construction: no tool in the current tool set mutates state.
+//
+// IN-7: the caller's scopes arrive on ctx (mcpserver.ScopesFrom). The tool
+// layer already gates screenshot_evidence on the evidence_read scope and
+// defaults Redact=true; RenderEvidenceScreenshot (evidence_screenshot.go)
+// can additionally require mcpserver.ScopeEvidenceRead from ctx as
+// defence-in-depth — that file is outside this pass's ownership.
 type mcpBackend struct{ s *Server }
 
 func (b *mcpBackend) ListTasks(context.Context) ([]mcpserver.TaskSummary, error) {

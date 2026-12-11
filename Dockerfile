@@ -4,9 +4,11 @@
 # toolkit (ffuf, httpx, subfinder, katana, naabu, dnsx, interactsh, gau, ...);
 # this stage builds those binaries (plus nuclei/sqlmap for ad-hoc manual use)
 # so the toolkit the agents may invoke is present in the shipped image. The
-# skills themselves teach agent-driven probing, not scanner-driven hunts. Versions are resolved by `go install
-# ...@latest` at build time and recorded in /usr/local/share/obsidra-tools.txt
-# for auditability (exact module versions via `go version -m`).
+# skills themselves teach agent-driven probing, not scanner-driven hunts. Tool
+# versions are PINNED below (IN-23; resolved from proxy.golang.org/PyPI on
+# 2026-12-11 — bump deliberately, never @latest) and recorded in
+# /usr/local/share/obsidra-tools.txt for auditability (exact module versions
+# via `go version -m`).
 # golang:1.27-bookworm, pinned by digest so a retagged base cannot change the build
 FROM golang@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS toolbuild
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -16,28 +18,31 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # separate installs isolate failures and each tool builds in its own context.
 RUN mkdir -p /out \
     && for m in \
-      github.com/ffuf/ffuf/v2@latest \
-      github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest \
-      github.com/projectdiscovery/httpx/cmd/httpx@latest \
-      github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest \
-      github.com/projectdiscovery/naabu/v2/cmd/naabu@latest \
-      github.com/projectdiscovery/katana/cmd/katana@latest \
-      github.com/projectdiscovery/dnsx/cmd/dnsx@latest \
-      github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest \
-      github.com/projectdiscovery/alterx/cmd/alterx@latest \
-      github.com/owasp-amass/amass/v4/cmd/amass@latest \
-      github.com/lc/gau/v2/cmd/gau@latest \
-      github.com/d3mondev/puredns/v2@latest \
-      github.com/tomnomnom/waybackurls@latest \
-      github.com/tomnomnom/unfurl@latest \
-      github.com/tomnomnom/gf@latest \
-      github.com/tomnomnom/qsreplace@latest \
-      github.com/tomnomnom/anew@latest \
-      github.com/jaeles-project/gospider@latest; \
+      github.com/ffuf/ffuf/v2@v2.3.0 \
+      github.com/projectdiscovery/nuclei/v3/cmd/nuclei@v3.11.1 \
+      github.com/projectdiscovery/httpx/cmd/httpx@v1.13.1 \
+      github.com/projectdiscovery/subfinder/v2/cmd/subfinder@v2.17.0 \
+      github.com/projectdiscovery/naabu/v2/cmd/naabu@v2.8.0 \
+      github.com/projectdiscovery/katana/cmd/katana@v1.9.0 \
+      github.com/projectdiscovery/dnsx/cmd/dnsx@v1.3.1 \
+      github.com/projectdiscovery/interactsh/cmd/interactsh-client@v1.4.1 \
+      github.com/projectdiscovery/alterx/cmd/alterx@v0.1.0 \
+      github.com/owasp-amass/amass/v4/cmd/amass@v4.2.0 \
+      github.com/lc/gau/v2/cmd/gau@v2.2.4 \
+      github.com/d3mondev/puredns/v2@v2.1.1 \
+      github.com/tomnomnom/waybackurls@v0.1.0 \
+      github.com/tomnomnom/unfurl@v0.4.3 \
+      github.com/tomnomnom/gf@v0.0.0-20200618134122-dcd4c361f9f5 \
+      github.com/tomnomnom/qsreplace@v0.0.3 \
+      github.com/tomnomnom/anew@v0.1.1 \
+      github.com/jaeles-project/gospider@v1.1.6; \
     do echo "[tools] installing $m"; GOBIN=/out go install "$m" \
       || { echo "FAILED: $m" >&2; exit 1; }; done
-# masscan builds from source (no Go module); naabu and masscan both need libpcap.
-RUN git clone --depth 1 https://github.com/robertdavidgraham/masscan /masscan \
+# masscan builds from source (no Go module), pinned to a commit (IN-23; was
+# HEAD of master at build time). naabu and masscan both need libpcap.
+ARG MASSCAN_COMMIT=8e6b3b0c07a81e8ea61d557c06134a21a6881614
+RUN git clone https://github.com/robertdavidgraham/masscan /masscan \
+    && git -C /masscan checkout "${MASSCAN_COMMIT}" \
     && make -C /masscan -j4 \
     && cp /masscan/bin/masscan /out/masscan
 RUN cd /out && { for b in *; do [ -x "$b" ] || continue; echo "== $b"; go version -m "$b" | sed -n '1,4p'; done; } > /out/obsidra-tools.txt
@@ -47,13 +52,22 @@ RUN cd /out && { for b in *; do [ -x "$b" ] || continue; echo "== $b"; go versio
 FROM python@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf229832ef584be2cec9fc03df
 ARG TARGETARCH
 # Common tools: ripgrep / curl / vim, plus a set of recon staples (add or remove as needed).
-# Node is installed from NodeSource as 20.x: bookworm's apt nodejs is 18, and Playwright requires >=20.
+# Node is installed from NodeSource as 20.x: bookworm's apt nodejs is 18, and
+# Playwright requires >=20. IN-23: no `curl | bash` — the NodeSource signing
+# key is fetched to a file, its fingerprint is verified against the pinned
+# value (enforced at build time), dearmored into a keyring, and nodejs comes
+# from the signed-by apt repo like any other package.
+ARG NODESOURCE_KEY_FINGERPRINT=6F71F525282841EEDAF851B42F59B5F9B1BE0B4
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates ripgrep curl wget vim git jq unzip \
+      ca-certificates curl gnupg ripgrep wget vim git jq unzip \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
       libpcap0.8 sqlmap \
-    && curl -fsSL https://deb.nodesource.com/setup_20.x | bash - \
-    && apt-get install -y --no-install-recommends nodejs \
+    && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource.gpg.key -o /tmp/nodesource.gpg.key \
+    && gpg --show-keys --with-fingerprint /tmp/nodesource.gpg.key | tr -d ' \n' | grep -q "${NODESOURCE_KEY_FINGERPRINT}" \
+    && gpg --dearmor -o /usr/share/keyrings/nodesource.gpg /tmp/nodesource.gpg.key \
+    && rm -f /tmp/nodesource.gpg.key \
+    && echo "deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_20.x nodistro main" > /etc/apt/sources.list.d/nodesource.list \
+    && apt-get update && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
 # Preinstall Playwright MCP and CLI (globally) so runtime no longer downloads them via npx.
 # All three packages are pinned to exact versions so the browser runtime is reproducible across builds.
@@ -89,6 +103,10 @@ RUN set -eux; \
 # Mobile app analysis for APK/IPA recon: Debian ships apktool/aapt/JRE; jadx is
 # pinned from its release because bookworm does not package it. androguard is
 # installed with the Python tooling below.
+# DEFERRED (IN-23): jadx/apktool/docker-CLI tarballs are version-pinned but not
+# checksum-verified. To close: fetch each asset's sha256 from its GitHub/Docker
+# release metadata, pin via ARG (e.g. JADX_SHA256=...), and `sha256sum -c`
+# before unpacking in these RUN steps. Exact asset URLs are in the RUN lines.
 ARG JADX_VERSION=1.5.5
 RUN apt-get update && apt-get install -y --no-install-recommends \
       default-jre-headless apktool aapt binutils \
@@ -102,9 +120,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && jadx --version
 
 # The recon/attack toolchain built in the toolbuild stage, with its manifest.
+# Pip packages are version-pinned (IN-23; resolved from PyPI 2026-12-11).
+# Hash pinning (--require-hashes) is deferred: it needs the full transitive
+# closure hashes — generate a constraints file with hashes from PyPI JSON
+# digests and switch these installs to `--require-hashes -r constraints.txt`.
 COPY --from=toolbuild /out/ /usr/local/bin/
 RUN mkdir -p /usr/local/share && mv /usr/local/bin/obsidra-tools.txt /usr/local/share/ \
-    && pip3 install --no-cache-dir --break-system-packages arjun androguard
+    && pip3 install --no-cache-dir --break-system-packages arjun==2.2.7 androguard==4.1.4
 
 # Mobile reversing + pentesting. adb drives the host's adb server through
 # ADB_SERVER_SOCKET (docker-compose sets it container-wide for emulators and USB
@@ -114,7 +136,7 @@ RUN mkdir -p /usr/local/share && mv /usr/local/bin/obsidra-tools.txt /usr/local/
 RUN apt-get update && apt-get install -y --no-install-recommends \
       adb apksigner zipalign \
     && rm -rf /var/lib/apt/lists/* \
-    && pip3 install --no-cache-dir --break-system-packages frida-tools objection \
+    && pip3 install --no-cache-dir --break-system-packages frida-tools==14.13.2 objection==1.12.5 \
     && npm install -g @mobilenext/mobile-mcp@1.0.20 \
     && adb version | head -1 \
     && mcp-server-mobile --version
@@ -145,7 +167,7 @@ RUN chmod +x /usr/local/bin/curl /usr/local/bin/wget \
 # Lightweight runtime utilities used by mobile/web workers (placed BEFORE COPY dist/obsidra so binary deploys stay cached).
 RUN apt-get update && apt-get install -y --no-install-recommends file procps \
     && rm -rf /var/lib/apt/lists/* \
-    && pip3 install --no-cache-dir --break-system-packages PySocks capstone
+    && pip3 install --no-cache-dir --break-system-packages PySocks==1.7.1 capstone==5.0.9
 
 WORKDIR /app
 # Prebuilt binary for the matching architecture (dist/amd64/obsidra or dist/arm64/obsidra)

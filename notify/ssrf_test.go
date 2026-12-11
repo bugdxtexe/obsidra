@@ -87,14 +87,21 @@ func TestIsBlockedDialIP(t *testing.T) {
 			t.Errorf("%s should be refused", s)
 		}
 	}
-	// RFC1918 private ranges are **deliberately allowed**: an internal self-hosted Mattermost
-	// or SMTP relay is a common legitimate use. This assertion fixes that trade-off -- if
-	// someone later adds a private-range check, this fails and forces a conscious decision
-	// (rather than silently breaking a set of deployments).
-	allowed := []string{"10.0.0.5", "172.16.3.4", "192.168.1.10", "8.8.8.8", "2606:4700::1111"}
+	// IN-18: RFC1918/CGNAT/0.0.0.0/8 are now blocked by default too. The
+	// conscious decision was recorded in the audit (IN-18): a compromised or
+	// borrowed admin session could otherwise use a private-range webhook as a
+	// read primitive into the LAN. Legitimate internal relays opt back in
+	// with OBSIDRA_NOTIFY_ALLOW_PRIVATE=1 (layered in blockedDialIP, tested in
+	// in18_in19_test.go); the pure classification stays blocked.
+	for _, s := range []string{"10.0.0.5", "172.16.3.4", "192.168.1.10", "100.64.0.1", "0.1.2.3"} {
+		if !isBlockedDialIP(net.ParseIP(s)) {
+			t.Errorf("%s should be refused by default (IN-18)", s)
+		}
+	}
+	allowed := []string{"8.8.8.8", "2606:4700::1111"}
 	for _, s := range allowed {
 		if isBlockedDialIP(net.ParseIP(s)) {
-			t.Errorf("%s should be allowed (private ranges are common legitimate delivery targets)", s)
+			t.Errorf("%s should be allowed (public address)", s)
 		}
 	}
 }
@@ -103,21 +110,27 @@ func TestIsBlockedDialIP(t *testing.T) {
 // a literal IP should be refused when saving, not when the first delivery fails.
 func TestValidateHTTPURLRejectsLiteralPrivateTargets(t *testing.T) {
 	t.Setenv(AllowLocalTargetsEnv, "")
+	t.Setenv(AllowPrivateTargetsEnv, "")
 	for _, raw := range []string{
 		"http://127.0.0.1:8080/hook",
 		"http://169.254.169.254/latest/meta-data/",
 		"http://[::1]:8080/hook",
+		// IN-18: private literals are refused by default now too.
+		"https://10.0.0.9/hook",
+		"https://192.168.1.5/hook",
 	} {
 		if err := validateHTTPURL(raw); err == nil {
 			t.Errorf("%s should be refused at configuration time", raw)
 		}
 	}
-	// Public and private addresses pass as usual (private ones are left to the dial phase,
-	// which does not block them).
-	for _, raw := range []string{"https://oapi.dingtalk.com/robot/send", "http://10.0.0.9/hook"} {
-		if err := validateHTTPURL(raw); err != nil {
-			t.Errorf("%s should pass validation: %v", raw, err)
-		}
+	// A public address passes; a private one passes only with the explicit
+	// ALLOW_PRIVATE opt-in (IN-18).
+	if err := validateHTTPURL("https://oapi.dingtalk.com/robot/send"); err != nil {
+		t.Errorf("public address should pass validation: %v", err)
+	}
+	t.Setenv(AllowPrivateTargetsEnv, "1")
+	if err := validateHTTPURL("https://10.0.0.9/hook"); err != nil {
+		t.Errorf("private address with ALLOW_PRIVATE=1 should pass validation: %v", err)
 	}
 }
 

@@ -1,6 +1,7 @@
 package llmrec
 
 import (
+	"sort"
 	"strings"
 	"sync"
 
@@ -15,9 +16,9 @@ const CostSourceNoUsage = "no_usage"
 // Rate is a model's price in USD per one million tokens.
 //
 // The cache-read rate is not a discount for convenience: our Usage.InputTokens INCLUDES the cached
-// subset (OpenAI semantics), so pricing it at the input rate overcharges by the cached share, which
-// in this deployment is most of the volume. Every term is charged separately and the cached tokens
-// are charged once, at the cache rate.
+// subsets — read and write alike (SDK semantics) — so pricing them at the input rate overcharges
+// by the cached share, which in this deployment is most of the volume. Every term is charged
+// separately and each cached subset is charged once, at its own rate (IN-17).
 type Rate struct {
 	InputPerM      float64
 	OutputPerM     float64
@@ -87,29 +88,39 @@ func rateFor(model string) (Rate, string, bool) {
 	return Rate{}, "", false
 }
 
-// lookupRate resolves a model id against a price table: exact, then case-insensitive,
-// then a single provider-prefix alias ("deepseek/x" for "x"). Aliasing deliberately
-// stops at one prefix so an unrelated multi-segment id is never given another
+// lookupRate resolves a model id against a price table with deterministic
+// precedence (IN-17): exact match first, then case-insensitive match, then a
+// single provider-prefix alias ("deepseek/x" for "x"). Within a tier the
+// lexicographically first table id wins, so the answer never depends on Go
+// map iteration order when several aliases could match. Aliasing stops at
+// one prefix so an unrelated multi-segment id is never given another
 // vendor's price.
 func lookupRate(rates map[string]Rate, model string) (Rate, bool) {
 	if r, ok := rates[model]; ok {
 		return r, true
 	}
 	bare := strings.TrimPrefix(model, "~")
-	for id, r := range rates {
-		if strings.EqualFold(id, model) || strings.EqualFold(id, bare) {
-			return r, true
-		}
+	var caseMatches, prefixedMatches []string
+	for id := range rates {
 		trimmed := strings.TrimPrefix(id, "~")
-		if strings.EqualFold(trimmed, bare) {
-			return r, true
+		switch {
+		case strings.EqualFold(trimmed, bare):
+			caseMatches = append(caseMatches, id)
+		default:
+			if _, ok := providerAlias(trimmed, bare); ok {
+				prefixedMatches = append(prefixedMatches, id)
+			} else if _, ok := providerAlias(bare, trimmed); ok {
+				prefixedMatches = append(prefixedMatches, id)
+			}
 		}
-		if _, ok := providerAlias(trimmed, bare); ok {
-			return r, true
-		}
-		if _, ok := providerAlias(bare, trimmed); ok {
-			return r, true
-		}
+	}
+	if len(caseMatches) > 0 {
+		sort.Strings(caseMatches)
+		return rates[caseMatches[0]], true
+	}
+	if len(prefixedMatches) > 0 {
+		sort.Strings(prefixedMatches)
+		return rates[prefixedMatches[0]], true
 	}
 	return Rate{}, false
 }
@@ -154,10 +165,21 @@ func Cost(model string, u llm.Usage) (*float64, string) {
 	if cached > u.InputTokens {
 		cached = u.InputTokens
 	}
-	miss := u.InputTokens - cached
+	// Cache-write tokens are likewise a SUBSET of InputTokens (SDK
+	// semantics), so they are excluded from the miss term as well as charged
+	// at the write rate — charging them at the input rate too double-charged
+	// every cache creation (IN-17).
+	write := u.CacheWriteTokens
+	if maxWrite := u.InputTokens - cached; write > maxWrite {
+		write = maxWrite
+	}
+	if write < 0 {
+		write = 0
+	}
+	miss := u.InputTokens - cached - write
 	cost := float64(miss)*rate.InputPerM/1e6 +
 		float64(cached)*rate.CacheReadPerM/1e6 +
 		float64(u.OutputTokens)*rate.OutputPerM/1e6 +
-		float64(u.CacheWriteTokens)*rate.CacheWritePerM/1e6
+		float64(write)*rate.CacheWritePerM/1e6
 	return &cost, source
 }

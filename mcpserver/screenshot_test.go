@@ -23,7 +23,9 @@ func (b *screenshotStubBackend) RenderEvidenceScreenshot(_ context.Context, req 
 func TestMCPScreenshotEvidenceReturnsInlineImageAndTextBlocks(t *testing.T) {
 	backend := &screenshotStubBackend{}
 	h := New(backend, func(*http.Request) (map[Scope]bool, error) {
-		return map[Scope]bool{ScopeRead: true}, nil
+		// IN-7: screenshot_evidence now requires the dedicated evidence_read
+		// scope, not plain read.
+		return map[Scope]bool{ScopeEvidenceRead: true}, nil
 	}, "obsidra", "test")
 
 	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"screenshot_evidence","arguments":{"finding_id":9,"binding_id":3,"layout":"stacked","width_mode":"a4","redact":true,"redact_mode":"blur","highlight":["victim@test"]}}}`

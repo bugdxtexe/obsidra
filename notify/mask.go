@@ -159,6 +159,19 @@ func PrepareConfigUpdate(kind string, stored, incoming map[string]any) (map[stri
 		return MergeConfig(stored, incoming), nil
 	}
 
+	// IN-19: an https→http scheme downgrade on a destination change is
+	// rejected outright — even with credentials resubmitted, the new
+	// cleartext endpoint would expose them (and a downgrade is the classic
+	// shape of a confused-deputy edit). Applies to URL-shaped destination
+	// values; non-URL destinations (SMTP host) have no scheme to downgrade.
+	for _, key := range changed {
+		storedStr, sok := stored[key].(string)
+		incomingStr, iok := incoming[key].(string)
+		if sok && iok && urlScheme(storedStr) == "https" && urlScheme(incomingStr) == "http" {
+			return nil, fmt.Errorf("destination %s: refusing https→http scheme downgrade (stored scheme is https, new scheme is http); credentials must never be sent to a cleartext endpoint — use an https URL", key)
+		}
+	}
+
 	// The address changed: every credential key needs an explicit statement.
 	var missing []string
 	for _, key := range secrets {
@@ -202,6 +215,16 @@ func rejectMaskedInContainers(incoming map[string]any, secretKeys []string) erro
 		}
 	}
 	return nil
+}
+
+// urlScheme extracts the lowercased scheme of a URL-shaped config value, or
+// "" when the value has none (a bare host, a non-string destination).
+func urlScheme(raw string) string {
+	i := strings.Index(raw, "://")
+	if i <= 0 {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(raw[:i]))
 }
 
 // sameConfigValue compares two configuration values for equivalence. JSON serialisation

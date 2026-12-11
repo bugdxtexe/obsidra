@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -166,8 +167,19 @@ func validateHTTPURL(raw string) error {
 	if u.Host == "" {
 		return errors.New("missing host name")
 	}
-	if ip := net.ParseIP(u.Hostname()); ip != nil && isBlockedDialIP(ip) && !allowLocalTargets() {
-		return fmt.Errorf("refusing to deliver to a loopback/link-local address %s (if delivering to a local service is really intended, set %s=1)", ip, AllowLocalTargetsEnv)
+	// IN-19: a non-loopback http URL carrying credentials would send them in
+	// cleartext. (Loopback http is the local-dev/self-hosted case and stays
+	// allowed; the dial guard still applies on top.)
+	if strings.EqualFold(u.Scheme, "http") && !isLoopbackHost(u.Hostname()) && urlHasCredentials(u) {
+		return fmt.Errorf("https is required: this address carries credentials and sending them over cleartext http to a non-loopback host would expose them")
+	}
+	if ip := net.ParseIP(u.Hostname()); ip != nil {
+		if blocked, env := blockedDialIP(ip); blocked {
+			if env == AllowPrivateTargetsEnv {
+				return fmt.Errorf("refusing to deliver to a private-network address %s (if delivering to an internal service is really intended, set %s=1)", ip, AllowPrivateTargetsEnv)
+			}
+			return fmt.Errorf("refusing to deliver to a loopback/link-local address %s (if delivering to a local service is really intended, set %s=1)", ip, AllowLocalTargetsEnv)
+		}
 	}
 	return nil
 }

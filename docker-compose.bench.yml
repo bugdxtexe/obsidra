@@ -6,7 +6,7 @@
 #   docker compose -f docker-compose.bench.yml up --build -d   # background
 #   docker compose -f docker-compose.bench.yml logs -f
 #   docker compose -f docker-compose.bench.yml down            # stop (add -v to delete the data volume too)
-# Browser: http://localhost:8787 (log in with ADMIN_PASSWORD)
+# Browser: http://localhost:18787 (log in with ADMIN_PASSWORD)
 
 services:
   obsidra-bench:
@@ -17,11 +17,19 @@ services:
     container_name: obsidra-bench
     env_file:
       - bench/.env
-    # Share the network with the physical host: the container uses the host network stack directly,
-    # so it can reach target networks on the host/VPN.
-    # In host mode there is no ports mapping; the container binds host ports directly: 8787 (UI/API), 8788 (proxy),
-    # plus the internal PostgreSQL 5432 -- make sure all three ports are free on the host (stop whatever occupies them before testing locally).
-    network_mode: host
+    # IN-5: NO host networking. network_mode: host previously put the
+    # container on the host stack, exposing its PostgreSQL (5432) and console
+    # on ALL host interfaces. Default bridge networking with loopback-bound
+    # published ports only (host ports shifted to avoid colliding with a
+    # production obsidra stack on the same machine):
+    #   18787 -> 8787 (UI/API), 18788 -> 8788 (capture proxy),
+    #   15432 -> 5432 (PostgreSQL, if the bench target exposes one)
+    # WARNING: if a benchmark target genuinely needs host/VPN reachability,
+    # use a separate override file knowingly — never commit host networking.
+    ports:
+      - "127.0.0.1:18787:8787"
+      - "127.0.0.1:18788:8788"
+      - "127.0.0.1:15432:5432"
     restart: "no"
 
 volumes:

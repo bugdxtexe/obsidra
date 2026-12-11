@@ -18,7 +18,39 @@ const (
 	ScopeRead        Scope = "read"
 	ScopeTaskControl Scope = "task_control"
 	ScopeTaskCreate  Scope = "task_create"
+	// ScopeEvidenceRead gates screenshot_evidence (IN-7): rendering any
+	// finding/traffic pair as a PNG can carry Authorization/Cookie material,
+	// so a plain read token must not reach it. It is deliberately NOT implied
+	// by ScopeRead.
+	ScopeEvidenceRead Scope = "evidence_read"
 )
+
+// scopesContextKey carries the authenticated caller's scopes to backend
+// methods (IN-7): the scopes are no longer only a handler-local gate;
+// Backend implementations can read them from ctx via ScopesFrom.
+type scopesContextKey struct{}
+
+// WithScopes returns a context carrying the caller's granted scopes.
+func WithScopes(ctx context.Context, scopes map[Scope]bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cp := make(map[Scope]bool, len(scopes))
+	for s, granted := range scopes {
+		cp[s] = granted
+	}
+	return context.WithValue(ctx, scopesContextKey{}, cp)
+}
+
+// ScopesFrom returns the scopes attached by WithScopes, or nil when the
+// caller was not authenticated through this handler.
+func ScopesFrom(ctx context.Context) map[Scope]bool {
+	if ctx == nil {
+		return nil
+	}
+	scopes, _ := ctx.Value(scopesContextKey{}).(map[Scope]bool)
+	return scopes
+}
 
 // Authenticator validates the request credentials and returns the granted
 // scopes. An error means the request is not authenticated.
@@ -132,7 +164,10 @@ func (h *Handler) callTool(ctx context.Context, scopes map[Scope]bool, req reque
 		// not a protocol error: the model can tell the user why.
 		return resultResponse(req.ID, errorResult("tool %q requires scope %q, which this token does not have", t.name, t.scope))
 	}
-	out, err := t.run(ctx, h.backend, p.Arguments)
+	// Propagate the caller's scopes to the backend via ctx (IN-7), so a
+	// Backend method can enforce scope-sensitive behaviour itself instead of
+	// trusting that the tool layer already gated the call.
+	out, err := t.run(WithScopes(ctx, scopes), h.backend, p.Arguments)
 	if err != nil {
 		return resultResponse(req.ID, errorResult("tool %q failed: %v", t.name, err))
 	}

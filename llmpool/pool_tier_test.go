@@ -23,16 +23,19 @@ func TestPoolOrderHonorsFastAndAltVendorPreferences(t *testing.T) {
 		t.Fatalf("default head = %d, want 1", def[0].ID)
 	}
 
-	// Fast preference promotes flash/mini/haiku tier to the front, keeping others as fallback.
+	// IN-16: preferences reorder within rank groups only and never demote the
+	// RankActive head. ds-flash (#3, rank 5) is the only fast model and sits in
+	// its own singleton group, so the fast order keeps the active head first.
 	fast := p.orderForContext(WithPreference(context.Background(), PreferenceFast), req)
-	if fast[0].ID != 3 || len(fast) != 4 {
-		t.Fatalf("fast order = %d (len %d), want head=3 len=4", fast[0].ID, len(fast))
+	if fast[0].ID != 1 || len(fast) != 4 {
+		t.Fatalf("fast order = %d (len %d), want RankActive head=1 len=4", fast[0].ID, len(fast))
 	}
 
-	// Alt-vendor preference skips same-family backup-glm (#2) and promotes another vendor (#3 or #4).
+	// Alt-vendor likewise never demotes the RankActive head (#1 stays first);
+	// it only reorders alternate-vendor members within their own rank groups.
 	alt := p.orderForContext(WithPreference(context.Background(), PreferenceAltVendor), req)
-	if ModelFamily(alt[0].Model) == ModelFamily("glm-5.3") {
-		t.Fatalf("alt_vendor head = %s (same family as glm-5.3), want a different model family", alt[0].Model)
+	if alt[0].ID != 1 {
+		t.Fatalf("alt_vendor head = %d (%s), want RankActive head 1 retained", alt[0].ID, alt[0].Model)
 	}
 	if len(alt) != 4 {
 		t.Fatalf("alt_vendor len = %d, want all 4 members retained for failover", len(alt))

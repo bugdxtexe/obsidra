@@ -8,10 +8,17 @@
 //	EGRESS_LISTEN     listen address (default 127.0.0.1:18080)
 //	EGRESS_UPSTREAMS  comma-separated upstreams (http:// or socks5://)
 //	EGRESS_COOLDOWN   seconds to skip an upstream after a failure (default 30)
+//	EGRESS_AUTH_TOKEN required gateway password: clients must send it as the
+//	                  Proxy-Authorization password (any username, e.g.
+//	                  sticky-<key>). The gateway refuses to start without it
+//	                  and fails closed (407) when unconfigured (IN-3).
 package main
 
 import (
 	"bufio"
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
 	"crypto/tls"
 	"encoding/base64"
 	"encoding/binary"
@@ -45,6 +52,10 @@ type gateway struct {
 	cooldown    time.Duration
 	canaryURL   string        // optional: probe each upstream and cool down blocked exits
 	canaryEvery time.Duration // default 60s
+	// authToken is the required Proxy-Authorization password (IN-3). Empty
+	// means "not configured" and the gateway fails closed (407) — see
+	// clientAuthorized. main() refuses to start without EGRESS_AUTH_TOKEN.
+	authToken string
 }
 
 func main() {
@@ -62,7 +73,14 @@ func main() {
 	if err != nil {
 		log.Fatalf("egressgw: %v", err)
 	}
-	g := &gateway{upstreams: up, cooldown: cooldown}
+	// IN-3: the gateway performs paid-proxy egress; without a client token
+	// anyone who can reach the listen port can spend the upstreams. Refuse
+	// to start unconfigured rather than serve unauthenticated.
+	authToken := strings.TrimSpace(os.Getenv("EGRESS_AUTH_TOKEN"))
+	if authToken == "" {
+		log.Fatal("egressgw: EGRESS_AUTH_TOKEN is required (clients send it as the Proxy-Authorization password; usernames such as sticky-<key> still route sessions)")
+	}
+	g := &gateway{upstreams: up, cooldown: cooldown, authToken: authToken}
 	g.canaryURL = strings.TrimSpace(os.Getenv("EGRESS_CANARY_URL"))
 	g.canaryEvery = 60 * time.Second
 	if v := strings.TrimSpace(os.Getenv("EGRESS_CANARY_INTERVAL")); v != "" {
@@ -105,9 +123,14 @@ func parseUpstreams(raw string) ([]*upstream, error) {
 }
 
 // pick returns the upstream for a request: sticky keys hash to a fixed slot,
-// everything else round-robins, skipping upstreams in cooldown.
+// everything else round-robins, skipping upstreams in cooldown. When every
+// upstream is cooling it returns nil (IN-3): the caller fails closed with
+// 502 instead of dialing a known-bad exit anyway.
 func (g *gateway) pick(sticky string) *upstream {
 	n := len(g.upstreams)
+	if n == 0 {
+		return nil
+	}
 	now := time.Now().Unix()
 	start := 0
 	if sticky != "" {
@@ -123,7 +146,7 @@ func (g *gateway) pick(sticky string) *upstream {
 		}
 		return u
 	}
-	return g.upstreams[start%n] // all cooling down: use it anyway rather than fail closed
+	return nil // all cooling: fail closed upstream (caller answers 502)
 }
 
 // blockedStatus reports whether an HTTP status from the canary is the shape of a
@@ -219,20 +242,51 @@ func (u *upstream) failed() {
 	u.failedAt.Store(time.Now().Unix())
 }
 
-func stickyKey(r *http.Request) string {
+// proxyCredentials parses a Basic Proxy-Authorization header into
+// username/password. The username may be a sticky-<key> session name; the
+// password must be the gateway token (IN-3).
+func proxyCredentials(r *http.Request) (user, pass string, ok bool) {
 	h := r.Header.Get("Proxy-Authorization")
 	if h == "" {
-		return ""
+		return "", "", false
 	}
 	const prefix = "Basic "
 	if !strings.HasPrefix(h, prefix) {
-		return ""
+		return "", "", false
 	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(h[len(prefix):]))
 	if err != nil {
+		return "", "", false
+	}
+	user, pass, _ = strings.Cut(string(raw), ":")
+	return user, pass, true
+}
+
+// clientAuthorized verifies the request's Proxy-Authorization password
+// against the gateway token in constant time (IN-3). With no token
+// configured (struct-literal gateways, or env unset) it fails closed.
+func (g *gateway) clientAuthorized(r *http.Request) bool {
+	token := g.authToken
+	if token == "" {
+		token = strings.TrimSpace(os.Getenv("EGRESS_AUTH_TOKEN"))
+	}
+	if token == "" {
+		return false
+	}
+	_, pass, ok := proxyCredentials(r)
+	if !ok || pass == "" {
+		return false
+	}
+	want := sha256.Sum256([]byte(token))
+	got := sha256.Sum256([]byte(pass))
+	return subtle.ConstantTimeCompare(want[:], got[:]) == 1
+}
+
+func stickyKey(r *http.Request) string {
+	user, _, ok := proxyCredentials(r)
+	if !ok {
 		return ""
 	}
-	user, _, _ := strings.Cut(string(raw), ":")
 	if strings.HasPrefix(user, "sticky-") {
 		return strings.TrimPrefix(user, "sticky-")
 	}
@@ -240,7 +294,20 @@ func stickyKey(r *http.Request) string {
 }
 
 func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// IN-3: authenticate before any upstream selection. The sticky username
+	// still routes the session once the password (gateway token) verifies.
+	if !g.clientAuthorized(r) {
+		w.Header().Set("Proxy-Authenticate", `Basic realm="egressgw"`)
+		http.Error(w, "proxy authentication required", http.StatusProxyAuthRequired)
+		return
+	}
 	up := g.pick(stickyKey(r))
+	if up == nil {
+		// IN-3: fail closed when every upstream is cooling — never dial a
+		// known-bad exit on a client's behalf.
+		http.Error(w, "all upstreams cooling down", http.StatusBadGateway)
+		return
+	}
 	if r.Method == http.MethodConnect {
 		g.handleConnect(w, r, up)
 		return
@@ -253,6 +320,9 @@ func (g *gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 // the upstream cools down for subsequent requests.
 func (g *gateway) dialWithFailover(first *upstream, target, sticky string) (net.Conn, *upstream, error) {
 	up := first
+	if up == nil {
+		return nil, nil, errors.New("all upstreams cooling down")
+	}
 	var lastErr error
 	for attempt := 0; attempt < len(g.upstreams); attempt++ {
 		conn, err := dialUpstream(up, target)
@@ -265,6 +335,9 @@ func (g *gateway) dialWithFailover(first *upstream, target, sticky string) (net.
 			break // a pinned session must not silently move to another exit
 		}
 		up = g.pick("")
+		if up == nil {
+			break // IN-3: everything is cooling now; fail closed
+		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("no upstream available")
@@ -314,7 +387,12 @@ func (g *gateway) handleHTTP(w http.ResponseWriter, r *http.Request, up *upstrea
 		}
 		up = picked
 		defer conn.Close()
-		if err := r.Write(conn); err != nil {
+		// IN-3: never forward the client's gateway credential toward the
+		// origin. r.Write would otherwise emit Proxy-Authorization verbatim
+		// inside the tunnel.
+		outReq := r.Clone(r.Context())
+		outReq.Header.Del("Proxy-Authorization")
+		if err := outReq.Write(conn); err != nil {
 			return
 		}
 		resp, err := http.ReadResponse(bufio.NewReader(conn), r)
@@ -337,6 +415,9 @@ func (g *gateway) handleHTTP(w http.ResponseWriter, r *http.Request, up *upstrea
 	defer tr.CloseIdleConnections()
 	out := r.Clone(r.Context())
 	out.RequestURI = ""
+	// IN-3: strip the client→gateway credential; the transport sets its own
+	// Proxy-Authorization for the upstream from up.url's userinfo.
+	out.Header.Del("Proxy-Authorization")
 	resp, err := tr.RoundTrip(out)
 	if err != nil {
 		up.failed()
@@ -353,6 +434,22 @@ func (g *gateway) handleHTTP(w http.ResponseWriter, r *http.Request, up *upstrea
 	io.Copy(w, resp.Body)
 }
 
+// upstreamTLSConfig builds the TLS client config for an https upstream
+// (IN-19b). A var so tests can inject a trust pool for a local TLS server.
+var upstreamTLSConfig = func(serverName string) *tls.Config {
+	return &tls.Config{ServerName: serverName, MinVersion: tls.VersionTLS12}
+}
+
+// bufferedConn lets buffered TLS/plain bytes read past the CONNECT response
+// headers survive: http.ReadResponse may buffer tunnel bytes in its
+// bufio.Reader, and returning the raw conn would silently drop them.
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
 // dialUpstream opens a tunnel to target through one upstream.
 // targetAddr adds the default scheme port when the request has none.
 func targetAddr(host, defaultPort string) string {
@@ -365,9 +462,24 @@ func targetAddr(host, defaultPort string) string {
 func dialUpstream(up *upstream, target string) (net.Conn, error) {
 	switch up.url.Scheme {
 	case "http", "https":
-		conn, err := net.DialTimeout("tcp", up.url.Host, 15*time.Second)
+		rawConn, err := net.DialTimeout("tcp", up.url.Host, 15*time.Second)
 		if err != nil {
 			return nil, err
+		}
+		conn := rawConn
+		if up.url.Scheme == "https" {
+			// IN-19b: wrap the CONNECT in TLS to the upstream. Speaking
+			// plaintext to an https upstream port leaks the target (and any
+			// upstream credentials in the CONNECT) in cleartext and fails
+			// against any real TLS proxy.
+			_ = rawConn.SetDeadline(time.Now().Add(15 * time.Second))
+			tc := tls.Client(rawConn, upstreamTLSConfig(up.url.Hostname()))
+			if err := tc.HandshakeContext(context.Background()); err != nil {
+				rawConn.Close()
+				return nil, fmt.Errorf("tls handshake with https upstream: %w", err)
+			}
+			_ = rawConn.SetDeadline(time.Time{})
+			conn = tc
 		}
 		req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n", target, target)
 		if up.url.User != nil {
@@ -388,7 +500,7 @@ func dialUpstream(up *upstream, target string) (net.Conn, error) {
 			conn.Close()
 			return nil, fmt.Errorf("upstream CONNECT status %d", resp.StatusCode)
 		}
-		return conn, nil
+		return &bufferedConn{Conn: conn, r: br}, nil
 	case "socks5", "socks5h":
 		return dialSOCKS5(up, target)
 	default:

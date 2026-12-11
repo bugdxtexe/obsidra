@@ -76,7 +76,23 @@ type SyncOptions struct {
 	LaunchedAt *time.Time
 	// Complete is true when the listing is the program's whole scope. Only a complete
 	// listing may count a missing asset towards removal or call a new one "observed".
+	// Completeness must be POSITIVELY asserted by the source (it paged to
+	// exhaustion, or Total matches the read count); the zero value is
+	// incomplete and never accounts a removal (IN-20).
 	Complete bool
+	// Total, when non-nil, is the source's own count of the whole scope. It
+	// positively asserts completeness only when it equals the number of
+	// items actually read; a mismatch is a truncated read however the
+	// caller set Complete.
+	Total *int
+	// PreviouslySynced is true when the program's scope was fully read at
+	// least once before. Only then can consecutive complete-empty reads
+	// clear a legitimately emptied scope (IN-21).
+	PreviouslySynced bool
+	// EmptyReads is the number of consecutive complete-empty reads including
+	// this one. Two or more, on a previously-synced program, remove every
+	// stored asset; one is only a miss.
+	EmptyReads int
 	// ObserveUndated applies to a Baseline read of a program announced after tracking
 	// began: it has no history to hide, so an asset neither the platform nor the
 	// program's launch date can date was watched appearing and is dated now.
@@ -162,6 +178,8 @@ func PlanScopeSync(stored []StoredScope, incoming []ScopeItem, opts SyncOptions)
 	}
 	sort.Strings(keys)
 
+	verified := opts.completenessVerified(len(incoming))
+
 	plan := ScopePlan{Baseline: opts.Baseline}
 	var added, readded, removed, edited []ScopeChange
 
@@ -171,9 +189,9 @@ func PlanScopeSync(stored []StoredScope, incoming []ScopeItem, opts SyncOptions)
 		switch {
 		case !known:
 			insert := PlannedInsert{Item: item}
-			insert.AddedAt, insert.AddedSource = newRowDate(item, opts, now)
+			insert.AddedAt, insert.AddedSource = newRowDate(item, opts, verified, now)
 			plan.Inserts = append(plan.Inserts, insert)
-			if !opts.Baseline && opts.Complete {
+			if !opts.Baseline && verified {
 				added = append(added, ScopeChange{Kind: ScopeAdded, Key: key, Item: item})
 			}
 
@@ -200,9 +218,13 @@ func PlanScopeSync(stored []StoredScope, incoming []ScopeItem, opts SyncOptions)
 		}
 	}
 
-	// Removal accounting needs a trustworthy listing: complete, and not empty. An empty
-	// answer is a platform glitch or a hidden program, not a scope wipe.
-	if opts.Complete && len(incoming) > 0 {
+	// Removal accounting needs a trustworthy listing: completeness positively
+	// verified (IN-20), and either the listing is non-empty or it is a
+	// complete-empty read on a previously-synced program (IN-21). A single
+	// empty answer is a platform glitch or a hidden program; two consecutive
+	// complete-empty reads are a legitimately emptied scope.
+	accountEmpty := verified && opts.PreviouslySynced && opts.EmptyReads >= 1
+	if verified && (len(incoming) > 0 || accountEmpty) {
 		missing := make([]string, 0)
 		for key, row := range byKey {
 			if row.RemovedAt != nil {
@@ -215,7 +237,11 @@ func PlanScopeSync(stored []StoredScope, incoming []ScopeItem, opts SyncOptions)
 		sort.Strings(missing)
 		for _, key := range missing {
 			row := byKey[key]
-			if row.MissingCount+1 >= removeAfter {
+			// IN-21: on a complete-empty read the streak itself is the miss
+			// accounting — the second consecutive empty read removes even
+			// though earlier empty reads never incremented MissingCount.
+			emptyStreakRemoves := len(incoming) == 0 && opts.EmptyReads >= removeAfter
+			if row.MissingCount+1 >= removeAfter || emptyStreakRemoves {
 				plan.Removes = append(plan.Removes, PlannedRemove{ID: row.ID, Item: row.Item})
 				plan.RemoveIDs = append(plan.RemoveIDs, row.ID)
 				if !opts.Baseline {
@@ -269,13 +295,26 @@ func canonicalRows(stored []StoredScope) map[string]StoredScope {
 // time of the read is the date: even when the platform's own created_at is old, an
 // asset that was hidden or archived and then listed is new to the hunter. Every other
 // read cannot prove novelty, so it uses only dates the platform or the program give.
-func newRowDate(item ScopeItem, opts SyncOptions, now time.Time) (*time.Time, string) {
-	if !opts.Baseline && opts.Complete {
+// completenessVerified reports whether this read positively asserts it is
+// the program's whole scope (IN-20). A source Total wins over the Complete
+// flag: the read is complete only when the count it actually produced equals
+// the source's total. Without a total, the caller's explicit Complete (set
+// only when the source paged to exhaustion) is the assertion; the zero value
+// (neither) is incomplete.
+func (o SyncOptions) completenessVerified(incomingLen int) bool {
+	if o.Total != nil {
+		return *o.Total == incomingLen
+	}
+	return o.Complete
+}
+
+func newRowDate(item ScopeItem, opts SyncOptions, verified bool, now time.Time) (*time.Time, string) {
+	if !opts.Baseline && verified {
 		t := now
 		return &t, AddedObserved
 	}
 	date, source := knownDate(item, opts.LaunchedAt)
-	if date == nil && opts.Baseline && opts.ObserveUndated && opts.Complete {
+	if date == nil && opts.Baseline && opts.ObserveUndated && verified {
 		t := now
 		return &t, AddedObserved
 	}

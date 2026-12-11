@@ -4,10 +4,12 @@ package main
 
 import (
 	"database/sql"
+	"errors"
 	"flag"
 	"fmt"
 	"math/rand"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,12 +18,40 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+// validateDBPath refuses any -db path outside the temp directories unless
+// force is set (IN-26): this tool deletes the file at -db before opening it,
+// so pointing it at a real database path is data loss by typo.
+func validateDBPath(path string, force bool) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("empty -db path")
+	}
+	if force {
+		return nil
+	}
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
+		return fmt.Errorf("refusing non-/tmp db path %q (use a path under /tmp or pass -force)", path)
+	}
+	for _, dir := range []string{"/tmp", os.TempDir()} {
+		base := filepath.Clean(dir)
+		if clean == base || strings.HasPrefix(clean, base+string(filepath.Separator)) {
+			return nil
+		}
+	}
+	return fmt.Errorf("refusing non-/tmp db path %q (use a path under /tmp or pass -force)", path)
+}
+
 func main() {
 	path := flag.String("db", "/tmp/sqlitestress.sqlite", "database path")
 	dur := flag.Duration("duration", 5*time.Minute, "run duration")
 	writers := flag.Int("writers", 4, "concurrent writers")
 	readers := flag.Int("readers", 2, "concurrent readers")
+	force := flag.Bool("force", false, "allow a -db path outside /tmp (the file is DELETED first)")
 	flag.Parse()
+	if err := validateDBPath(*path, *force); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
 	_ = os.Remove(*path)
 	dsn := "file:" + *path + "?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=synchronous(NORMAL)"
 	db, err := sql.Open("sqlite", dsn)

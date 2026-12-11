@@ -300,33 +300,68 @@ func (p *Pool) orderForContext(ctx context.Context, req llm.CompletionRequest) [
 	}
 	pref := PreferenceFrom(ctx)
 	switch pref {
-	case PreferenceFast:
-		var fast, rest []*Member
-		for _, m := range ordered {
-			if IsFastModel(m.Model) {
-				fast = append(fast, m)
-			} else {
-				rest = append(rest, m)
-			}
-		}
-		if len(fast) > 0 {
-			return append(fast, rest...)
-		}
-	case PreferenceAltVendor:
-		headFam := ModelFamily(ordered[0].Model)
-		var other, same []*Member
-		for _, m := range ordered {
-			if ModelFamily(m.Model) != headFam {
-				other = append(other, m)
-			} else {
-				same = append(same, m)
-			}
-		}
-		if len(other) > 0 {
-			return append(other, same...)
-		}
+	case PreferenceFast, PreferenceAltVendor:
+		return reorderWithinRankGroups(ordered, p.trueHeadFamily(ordered), pref)
 	}
 	return ordered
+}
+
+// trueHeadFamily is the model family of the chain's true head: the first
+// eligible member in original chain order (p.members), BEFORE equal-rank
+// rotation. Anchoring alt-vendor to ordered[0] instead would anchor to
+// whichever peer rotation happened to put first (IN-16).
+func (p *Pool) trueHeadFamily(ordered []*Member) string {
+	eligible := make(map[*Member]bool, len(ordered))
+	for _, m := range ordered {
+		eligible[m] = true
+	}
+	for _, m := range p.members {
+		if eligible[m] {
+			return ModelFamily(m.Model)
+		}
+	}
+	return ModelFamily(ordered[0].Model)
+}
+
+// reorderWithinRankGroups applies a preference inside each contiguous
+// equal-rank group only (IN-16). A preference may promote a fast or
+// alternate-vendor member within its own rank group, but it never moves a
+// member across a rank boundary — so a RankActive head is never demoted
+// below a lower-ranked profile, and rank remains the primary ordering.
+func reorderWithinRankGroups(ordered []*Member, headFam string, pref Preference) []*Member {
+	var preferred func(*Member) bool
+	switch pref {
+	case PreferenceFast:
+		preferred = func(m *Member) bool { return IsFastModel(m.Model) }
+	case PreferenceAltVendor:
+		preferred = func(m *Member) bool { return ModelFamily(m.Model) != headFam }
+	default:
+		return ordered
+	}
+	out := make([]*Member, 0, len(ordered))
+	for i := 0; i < len(ordered); {
+		j := i + 1
+		for j < len(ordered) && ordered[j].Rank == ordered[i].Rank {
+			j++
+		}
+		group := ordered[i:j]
+		if len(group) > 1 {
+			var first, rest []*Member
+			for _, m := range group {
+				if preferred(m) {
+					first = append(first, m)
+				} else {
+					rest = append(rest, m)
+				}
+			}
+			out = append(out, first...)
+			out = append(out, rest...)
+		} else {
+			out = append(out, group...)
+		}
+		i = j
+	}
+	return out
 }
 
 // rotateGroups rotates each run of equal-ranked members by n, so profiles sharing
