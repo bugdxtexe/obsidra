@@ -24,9 +24,6 @@ web/next-env.d.ts
 *.swp
 *.swo
 
-# docs
-/docs/
-
 # os
 .DS_Store
 Thumbs.db
@@ -54,8 +51,7 @@ Thumbs.db
 # Event logs produced by scheduler runs/simulations (test artifacts, do not commit)
 *-events.csv
 
-# Bench benchmark-related (local artifacts, do not commit)
-/bench/
+# Bench Dockerfiles (local artifacts, do not commit)
 /Dockerfile.bench
 /Dockerfile.bench.v2
 # local agent-workflow session state (never part of the project)

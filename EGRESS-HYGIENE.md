@@ -3,20 +3,27 @@
 How Outbound assessment traffic is made to look like ordinary consumer traffic, and how to
 verify it. Three layers, each with a proof you can run.
 
-## 1. Exit IP rotation (host service on `:18080`)
+## 1. Exit IP rotation (Go gateway `cmd/egressgw` on `:18080`)
 
-`~/.obsidra/egress/gateway.py` is a self-healing HTTP/HTTPS→SOCKS5 rotating gateway.
-Upstreams live in `~/.obsidra/egress/upstreams.txt` (mode `0600`, host only, never committed):
+`cmd/egressgw` is a small Go HTTP proxy that forwards each request through the
+next upstream proxy (see [`cmd/egressgw/README.md`](cmd/egressgw/README.md)
+for the full reference). Upstreams are supplied through the environment at
+startup, never through a file in this repo:
 
-```
-socks5://127.0.0.1:1081                                   # SSH -D tunnel
-socks5://127.0.0.1:1082                                   # SSH -D tunnel
-socks5://<user>:<pass>@<ip>:<port>                        # authenticated SOCKS5
-```
+- `EGRESS_UPSTREAMS` (required): comma-separated `http://` or `socks5://`
+  upstreams, e.g. `socks5://127.0.0.1:19050` or
+  `http://<user>:<pass>@<ip>:<port>`.
+- `EGRESS_LISTEN` (default `127.0.0.1:18080`) and `EGRESS_COOLDOWN`
+  (default `30`): seconds an upstream is skipped after a failure.
 
-Round-robin per connection, failed exits ejected for 15s, hot-reload on file change.
-`OBSIDRA_EGRESS_NO_DIRECT_FALLBACK=1` (set in the LaunchAgent) makes the gateway fail closed
-with `502` instead of leaking the operator's real IP when every exit is down.
+Rotation is round-robin per request; a `sticky-<key>` proxy username pins a
+session to one upstream. A failed upstream is cooled down for the cooldown
+window (30s by default), and failed CONNECT/SOCKS5 attempts fail over to the
+rest of the pool within the same request. There is no hot reload of the
+upstream list: changing `EGRESS_UPSTREAMS` means restarting the gateway.
+When every upstream is cooling down, `pick` still returns the selected one
+anyway (fail-open) — there is no fail-closed mode; a request only fails once
+failover has exhausted the pool.
 
 Verify:
 

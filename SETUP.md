@@ -5,8 +5,8 @@ with Alibaba Model Studio (DashScope) serving the LLM through its OpenAI-compati
 
 - **UI:** http://localhost:8787
 - **Traffic-recording proxy:** http://127.0.0.1:8788
-- **Source:** https://github.com/obsidra/obsidra (mirror of `obsidra/obsidra`), commit `4379d69`
-- **Install dir:** `/Users/bugdotexe/Desktop/Malloclabs/obsidra`
+- **Source:** https://github.com/obsidra/obsidra (mirror of `obsidra/obsidra`)
+- **Install dir:** the repo root of this checkout (run the commands below from there)
 
 ## LLM
 
@@ -32,14 +32,12 @@ Rotate the key: drop the new value in `~/.codex/dashscope.key`, update `.env`, t
 
 ## Admin login
 
-Username **`obsidra`** (case-insensitive) and the password below, initialised through
-`POST /api/auth/init`:
-
-```
-ObsidraDashScope!2026
-```
-
-Change it in the UI (top right -> Settings) or via `POST /api/auth/change-password`.
+The admin credentials are **not** stored in this repository. The admin account is
+created at install time through `POST /api/auth/init`; keep its password in your
+secret store or `.env` (neither is committed) and retrieve it from there when you
+need to log in. Change it in the UI (top right -> Settings) once logged in, and
+rotate it after any handover or suspected exposure, updating your secret store
+at the same time.
 
 ## Run it
 
@@ -47,7 +45,6 @@ Change it in the UI (top right -> Settings) or via `POST /api/auth/change-passwo
 OrbStack is the live daemon, so pass the context explicitly.
 
 ```bash
-cd /Users/bugdotexe/Desktop/Malloclabs/obsidra
 docker --context orbstack compose up -d      # start
 docker --context orbstack compose ps        # status
 docker --context orbstack compose logs -f obsidra   # live logs (LLM stream included)
@@ -82,9 +79,9 @@ State of a working local install, each line re-checkable in one command:
 | Check | Command | Expected |
 |---|---|---|
 | Console up | `curl -s localhost:8787/api/health` | `{"ok":true,...}` |
-| Schema migrated | `docker exec obsidra-postgres-1 psql -U obsidra -d obsidra -tAc "select count(*) from information_schema.tables where table_schema='public'"` | 71 tables |
-| Skills visible | `... -tAc "select count(distinct skill_name) from agent_skill_visibility"` | 391 |
-| Agents seeded | `... -tAc "select count(*) from agents"` | 8 |
+| Schema migrated | `docker exec obsidra-postgres-1 psql -U obsidra -d obsidra -tAc "select count(*) from information_schema.tables where table_schema='public'"` | 102 tables |
+| Skills visible | `... -tAc "select count(distinct skill_name) from agent_skill_visibility"` | 410 |
+| Agents seeded | `... -tAc "select count(*) from agents"` | 6 |
 | Model calls landing | `... -tAc "select count(*) from llm_usage where ts > now() - interval '5 minutes'"` | non-zero while a task runs |
 | Toolkit present | `docker exec obsidra-obsidra-1 sh -c 'command -v ffuf nuclei httpx subfinder naabu sqlmap nmap'` | all resolve |
 | Binary provenance | `go version -m dist/arm64/obsidra \| head -4` | only `obsidra` and `obsidra-sdk` modules |
@@ -173,7 +170,7 @@ container, so editing a skill needs no rebuild.
 
 | | |
 |---|---|
-| Count | **391** (162 vulnerabilities, 68 methodology, 55 technologies, 49 reconnaissance, 19 tooling, 11 frameworks, 7 archetypes, 5 protocols, 5 playbooks, 4 cloud, 2 mobile, 1 custom) |
+| Count | **410** |
 | Frontmatter | agentskills.io shape: `name`, `description`, plus optional `category`, `aliases`, `depends_on` |
 | Visibility | every skill is bound to the `worker`, `pentest` and `auto` agents; planner/goals/mainagent/reporter/retester see none |
 | Naming | lower-case hyphenated; `depends_on` entries use the same names |
@@ -187,7 +184,7 @@ WHERE a.key IN ('worker','pentest','auto')
 ON CONFLICT (agent_id, skill_name) DO NOTHING;
 ```
 
-Skill listing budget: the Skill tool's prompt caps at 8 000 chars, so with 391
+Skill listing budget: the Skill tool's prompt caps at 8 000 chars, so with 410
 skills most entries degrade to name-only in the listing — by design (the model
 can still invoke any by name; descriptions are browsable in the UI's Skills page).
 

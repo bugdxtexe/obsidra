@@ -9,7 +9,7 @@ Obsidra is a multi-agent autonomous black-box bug bounty hunting platform built 
 ```mermaid
 flowchart TB
   subgraph Client["Operator Console (Next.js Static Export via go:embed)"]
-    UI["Dashboard · Tasks · Sessions · Structured Evidence · Findings · Assets · Traffic · Approvals · Skills (409) · Settings"]
+    UI["Dashboard · Tasks · Sessions · Structured Evidence · Findings · Assets · Traffic · Approvals · Skills (410) · Settings"]
   end
 
   subgraph Core["Obsidra Go Monolith (:8787)"]
@@ -37,7 +37,7 @@ flowchart TB
   end
 
   subgraph Data["Persistent Storage"]
-    PG[("PostgreSQL (Schema v45)\nAsset Graph · Exploration Graph · Canonical Surface\nAuth Matrix · Scope Exclusions · Findings & Escalations")]
+    PG[("PostgreSQL (Schema v46)\nAsset Graph · Exploration Graph · Canonical Surface\nAuth Matrix · Scope Exclusions · Findings & Escalations")]
     TSQ[("Traffic SQLite + Content-Addressed Blobs\nFull Raw HTTP Exchanges & FTS5")]
   end
 
@@ -161,7 +161,7 @@ sequenceDiagram
   PL->>SY: Synthesize top-8 EV 2-step chain_opportunities
   PL->>DB: Dispatch prioritized intent (anchored to routes/assets/chains)
 
-  WK->>WK: Auto-route 1-2 matching SKILL.md playbooks from 409 local skills
+  WK->>WK: Auto-route 1-2 matching SKILL.md playbooks from 410 local skills
   WK->>DB: Execute probes via :8788 -> record_capability / propose_hypothesis / report_finding
   Note over WK,DB: New verified held capability wakes Planner AND reopens up to 3 non-critical not_escalatable findings
 ```
@@ -170,7 +170,7 @@ sequenceDiagram
 
 | Subsystem | Code Location | What It Does |
 | --- | --- | --- |
-| **Auto Skill Router** | `agent/skill_router.go`, `agent/worker.go`, `server/assembly.go` | Maps intent `vuln_class` + summary tech signals (`oauth`, `graphql`, `grpc`, `electron`, `race`, `cache`, `waf`, `android`, `ios`, `saml`, `scim`) to Obsidra's 409 local `skills/*/SKILL.md` playbooks and injects bounded tactical digests automatically. |
+| **Auto Skill Router** | `agent/skill_router.go`, `agent/worker.go`, `server/assembly.go` | Maps intent `vuln_class` + summary tech signals (`oauth`, `graphql`, `grpc`, `electron`, `race`, `cache`, `waf`, `android`, `ios`, `saml`, `scim`) to Obsidra's 410 local `skills/*/SKILL.md` playbooks and injects bounded tactical digests automatically. |
 | **Signal-Driven Class Diversity** | `agent/skill_router.go:RecommendUntestedClasses`, `agent/tools.go` | Inspects observed routes to surface `recommended_untested_classes` (`oauth-oidc`, `race-condition`, `graphql`, `mass-assignment`, `cache-poisoning`, `file-upload`, `open-redirect`, `cors`, `request-smuggling`) whenever matching routes exist with `0` dispatched intents. |
 | **Passive Auth Matrix & Object Extraction** | `traffic/auth_artifacts.go`, `db/auth_matrix_auto.go`, `server/traffic_discovery.go` | Extracts SHA-256 credential fingerprints, JWT/profile roles, and domain object IDs from 200/201 exchanges into `test_principals`, `observed_objects`, and `auth_matrix_cells` without exposing raw secrets. |
 | **Deep JS, Chunk & Sourcemap Mining** | `jsanalysis/scan.go`, `jsanalysis/pipeline.go`, `server/js_tools.go` | Mines bundles and recovered `.js.map` source maps for modern secrets (AWS `AKIA`/`ASIA`, OpenAI, Anthropic, Stripe/webhook, Supabase, Mailgun, Basic-auth URLs), `postMessage` listeners/wildcards, GraphQL operations, gRPC services, cloud buckets, and client auth gates; fetches authorized lazy chunks and `.js.map` files through `:8788`. |

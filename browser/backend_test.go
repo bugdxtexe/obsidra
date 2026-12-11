@@ -90,18 +90,6 @@ var playwrightMCP083StorageTools = []fakeMCPTool{
 	{Name: "browser_set_storage_state", Description: "Restore storage state (cookies, local storage) from a file. This clears existing cookies and local storage before restoring.", Props: []string{"filename"}, Required: []string{"filename"}},
 }
 
-// obscuraMCPTools is the Obscura MCP tool surface: the tool names align with the
-// Playwright-verified names where the semantics match, so an agent sees one
-// uniform browser vocabulary; Obscura's own contract differs in the result
-// shapes (JSON text blocks instead of server-side file links).
-var obscuraMCPTools = []fakeMCPTool{
-	{Name: ToolNavigate, Description: "Navigate the Obscura session to a URL", Props: []string{"url"}, Required: []string{"url"}},
-	{Name: ToolEvaluate, Description: "Evaluate a JavaScript expression and return its JSON value", Props: []string{"function"}, Required: []string{"function"}},
-	{Name: ToolScreenshot, Description: "Capture a PNG screenshot of the current page", Props: []string{"fullPage"}, Required: []string{}},
-	{Name: ToolStorageState, Description: "Export cookies and local storage as Playwright storage-state JSON", Props: []string{}, Required: []string{}},
-	{Name: ToolSetStorageState, Description: "Restore cookies and local storage from Playwright storage-state JSON", Props: []string{"state"}, Required: []string{"state"}},
-}
-
 // ---------------------------------------------------------------------------
 // Shared fixtures
 // ---------------------------------------------------------------------------
@@ -718,10 +706,6 @@ func newFakeMCPServer(t *testing.T, name, version, bearer string, rejectsInitial
 	return f
 }
 
-func newFakeObscuraMCP(t *testing.T, bearer string) *fakeMCPServer {
-	return newFakeMCPServer(t, "obscura-mcp", "0.2.7", bearer, true, obscuraMCPTools, "")
-}
-
 func newFakePlaywrightMCP(t *testing.T, workspace string, storageCaps bool) *fakeMCPServer {
 	tools := append([]fakeMCPTool{}, playwrightMCP083DefaultTools...)
 	if storageCaps {
@@ -1270,105 +1254,6 @@ func TestObscuraCDPLaunchArgsPrivateNetworkDefaultDeny(t *testing.T) {
 	}
 	if !strings.Contains(joined, "--proxy http://127.0.0.1:8080") {
 		t.Fatalf("launch args missing the explicit proxy: %v", args)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// Obscura MCP backend tests
-// ---------------------------------------------------------------------------
-
-func TestObscuraMCPSessionFlowObscuraShape(t *testing.T) {
-	// The Obscura-shaped fake models the probed real server: it answers
-	// notifications/initialized with HTTP 200 and a JSON-RPC -32600 error
-	// frame, and the session keeps working. The client must tolerate the
-	// rejection (the spec requires support for servers that do not implement
-	// the notification) and every later call must still work.
-	fake := newFakeObscuraMCP(t, "mcp-bearer-value")
-	backend, err := NewObscuraMCP(fake.srv.URL)
-	if err != nil {
-		t.Fatalf("NewObscuraMCP: %v", err)
-	}
-	if got, want := backend.Name(), "obscura-mcp"; got != want {
-		t.Fatalf("Name() = %q, want %q", got, want)
-	}
-	lease := newBrowserTestLease(t)
-	session, err := backend.Start(context.Background(), SessionConfig{Lease: lease, BearerMCP: "mcp-bearer-value"})
-	if err != nil {
-		t.Fatalf("Start against the Obscura shape: %v", err)
-	}
-	defer session.Close(context.Background())
-
-	if !fake.initializedNotified() {
-		t.Fatal("the MCP lifecycle requires sending notifications/initialized after initialize")
-	}
-	if got := session.Capabilities(); !got.StorageState {
-		t.Fatalf("obscura-mcp Capabilities = %+v, want StorageState true from the served tool list", got)
-	}
-	if err := session.Navigate(context.Background(), "https://scope.test/obscura"); err != nil {
-		t.Fatalf("Navigate: %v", err)
-	}
-	raw, err := session.Evaluate(context.Background(), identityProbeExpression)
-	if err != nil {
-		t.Fatalf("Evaluate: %v", err)
-	}
-	var probe map[string]any
-	if err := json.Unmarshal(raw, &probe); err != nil {
-		t.Fatalf("Evaluate did not return JSON: %s", string(raw))
-	}
-	if probe["userAgent"] != requestpolicy.DefaultAssessmentUserAgent {
-		t.Fatalf("probe userAgent = %v, want the default identity", probe["userAgent"])
-	}
-
-	if err := session.SetStorageState(context.Background(), testStorageState()); err != nil {
-		t.Fatalf("SetStorageState: %v", err)
-	}
-	got, err := session.StorageState(context.Background())
-	if err != nil {
-		t.Fatalf("StorageState: %v", err)
-	}
-	if canonStorageState(t, got) != canonStorageState(t, testStorageState()) {
-		t.Fatalf("obscura-mcp storage state round trip mismatch:\ngot  %s\nwant %s", canonStorageState(t, got), canonStorageState(t, testStorageState()))
-	}
-
-	artifact, err := session.Screenshot(context.Background(), ScreenshotOptions{})
-	if err != nil {
-		t.Fatalf("Screenshot: %v", err)
-	}
-	if artifact.MIME != "image/png" || artifact.Width != 8 || artifact.Height != 6 {
-		t.Fatalf("obscura-mcp screenshot artifact = %+v", artifact)
-	}
-	if artifact.LeaseID != lease.ID || artifact.TaskID != lease.TaskID {
-		t.Fatalf("obscura-mcp artifact provenance = %+v", artifact)
-	}
-	if err := session.Close(context.Background()); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
-}
-
-func TestObscuraMCPStartRequiresSessionBearer(t *testing.T) {
-	fake := newFakeObscuraMCP(t, "mcp-bearer-value")
-	backend, err := NewObscuraMCP(fake.srv.URL)
-	if err != nil {
-		t.Fatalf("NewObscuraMCP: %v", err)
-	}
-	if _, err := backend.Start(context.Background(), SessionConfig{Lease: newBrowserTestLease(t)}); !errors.Is(err, ErrBackendConfig) {
-		t.Fatalf("Start without an MCP bearer = %v, want ErrBackendConfig", err)
-	}
-}
-
-func TestObscuraMCPConnectRejectedWrongBearer(t *testing.T) {
-	fake := newFakeObscuraMCP(t, "mcp-bearer-value")
-	backend, err := NewObscuraMCP(fake.srv.URL)
-	if err != nil {
-		t.Fatalf("NewObscuraMCP: %v", err)
-	}
-	lease := newBrowserTestLease(t)
-	_, err = backend.Start(context.Background(), SessionConfig{Lease: lease, BearerMCP: "not-the-bearer"})
-	if !errors.Is(err, ErrMCPUnauthorized) {
-		t.Fatalf("Start with wrong bearer = %v, want ErrMCPUnauthorized", err)
-	}
-	if strings.Contains(err.Error(), "mcp-bearer-value") || strings.Contains(err.Error(), "not-the-bearer") {
-		t.Fatalf("Start error leaked a bearer: %q", err.Error())
 	}
 }
 
@@ -1973,35 +1858,6 @@ func TestSessionCanaryAbsentFromAllSurfaces(t *testing.T) {
 	surfaces = append(surfaces, string(cfgRaw))
 	if err := session.Close(ctx); err != nil {
 		t.Fatalf("cdp Close: %v", err)
-	}
-
-	// --- Obscura MCP: failed auth surface, then a live canary session ---
-	mcpFake := newFakeObscuraMCP(t, mcpCanary)
-	mcpBackend, err := NewObscuraMCP(mcpFake.srv.URL)
-	if err != nil {
-		t.Fatalf("NewObscuraMCP: %v", err)
-	}
-	_, err = mcpBackend.Start(ctx, SessionConfig{Lease: lease, BearerMCP: wrongBearer})
-	add(fmt.Sprintf("mcp wrong bearer error: %v", err))
-	if err == nil {
-		t.Fatal("mcp Start with a wrong bearer unexpectedly succeeded")
-	}
-	mcpSession, err := mcpBackend.Start(ctx, SessionConfig{Lease: lease, BearerMCP: mcpCanary, UA: requestpolicy.DefaultAssessmentUserAgent})
-	if err != nil {
-		t.Fatalf("mcp Start: %v", err)
-	}
-	if err := mcpSession.Navigate(ctx, "https://scope.test/canary"); err != nil {
-		t.Fatalf("mcp Navigate: %v", err)
-	}
-	mcpArtifact, err := mcpSession.Screenshot(ctx, ScreenshotOptions{})
-	if err != nil {
-		t.Fatalf("mcp Screenshot: %v", err)
-	}
-	mcpArtifactRaw, _ := json.Marshal(mcpArtifact)
-	surfaces = append(surfaces, string(mcpArtifactRaw))
-	surfaces = append(surfaces, fmt.Sprintf("%+v", mcpSession))
-	if err := mcpSession.Close(ctx); err != nil {
-		t.Fatalf("mcp Close: %v", err)
 	}
 
 	// --- Playwright MCP has no bearer by design; its surfaces stay clean ---

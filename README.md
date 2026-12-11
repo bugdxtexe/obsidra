@@ -9,7 +9,7 @@ Autonomous black-box bug bounty hunting platform (Go monolith + embedded Next.js
 
 </div>
 
-Obsidra is a multi-agent autonomous black-box bug bounty hunter: a planner, parallel workers, and a triager share an **asset graph**, an **exploration graph**, a **canonical route/input matrix**, a **passive auth/object matrix**, and a **primitive-to-chain synthesizer**, backed by deterministic wire-level policy enforcement, 409 auto-routed offensive skills, deep JS/chunk/sourcemap mining, human-in-the-loop approval, and full MITM traffic recording. It ships as one binary or a Docker Compose stack.
+Obsidra is a multi-agent autonomous black-box bug bounty hunter: a planner, parallel workers, and a triager share an **asset graph**, an **exploration graph**, a **canonical route/input matrix**, a **passive auth/object matrix**, and a **primitive-to-chain synthesizer**, backed by deterministic wire-level policy enforcement, 410 auto-routed offensive skills, deep JS/chunk/sourcemap mining, human-in-the-loop approval, and full MITM traffic recording. It ships as one binary or a Docker Compose stack.
 
 > See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete system architecture, database model, policy pipeline, and subsystem reference.
 
@@ -350,7 +350,7 @@ Obsidra is an **LLM multi-agent autonomous black-box bug bounty platform**: a Go
 Core capabilities built around the dual-graph engine:
 - **Deterministic policy & scope enforcement:** program out-of-scope exclusions (`task_scope_exclusion`) are always hard-blocked by `guard` even in default `ScopeModeWarn`; mandatory researcher headers (`X-HackerOne`, custom `User-Agent`) and per-host RPS rate limits are enforced directly on the wire inside `:8788`.
 - **Canonical surface matrix & wildcard host triage:** collapses numeric, UUID, hex, and prefixed SaaS IDs (`WO_...`, `AGR-...`, `cus_...`, `acct_...`) into canonical templates (`{id}`), tracks tested inputs per class, and ranks multi-subdomain targets by untested inputs, object-ID density, auth routes, and staging/dev/admin/api novelty.
-- **Auto-routed 409-skill playbook engine & class diversity:** automatically matches and injects relevant local `skills/*/SKILL.md` tactical digests into worker prompts and recommends untested modern bounty classes (`oauth-oidc`, `race-condition`, `graphql`, `mass-assignment`, `cache-poisoning`, `cors`, `request-smuggling`) from observed route signals.
+- **Auto-routed 410-skill playbook engine & class diversity:** automatically matches and injects relevant local `skills/*/SKILL.md` tactical digests into worker prompts and recommends untested modern bounty classes (`oauth-oidc`, `race-condition`, `graphql`, `mass-assignment`, `cache-poisoning`, `cors`, `request-smuggling`) from observed route signals.
 - **Passive traffic-to-auth-matrix & deep JS/sourcemap mining:** automatically extracts principals and reusable object IDs from 200/201 exchanges (`test_principals`, `observed_objects`, `auth_matrix_cells`), runs SHA-deduped JS analysis across bundles and recovered `.js.map` source maps (secrets, `postMessage` listeners, GraphQL ops, gRPC services, cloud buckets), and fetches authorized lazy chunks and source maps through `:8788`.
 - **Worker capability ledger & Primitive x Consumer chain synthesis:** both workers and the planner write to `record_capability`; verified capabilities wake the planner, reopen stale `not_escalatable` findings for cross-primitive chaining, and feed a zero-LLM-cost `chain_opportunities` board in `graph_overview`.
 
@@ -359,7 +359,7 @@ Core capabilities built around the dual-graph engine:
 ```mermaid
 flowchart TB
   subgraph FE["Frontend: Next.js (go:embed single binary · :8787)"]
-    UI["Dashboard · Tasks · Sessions · Structured Evidence · Findings · Assets · Traffic · Approvals · Skills (409) · Settings"]
+    UI["Dashboard · Tasks · Sessions · Structured Evidence · Findings · Assets · Traffic · Approvals · Skills (410) · Settings"]
   end
   subgraph SRV["Server (Go net/http)"]
     API["REST /api/* · JWT Auth · Immediate-Flush SSE"]
@@ -374,7 +374,7 @@ flowchart TB
     TR["triager & retester: proof gate + re-openable escalations"]
     MA["mainagent: human-in-the-loop chat"]
   end
-  subgraph DB["PostgreSQL (Schema v45)"]
+  subgraph DB["PostgreSQL (Schema v46)"]
     AGRAPH["asset graph: companies · assets · task_scope · task_scope_exclusion"]
     CGRAPH["canonical & auth: canonical_routes · canonical_inputs · test_principals · observed_objects · auth_matrix_cells"]
     EGRAPH["exploration graph: goals · intents · facts · capabilities · findings · finding_escalations"]
@@ -383,7 +383,7 @@ flowchart TB
     PROXY["Recording MITM Proxy (:8788): Per-Host Headers/RPS + Upstream Fail-Open"]
     GUARD["Guard / Intercept: OOS Exclusion Hard-Block + Approval Gate"]
     ENR["Enrich + OOB Collaborator (HTTP + optional DNS :53)"]
-    EXT["MCP · 409 Local Skills · Hunt Memory · Report"]
+    EXT["MCP · 410 Local Skills · Hunt Memory · Report"]
   end
 
   UI -->|HTTP / SSE| API
@@ -415,7 +415,7 @@ flowchart TB
 | **engine** | one `plannerLoop` plus N parallel worker goroutines per task; event-driven claiming, timeouts/pause/drain, and triager/retester lanes |
 | **agent** | goals / planner / worker / triager / retester / mainagent on `obsidra-sdk` with auto-routed skills, worker capability ledger, and deterministic `SynthesizeChainOpportunities` |
 | **db** | asset graph, canonical route/input matrix, passive auth/object matrix, scope exclusions, and exploration graph in Postgres (`pgx`); idempotently migrated on every start via `go:embed` |
-| **support** | recording MITM proxy (`:8788`) with per-host policy headers/RPS & upstream fail-open, explicit OOS hard-block guard, async enrichment, OOB collaborator, MCP/409 skills/hunt memory |
+| **support** | recording MITM proxy (`:8788`) with per-host policy headers/RPS & upstream fail-open, explicit OOS hard-block guard, async enrichment, OOB collaborator, MCP/410 skills/hunt memory |
 
 ### Dual-graph & canonical auth-matrix architecture
 
@@ -462,7 +462,7 @@ flowchart LR
   FD -. anchor .-> EP
 ```
 
-> Division of labour: the **planner** reads `graph_overview` (including `wildcard_host_triage`, `recommended_untested_classes`, `auth_matrix_summary`, and `chain_opportunities`) and dispatches focused **intents** into the frontier; each **worker** claims **one intent**, receives auto-routed playbooks from Obsidra's 409 local skills, executes probes through `:8788`, and writes back assets, facts, capabilities (`record_capability`), hypotheses, and findings.
+> Division of labour: the **planner** reads `graph_overview` (including `wildcard_host_triage`, `recommended_untested_classes`, `auth_matrix_summary`, and `chain_opportunities`) and dispatches focused **intents** into the frontier; each **worker** claims **one intent**, receives auto-routed playbooks from Obsidra's 410 local skills, executes probes through `:8788`, and writes back assets, facts, capabilities (`record_capability`), hypotheses, and findings.
 
 ### Engine, discovery & chaining lifecycle
 
@@ -481,7 +481,7 @@ sequenceDiagram
   P->>DB: read graph_overview (wildcard triage + auth matrix + chain_opportunities)
   P->>FR: dispatch 0..N prioritized intents
   W->>FR: claimNext claims one intent
-  W->>W: auto-inject matched SKILL.md playbooks (409-skill catalog)
+  W->>W: auto-inject matched SKILL.md playbooks (410-skill catalog)
   W->>PX: execute Bash / HTTP / Browser probes (OOS exclusions hard-blocked)
   PX-->>W: response (policy headers + per-host RPS enforced, exchange recorded)
   W->>DB: write fact / capability / hypothesis / finding
