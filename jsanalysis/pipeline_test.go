@@ -15,9 +15,9 @@ import (
 	"testing"
 	"time"
 
+	_ "github.com/jackc/pgx/v5/stdlib"
 	"obsidra/db"
 	"obsidra/ingest"
-	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
 // TestMain serializes the database-backed promotion tests below against the
@@ -1077,6 +1077,11 @@ func TestPromoteCandidatesInsertsOnlyProvenEligibleCandidates(t *testing.T) {
 	task := promotionTask(t, d, db.TaskCreateOptions{})
 	stamp := time.Now().UnixNano()
 	host := fmt.Sprintf("promote-%d.example", stamp)
+	// Promotion auto-scopes only inside authorized scope (AddAutoScope gate);
+	// authorize the root so the api.<host> candidate auto-scopes as asserted.
+	if _, err := d.Assets().AddAgentScope(task.ID, "root_domain", host, "promotion parity seed", "agent"); err != nil {
+		t.Fatal(err)
+	}
 	apiURL := "https://api." + host
 	fileURL := "https://static." + host + "/app.js"
 	result := Result{
@@ -1199,7 +1204,13 @@ func TestPromoteCandidatesInsertsOnlyProvenEligibleCandidates(t *testing.T) {
 
 	// Promotion auto-scopes the precise host, like every other insertion.
 	scopes, err := d.Assets().ListTaskScope(task.ID)
-	if err != nil || len(scopes) != 1 || scopes[0].Domain != "api."+host || scopes[0].Source != "auto" {
+	var autoScopes []db.TaskScope
+	for _, s := range scopes {
+		if s.Source == "auto" {
+			autoScopes = append(autoScopes, s)
+		}
+	}
+	if err != nil || len(autoScopes) != 1 || autoScopes[0].Domain != "api."+host {
 		t.Fatalf("auto-scope=%+v err=%v", scopes, err)
 	}
 }

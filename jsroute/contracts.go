@@ -98,9 +98,17 @@ func inferCallSiteBodyParams(js []byte, matchEnd int, method string) []string {
 	return out
 }
 
+// maxSourceMapRawBytes caps a raw .js.map payload before any JSON decoding
+// (TR-23): an oversized map is rejected whole instead of being unmarshaled
+// and only capped afterwards.
+const maxSourceMapRawBytes = 8 << 20
+
 // ExtractSourceMapContentRoutes extracts routes from embedded sourcesContent
 // inside a standard v3 .js.map JSON payload.
 func ExtractSourceMapContentRoutes(rawMap []byte, defaultHost, mapPath string) []RouteSpec {
+	if len(rawMap) > maxSourceMapRawBytes {
+		return nil
+	}
 	var sm struct {
 		SourcesContent []string `json:"sourcesContent"`
 	}
@@ -136,24 +144,40 @@ func ExtractOpenAPIRouteSpecs(body []byte, defaultHost string) []RouteSpec {
 		Servers  []struct {
 			URL string `json:"url"`
 		} `json:"servers"`
-		Paths map[string]map[string]json.RawMessage `json:"paths"`
+		Paths      map[string]map[string]json.RawMessage `json:"paths"`
+		Components struct {
+			Parameters map[string]json.RawMessage `json:"parameters"`
+			Schemas    map[string]json.RawMessage `json:"schemas"`
+		} `json:"components"`
 	}
 	if json.Unmarshal(body, &doc) != nil || (doc.OpenAPI == "" && doc.Swagger == "") || len(doc.Paths) == 0 {
 		return nil
 	}
 	host := strings.ToLower(strings.TrimSpace(defaultHost))
+	origin := host
 	basePath := strings.TrimRight(strings.TrimSpace(doc.BasePath), "/")
+	// TR-23: a host taken from the untrusted spec body may only override the
+	// fetched origin when it IS the origin or a subdomain of it. A foreign
+	// host (evil.example.net for an app.example.com bundle) is ignored whole,
+	// including its base path.
 	if doc.Host != "" {
-		if h, _, ok := strings.Cut(doc.Host, ":"); ok {
-			host = strings.ToLower(strings.TrimSpace(h))
-		} else {
-			host = strings.ToLower(strings.TrimSpace(doc.Host))
+		docHost := doc.Host
+		if h, _, ok := strings.Cut(docHost, ":"); ok {
+			docHost = h
+		}
+		docHost = strings.ToLower(strings.TrimSpace(docHost))
+		if origin == "" || openAPIHostAllowed(docHost, origin) {
+			host = docHost
 		}
 	}
 	for _, srv := range doc.Servers {
 		if u, err := url.Parse(strings.TrimSpace(srv.URL)); err == nil {
-			if u.Hostname() != "" {
-				host = strings.ToLower(u.Hostname())
+			srvHost := strings.ToLower(u.Hostname())
+			if srvHost != "" && origin != "" && !openAPIHostAllowed(srvHost, origin) {
+				continue // foreign server entry: not this origin's surface
+			}
+			if srvHost != "" {
+				host = srvHost
 			}
 			if p := strings.TrimRight(u.Path, "/"); p != "" {
 				basePath = p
@@ -182,19 +206,69 @@ func ExtractOpenAPIRouteSpecs(body []byte, defaultHost string) []RouteSpec {
 				continue
 			}
 			var op struct {
-				Parameters []struct {
-					Name string `json:"name"`
-					In   string `json:"in"`
-				} `json:"parameters"`
+				Parameters  []json.RawMessage `json:"parameters"`
 				RequestBody struct {
+					Ref     string `json:"$ref"`
 					Content map[string]struct {
 						Schema struct {
+							Ref        string         `json:"$ref"`
 							Properties map[string]any `json:"properties"`
 						} `json:"schema"`
 					} `json:"content"`
 				} `json:"requestBody"`
 			}
 			_ = json.Unmarshal(opRaw, &op)
+			// TR-23: resolve local $refs with a bounded walk (visited set
+			// breaks cycles; unresolved/remote refs simply yield nothing).
+			type param struct {
+				Name string `json:"name"`
+				In   string `json:"in"`
+				Ref  string `json:"$ref"`
+			}
+			var resolveParam func(raw json.RawMessage, depth int) (param, bool)
+			resolveParam = func(raw json.RawMessage, depth int) (param, bool) {
+				var p param
+				if json.Unmarshal(raw, &p) != nil {
+					return p, false
+				}
+				if p.Ref == "" {
+					return p, p.Name != ""
+				}
+				if depth <= 0 {
+					return p, false
+				}
+				name, ok := strings.CutPrefix(p.Ref, "#/components/parameters/")
+				if !ok {
+					return p, false
+				}
+				target, ok := doc.Components.Parameters[name]
+				if !ok {
+					return p, false
+				}
+				return resolveParam(target, depth-1)
+			}
+			var schemaProps func(ref string, props map[string]any, depth int) map[string]any
+			schemaProps = func(ref string, props map[string]any, depth int) map[string]any {
+				if ref == "" || depth <= 0 {
+					return props
+				}
+				name, ok := strings.CutPrefix(ref, "#/components/schemas/")
+				if !ok {
+					return props
+				}
+				raw, ok := doc.Components.Schemas[name]
+				if !ok {
+					return props
+				}
+				var sch struct {
+					Ref        string         `json:"$ref"`
+					Properties map[string]any `json:"properties"`
+				}
+				if json.Unmarshal(raw, &sch) != nil {
+					return props
+				}
+				return schemaProps(sch.Ref, sch.Properties, depth-1)
+			}
 			spec := RouteSpec{
 				Host:   host,
 				Path:   fullPath,
@@ -209,7 +283,11 @@ func ExtractOpenAPIRouteSpecs(body []byte, defaultHost string) []RouteSpec {
 				seenP[loc+"|"+name] = true
 				spec.Params = append(spec.Params, map[string]any{"name": name, "location": loc})
 			}
-			for _, pr := range op.Parameters {
+			for _, rawParam := range op.Parameters {
+				pr, ok := resolveParam(rawParam, 3)
+				if !ok {
+					continue
+				}
 				loc := strings.ToLower(strings.TrimSpace(pr.In))
 				if loc == "body" {
 					loc = "json_path"
@@ -226,7 +304,7 @@ func ExtractOpenAPIRouteSpecs(body []byte, defaultHost string) []RouteSpec {
 				} else if strings.Contains(strings.ToLower(ct), "form") {
 					loc = "form"
 				}
-				for prop := range media.Schema.Properties {
+				for prop := range schemaProps(media.Schema.Ref, media.Schema.Properties, 3) {
 					addP(prop, loc)
 				}
 			}
@@ -243,6 +321,28 @@ func ExtractOpenAPIRouteSpecs(body []byte, defaultHost string) []RouteSpec {
 		return out[i].Method < out[j].Method
 	})
 	return out
+}
+
+// openAPIHostAllowed reports whether a spec-declared host may stand in for
+// the fetched origin (TR-23): exact match, a subdomain of the origin, or a
+// sibling under the same registrable-style parent (last two labels — the
+// usual app.example.com → api.example.com shape). A host from an unrelated
+// domain named only by the untrusted body is never allowed.
+func openAPIHostAllowed(docHost, origin string) bool {
+	if docHost == "" || origin == "" {
+		return false
+	}
+	if docHost == origin || strings.HasSuffix(docHost, "."+origin) {
+		return true
+	}
+	parent := func(h string) string {
+		parts := strings.Split(h, ".")
+		if len(parts) < 2 {
+			return h
+		}
+		return strings.Join(parts[len(parts)-2:], ".")
+	}
+	return parent(docHost) == parent(origin)
 }
 
 // ExtractGraphQLIntrospectionRoutes turns a GraphQL __schema introspection JSON

@@ -1,6 +1,7 @@
 package traffic
 
 import (
+	"database/sql"
 	"log/slog"
 	"sync"
 	"time"
@@ -8,11 +9,34 @@ import (
 
 // ftsPendingSchema holds index text that is committed with its exchange but not
 // yet in ex_fts. A crash or kill loses nothing: Open queues what is left.
+// attempts/dead are TR-18 bookkeeping: repeated indexing failures increment
+// attempts and dead-letter the row at ftsMaxAttempts instead of retrying forever.
 const ftsPendingSchema = `CREATE TABLE IF NOT EXISTS ex_fts_pending (
   rowid   INTEGER PRIMARY KEY,
   id      TEXT NOT NULL,
-  content TEXT NOT NULL
+  content TEXT NOT NULL,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  dead     INTEGER NOT NULL DEFAULT 0
 );`
+
+// ftsOutboxSchema is the fallback landing spot when the pending insert itself
+// fails inside the recording transaction (TR-7): the exchange still commits,
+// and the owning instance drains the outbox into ex_fts_pending on its sweep,
+// so the text is retried instead of silently lost.
+const ftsOutboxSchema = `CREATE TABLE IF NOT EXISTS ex_fts_outbox (
+  rowid   INTEGER NOT NULL,
+  id      TEXT NOT NULL,
+  content TEXT NOT NULL,
+  PRIMARY KEY (rowid, id)
+);`
+
+// ftsMaxAttempts dead-letters a pending row after this many failed indexing
+// attempts (TR-18).
+const ftsMaxAttempts = 5
+
+// ftsSweepLimit bounds one pending sweep (TR-18) so a huge backlog cannot
+// monopolize the sweep; the next sweep picks up the remainder.
+const ftsSweepLimit = 1000
 
 const ftsWaitLimit = 30 * time.Second
 
@@ -53,13 +77,15 @@ func (q *ftsQueue) resume() {
 	}
 }
 
-// sweepPending enqueues every pending row not already queued or in
-// flight. Secondary shared-index instances write pending rows without
-// running a worker; this sweep (at resume and every
-// pendingSweepInterval) is how the owning instance picks them up —
-// exactly one FTS worker process-wide per index file.
+// sweepPending enqueues pending rows not already queued or in flight
+// (bounded by ftsSweepLimit, TR-18; dead-lettered rows excluded).
+// Secondary shared-index instances write pending rows without running a
+// worker; this sweep (at resume and every pendingSweepInterval) is how the
+// owning instance picks them up — exactly one FTS worker process-wide per
+// index file. Outbox rows (TR-7) are drained into pending first.
 func (q *ftsQueue) sweepPending() int {
-	rows, err := q.t.db.Query(`SELECT rowid, id FROM ex_fts_pending ORDER BY rowid`)
+	q.drainOutbox()
+	rows, err := q.t.db.Query(`SELECT rowid, id FROM ex_fts_pending WHERE COALESCE(dead,0)=0 ORDER BY rowid LIMIT ?`, ftsSweepLimit)
 	if err != nil {
 		slog.Error("[traffic] failed to read pending full-text entries", "err", err)
 		return 0
@@ -79,6 +105,49 @@ func (q *ftsQueue) sweepPending() int {
 		}
 	}
 	return n
+}
+
+// drainOutbox moves FTS outbox rows (written when the in-transaction pending
+// insert failed, TR-7) into ex_fts_pending so the normal sweep indexes them.
+func (q *ftsQueue) drainOutbox() {
+	if q.t == nil || q.t.db == nil {
+		return
+	}
+	tx, err := q.t.db.Begin()
+	if err != nil {
+		return
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.Exec(`INSERT OR REPLACE INTO ex_fts_pending(rowid,id,content,attempts,dead)
+SELECT rowid,id,content,0,0 FROM ex_fts_outbox LIMIT ?`, ftsSweepLimit); err != nil {
+		slog.Error("[traffic] failed to drain full-text outbox into pending", "err", err)
+		return
+	}
+	if _, err := tx.Exec(`DELETE FROM ex_fts_outbox WHERE rowid IN (SELECT rowid FROM ex_fts_pending)`); err != nil {
+		slog.Error("[traffic] failed to clear drained full-text outbox rows", "err", err)
+		return
+	}
+	_ = tx.Commit()
+}
+
+// recordIndexFailure counts one failed indexing attempt for a pending row,
+// dead-lettering it at ftsMaxAttempts (TR-18). The row stays in the table so
+// the loss remains visible in RecordingHealth instead of vanishing silently.
+func (q *ftsQueue) recordIndexFailure(j ftsJob) {
+	if q.t == nil || q.t.db == nil {
+		return
+	}
+	_, err := q.t.db.Exec(`UPDATE ex_fts_pending
+SET attempts = attempts + 1, dead = CASE WHEN attempts + 1 >= ? THEN 1 ELSE dead END
+WHERE rowid = ? AND id = ?`, ftsMaxAttempts, j.rowid, j.id)
+	if err != nil {
+		slog.Error("[traffic] failed to record full-text indexing failure", "exchange", j.id, "err", err)
+		return
+	}
+	var attempts, dead int
+	if err := q.t.db.QueryRow(`SELECT attempts, COALESCE(dead,0) FROM ex_fts_pending WHERE rowid=? AND id=?`, j.rowid, j.id).Scan(&attempts, &dead); err == nil && dead != 0 {
+		slog.Error("[traffic] full-text row dead-lettered after repeated indexing failures", "exchange", j.id, "attempts", attempts)
+	}
 }
 
 func (q *ftsQueue) sweepLoop() {
@@ -111,12 +180,12 @@ func (q *ftsQueue) add(j ftsJob) bool {
 }
 
 func (q *ftsQueue) wait() {
+	// Pick up rows written by secondary instances (pending in the shared DB
+	// but never queued on this worker) before deciding we are caught up (TR-18).
+	q.sweepPending()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	target := q.queued
-	if q.done >= target {
-		return
-	}
 	expired := false
 	timer := time.AfterFunc(ftsWaitLimit, func() {
 		q.mu.Lock()
@@ -125,12 +194,47 @@ func (q *ftsQueue) wait() {
 		q.mu.Unlock()
 	})
 	defer timer.Stop()
-	for q.done < target && !q.closed && !expired {
-		q.cond.Wait()
+	for {
+		for q.done < target && !q.closed && !expired {
+			q.cond.Wait()
+		}
+		if q.closed || expired {
+			break
+		}
+		// Queue caught up locally: still unindexed pending DB rows mean the
+		// index is NOT caught up (TR-18 watermark). Sweep and extend target;
+		// if the sweep added nothing (rows in flight on this worker), wait
+		// for the next completion broadcast instead of spinning.
+		if q.pendingCountLocked() == 0 {
+			return
+		}
+		q.mu.Unlock()
+		q.sweepPending()
+		q.mu.Lock()
+		if q.done >= q.queued && !q.closed && !expired {
+			q.cond.Wait()
+		}
+		target = q.queued
 	}
 	if expired {
-		slog.Warn("[traffic] search ran before the full-text index caught up", "pending", target-q.done)
+		slog.Warn("[traffic] search ran before the full-text index caught up", "pending", target-q.done, "db_pending", q.pendingCountLocked())
 	}
+}
+
+// pendingCountLocked counts live (non-dead-lettered) pending rows. The caller
+// holds q.mu; the worker never needs q.mu for DB work, so this cannot deadlock
+// with indexing. A read error is treated as zero with a log line: searches
+// degrade to the pre-TR-18 behavior rather than hanging on a broken read.
+func (q *ftsQueue) pendingCountLocked() int64 {
+	if q.t == nil || q.t.db == nil {
+		return 0
+	}
+	var n int64
+	if err := q.t.db.QueryRow(`SELECT count(*) FROM ex_fts_pending WHERE COALESCE(dead,0)=0`).Scan(&n); err != nil {
+		slog.Error("[traffic] failed to count pending full-text rows", "err", err)
+		return 0
+	}
+	return n
 }
 
 func (q *ftsQueue) close() {
@@ -187,9 +291,18 @@ func (q *ftsQueue) index(j ftsJob) {
 			slog.Warn("[traffic] slow fts index", "exchange", j.id, "dur", d, "lockwait", lockWait, "insert", insertDur, "delete", deleteDur, "commit", commitDur)
 		}
 	}()
+	// fail accounts the attempt AFTER any open tx is rolled back, so the
+	// attempts UPDATE never contends with this goroutine's own transaction.
+	fail := func(tx *sql.Tx) {
+		if tx != nil {
+			_ = tx.Rollback()
+		}
+		q.recordIndexFailure(j)
+	}
 	tx, err := q.t.db.Begin()
 	if err != nil {
 		slog.Error("[traffic] failed to write full-text index", "exchange", j.id, "err", err)
+		fail(nil)
 		return
 	}
 	defer tx.Rollback() //nolint:errcheck
@@ -200,6 +313,7 @@ WHERE p.rowid=? AND p.id=?`, j.rowid, j.id)
 	insertDur = time.Since(t0)
 	if err != nil {
 		slog.Error("[traffic] failed to write full-text index", "exchange", j.id, "err", err)
+		fail(tx)
 		return
 	}
 	t0 = time.Now()
@@ -207,6 +321,7 @@ WHERE p.rowid=? AND p.id=?`, j.rowid, j.id)
 	deleteDur = time.Since(t0)
 	if err != nil {
 		slog.Error("[traffic] failed to clear pending full-text entry", "exchange", j.id, "err", err)
+		fail(tx)
 		return
 	}
 	t0 = time.Now()
@@ -214,5 +329,6 @@ WHERE p.rowid=? AND p.id=?`, j.rowid, j.id)
 	commitDur = time.Since(t0)
 	if err != nil {
 		slog.Error("[traffic] failed to write full-text index", "exchange", j.id, "err", err)
+		fail(tx)
 	}
 }

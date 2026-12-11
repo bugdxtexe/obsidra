@@ -29,8 +29,14 @@ type evidenceHealth struct {
 	RecordingLastError   string     `json:"recording_last_error,omitempty"`
 	RecordingLastErrorAt *time.Time `json:"recording_last_error_at,omitempty"`
 	RecordingDegraded    bool       `json:"recording_degraded"`
-	Status               string     `json:"status"`
-	Reason               string     `json:"reason,omitempty"`
+	// TR-1: hosts currently tunneled transparently (unrecorded) after a
+	// proxy-caused MITM failure, and the cumulative flag count.
+	PassthroughHosts int    `json:"passthrough_hosts"`
+	PassthroughFlags int64  `json:"passthrough_flags"`
+	FTSPending       int64  `json:"fts_pending"`
+	FTSDeadLetter    int64  `json:"fts_dead_letter"`
+	Status           string `json:"status"`
+	Reason           string `json:"reason,omitempty"`
 }
 
 func (s *Server) taskEvidenceHealth(w http.ResponseWriter, r *http.Request) {
@@ -49,6 +55,10 @@ func (s *Server) taskEvidenceHealth(w http.ResponseWriter, r *http.Request) {
 	if tr := s.m.Traffic(); tr != nil {
 		rh := tr.RecordingHealth()
 		h.RecordingFailures = rh.Failures
+		h.PassthroughHosts = rh.PassthroughHosts
+		h.PassthroughFlags = rh.PassthroughFlags
+		h.FTSPending = rh.FTSPending
+		h.FTSDeadLetter = rh.FTSDeadLetter
 		h.RecordingLastError = rh.LastError
 		if rh.LastErrorAt > 0 {
 			at := time.Unix(rh.LastErrorAt, 0)
@@ -107,6 +117,11 @@ func (s *Server) taskEvidenceHealth(w http.ResponseWriter, r *http.Request) {
 	case h.RecordingDegraded:
 		h.Status = "recording_degraded"
 		h.Reason = fmt.Sprintf("traffic recorder dropped at least one exchange (%d failure(s)); recent evidence may be missing: %s", h.RecordingFailures, h.RecordingLastError)
+	case h.PassthroughHosts > 0:
+		// TR-1: passthrough is a deliberate, bounded fallback (TTL + re-probe),
+		// but those hosts produce no recorded evidence while it lasts.
+		h.Status = "passthrough_hosts"
+		h.Reason = fmt.Sprintf("%d host(s) are currently tunneled without recording after MITM failures (%d flag(s) total); they are re-probed automatically", h.PassthroughHosts, h.PassthroughFlags)
 	case h.ActiveIntents > 0 && h.InScopeExchanges == 0:
 		h.Status, h.Reason = "no_evidence", "in-scope intents run but no in-scope exchange was captured in the last hour"
 	case h.UAMissingExchanges > 0:

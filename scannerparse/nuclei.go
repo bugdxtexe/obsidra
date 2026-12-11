@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -61,9 +62,18 @@ type nucleiLine struct {
 // line). Blank lines are skipped, and a malformed line is skipped too;
 // an error is returned only when every non-blank line failed to parse.
 func ParseNucleiJSONL(data []byte) ([]Finding, error) {
+	findings, _, err := ParseNucleiJSONLReport(data)
+	return findings, err
+}
+
+// ParseNucleiJSONLReport is ParseNucleiJSONL plus the count of malformed
+// lines that were skipped (TR-22): a partially corrupt nuclei file must
+// surface how much evidence was dropped instead of looking complete.
+func ParseNucleiJSONLReport(data []byte) ([]Finding, int, error) {
 	var findings []Finding
 	var firstErr error
 	nonBlank := 0
+	skipped := 0
 	for i, line := range strings.Split(string(data), "\n") {
 		if strings.TrimSpace(line) == "" {
 			continue
@@ -71,6 +81,7 @@ func ParseNucleiJSONL(data []byte) ([]Finding, error) {
 		nonBlank++
 		var entry nucleiLine
 		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			skipped++
 			if firstErr == nil {
 				firstErr = fmt.Errorf("nuclei line %d: %w", i+1, err)
 			}
@@ -79,9 +90,19 @@ func ParseNucleiJSONL(data []byte) ([]Finding, error) {
 		findings = append(findings, nucleiFinding(entry))
 	}
 	if nonBlank > 0 && len(findings) == 0 && firstErr != nil {
-		return nil, firstErr
+		return nil, skipped, firstErr
 	}
-	return findings, nil
+	return findings, skipped, nil
+}
+
+// curlAuthorizationRe matches an Authorization header (optionally quoted or
+// Bearer/Basic-prefixed) inside a recorded curl command (TR-22 evidence).
+var curlAuthorizationRe = regexp.MustCompile(`(?i)(authorization\s*:\s*)(?:bearer|basic|token)?\s*[^\s"']+`)
+
+// redactCurlCommand strips credential values from a nuclei curl-command
+// before it is stored as finding evidence.
+func redactCurlCommand(cmd string) string {
+	return curlAuthorizationRe.ReplaceAllString(cmd, "${1}[REDACTED]")
 }
 
 func nucleiFinding(e nucleiLine) Finding {
@@ -119,7 +140,7 @@ func nucleiFinding(e nucleiLine) Finding {
 		URL:         location,
 		Host:        host,
 		Port:        port,
-		Evidence:    e.CurlCommand,
+		Evidence:    redactCurlCommand(e.CurlCommand),
 		Tags:        []string(e.Info.Tags),
 	}
 }

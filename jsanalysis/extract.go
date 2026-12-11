@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -29,12 +30,12 @@ var (
 	relativePathPattern = regexp.MustCompile(`^[A-Za-z0-9_.@~-]+(/[A-Za-z0-9_.@~-]+)*$`)
 	httpSchemes         = []string{"http://", "https://", "ws://", "wss://"}
 
-	methodCallPattern      = regexp.MustCompile(`(?:[A-Za-z_$][\w$]*)\s*\.\s*(get|post|put|patch|delete|head|options)\s*\(\s*$`)
-	xhrOpenPattern         = regexp.MustCompile(`\.open\s*\(\s*["'](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["']\s*,\s*$`)
-	methodOptionPattern    = regexp.MustCompile(`\b(?:method|type)\s*:\s*["']([A-Za-z]+)["']`)
-	paramsOptionPattern    = regexp.MustCompile(`\b(?:params|data|body)\s*:\s*(?:JSON\.stringify\s*\(\s*)?\{([^{}]*)\}`)
-	baseURLAssignPattern   = regexp.MustCompile(`(?:(?:const|let|var)\s+([A-Za-z_$][\w$]{1,40})\s*=\s*|baseURL\s*:\s*)["'](https?://[^"'\s]{4,200}|/[A-Za-z0-9_./-]{1,120})["']`)
-	templateInterpPattern  = regexp.MustCompile(`\$\{([^}]{1,80})\}`)
+	methodCallPattern     = regexp.MustCompile(`(?:[A-Za-z_$][\w$]*)\s*\.\s*(get|post|put|patch|delete|head|options)\s*\(\s*$`)
+	xhrOpenPattern        = regexp.MustCompile(`\.open\s*\(\s*["'](GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)["']\s*,\s*$`)
+	methodOptionPattern   = regexp.MustCompile(`\b(?:method|type)\s*:\s*["']([A-Za-z]+)["']`)
+	paramsOptionPattern   = regexp.MustCompile(`\b(?:params|data|body)\s*:\s*(?:JSON\.stringify\s*\(\s*)?\{([^{}]*)\}`)
+	baseURLAssignPattern  = regexp.MustCompile(`(?:(?:const|let|var)\s+([A-Za-z_$][\w$]{1,40})\s*=\s*|baseURL\s*:\s*)["'](https?://[^"'\s]{4,200}|/[A-Za-z0-9_./-]{1,120})["']`)
+	templateInterpPattern = regexp.MustCompile(`\$\{([^}]{1,80})\}`)
 )
 
 var validMethods = map[string]bool{
@@ -439,12 +440,51 @@ func normalizeTemplateLiteral(raw string, bindings map[string]string) string {
 // HTTP verb and parameters only where the surrounding call site evidences
 // them. Duplicate (URL, method) pairs merge; candidates appear in order of
 // first appearance.
+// candidateTier ranks a resolved host for cap prioritization (TR-15):
+// same-host first, then same-parent-domain, then everything else the filter
+// allowed. First-appearance order used to let third-party junk at the top of
+// a 16MiB bundle crowd first-party routes out of the candidate cap.
+func candidateTier(host, fileHost string) int {
+	host = strings.ToLower(strings.TrimSpace(host))
+	fileHost = strings.ToLower(strings.TrimSpace(fileHost))
+	if host == "" || fileHost == "" || host == fileHost {
+		return 0
+	}
+	if strings.HasSuffix(host, "."+fileHost) || strings.HasSuffix(fileHost, "."+host) {
+		return 1
+	}
+	parent := func(h string) string {
+		parts := strings.Split(h, ".")
+		if len(parts) < 2 {
+			return h
+		}
+		return strings.Join(parts[len(parts)-2:], ".")
+	}
+	if parent(host) == parent(fileHost) {
+		return 1
+	}
+	return 2
+}
+
 func extractCandidates(body []byte, fileURL string, resolver referenceResolver, filter *hostFilter) extractionOutput {
 	var out extractionOutput
 	bindings, _ := extractBaseURLBindings(body)
 	literals := scanStringLiterals(body)
+	fileHost := ""
+	if u, err := url.Parse(fileURL); err == nil {
+		fileHost = u.Hostname()
+	}
+	// Collect well past the output cap (bounded), then prioritize by tier
+	// and cap (TR-15). seq preserves first-appearance order within a tier.
+	type ranked struct {
+		cand Candidate
+		tier int
+		seq  int
+	}
+	const scanCap = maxCandidates * 8
+	var pending []ranked
 	byKey := map[string]int{}
-	capped := false
+	scanCapped := false
 	for _, literal := range literals {
 		val := normalizeTemplateLiteral(literal.value, bindings)
 		kind := classifyReference(val)
@@ -459,18 +499,18 @@ func extractCandidates(body []byte, fileURL string, resolver referenceResolver, 
 		params = append(queryParams(resolved), params...)
 		key := resolved + "\x00" + method
 		if idx, seen := byKey[key]; seen {
-			out.candidates[idx].Params = mergeParams(out.candidates[idx].Params, params)
+			pending[idx].cand.Params = mergeParams(pending[idx].cand.Params, params)
 			continue
 		}
-		if len(out.candidates) >= maxCandidates {
-			if !capped {
-				capped = true
+		if len(pending) >= scanCap {
+			if !scanCapped {
+				scanCapped = true
 				out.warnings = append(out.warnings, "Endpoint candidates were capped at the analysis limit, so later references were not recorded.")
 				out.degraded = true
 			}
 			continue
 		}
-		byKey[key] = len(out.candidates)
+		byKey[key] = len(pending)
 		// Public output never carries a raw credential (Resolution 3): a secret in
 		// the query string or in a recovered literal parameter is replaced here,
 		// before the candidate can reach the tool result, the analysis record or an
@@ -480,10 +520,28 @@ func extractCandidates(body []byte, fileURL string, resolver referenceResolver, 
 		if removed := urlRedactions + paramRedactions; removed > 0 {
 			out.redactedSecrets += removed
 		}
-		out.candidates = append(out.candidates, Candidate{
-			URL: redactedURL, Method: method, Params: redactedParams,
-			SourceFile: fileURL, Line: literal.line,
+		pending = append(pending, ranked{
+			cand: Candidate{
+				URL: redactedURL, Method: method, Params: redactedParams,
+				SourceFile: fileURL, Line: literal.line,
+			},
+			tier: candidateTier(host, fileHost),
+			seq:  len(pending),
 		})
+	}
+	// TR-15: prioritize first-party before applying the output cap; stable
+	// within a tier by first appearance.
+	sort.SliceStable(pending, func(i, j int) bool { return pending[i].tier < pending[j].tier })
+	if len(pending) > maxCandidates {
+		if !scanCapped {
+			out.warnings = append(out.warnings, "Endpoint candidates were capped at the analysis limit, so later references were not recorded.")
+			out.degraded = true
+		}
+		pending = pending[:maxCandidates]
+	}
+	out.candidates = make([]Candidate, 0, len(pending))
+	for _, p := range pending {
+		out.candidates = append(out.candidates, p.cand)
 	}
 	return out
 }

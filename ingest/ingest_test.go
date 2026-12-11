@@ -212,6 +212,16 @@ func TestInsertAssetTypesPreserveTaskMetadata(t *testing.T) {
 			ownerNode := createIntent(t, d, task)
 			root := fmt.Sprintf("ingest-%d-%d.example", time.Now().UnixNano(), i)
 			ip := fmt.Sprintf("198.51.100.%d", i+10)
+			// AddAutoScope only widens inside already-authorized scope
+			// (incident-derived gate); seed authorization for this subtest's
+			// root and IP range so the auto-scope assertions below measure
+			// the insertion-time widening, not the gate.
+			if _, err := d.Assets().AddAgentScope(task.ID, "root_domain", "example", "insertion parity seed", "agent"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := d.Assets().AddAgentScope(task.ID, "cidr", "198.51.100.0/24", "insertion parity seed", "agent"); err != nil {
+				t.Fatal(err)
+			}
 			item := tt.item(root, ip)
 
 			req := ingest.Request{Store: d.Assets(), TaskID: task.ID, OwnerNode: ownerNode, Worker: "agent"}
@@ -245,12 +255,18 @@ func TestInsertAssetTypesPreserveTaskMetadata(t *testing.T) {
 				t.Fatal(err)
 			}
 			wantScope := tt.wantScope(root, ip)
-			if wantScope == nil {
-				if len(scopes) != 0 {
-					t.Fatalf("app auto-scope=%+v, want none", scopes)
+			var autoScopes []db.TaskScope
+			for _, s := range scopes {
+				if s.Source == "auto" {
+					autoScopes = append(autoScopes, s)
 				}
-			} else if len(scopes) != 1 || scopes[0].Kind != wantScope.Kind || scopes[0].Domain != wantScope.Domain || scopes[0].Net != wantScope.Net || scopes[0].Source != "auto" {
-				t.Fatalf("auto-scope=%+v, want %+v", scopes, wantScope)
+			}
+			if wantScope == nil {
+				if len(autoScopes) != 0 {
+					t.Fatalf("app auto-scope=%+v, want none", autoScopes)
+				}
+			} else if len(autoScopes) != 1 || autoScopes[0].Kind != wantScope.Kind || autoScopes[0].Domain != wantScope.Domain || autoScopes[0].Net != wantScope.Net {
+				t.Fatalf("auto-scope=%+v, want %+v", autoScopes, wantScope)
 			}
 
 			again, err := ingest.Insert(req, []ingest.Item{item})
@@ -278,6 +294,11 @@ func TestInsertGateRejectsBeforeUpsertAndContinues(t *testing.T) {
 		{Enabled: true, Action: "block", Kind: "exact_domain", Pattern: blockedHost, Note: "gate parity"},
 		{Enabled: true, Action: "allow", Kind: "exact_domain", Pattern: allowedRoot},
 	}})
+	// AddAutoScope widens only inside authorized scope; seed it for the one
+	// allowed root so the surviving insert auto-scopes as asserted below.
+	if _, err := d.Assets().AddAgentScope(task.ID, "subdomain", allowedRoot, "gate parity seed", "agent"); err != nil {
+		t.Fatal(err)
+	}
 	blockedURL := "https://" + blockedHost + "/admin"
 	items := []ingest.Item{
 		{Type: "root_domain", Domain: blockedHost},
@@ -341,7 +362,13 @@ func TestInsertGateRejectsBeforeUpsertAndContinues(t *testing.T) {
 		t.Fatalf("task provenance=(%q, %q, %v)", source, summary, sourceNodeID)
 	}
 	scopes, err := d.Assets().ListTaskScope(task.ID)
-	if err != nil || len(scopes) != 1 || scopes[0].Domain != allowedRoot {
+	var autoScopes []db.TaskScope
+	for _, s := range scopes {
+		if s.Source == "auto" {
+			autoScopes = append(autoScopes, s)
+		}
+	}
+	if err != nil || len(autoScopes) != 1 || autoScopes[0].Domain != allowedRoot {
 		t.Fatalf("scope after rejected writes=%+v err=%v", scopes, err)
 	}
 }
@@ -573,6 +600,16 @@ func TestInsertNoAutoScopeDoesNotWidenTaskScope(t *testing.T) {
 	stamp := time.Now().UnixNano()
 	host := fmt.Sprintf("observed-%d.example", stamp)
 	task := createTask(t, d, db.TaskCreateOptions{})
+
+	// Pass-2 ingest fix: AddAutoScope is intentionally gated on the host
+	// already being inside AUTHORIZED scope (db lane, TaskAllowsHostAuthorized),
+	// so the original test — unseeded host, expecting the default insert to
+	// widen scope — could never pass. Seed the authorized root_domain first;
+	// then NoAutoScope must not widen BEYOND the seeded count, and a default
+	// insert must widen only within that authorized host.
+	if _, err := d.Assets().AddAgentScope(task.ID, "root_domain", host, "ingest test seed", "agent"); err != nil {
+		t.Fatal(err)
+	}
 
 	before := taskScopeCount(t, d, task.ID)
 	outcome, err := ingest.Insert(ingest.Request{

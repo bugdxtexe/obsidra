@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/andybalholm/brotli"
 	"github.com/klauspost/compress/zstd"
@@ -105,7 +106,18 @@ func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, 
 	if len(conds) > 0 {
 		query += ` WHERE ` + strings.Join(conds, ` AND `)
 	}
-	query += ` ORDER BY ts DESC,id DESC`
+	// TR-9: bound the SQL scan. The sweep is a multiple of the requested
+	// limit (many candidates are HTML errors or duplicates that never
+	// export), hard-capped so one export cannot stream the whole index.
+	sweep := limit * 8
+	if sweep < limit {
+		sweep = limit
+	}
+	if sweep > 10000 {
+		sweep = 10000
+	}
+	query += ` ORDER BY ts DESC,id DESC LIMIT ?`
+	args = append(args, sweep)
 	rows, err := t.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -140,8 +152,13 @@ func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		// TR-9: skip candidates rejected recently (negative cache TTL).
+		if t.jsRejectedRecently(candidate.ID) {
+			continue
+		}
 		var exported JSRecord
 		found := false
+		rejected := false
 		err := t.ReadEvidence(ctx, []string{candidate.ID}, func(exchange EvidenceExchange) error {
 			// RespHash names the recorded WIRE body - for a spilled response that
 			// is the compressed blob - while the protected artifact must hold the
@@ -156,6 +173,7 @@ func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, 
 				// dropped: the alternative is telling the agent the site has no
 				// JavaScript when it was merely compressed.
 				log.Printf("[traffic] javascript %s: %v", exchange.URL, decodeErr)
+				rejected = true
 				return nil
 			}
 			defer closeDecoder()
@@ -165,6 +183,7 @@ func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, 
 				return errors.New("traffic javascript: sniff response body")
 			}
 			if len(prefix) == 0 || isHTMLJavaScriptError(prefix) || bytes.IndexByte(prefix, 0) >= 0 {
+				rejected = true
 				return nil
 			}
 			hash, size, path, err := streamJavaScriptBody(reader, wire, wireDigest, exchange.RespHash, dir, export)
@@ -187,6 +206,10 @@ func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, 
 			// "no JavaScript in traffic" to every caller that hit it.
 			return nil, err
 		}
+		if rejected {
+			t.markJSRejected(candidate.ID)
+			continue
+		}
 		if found {
 			out = append(out, exported)
 			if len(out) == limit {
@@ -195,6 +218,49 @@ func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, 
 		}
 	}
 	return out, nil
+}
+
+// jsRejectTTL bounds how long a rejected JS candidate stays negative-cached
+// (TR-9). Long enough that the 2-minute discovery cycle does not re-stream
+// it; short enough that a fixed origin body is picked up again promptly.
+const jsRejectTTL = 15 * time.Minute
+
+func (t *Traffic) jsRejectedRecently(id string) bool {
+	if t == nil || id == "" {
+		return false
+	}
+	t.jsRejectMu.Lock()
+	defer t.jsRejectMu.Unlock()
+	exp, ok := t.jsRejected[id]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(t.jsRejected, id)
+		return false
+	}
+	return true
+}
+
+func (t *Traffic) markJSRejected(id string) {
+	if t == nil || id == "" {
+		return
+	}
+	t.jsRejectMu.Lock()
+	defer t.jsRejectMu.Unlock()
+	if t.jsRejected == nil {
+		t.jsRejected = map[string]time.Time{}
+	}
+	// Opportunistic prune so a long-lived recorder cannot grow this unbounded.
+	if len(t.jsRejected) > 8192 {
+		now := time.Now()
+		for k, exp := range t.jsRejected {
+			if now.After(exp) {
+				delete(t.jsRejected, k)
+			}
+		}
+	}
+	t.jsRejected[id] = time.Now().Add(jsRejectTTL)
 }
 
 func isJavaScriptCandidate(rawURL, contentType string) bool {

@@ -70,6 +70,7 @@ func analyzeDataflows(beautified []byte, sourceFile string) []DataflowLead {
 	}
 	text := string(beautified)
 	lines := strings.Split(text, "\n")
+	lineIx := newLineIndex(beautified) // TR-15
 
 	var out []DataflowLead
 	seen := map[string]bool{}
@@ -92,7 +93,7 @@ func analyzeDataflows(beautified []byte, sourceFile string) []DataflowLead {
 
 	// 1. postMessage listener origin-check analysis (inspect balanced handler body).
 	for _, loc := range msgListenerPattern.FindAllIndex(beautified, 30) {
-		line := lineForOffset(beautified, loc[0])
+		line := lineIx.lineAt(loc[0])
 		windowEnd := min(len(beautified), loc[1]+2500)
 		// Try to narrow to the actual handler block `{ ... }`.
 		braceOffset := strings.IndexByte(string(beautified[loc[1]:windowEnd]), '{')

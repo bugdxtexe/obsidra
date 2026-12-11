@@ -58,12 +58,13 @@ func TestParseSeededPrincipalBodies(t *testing.T) {
 	if ident != "alpha@example.com" || code != "email_taken" {
 		t.Fatalf("parse = (%q,%q)", ident, code)
 	}
-	// Prose form
+	// Prose form: group 1 of the prose pattern is the noun ("email"), so the
+	// oracle code must normalize to already_registered (TR-17), never "email".
 	ident, code = parseSeededPrincipalBodies(
 		[]byte(`{"username":"admin@corp.example"}`),
 		[]byte(`{"detail":"email already registered"}`))
-	if ident != "admin@corp.example" || code == "" {
-		t.Fatalf("prose parse = (%q,%q)", ident, code)
+	if ident != "admin@corp.example" || code != "already_registered" {
+		t.Fatalf("prose parse = (%q,%q), want already_registered", ident, code)
 	}
 	// Not an oracle
 	if ident, _ := parseSeededPrincipalBodies([]byte(`{"email":"a@b.co"}`), []byte(`{"error":"invalid_password"}`)); ident != "" {

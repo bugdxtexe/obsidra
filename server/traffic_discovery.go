@@ -34,8 +34,7 @@ func (s *Server) startTrafficDiscoveryLoop(ctx context.Context) {
 		}
 		last := time.Now().Add(-24 * time.Hour)
 		for {
-			cycleStart := time.Now()
-			promoted, skipped, ok := s.promoteCapturedEndpointsWithStatus(ctx, last)
+			promoted, skipped, ok, cursor := s.promoteCapturedEndpointsWithStatus(ctx, last)
 			hints := s.extractSchemaOraclesIntoHints(ctx, last)
 			identities := s.captureCreatedIdentities(ctx, last, 1000)
 			gates, principals := s.extractCapabilityGatesAndPrincipals(ctx, last)
@@ -51,7 +50,10 @@ func (s *Server) startTrafficDiscoveryLoop(ctx context.Context) {
 					promoted, skipped, hints, jsAnalyzed, jsPromoted)
 			}
 			if ok {
-				last = cycleStart
+				// TR-16: cursor is the oldest-unprocessed boundary from the
+				// ASC page walk, never a wall-clock jump past a truncated
+				// window (which permanently skipped unprocessed exchanges).
+				last = cursor
 			}
 			select {
 			case <-ctx.Done():
@@ -65,7 +67,7 @@ func (s *Server) startTrafficDiscoveryLoop(ctx context.Context) {
 // promoteCapturedEndpoints reads parameterized exchanges captured since `since`
 // and upserts them as endpoint assets attached to every matching active task.
 func (s *Server) promoteCapturedEndpoints(ctx context.Context, since time.Time) (promoted, skipped int) {
-	promoted, skipped, _ = s.promoteCapturedEndpointsWithStatus(ctx, since)
+	promoted, skipped, _, _ = s.promoteCapturedEndpointsWithStatus(ctx, since)
 	return promoted, skipped
 }
 
@@ -85,47 +87,79 @@ func (s *Server) promoteCapturedEndpoints(ctx context.Context, since time.Time) 
 // TaskAllowsHostAuthorized (exact subdomain/dependency, root_domain
 // tree, ip/cidr prefix, auto rows ignored). The residual delta versus
 // Insert is the intercept-rule gate only.
-func (s *Server) promoteCapturedEndpointsWithStatus(ctx context.Context, since time.Time) (promoted, skipped int, ok bool) {
+// promoteCapturedEndpointsWithStatus walks captured endpoints oldest-first
+// in bounded pages (TR-16) and returns a cursor at the oldest-unprocessed
+// boundary: the max exchange ts scanned. The caller must advance its `since`
+// only to this cursor — the previous DESC+LIMIT read followed by a
+// wall-clock jump permanently skipped every exchange older than the
+// truncated window's edge.
+func (s *Server) promoteCapturedEndpointsWithStatus(ctx context.Context, since time.Time) (promoted, skipped int, ok bool, cursor time.Time) {
+	cursor = since
 	if s == nil || s.m == nil {
-		return 0, 0, false
+		return 0, 0, false, cursor
 	}
 	tr := s.m.Traffic()
 	as := s.m.Assets()
 	if tr == nil || as == nil || s.m.pg == nil {
-		return 0, 0, false
-	}
-	candidates, err := tr.CapturedEndpoints(ctx, since, 50000)
-	if err != nil {
-		log.Printf("[discovery] captured endpoint read: %v", err)
-		return 0, 0, false
+		return 0, 0, false, cursor
 	}
 	scopes := s.trafficDiscoveryScopes(ctx)
 	if len(scopes) == 0 {
-		return 0, len(candidates), true
+		// No active tasks to promote into: advance past the window (as the
+		// pre-TR-16 loop did) rather than rescanning it every cycle. New
+		// tasks still get the 24h provenance rescans in the other extractors.
+		return 0, 0, true, time.Unix(time.Now().Unix(), 0)
 	}
-	for _, c := range candidates {
-		tasks := captureCandidateTasks(c, scopes)
-		if len(tasks) == 0 {
-			skipped++
-			continue
+	const pageLimit = 5000
+	const maxPages = 20
+	cursorTS := since.Unix()
+	for page := 0; page < maxPages; page++ {
+		if ctx.Err() != nil {
+			return promoted, skipped, false, time.Unix(cursorTS, 0)
 		}
-		if !upsertCandidateAcrossTasksWithCanonical(
-			c,
-			tasks,
-			func(req db.UpsertEndpointReq) (int64, error) {
-				return as.UpsertEndpoint(req)
-			},
-			func(taskID int64, assetID *int64, rawURL, method string, params []map[string]any) error {
-				_, cerr := s.m.pg.IngestCanonicalEndpointWithAuth(ctx, taskID, assetID, rawURL, method, "traffic", params, c.AuthScheme)
-				return cerr
-			},
-		) {
-			skipped++
-			continue
+		candidates, nextSince, truncated, err := tr.CapturedEndpointsPage(ctx, cursorTS, pageLimit)
+		if err != nil {
+			log.Printf("[discovery] captured endpoint read: %v", err)
+			return promoted, skipped, false, time.Unix(cursorTS, 0)
 		}
-		promoted++
+		for _, c := range candidates {
+			tasks := captureCandidateTasks(c, scopes)
+			if len(tasks) == 0 {
+				skipped++
+				continue
+			}
+			if !upsertCandidateAcrossTasksWithCanonical(
+				c,
+				tasks,
+				func(req db.UpsertEndpointReq) (int64, error) {
+					return as.UpsertEndpoint(req)
+				},
+				func(taskID int64, assetID *int64, rawURL, method string, params []map[string]any) error {
+					_, cerr := s.m.pg.IngestCanonicalEndpointWithAuth(ctx, taskID, assetID, rawURL, method, "traffic", params, c.AuthScheme)
+					return cerr
+				},
+			) {
+				skipped++
+				continue
+			}
+			promoted++
+		}
+		if !truncated {
+			if len(candidates) == 0 {
+				// Window drained: advance to now so an idle recorder does
+				// not rescan a growing empty window every cycle.
+				return promoted, skipped, true, time.Unix(time.Now().Unix(), 0)
+			}
+			return promoted, skipped, true, time.Unix(nextSince, 0)
+		}
+		if nextSince <= cursorTS {
+			nextSince = cursorTS + 1 // same-second saturation: force progress
+		}
+		cursorTS = nextSince
 	}
-	return promoted, skipped, true
+	// Page budget exhausted: cursor stays at the oldest-unprocessed boundary
+	// (max ts scanned; rows after it remain for the next cycle).
+	return promoted, skipped, true, time.Unix(cursorTS, 0)
 }
 
 // upsertCandidateAcrossTasks attaches a discovered endpoint candidate to every

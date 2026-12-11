@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"obsidra/db"
@@ -42,6 +43,8 @@ type Runner struct {
 	urlScanAPIKey      string
 	owner              string
 	lease              time.Duration
+	// renewLeaseFn overrides RenewRunLease (tests); nil uses the store.
+	renewLeaseFn func(id int64, owner string, lease time.Duration) error
 }
 
 func New(opts Options) *Runner {
@@ -180,30 +183,21 @@ func (r *Runner) Run(ctx context.Context, source string, req Request) (db.ReconR
 	if !claimed {
 		return run, errors.New("recon source run is claimed by another process; retry after its lease expires")
 	}
-	leaseCtx, stopLease := context.WithCancel(ctx)
-	leaseDone := make(chan struct{})
-	go func() {
-		defer close(leaseDone)
-		// Renew at a third of the lease so a slow page cannot lose the claim.
-		ticker := time.NewTicker(r.lease / 3)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-leaseCtx.Done():
-				return
-			case <-ticker.C:
-				_ = r.store.RenewRunLease(run.ID, r.owner, r.lease)
-			}
-		}
-	}()
+	// TR-3 (runner side): if lease renewal fails — the lease expired and
+	// another process claimed the run, or the store is unreachable — cancel
+	// the run context so the source stops instead of committing/finishing
+	// over the new owner. (DB-side fencing of commits is the db lane's.)
+	leaseCtx, stopLease, leaseLost := r.watchLease(ctx, run.ID)
 	defer func() {
 		stopLease()
-		<-leaseDone
 		_ = r.store.ReleaseRunLease(run.ID, r.owner)
 	}()
 
-	ctx = withSourceExecution(ctx, sourceExecution{runID: run.ID, target: target})
+	ctx = withSourceExecution(leaseCtx, sourceExecution{runID: run.ID, target: target})
 	runErr := adapter.Run(ctx, r.store, req, func(db.Observation) error { return nil })
+	if runErr == nil && leaseLost.Load() {
+		runErr = errors.New("recon run lease lost; stopped before finishing over the new owner")
+	}
 	run.Status = "done"
 	run.FinishedAt = nil
 	run.LastError = ""
@@ -222,6 +216,48 @@ func (r *Runner) Run(ctx context.Context, source string, req Request) (db.ReconR
 		return *persisted, safeRunError(name, runErr)
 	}
 	return *persisted, nil
+}
+
+// watchLease derives the run context and renews the run lease at a third of
+// the lease interval so a slow page cannot lose the claim. The FIRST renewal
+// failure cancels the derived context and records the loss (TR-3): the source
+// must stop rather than keep committing over whoever now owns the run. The
+// returned stop func cancels and waits for the renewal goroutine to exit.
+func (r *Runner) watchLease(ctx context.Context, runID int64) (context.Context, func(), *atomic.Bool) {
+	leaseCtx, cancel := context.WithCancel(ctx)
+	lost := &atomic.Bool{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		interval := r.lease / 3
+		if interval <= 0 {
+			interval = time.Millisecond
+		}
+		// Renew at a third of the lease so a slow page cannot lose the claim.
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-leaseCtx.Done():
+				return
+			case <-ticker.C:
+				renew := r.renewLeaseFn
+				if renew == nil {
+					renew = r.store.RenewRunLease
+				}
+				if err := renew(runID, r.owner, r.lease); err != nil {
+					lost.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	stop := func() {
+		cancel()
+		<-done
+	}
+	return leaseCtx, stop, lost
 }
 
 func safeRunError(source string, err error) error {

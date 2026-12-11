@@ -90,6 +90,16 @@ func ParseSARIF(data []byte) ([]Finding, error) {
 			}
 		}
 		for _, result := range run.Results {
+			// TR-22: level "none" is an explicit non-finding; drop it.
+			level := strings.ToLower(strings.TrimSpace(result.Level))
+			if level == "" {
+				if rule := rules[result.RuleID]; rule != nil {
+					level = strings.ToLower(strings.TrimSpace(rule.DefaultConfiguration.Level))
+				}
+			}
+			if level == "none" {
+				continue
+			}
 			findings = append(findings, sarifFinding(result, rules[result.RuleID], source))
 		}
 	}
@@ -160,11 +170,13 @@ func sarifSeverity(level string) string {
 	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "error":
 		return "high"
-	case "warning", "":
+	case "warning":
 		return "medium"
 	case "note":
 		return "low"
-	case "none":
+	case "none", "":
+		// TR-22: a missing level defaults to info, never medium. (Results
+		// explicitly at "none" are filtered before this point.)
 		return "info"
 	default:
 		return "unknown"

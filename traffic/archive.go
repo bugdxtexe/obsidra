@@ -42,10 +42,11 @@ type ArchiveExchange struct {
 	ReqUA       string `json:"req_ua,omitempty"`
 }
 
-// ExportHosts writes an exact-host snapshot to dir. It holds the traffic writer
-// lock only while reading SQLite rows and blob bytes so each body and its index
-// row come from one consistent point in time, then releases the lock before
-// JSON marshaling and writing files to dir.
+// ExportHosts writes an exact-host snapshot to dir. TR-19: the writer lock
+// covers only the SQLite snapshot (rows, bodies, blob hashes, legacy paths);
+// blob bytes and legacy files are read after releasing it — blobs are
+// content-addressed and read under the TR-8 index flock so a concurrent GC
+// cannot unlink one mid-read.
 func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 	if t == nil || len(hosts) == 0 {
 		return 0, nil
@@ -63,6 +64,8 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 
 	snapshot := ArchiveSnapshot{Version: 1}
 	blobData := map[string][]byte{}
+	legacyPaths := map[string]string{} // exchange ID -> legacy rel path (read outside wmu)
+	blobs := map[string]struct{}{}
 	if err := func() error {
 		t.wmu.Lock()
 		defer t.wmu.Unlock()
@@ -73,7 +76,6 @@ FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,i
 			return err
 		}
 		defer rows.Close()
-		blobs := map[string]struct{}{}
 		for rows.Next() {
 			var item ArchiveExchange
 			var legacyPath string
@@ -85,15 +87,7 @@ FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,i
 			err := t.db.QueryRow(`SELECT req_head,req_body,req_blob,resp_head,resp_body,resp_blob
 FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &reqBlob, &item.RespHead, &item.RespBody, &respBlob)
 			if errors.Is(err, sql.ErrNoRows) && strings.TrimSpace(legacyPath) != "" {
-				req, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
-				if readErr != nil && !os.IsNotExist(readErr) {
-					return readErr
-				}
-				resp, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "response.http"))
-				if readErr != nil && !os.IsNotExist(readErr) {
-					return readErr
-				}
-				item.ReqHead, item.RespHead = string(req), string(resp)
+				legacyPaths[item.ID] = legacyPath // files read after unlock (TR-19)
 			} else if err != nil {
 				return err
 			}
@@ -105,24 +99,50 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 			}
 			snapshot.Exchanges = append(snapshot.Exchanges, item)
 		}
-		if err := rows.Err(); err != nil {
-			return err
+		return rows.Err()
+	}(); err != nil {
+		return 0, err
+	}
+
+	// Legacy .http files (outside wmu, TR-19), path-validated (TR-21).
+	for i := range snapshot.Exchanges {
+		item := &snapshot.Exchanges[i]
+		legacyPath, ok := legacyPaths[item.ID]
+		if !ok {
+			continue
+		}
+		if !filepath.IsLocal(legacyPath) {
+			return 0, fmt.Errorf("traffic: invalid legacy path %q for exchange %s", legacyPath, item.ID)
+		}
+		req, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "request.http"))
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return 0, readErr
+		}
+		resp, readErr := os.ReadFile(filepath.Join(t.dir, legacyPath, "response.http"))
+		if readErr != nil && !os.IsNotExist(readErr) {
+			return 0, readErr
+		}
+		item.ReqHead, item.RespHead = string(req), string(resp)
+	}
+
+	// Blob bytes (outside wmu, under the cross-instance flock, TR-8/19).
+	if len(blobs) > 0 {
+		lock, _ := acquireIndexLock(t.dir)
+		if lock != nil {
+			defer lock.unlock()
 		}
 		for hash := range blobs {
 			source, err := t.blobPath(hash)
 			if err != nil {
-				return err
+				return 0, err
 			}
 			data, err := os.ReadFile(source)
 			if err != nil {
-				return err
+				return 0, err
 			}
 			blobData[hash] = data
 			snapshot.Blobs = append(snapshot.Blobs, hash)
 		}
-		return nil
-	}(); err != nil {
-		return 0, err
 	}
 
 	sort.Strings(snapshot.Blobs)
@@ -141,18 +161,38 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 	return int64(len(snapshot.Exchanges)), nil
 }
 
+// Import bounds (TR-20). Vars (not consts) so tests can shrink them;
+// production defaults are generous but finite: an archive is a snapshot of
+// one task's traffic, and an unbounded manifest/blob is a disk-fill vector.
+var (
+	importMaxExchanges     = 500000
+	importMaxManifestBytes = int64(256 << 20)
+	importMaxBlobBytes     = int64(2 << 30)
+)
+
 // ImportArchive imports only missing exchange IDs. Current hot rows always win,
 // and repeated restore attempts are safe after a partial external failure.
+// TR-20: manifest/blob sizes are capped, every exchange's blob references are
+// validated against the snapshot's blob list BEFORE anything is inserted,
+// blob hashing/copying happens outside the writer lock, and imported blobs
+// are owner-only (0600 in 0700 dirs, matching the recorder).
 func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if t == nil {
 		return 0, nil
 	}
-	raw, err := os.ReadFile(filepath.Join(dir, "traffic.json"))
+	manifestPath := filepath.Join(dir, "traffic.json")
+	if info, err := os.Stat(manifestPath); err == nil && info.Size() > importMaxManifestBytes {
+		return 0, fmt.Errorf("traffic archive manifest too large (%d bytes, cap %d)", info.Size(), importMaxManifestBytes)
+	}
+	raw, err := os.ReadFile(manifestPath)
 	if os.IsNotExist(err) {
 		return 0, nil
 	}
 	if err != nil {
 		return 0, err
+	}
+	if int64(len(raw)) > importMaxManifestBytes {
+		return 0, fmt.Errorf("traffic archive manifest too large (%d bytes, cap %d)", len(raw), importMaxManifestBytes)
 	}
 	var snapshot ArchiveSnapshot
 	if err := json.Unmarshal(raw, &snapshot); err != nil {
@@ -161,13 +201,44 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	if snapshot.Version != 1 {
 		return 0, fmt.Errorf("unsupported traffic archive version %d", snapshot.Version)
 	}
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
+	if len(snapshot.Exchanges) > importMaxExchanges {
+		return 0, fmt.Errorf("traffic archive has %d exchanges, cap %d", len(snapshot.Exchanges), importMaxExchanges)
+	}
+	if len(snapshot.Blobs) > importMaxExchanges {
+		return 0, fmt.Errorf("traffic archive has %d blobs, cap %d", len(snapshot.Blobs), importMaxExchanges)
+	}
+	blobSet := make(map[string]struct{}, len(snapshot.Blobs))
 	for _, hash := range snapshot.Blobs {
 		if !blobHashRe.MatchString(hash) {
 			return 0, fmt.Errorf("invalid archived traffic blob %q", hash)
 		}
-		data, err := os.ReadFile(filepath.Join(dir, "blobs", hash+".bin"))
+		blobSet[hash] = struct{}{}
+	}
+	// Validate every exchange's blob references against the snapshot BEFORE
+	// copying or inserting anything (TR-20): a phantom reference must not
+	// create dangling blob_refs rows.
+	for _, item := range snapshot.Exchanges {
+		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
+			if hash == "" {
+				continue
+			}
+			if !blobHashRe.MatchString(hash) {
+				return 0, fmt.Errorf("exchange %s: invalid blob hash %q", item.ID, hash)
+			}
+			if _, ok := blobSet[hash]; !ok {
+				return 0, fmt.Errorf("exchange %s: blob %s not listed in archive snapshot", item.ID, hash)
+			}
+		}
+	}
+	// Blob copy + hash verification OUTSIDE the writer lock (TR-20).
+	for _, hash := range snapshot.Blobs {
+		source := filepath.Join(dir, "blobs", hash+".bin")
+		if info, err := os.Stat(source); err != nil {
+			return 0, err
+		} else if info.Size() > importMaxBlobBytes {
+			return 0, fmt.Errorf("traffic blob %s too large (%d bytes, cap %d)", hash, info.Size(), importMaxBlobBytes)
+		}
+		data, err := os.ReadFile(source)
 		if err != nil {
 			return 0, err
 		}
@@ -177,14 +248,16 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 		}
 		destination := filepath.Join(t.dir, "_blobs", "sha256", hash[:2], hash+".bin")
 		if _, err := os.Stat(destination); os.IsNotExist(err) {
-			if err := os.MkdirAll(filepath.Dir(destination), 0o755); err != nil {
+			if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
 				return 0, err
 			}
-			if err := os.WriteFile(destination, data, 0o644); err != nil {
+			if err := os.WriteFile(destination, data, 0o600); err != nil {
 				return 0, err
 			}
 		}
 	}
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
 	tx, err := t.db.Begin()
 	if err != nil {
 		return 0, err

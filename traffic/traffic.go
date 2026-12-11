@@ -5,10 +5,13 @@
 package traffic
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -166,6 +169,7 @@ type Traffic struct {
 	lastRecordError   atomic.Value // string
 	lastRecordErrorAt atomic.Int64
 	lastRecordAt      atomic.Int64
+	spillDegraded     atomic.Int64
 	// countCache avoids a full COUNT(*) scan of the (multi-GB) exchange table on
 	// every stats/dashboard poll. The index is append-heavy and a stale-by-seconds
 	// count is fine for the UI; a slow cold scan was blocking task-detail rendering.
@@ -199,7 +203,14 @@ type Traffic struct {
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
-	pass sync.Map // hostname(string) -> struct{}
+	// Entries carry a TTL (TR-1): a host that once broke MITM is re-probed after
+	// passthroughTTL instead of staying unrecorded for the process lifetime.
+	pass sync.Map // hostname(string) -> passthroughEntry
+	// jsRejected negative-caches JS export candidates that were rejected
+	// (HTML error body, undecodable, empty) by exchange ID with expiry, so
+	// repeated export cycles do not re-stream known-dead candidates (TR-9).
+	jsRejectMu sync.Mutex
+	jsRejected map[string]time.Time
 	// upstream is the global egress proxy every captured request is forwarded
 	// through (nil = dial targets directly). Both the intercepted and the
 	// transparent-passthrough paths honor it (go-mitmproxy's getUpstreamConn),
@@ -215,6 +226,12 @@ type Traffic struct {
 	upstreamHealthReachable bool
 	upstreamHealthCheckedAt time.Time
 	upstreamHealthLogged    bool
+	// upstreamProbeInFlight is the singleflight latch for health probes: while
+	// one goroutine handshakes with the upstream, others wait on this channel
+	// instead of each dialing (TR-2).
+	upstreamProbeInFlight chan struct{}
+	// passthroughFlags counts cumulative hosts ever flagged for passthrough.
+	passthroughFlags atomic.Int64
 	// picker, when set, chooses the upstream per request (a task's rotating proxy
 	// pool). It takes precedence over the static upstream.
 	picker     atomic.Pointer[func(*http.Request) (*url.URL, error)]
@@ -225,8 +242,12 @@ type Traffic struct {
 	// hostPolicies enforces per-program/per-host mandatory headers (e.g. X-HackerOne,
 	// custom User-Agent) and per-host RPS rate limits parsed from task_constraints /
 	// program policies. Keyed by lower-case domain suffix (exact or *.domain).
-	hostPolicyMu  sync.RWMutex
-	hostPolicies  map[string]HostTrafficPolicy
+	hostPolicyMu sync.RWMutex
+	hostPolicies map[string]HostTrafficPolicy
+	// policyTaskID associates this instance with one task's shared policies
+	// (TR-13; 0 = process-wide main instance). Set via SetPolicyTaskID before
+	// Start; jump/pool secondary instances set it to their task.
+	policyTaskID  atomic.Int64
 	wafBreaker    *WAFBreaker
 	wafRotateHost sync.Map
 }
@@ -347,17 +368,13 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 	// every captured request — intercepted AND transparently tunneled — is
 	// forwarded through it instead, so no host leaks the real source IP.
 	p.SetUpstreamProxy(func(r *http.Request) (*url.URL, error) {
-		if fn := t.picker.Load(); fn != nil {
-			return (*fn)(r)
-		}
-		return t.healthyUpstream(), nil
+		return t.upstreamForRequest(r)
 	})
 	// Fail-open: MITM every host by default, EXCEPT ones a prior request proved we
 	// can't intercept without breaking (see maybePassthrough). Those are tunneled
 	// transparently so the request still reaches the target instead of being killed.
 	p.SetShouldInterceptRule(func(req *http.Request) bool {
-		_, tunnel := t.pass.Load(hostOnly(req.Host))
-		return !tunnel
+		return !t.isPassthrough(req.Host)
 	})
 	p.AddAddon(&sink{t: t})
 	t.proxy = p
@@ -548,9 +565,48 @@ func (t *Traffic) initIndex() error {
 		log.Printf("[traffic] full-text pending queue table unavailable: %v", err)
 		return nil
 	}
+	if _, err := conn.ExecContext(ctx, ftsOutboxSchema); err != nil {
+		log.Printf("[traffic] full-text outbox table unavailable: %v", err)
+		return nil
+	}
+	// TR-18: pre-existing pending tables lack attempts/dead; add them in place.
+	if err := ensureFTSPendingColumns(ctx, conn); err != nil {
+		log.Printf("[traffic] full-text pending columns unavailable: %v", err)
+		return nil
+	}
 	t.fts = t.ensureFTSHealthy(ctx, conn, t.cleanShutdown)
 	if !t.fts {
 		log.Printf("[traffic] full-text search disabled; metadata search remains available")
+	}
+	return nil
+}
+
+// ensureFTSPendingColumns adds the TR-18 attempts/dead columns to a pending
+// table created before they existed (CREATE TABLE IF NOT EXISTS never does).
+func ensureFTSPendingColumns(ctx context.Context, conn *sql.Conn) error {
+	have := map[string]bool{}
+	rows, err := conn.QueryContext(ctx, `PRAGMA table_info(ex_fts_pending)`)
+	if err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var cid int
+			var name, typ string
+			var notnull, pk int
+			var dflt any
+			if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil {
+				have[name] = true
+			}
+		}
+	}
+	for _, col := range []struct{ name, ddl string }{
+		{"attempts", `ALTER TABLE ex_fts_pending ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0`},
+		{"dead", `ALTER TABLE ex_fts_pending ADD COLUMN dead INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if !have[col.name] {
+			if _, err := conn.ExecContext(ctx, col.ddl); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }
@@ -729,61 +785,206 @@ func upstreamDialAddr(u *url.URL) string {
 	}
 }
 
-// healthyUpstream returns the configured global upstream proxy when its TCP
-// listener is reachable, or nil (direct dial failover) when the proxy is down.
-// Reachability is cached for 5s when healthy and re-probed every 2s when down
-// (or immediately after a request error) so recovery is automatic.
-func (t *Traffic) healthyUpstream() *url.URL {
+// upstreamForRequest picks the upstream for one proxied request: the
+// per-request picker when installed, otherwise the configured global upstream
+// gated on its (cached, singleflight) handshake health. When an upstream IS
+// configured but unreachable, the default is FAIL CLOSED — an error, never a
+// silent direct dial from the real IP (TR-2). Direct fallback happens only
+// when no upstream is configured, or when the operator explicitly opted in
+// via SetUpstreamFailOpen(true) for this instance.
+func (t *Traffic) upstreamForRequest(r *http.Request) (*url.URL, error) {
+	if fn := t.picker.Load(); fn != nil {
+		return (*fn)(r)
+	}
+	return t.healthyUpstreamChecked()
+}
+
+// healthyUpstreamChecked returns the configured upstream when a real
+// CONNECT/SOCKS5 handshake recently succeeded. Unreachable + fail-open →
+// (nil, nil) direct-dial fallback; unreachable + fail-closed → (nil, error).
+func (t *Traffic) healthyUpstreamChecked() (*url.URL, error) {
 	u := t.upstream.Load()
 	if u == nil {
+		return nil, nil
+	}
+	if t.upstreamReachable(u) {
+		return u, nil
+	}
+	if t.upstreamFailOpen.Load() {
+		return nil, nil
+	}
+	return nil, fmt.Errorf("upstream proxy %s unreachable; failing closed (refusing direct egress)", upstreamDialAddr(u))
+}
+
+// healthyUpstream is healthyUpstreamChecked without the error: the URL when
+// reachable, nil when unconfigured, down+failing-open, or down+fail-closed.
+func (t *Traffic) healthyUpstream() *url.URL {
+	u, err := t.healthyUpstreamChecked()
+	if err != nil {
 		return nil
 	}
-	if !t.upstreamFailOpen.Load() {
-		return u
-	}
+	return u
+}
+
+// upstreamReachable reports cached handshake health, probing singleflight
+// when the cache is stale: concurrent callers share one probe instead of
+// stampeding the upstream (TR-2). Reachability is cached 5s when healthy and
+// re-probed every 2s when down (or immediately after invalidate).
+func (t *Traffic) upstreamReachable(u *url.URL) bool {
 	addr := upstreamDialAddr(u)
 	if addr == "" {
-		return nil
+		return false
 	}
-	now := time.Now()
-	t.upstreamHealthMu.Lock()
-	ttl := 5 * time.Second
-	if !t.upstreamHealthReachable {
-		ttl = 2 * time.Second
-	}
-	if t.upstreamHealthHost == addr && !t.upstreamHealthCheckedAt.IsZero() && now.Sub(t.upstreamHealthCheckedAt) < ttl {
-		ok := t.upstreamHealthReachable
-		t.upstreamHealthMu.Unlock()
-		if ok {
-			return u
+	for {
+		now := time.Now()
+		t.upstreamHealthMu.Lock()
+		ttl := 5 * time.Second
+		if !t.upstreamHealthReachable {
+			ttl = 2 * time.Second
 		}
-		return nil
-	}
-	t.upstreamHealthMu.Unlock()
+		if t.upstreamHealthHost == addr && !t.upstreamHealthCheckedAt.IsZero() && now.Sub(t.upstreamHealthCheckedAt) < ttl {
+			ok := t.upstreamHealthReachable
+			t.upstreamHealthMu.Unlock()
+			return ok
+		}
+		if t.upstreamHealthHost != addr {
+			// Cache describes a different upstream; treat as stale and probe.
+			t.upstreamHealthCheckedAt = time.Time{}
+		}
+		if t.upstreamProbeInFlight != nil {
+			done := t.upstreamProbeInFlight
+			t.upstreamHealthMu.Unlock()
+			<-done // singleflight: another goroutine is probing this upstream
+			continue
+		}
+		done := make(chan struct{})
+		t.upstreamProbeInFlight = done
+		t.upstreamHealthMu.Unlock()
 
-	conn, err := net.DialTimeout("tcp", addr, 600*time.Millisecond)
-	if err == nil {
-		_ = conn.Close()
-	}
-	reachable := err == nil
+		reachable, probeErr := probeUpstreamHandshake(u)
 
-	t.upstreamHealthMu.Lock()
-	if !reachable && (t.upstreamHealthHost != addr || t.upstreamHealthReachable || !t.upstreamHealthLogged) {
-		log.Printf("[traffic] upstream proxy %s unreachable (%v); failing over to direct egress (auto-recovery probing every 2s)", addr, err)
-		t.upstreamHealthLogged = true
-	} else if reachable && t.upstreamHealthHost == addr && !t.upstreamHealthReachable && t.upstreamHealthLogged {
-		log.Printf("[traffic] upstream proxy %s recovered; resuming proxied egress", addr)
-		t.upstreamHealthLogged = false
+		t.upstreamHealthMu.Lock()
+		if !reachable && (t.upstreamHealthHost != addr || t.upstreamHealthReachable || !t.upstreamHealthLogged) {
+			log.Printf("[traffic] upstream proxy %s unreachable (%v); auto-recovery probing every 2s", addr, probeErr)
+			t.upstreamHealthLogged = true
+		} else if reachable && t.upstreamHealthHost == addr && !t.upstreamHealthReachable && t.upstreamHealthLogged {
+			log.Printf("[traffic] upstream proxy %s recovered; resuming proxied egress", addr)
+			t.upstreamHealthLogged = false
+		}
+		t.upstreamHealthHost = addr
+		t.upstreamHealthReachable = reachable
+		t.upstreamHealthCheckedAt = time.Now()
+		t.upstreamProbeInFlight = nil
+		close(done)
+		t.upstreamHealthMu.Unlock()
+		return reachable
 	}
-	t.upstreamHealthHost = addr
-	t.upstreamHealthReachable = reachable
-	t.upstreamHealthCheckedAt = time.Now()
-	t.upstreamHealthMu.Unlock()
+}
 
-	if reachable {
-		return u
+// probeUpstreamHandshake proves an upstream is actually a proxy, not merely a
+// listening socket (TR-2): HTTP proxies must answer CONNECT, SOCKS5 servers
+// must complete greeting + CONNECT. Any listener that cannot do either is
+// reported unreachable.
+func probeUpstreamHandshake(u *url.URL) (bool, error) {
+	addr := upstreamDialAddr(u)
+	if addr == "" {
+		return false, fmt.Errorf("no dial address")
 	}
-	return nil
+	conn, err := net.DialTimeout("tcp", addr, 900*time.Millisecond)
+	if err != nil {
+		return false, err
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(900 * time.Millisecond))
+	switch strings.ToLower(u.Scheme) {
+	case "socks5":
+		return probeSOCKS5Handshake(conn, u)
+	case "https":
+		tlsConn := tls.Client(conn, &tls.Config{ServerName: u.Hostname(), InsecureSkipVerify: true}) // reachability only
+		if err := tlsConn.Handshake(); err != nil {
+			return false, err
+		}
+		return probeHTTPConnectHandshake(tlsConn, u)
+	default: // http
+		return probeHTTPConnectHandshake(conn, u)
+	}
+}
+
+func probeHTTPConnectHandshake(conn net.Conn, u *url.URL) (bool, error) {
+	var b strings.Builder
+	b.WriteString("CONNECT probe.invalid:80 HTTP/1.1\r\nHost: probe.invalid:80\r\n")
+	if u.User != nil {
+		username := u.User.Username()
+		password, _ := u.User.Password()
+		cred := base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
+		b.WriteString("Proxy-Authorization: Basic " + cred + "\r\n")
+	}
+	b.WriteString("\r\n")
+	if _, err := io.WriteString(conn, b.String()); err != nil {
+		return false, err
+	}
+	line, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		return false, err
+	}
+	if strings.Contains(line, " 200 ") {
+		return true, nil
+	}
+	return false, fmt.Errorf("CONNECT answered %q", strings.TrimSpace(line))
+}
+
+func probeSOCKS5Handshake(conn net.Conn, u *url.URL) (bool, error) {
+	methods := []byte{0x05, 0x01, 0x00}
+	if u.User != nil {
+		methods = []byte{0x05, 0x02, 0x00, 0x02} // no-auth and user/pass offered
+	}
+	if _, err := conn.Write(methods); err != nil {
+		return false, err
+	}
+	resp := make([]byte, 2)
+	if _, err := io.ReadFull(conn, resp); err != nil {
+		return false, err
+	}
+	if resp[0] != 0x05 {
+		return false, fmt.Errorf("socks5 greeting answered version %d", resp[0])
+	}
+	if resp[1] == 0x02 && u.User != nil {
+		username := u.User.Username()
+		password, _ := u.User.Password()
+		if len(username) > 255 || len(password) > 255 {
+			return false, fmt.Errorf("socks5 credentials too long")
+		}
+		auth := append([]byte{0x01, byte(len(username))}, username...)
+		auth = append(auth, byte(len(password)))
+		auth = append(auth, password...)
+		if _, err := conn.Write(auth); err != nil {
+			return false, err
+		}
+		status := make([]byte, 2)
+		if _, err := io.ReadFull(conn, status); err != nil {
+			return false, err
+		}
+		if status[1] != 0x00 {
+			return false, fmt.Errorf("socks5 auth rejected")
+		}
+	} else if resp[1] != 0x00 {
+		return false, fmt.Errorf("socks5 greeting rejected method %d", resp[1])
+	}
+	host := "probe.invalid"
+	req := []byte{0x05, 0x01, 0x00, 0x03, byte(len(host))}
+	req = append(req, host...)
+	req = append(req, 0x00, 0x50) // port 80
+	if _, err := conn.Write(req); err != nil {
+		return false, err
+	}
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(conn, head); err != nil {
+		return false, err
+	}
+	if head[1] != 0x00 {
+		return false, fmt.Errorf("socks5 CONNECT reply %d", head[1])
+	}
+	return true, nil
 }
 
 // HealthyUpstreamProxy returns the configured upstream proxy URL string when
@@ -893,6 +1094,91 @@ func envFloat(name string, def float64) float64 {
 	return def
 }
 
+// SetPolicyTaskID associates this instance with a task for shared host
+// policies (TR-13). Must be called before Start: jump/pool secondaries call
+// it right after Open so their sink reads the task's (and the main
+// instance's) policies instead of none.
+func (t *Traffic) SetPolicyTaskID(taskID int64) {
+	if t != nil {
+		t.policyTaskID.Store(taskID)
+	}
+}
+
+// sharedPolicyEntry is one task's registration in the process-wide policy
+// registry (TR-13).
+type sharedPolicyEntry struct {
+	taskID int64
+	pol    HostTrafficPolicy
+}
+
+// sharedHostPolicies is the process-wide registry every Traffic instance
+// reads in hostPolicyFor, keyed by host pattern (exact or "*.suffix") with
+// per-task attribution. The main instance registers under task 0; jump/pool
+// secondaries read their own task's entries plus task 0's, so main-proxy
+// policies apply on per-task proxies too. Entries are removed by
+// ClearSharedHostPolicies on task-proxy teardown — policies never outlive
+// the task that registered them.
+var sharedHostPolicies = struct {
+	sync.RWMutex
+	byHost map[string][]sharedPolicyEntry
+}{byHost: map[string][]sharedPolicyEntry{}}
+
+func normalizePolicyHostKey(host string) string {
+	return strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+}
+
+func copyHostTrafficPolicy(pol HostTrafficPolicy) HostTrafficPolicy {
+	out := HostTrafficPolicy{MaxRPS: pol.MaxRPS, Burst: pol.Burst, ForceOverrideIdentityHeaders: pol.ForceOverrideIdentityHeaders}
+	if len(pol.RequiredHeaders) > 0 {
+		out.RequiredHeaders = make(map[string]string, len(pol.RequiredHeaders))
+		for k, v := range pol.RequiredHeaders {
+			out.RequiredHeaders[k] = v
+		}
+	}
+	return out
+}
+
+// SetSharedHostPolicy registers (or replaces) one task's policy for a host
+// pattern in the shared registry (TR-13).
+func SetSharedHostPolicy(taskID int64, host string, pol HostTrafficPolicy) {
+	key := normalizePolicyHostKey(host)
+	if key == "" || (pol.MaxRPS <= 0 && len(pol.RequiredHeaders) == 0) {
+		return
+	}
+	copied := copyHostTrafficPolicy(pol)
+	sharedHostPolicies.Lock()
+	defer sharedHostPolicies.Unlock()
+	entries := sharedHostPolicies.byHost[key]
+	for i := range entries {
+		if entries[i].taskID == taskID {
+			entries[i].pol = copied
+			sharedHostPolicies.byHost[key] = entries
+			return
+		}
+	}
+	sharedHostPolicies.byHost[key] = append(entries, sharedPolicyEntry{taskID: taskID, pol: copied})
+}
+
+// ClearSharedHostPolicies removes every shared registration for one task
+// (TR-13 teardown; the main instance's task-0 registrations are unaffected).
+func ClearSharedHostPolicies(taskID int64) {
+	sharedHostPolicies.Lock()
+	defer sharedHostPolicies.Unlock()
+	for key, entries := range sharedHostPolicies.byHost {
+		kept := entries[:0]
+		for _, e := range entries {
+			if e.taskID != taskID {
+				kept = append(kept, e)
+			}
+		}
+		if len(kept) == 0 {
+			delete(sharedHostPolicies.byHost, key)
+		} else {
+			sharedHostPolicies.byHost[key] = kept
+		}
+	}
+}
+
 // SetHostPolicy registers a deterministic wire-level policy (required headers and/or
 // per-host RPS cap) for host (exact host or domain suffix when prefixed with "*.").
 func (t *Traffic) SetHostPolicy(host string, pol HostTrafficPolicy) {
@@ -947,6 +1233,10 @@ func (t *Traffic) SetHostPolicy(host string, pol HostTrafficPolicy) {
 	}
 	t.hostPolicies[key] = copied
 	t.hostPolicyMu.Unlock()
+	// TR-13: mirror into the shared registry under this instance's task so
+	// per-task jump/pool proxies (which never see this call) apply the same
+	// policies as the main proxy.
+	SetSharedHostPolicy(t.policyTaskID.Load(), key, copied)
 }
 
 // hostPolicyFor returns the merged HostTrafficPolicy matching host (exact host first,
@@ -959,14 +1249,53 @@ func (t *Traffic) hostPolicyFor(host string) (HostTrafficPolicy, bool) {
 	if h == "" {
 		return HostTrafficPolicy{}, false
 	}
+	// Gather matching policies from the local map and the shared registry
+	// (TR-13), then merge: strictest RPS wins, headers union.
+	var candidates []HostTrafficPolicy
 	t.hostPolicyMu.RLock()
-	defer t.hostPolicyMu.RUnlock()
-	if len(t.hostPolicies) == 0 {
-		return HostTrafficPolicy{}, false
+	if p, ok := t.hostPolicies[h]; ok {
+		candidates = append(candidates, p)
 	}
+	for k, p := range t.hostPolicies {
+		if strings.HasPrefix(k, "*.") {
+			suffix := strings.TrimPrefix(k, "*.")
+			if h == suffix || strings.HasSuffix(h, "."+suffix) {
+				candidates = append(candidates, p)
+			}
+		}
+	}
+	t.hostPolicyMu.RUnlock()
+
+	// Shared registry: this instance reads its own task's entries plus the
+	// main instance's (task 0). The main instance (task 0) reads all tasks'
+	// entries, as it serves every task's traffic through one proxy.
+	mine := t.policyTaskID.Load()
+	sharedHostPolicies.RLock()
+	if p, ok := sharedHostPolicies.byHost[h]; ok {
+		for _, e := range p {
+			if mine == 0 || e.taskID == 0 || e.taskID == mine {
+				candidates = append(candidates, e.pol)
+			}
+		}
+	}
+	for k, entries := range sharedHostPolicies.byHost {
+		if !strings.HasPrefix(k, "*.") {
+			continue
+		}
+		suffix := strings.TrimPrefix(k, "*.")
+		if h == suffix || strings.HasSuffix(h, "."+suffix) {
+			for _, e := range entries {
+				if mine == 0 || e.taskID == 0 || e.taskID == mine {
+					candidates = append(candidates, e.pol)
+				}
+			}
+		}
+	}
+	sharedHostPolicies.RUnlock()
+
 	var merged HostTrafficPolicy
 	matched := false
-	merge := func(p HostTrafficPolicy) {
+	for _, p := range candidates {
 		matched = true
 		if p.MaxRPS > 0 && (merged.MaxRPS <= 0 || p.MaxRPS < merged.MaxRPS) {
 			merged.MaxRPS = p.MaxRPS
@@ -981,17 +1310,6 @@ func (t *Traffic) hostPolicyFor(host string) (HostTrafficPolicy, bool) {
 			}
 			if _, exists := merged.RequiredHeaders[k]; !exists {
 				merged.RequiredHeaders[k] = v
-			}
-		}
-	}
-	if p, ok := t.hostPolicies[h]; ok {
-		merge(p)
-	}
-	for k, p := range t.hostPolicies {
-		if strings.HasPrefix(k, "*.") {
-			suffix := strings.TrimPrefix(k, "*.")
-			if h == suffix || strings.HasSuffix(h, "."+suffix) {
-				merge(p)
 			}
 		}
 	}
@@ -1227,6 +1545,46 @@ func (s *sink) RequestError(f *mproxy.Flow, err error) {
 	s.t.maybePassthrough(f, err)
 }
 
+// passthroughTTL bounds how long a host stays transparently tunneled after a
+// proxy-caused MITM failure (TR-1). When it lapses the host is re-probed with
+// real MITM; a fresh failure re-flags it for another TTL.
+const passthroughTTL = 10 * time.Minute
+
+type passthroughEntry struct {
+	expiresAt time.Time
+}
+
+// isPassthrough reports whether host (with or without port) is currently
+// tunneled, evicting expired entries so the host is MITM'd again (TR-1).
+func (t *Traffic) isPassthrough(hostport string) bool {
+	host := hostOnly(hostport)
+	v, ok := t.pass.Load(host)
+	if !ok {
+		return false
+	}
+	entry, ok := v.(passthroughEntry)
+	if !ok || !entry.expiresAt.After(time.Now()) {
+		t.pass.Delete(host)
+		return false
+	}
+	return true
+}
+
+// activePassthroughHosts counts unexpired passthrough entries (TR-1 health).
+func (t *Traffic) activePassthroughHosts() int {
+	n := 0
+	now := time.Now()
+	t.pass.Range(func(k, v any) bool {
+		if entry, ok := v.(passthroughEntry); ok && entry.expiresAt.After(now) {
+			n++
+		} else {
+			t.pass.Delete(k)
+		}
+		return true
+	})
+	return n
+}
+
 // maybePassthrough marks a host to be tunneled transparently on the next
 // connection, but only for errors the proxy itself caused — a target that is
 // simply down/filtered would fail without us too, and must stay MITM'd+recorded.
@@ -1238,16 +1596,31 @@ func (t *Traffic) maybePassthrough(f *mproxy.Flow, err error) {
 	if host == "" {
 		return
 	}
-	if _, loaded := t.pass.LoadOrStore(host, struct{}{}); !loaded {
-		log.Printf("[traffic] MITM with %s failed, falling back to passthrough (this host will connect directly to the target and is no longer recorded, but requests still go through): %v", host, err)
+	entry := passthroughEntry{expiresAt: time.Now().Add(passthroughTTL)}
+	if _, loaded := t.pass.LoadOrStore(host, entry); loaded {
+		// Already flagged: refresh only if the existing entry has expired
+		// (a re-probe just failed again); otherwise keep the original TTL.
+		if v, ok := t.pass.Load(host); ok {
+			if prev, ok := v.(passthroughEntry); ok && !prev.expiresAt.After(time.Now()) {
+				t.pass.Store(host, entry)
+				t.passthroughFlags.Add(1)
+				log.Printf("[traffic] MITM with %s failed again on re-probe, passthrough renewed for %s: %v", host, passthroughTTL, err)
+			}
+		}
+		return
 	}
+	t.passthroughFlags.Add(1)
+	log.Printf("[traffic] MITM with %s failed, falling back to passthrough for %s (this host will connect directly to the target and is no longer recorded until re-probe, but requests still go through): %v", host, passthroughTTL, err)
 }
 
 // proxyCausedErr reports whether err indicates the interception layer (not the
 // target) is at fault — HTTP/2 handling, HEAD-with-body, or a protocol violation.
+// A bare "malformed" is deliberately NOT a trigger (TR-1): malformed responses
+// and chunked encodings are overwhelmingly the target's broken bytes, and
+// tunneling the host forever for them silently dropped all recording.
 func proxyCausedErr(err error) bool {
 	s := strings.ToLower(err.Error())
-	for _, p := range []string{"head request", "http2", "http/2", "protocol error", "protocol_error", "malformed"} {
+	for _, p := range []string{"head request", "http2", "http/2", "protocol error", "protocol_error"} {
 		if strings.Contains(s, p) {
 			return true
 		}
@@ -1273,13 +1646,38 @@ type RecordingHealth struct {
 	LastErrorAt  int64
 	LastRecordAt int64
 	Degraded     bool
+	// PassthroughHosts is the number of hosts currently tunneled transparently
+	// (unrecorded) after a proxy-caused MITM failure, and PassthroughFlags the
+	// cumulative count of hosts ever flagged (TR-1). Bytes tunneled through a
+	// transparent passthrough are not observable from this layer.
+	PassthroughHosts int
+	PassthroughFlags int64
+	// FTSPending is the number of full-text rows awaiting indexing (TR-18) and
+	// FTSDeadLetter the number parked after repeated indexing failures.
+	FTSPending    int64
+	FTSDeadLetter int64
+	// SpillDegraded counts stored bodies whose blob spill failed and which
+	// were recorded as truncated previews instead (TR-7).
+	SpillDegraded int64
 }
 
 func (t *Traffic) RecordingHealth() RecordingHealth {
 	h := RecordingHealth{
-		Failures:     t.recordFailures.Load(),
-		LastErrorAt:  t.lastRecordErrorAt.Load(),
-		LastRecordAt: t.lastRecordAt.Load(),
+		Failures:         t.recordFailures.Load(),
+		LastErrorAt:      t.lastRecordErrorAt.Load(),
+		LastRecordAt:     t.lastRecordAt.Load(),
+		PassthroughHosts: t.activePassthroughHosts(),
+		PassthroughFlags: t.passthroughFlags.Load(),
+		SpillDegraded:    t.spillDegraded.Load(),
+	}
+	if t.db != nil && t.fts {
+		var pending, dead int64
+		if err := t.db.QueryRow(`SELECT count(*) FROM ex_fts_pending WHERE COALESCE(dead,0)=0`).Scan(&pending); err == nil {
+			h.FTSPending = pending
+		}
+		if err := t.db.QueryRow(`SELECT count(*) FROM ex_fts_pending WHERE COALESCE(dead,0)!=0`).Scan(&dead); err == nil {
+			h.FTSDeadLetter = dead
+		}
 	}
 	if v := t.lastRecordError.Load(); v != nil {
 		if s, ok := v.(string); ok {
@@ -1323,34 +1721,74 @@ type CapturedEndpoint struct {
 // in captured traffic. It is the bridge that turns the proxy's evidence into
 // asset-graph surface; traffic alone was previously never promoted to assets.
 func (t *Traffic) CapturedEndpoints(ctx context.Context, since time.Time, limit int) ([]CapturedEndpoint, error) {
-	if t == nil || t.db == nil {
-		return nil, errors.New("traffic store is not open")
+	out, _, _, err := t.collectCapturedEndpoints(ctx, since.Unix(), limit, false)
+	return out, err
+}
+
+// CapturedEndpointsPage returns the OLDEST captured endpoints at or after
+// sinceTS (ascending), for cursor-based discovery paging (TR-16): the caller
+// advances its cursor to nextSince (the max exchange ts scanned) instead of
+// jumping a wall-clock cursor past a truncated DESC window. truncated means
+// the page filled the limit and more rows may follow at or after nextSince
+// (inclusive — boundary rows reappear idempotently; if nextSince equals the
+// previous sinceTS the caller must bump it by one second to make progress).
+func (t *Traffic) CapturedEndpointsPage(ctx context.Context, sinceTS int64, limit int) (out []CapturedEndpoint, nextSince int64, truncated bool, err error) {
+	out, nextSince, rowsSeen, err := t.collectCapturedEndpoints(ctx, sinceTS, limit, true)
+	if err != nil {
+		return nil, 0, false, err
 	}
 	if limit <= 0 || limit > 50000 {
 		limit = 5000
 	}
-	// Exclude dead/error fuzzing probes (400, 404, 410, 414, 429, 5xx, and status=0)
+	return out, nextSince, rowsSeen >= limit, nil
+}
+
+// maxParamMineBody bounds one decoded request body mined for parameter names
+// (TR-16): inline bodies are at most maxInlineBody, spilled bodies decode
+// from their blob up to this cap.
+const maxParamMineBody = 2 << 20
+
+func (t *Traffic) collectCapturedEndpoints(ctx context.Context, sinceTS int64, limit int, asc bool) ([]CapturedEndpoint, int64, int, error) {
+	if t == nil || t.db == nil {
+		return nil, 0, 0, errors.New("traffic store is not open")
+	}
+	if limit <= 0 || limit > 50000 {
+		limit = 5000
+	}
+	// Exclude dead/error fuzzing probes (404, 410, 414, 429, 5xx, and status=0)
 	// so directory brute-forcing (ffuf/curl 404 sweeps) does not pollute the endpoint
-	// asset inventory with thousands of nonexistent paths.
-	rows, err := t.db.QueryContext(ctx, `SELECT e.url, e.method, e.ts, e.status, COALESCE(e.content_type,''), COALESCE(b.req_head,''), b.req_body
+	// asset inventory with thousands of nonexistent paths. 400 is handled
+	// per-row below (TR-16): a 400 with param evidence is real surface (the
+	// server named the missing field), a bare 400 is noise.
+	order := "e.ts DESC, e.id ASC"
+	if asc {
+		order = "e.ts ASC, e.id ASC"
+	}
+	rows, err := t.db.QueryContext(ctx, `SELECT e.url, e.method, e.ts, e.status, COALESCE(e.content_type,''), COALESCE(b.req_head,''), b.req_body, COALESCE(b.req_blob,'')
 FROM exchanges e LEFT JOIN exchange_bodies b ON b.id = e.id
-WHERE e.ts >= ? AND e.status > 0 AND e.status NOT IN (400, 404, 410, 414, 429) AND e.status < 500
-ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
+WHERE e.ts >= ? AND e.status > 0 AND e.status NOT IN (404, 410, 414, 429) AND e.status < 500
+ORDER BY `+order+` LIMIT ?`, sinceTS, limit)
 	if err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	defer rows.Close()
 	byKey := map[string]*CapturedEndpoint{}
 	paramSeen := map[string]map[string]bool{}
 	authOnlyPerHost := map[string]int{}
 	const maxUnparameterizedAuthWallPerHost = 25
+	var maxTS int64
+	rowsSeen := 0
 	for rows.Next() {
-		var rawURL, method, contentType, reqHead string
+		var rawURL, method, contentType, reqHead, reqBlob string
 		var reqBody []byte
 		var ts int64
 		var status int
-		if err := rows.Scan(&rawURL, &method, &ts, &status, &contentType, &reqHead, &reqBody); err != nil {
-			return nil, err
+		if err := rows.Scan(&rawURL, &method, &ts, &status, &contentType, &reqHead, &reqBody, &reqBlob); err != nil {
+			return nil, 0, 0, err
+		}
+		rowsSeen++
+		if ts > maxTS {
+			maxTS = ts
 		}
 		method = strings.ToUpper(strings.TrimSpace(method))
 		if method == "" {
@@ -1370,8 +1808,19 @@ ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 				keys = append(keys, name)
 			}
 		}
-		bodyParams := extractRequestBodyParams(reqHead, reqBody)
+		// TR-16: mine spilled request bodies from their blob; the inline
+		// column holds only an 8KiB preview for those.
+		reqMine := reqBody
+		if reqBlob != "" {
+			reqMine = t.decodeStoredBody(reqHead, reqBody, reqBlob, maxParamMineBody)
+		}
+		bodyParams := extractRequestBodyParams(reqHead, reqMine)
 		headerParams := extractSecurityRequestHeaders(reqHead)
+		// TR-16: a 400 with param evidence (query/body/header) is a real
+		// endpoint the server described; a bare 400 is fuzz noise.
+		if status == 400 && len(keys) == 0 && len(bodyParams) == 0 && len(headerParams) == 0 {
+			continue
+		}
 		if (status == 401 || status == 403) && len(keys) == 0 && len(bodyParams) == 0 && len(headerParams) == 0 {
 			authOnlyPerHost[host]++
 			if authOnlyPerHost[host] > maxUnparameterizedAuthWallPerHost {
@@ -1414,7 +1863,7 @@ ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, 0, 0, err
 	}
 	out := make([]CapturedEndpoint, 0, len(byKey))
 	for _, e := range byKey {
@@ -1433,7 +1882,7 @@ ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 		}
 		return out[i].LastSeen.After(out[j].LastSeen)
 	})
-	return out, nil
+	return out, maxTS, rowsSeen, nil
 }
 
 type capturedBodyParam struct {
@@ -1486,16 +1935,25 @@ func extractSecurityRequestHeaders(reqHead string) []capturedBodyParam {
 	return out
 }
 
-// authCookieHintSubstrings identify real authentication/session cookies while
-// excluding analytics, consent, and WAF bot-management cookies (e.g. _ga,
-// visid_incap_*, __cf_bm, OptanonConsent) so public brochureware sites are never
-// misclassified as authenticated surfaces.
+// authCookieHintSubstrings are COMPOUND names matched as substrings of the
+// whole cookie name (TR-17): each is specific enough that containing it is
+// itself the credential signal. Bare hints ("auth", "token", "sess") are NOT
+// substrings — they match only as whole name segments split on [_.-], so
+// "author" and "tokenizer" no longer classify as auth cookies.
 var authCookieHintSubstrings = []string{
-	"sess", "jsessionid", "phpsessid", "asp.net_sessionid", "aspsessionid",
-	"auth", "token", "jwt", "bearer", "login", "logged_in", "userid", "user_id",
-	"account", "okta", "oidc", "sso", "idp", "xsrf", "csrf", "connect.sid",
-	"laravel_session", "rack.session", "sessionid", "remember", "access_token",
-	"refresh_token", "id_token", "wp-settings", "wordpress_logged_in", "sid",
+	"jsessionid", "phpsessid", "asp.net_sessionid", "aspsessionid",
+	"connect.sid", "laravel_session", "rack.session", "sessionid",
+	"logged_in", "wp-settings", "wordpress_logged_in",
+	"access_token", "refresh_token", "id_token", "user_id",
+}
+
+// authCookieHintSegments are single tokens that must appear as a complete
+// [_.-]-separated segment of the cookie name (TR-17 anchoring).
+var authCookieHintSegments = map[string]bool{
+	"sess": true, "session": true, "auth": true, "token": true, "jwt": true,
+	"bearer": true, "login": true, "userid": true, "account": true,
+	"okta": true, "oidc": true, "sso": true, "idp": true, "xsrf": true,
+	"csrf": true, "sid": true, "remember": true,
 }
 
 var nonAuthCookiePrefixes = []string{
@@ -1520,13 +1978,17 @@ func isAuthCookieName(rawName string) bool {
 		return true
 	}
 	for _, hint := range authCookieHintSubstrings {
-		if hint == "sid" {
-			if low == "sid" || strings.HasSuffix(low, "_sid") || strings.HasSuffix(low, ".sid") || strings.HasPrefix(low, "sid_") {
-				return true
-			}
-			continue
-		}
 		if strings.Contains(low, hint) {
+			return true
+		}
+	}
+	// Anchored segment match (TR-17): split on [_.-] and require a whole
+	// segment to equal a credential token, so "author"/"tokenizer" miss
+	// while "author_token"/"session_id" hit.
+	for _, seg := range strings.FieldsFunc(low, func(r rune) bool {
+		return r == '_' || r == '.' || r == '-'
+	}) {
+		if authCookieHintSegments[seg] {
 			return true
 		}
 	}
@@ -1619,7 +2081,9 @@ func mergeAuthScheme(existing, incoming string) string {
 // captured JSON, GraphQL, URL-encoded form, and multipart request bodies so
 // POST/PUT/PATCH surface enters canonical_inputs alongside URL query parameters.
 func extractRequestBodyParams(reqHead string, reqBody []byte) []capturedBodyParam {
-	if len(reqBody) == 0 || len(reqBody) > 256<<10 {
+	// TR-16: cap raised from 256KiB so spilled bodies (decoded from blobs,
+	// always >maxInlineBody) can be mined too; 2MiB bounds the JSON parse.
+	if len(reqBody) == 0 || len(reqBody) > maxParamMineBody {
 		return nil
 	}
 	ct := ""
@@ -1874,6 +2338,14 @@ func (t *Traffic) recordLocked(f *mproxy.Flow) {
 	url := f.Request.URL.String()
 	reqHead := fmt.Sprintf("%s %s %s\n%s", method, f.Request.URL.RequestURI(), f.Request.Proto, requestHeaderLines(f.Request))
 	respHead := fmt.Sprintf("HTTP %d\n%s", f.Response.StatusCode, headerLines(f.Response.Header))
+	// TR-8: hold the cross-instance index flock across spill + transaction so
+	// a second Traffic instance sharing this index cannot GC a blob between
+	// its spill and the blob_refs insert that makes it live. Lock order is
+	// always wmu -> index flock (gcBlobs follows the same order).
+	idxLock, _ := acquireIndexLock(t.dir)
+	if idxLock != nil {
+		defer idxLock.unlock()
+	}
 	// Bodies are spilled before the transaction opens: blob writes are filesystem
 	// work and must not sit inside the SQLite write lock.
 	spillStart := time.Now()
@@ -1934,19 +2406,30 @@ VALUES(?,?,?,?,?,?,?)`,
 
 	if t.fts {
 		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
-		if t.ftsq != nil {
-			if _, err := tx.Exec(`INSERT OR REPLACE INTO ex_fts_pending(rowid,id,content) VALUES(?,?,?)`, rowid, id, idx); err != nil {
-				log.Printf("[traffic] full-text pending write failed; recording the exchange without it: %v", err)
-				t.noteRecordFailure(err)
+		// TR-7: a failed pending insert must leave a retried outbox row in the
+		// same transaction, never a silently unindexed exchange. The counter
+		// is bumped either way so the loss window stays observable.
+		writePending := func() error {
+			_, err := tx.Exec(`INSERT OR REPLACE INTO ex_fts_pending(rowid,id,content) VALUES(?,?,?)`, rowid, id, idx)
+			if err == nil {
+				return nil
+			}
+			t.noteRecordFailure(err)
+			if _, oerr := tx.Exec(`INSERT OR REPLACE INTO ex_fts_outbox(rowid,id,content) VALUES(?,?,?)`, rowid, id, idx); oerr != nil {
+				log.Printf("[traffic] full-text pending AND outbox write failed; exchange recorded without index text: %v (outbox: %v)", err, oerr)
+				t.noteRecordFailure(oerr)
 			} else {
+				log.Printf("[traffic] full-text pending write failed; parked in outbox for retry: %v", err)
+			}
+			return err
+		}
+		if t.ftsq != nil {
+			if err := writePending(); err == nil {
 				job = &ftsJob{rowid: rowid, id: id}
 			}
 		} else if t.ftsPendingOnly {
 			// Secondary shared-index instance: pending rows only, never ex_fts.
-			if _, err := tx.Exec(`INSERT OR REPLACE INTO ex_fts_pending(rowid,id,content) VALUES(?,?,?)`, rowid, id, idx); err != nil {
-				log.Printf("[traffic] full-text pending write failed; recording the exchange without it: %v", err)
-				t.noteRecordFailure(err)
-			}
+			_ = writePending()
 		} else {
 			if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
 				log.Printf("[traffic] full-text index write failed; recording the exchange without it: %v", err)
@@ -1973,6 +2456,9 @@ type storedBody struct {
 	inline []byte
 	hash   string
 	index  string
+	// degraded marks a body whose blob spill failed: only a preview was
+	// stored, and the preview carries a visible truncation marker (TR-7).
+	degraded bool
 }
 
 // spill decides where one body lives. Small bodies stay inline. Large ones are
@@ -2000,15 +2486,23 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	// One bucket level (256 buckets) is enough to keep any single directory small;
 	// the store only ever holds bodies above maxInlineBody, deduplicated by hash.
 	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
+	// TR-7: a spill failure must never look like a clean preview. The stored
+	// preview is prefixed with a truncation marker naming the loss, the
+	// failure is counted for RecordingHealth, and the body is flagged degraded.
+	spillFailed := func(err error) storedBody {
+		log.Printf("[traffic] failed to spill blob %s (body truncated to preview): %v", h, err)
+		t.noteRecordFailure(err)
+		t.spillDegraded.Add(1)
+		marker := fmt.Sprintf("[truncated: blob spill failed sha256:%s (%v); only this preview was recorded, full %d-byte body lost]\n", h, err, len(body))
+		return storedBody{inline: append([]byte(marker), clipBytes(body, blobPreview)...), index: indexText(), degraded: true}
+	}
 	if err := os.MkdirAll(blobDir, 0o700); err != nil {
-		log.Printf("[traffic] failed to create blob directory: %v", err)
-		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+		return spillFailed(err)
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
 	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
 		if err := os.WriteFile(blobPath, body, 0o600); err != nil {
-			log.Printf("[traffic] failed to write blob %s: %v", h, err)
-			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
+			return spillFailed(err)
 		}
 	}
 	sb := storedBody{hash: h, index: indexText()}
@@ -2510,8 +3004,20 @@ FROM exchange_bodies b JOIN exchanges e ON e.id=b.id WHERE b.id=?`, id).
 	if strings.TrimSpace(rel) == "" {
 		return "", "", fmt.Errorf("exchange %s has no recorded body", id)
 	}
-	rb, _ := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
-	pb, _ := os.ReadFile(filepath.Join(t.dir, rel, "response.http"))
+	// TR-21: the legacy path comes from the index (historically unvalidated):
+	// it must stay inside the traffic dir, and read failures must surface
+	// instead of masquerading as empty bodies.
+	if !filepath.IsLocal(rel) {
+		return "", "", fmt.Errorf("traffic: invalid legacy path %q for exchange %s", rel, id)
+	}
+	rb, err := os.ReadFile(filepath.Join(t.dir, rel, "request.http"))
+	if err != nil {
+		return "", "", fmt.Errorf("traffic: read legacy request for %s: %w", id, err)
+	}
+	pb, err := os.ReadFile(filepath.Join(t.dir, rel, "response.http"))
+	if err != nil {
+		return "", "", fmt.Errorf("traffic: read legacy response for %s: %w", id, err)
+	}
 	return string(rb), string(pb), nil
 }
 
@@ -2594,32 +3100,44 @@ func (t *Traffic) Count() (int, error) {
 // than deleted by host. Returns rows deleted.
 func (t *Traffic) DeleteHost(host string) (int64, error) {
 	like := "%" + host + "%"
-	t.wmu.Lock()
-	defer t.wmu.Unlock()
-	// Resolved before the rows go away: with a substring match, the index is the
-	// only record of which host directories the filter actually hit.
-	legacy, err := t.hostTrees(`host LIKE ?`, like)
+	// TR-19: the writer lock covers only the index transaction + tree staging
+	// snapshot. Stage reaping and blob GC (filesystem walks that can take
+	// minutes on a large tree) run after it is released; gcBlobs re-acquires
+	// the TR-8 index flock so it cannot race a concurrent recorder's spill.
+	var stageDir string
+	n, err := func() (int64, error) {
+		t.wmu.Lock()
+		defer t.wmu.Unlock()
+		// Resolved before the rows go away: with a substring match, the index is the
+		// only record of which host directories the filter actually hit.
+		legacy, err := t.hostTrees(`host LIKE ?`, like)
+		if err != nil {
+			return 0, err
+		}
+		tx, err := t.db.Begin()
+		if err != nil {
+			return 0, err
+		}
+		defer tx.Rollback() //nolint:errcheck // no-op once committed
+		n, err := t.deleteWhere(tx, `host LIKE ?`, like)
+		if err != nil {
+			return 0, err
+		}
+		// Staged before the commit so a filesystem failure can still abort the whole
+		// deletion, and before gcBlobs so reference collection sees the correct live
+		// set — a staged tree is invisible to it.
+		var moves []stagedTrafficPath
+		stageDir, moves, err = t.stageTrees(legacy)
+		if err != nil {
+			return 0, errors.Join(err, restoreTrees(stageDir, moves))
+		}
+		if err := tx.Commit(); err != nil {
+			return 0, errors.Join(fmt.Errorf("commit traffic index deletion: %w", err), restoreTrees(stageDir, moves))
+		}
+		return n, nil
+	}()
 	if err != nil {
 		return 0, err
-	}
-	tx, err := t.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
-	n, err := t.deleteWhere(tx, `host LIKE ?`, like)
-	if err != nil {
-		return 0, err
-	}
-	// Staged before the commit so a filesystem failure can still abort the whole
-	// deletion, and before gcBlobs so reference collection sees the correct live
-	// set — a staged tree is invisible to it.
-	stageDir, moves, err := t.stageTrees(legacy)
-	if err != nil {
-		return 0, errors.Join(err, restoreTrees(stageDir, moves))
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, errors.Join(fmt.Errorf("commit traffic index deletion: %w", err), restoreTrees(stageDir, moves))
 	}
 	t.reapStage(stageDir)
 	if n > 0 {
@@ -2964,7 +3482,10 @@ type HostDeleteStage struct {
 	stageDir string
 	moves    []stagedTrafficPath
 	deleted  int64
-	done     bool
+	// mu serializes Commit/Rollback (TR-24): exactly one finish wins, so the
+	// writer lock is released exactly once even under concurrent callers.
+	mu   sync.Mutex
+	done bool
 }
 
 // Deleted reports the number of exchange rows selected by this stage.
@@ -2972,6 +3493,8 @@ func (s *HostDeleteStage) Deleted() int64 {
 	if s == nil {
 		return 0
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.deleted
 }
 
@@ -3213,7 +3736,12 @@ func pathWithin(root, candidate string) bool {
 
 // Rollback discards the staged deletion, leaving the traffic store untouched.
 func (s *HostDeleteStage) Rollback() error {
-	if s == nil || s.done {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
 		return nil
 	}
 	return s.rollbackLocked()
@@ -3240,7 +3768,12 @@ func (s *HostDeleteStage) rollbackLocked() error {
 // Commit makes the staged deletion permanent. SQLite is committed only after
 // the caller has committed its PostgreSQL task deletion.
 func (s *HostDeleteStage) Commit() error {
-	if s == nil || s.done {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
 		return nil
 	}
 	if err := s.tx.Commit(); err != nil {
@@ -3256,12 +3789,14 @@ func (s *HostDeleteStage) Commit() error {
 	// out of the live tree — which the staging rename already guaranteed.
 	s.traffic.reapStage(s.stageDir)
 	s.traffic.reclaim()
+	s.done = true
+	s.traffic.wmu.Unlock()
+	// TR-19: blob GC runs after the writer lock is released (it takes the
+	// TR-8 index flock itself), so a long GC walk cannot stall recording.
 	var errs []error
 	if err := s.traffic.gcBlobs(); err != nil {
 		errs = append(errs, fmt.Errorf("reclaim traffic blob: %w", err))
 	}
-	s.done = true
-	s.traffic.wmu.Unlock()
 	return errors.Join(errs...)
 }
 
@@ -3394,6 +3929,12 @@ func (t *Traffic) reclaimChunk(ctx context.Context, conn *sql.Conn, merges *int)
 // affected entries. Callers must hold wmu so this never races a concurrent
 // record() writing a fresh blob + reference.
 func (t *Traffic) gcBlobs() error {
+	// TR-8: GC must not delete a blob another instance just spilled whose
+	// blob_refs row has not committed yet. Callers hold wmu; the flock is
+	// taken after wmu everywhere (same order as recordLocked).
+	if lock, _ := acquireIndexLock(t.dir); lock != nil {
+		defer lock.unlock()
+	}
 	refs := make(map[string]struct{})
 	rows, err := t.db.Query(`SELECT DISTINCT hash FROM blob_refs`)
 	if err != nil {

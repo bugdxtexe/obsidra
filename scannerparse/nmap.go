@@ -77,7 +77,10 @@ func ParseNmapXML(data []byte) ([]Asset, []Finding, error) {
 		for _, port := range host.Ports {
 			portNum, _ := strconv.Atoi(port.PortID)
 			state := strings.ToLower(strings.TrimSpace(port.State.State))
-			if state == "" || state == "open" {
+			// TR-22: a missing state element is NOT open — partial nmap files
+			// must not mint assets (or vuln findings) for unknown ports.
+			isOpen := state == "open"
+			if isOpen {
 				product := strings.TrimSpace(port.Service.Product)
 				if extra := strings.TrimSpace(port.Service.Extra); extra != "" {
 					if product != "" {
@@ -96,9 +99,12 @@ func ParseNmapXML(data []byte) ([]Asset, []Finding, error) {
 					Hostnames: hostnames,
 				})
 			}
-			for _, script := range port.Scripts {
-				if f, ok := nmapVulnFinding(script, addr, portNum); ok {
-					findings = append(findings, f)
+			// TR-22: vuln scripts are gated on the port actually being open.
+			if isOpen {
+				for _, script := range port.Scripts {
+					if f, ok := nmapVulnFinding(script, addr, portNum); ok {
+						findings = append(findings, f)
+					}
 				}
 			}
 		}

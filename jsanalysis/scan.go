@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -92,6 +93,7 @@ type scanOutput struct {
 }
 
 func scanSecretsAndSinks(body []byte, sourceFile string) scanOutput {
+	lines := newLineIndex(body) // TR-15: one precompute for all findings
 	var out scanOutput
 	var covered [][2]int
 	overlaps := func(start, end int) bool {
@@ -132,7 +134,7 @@ func scanSecretsAndSinks(body []byte, sourceFile string) scanOutput {
 				"kind":        pattern.kind,
 				"source":      sourceFile,
 				"file":        sourceFile,
-				"line":        lineForOffset(body, valueStart),
+				"line":        lines.lineAt(valueStart),
 				"fingerprint": fingerprint,
 				"length":      valueEnd - valueStart,
 			})
@@ -174,7 +176,7 @@ func scanSecretsAndSinks(body []byte, sourceFile string) scanOutput {
 			entry := map[string]any{
 				"kind":        pattern.kind,
 				"file":        sourceFile,
-				"line":        lineForOffset(body, location[0]),
+				"line":        lines.lineAt(location[0]),
 				"fingerprint": fingerprint,
 			}
 			if label != "" {
@@ -186,7 +188,36 @@ func scanSecretsAndSinks(body []byte, sourceFile string) scanOutput {
 	return out
 }
 
+// lineIndex precomputes the byte offset of every line start so each lookup
+// is a binary search instead of an O(n) rescan (TR-15): a 16MiB bundle with
+// thousands of findings previously paid a full-body scan per finding.
+type lineIndex []int
+
+func newLineIndex(body []byte) lineIndex {
+	ix := lineIndex{0}
+	for i, c := range body {
+		if c == '\n' {
+			ix = append(ix, i+1)
+		}
+	}
+	return ix
+}
+
+// lineAt returns the 1-based line holding the given byte offset.
+func (ix lineIndex) lineAt(offset int) int {
+	if offset < 0 {
+		offset = 0
+	}
+	// First line start > offset; the line number is its index.
+	idx := sort.Search(len(ix), func(i int) bool { return ix[i] > offset })
+	if idx == 0 {
+		return 1
+	}
+	return idx
+}
+
 // lineForOffset returns the 1-based line holding the given byte offset.
+// Kept for one-off callers; hot paths precompute a lineIndex instead.
 func lineForOffset(body []byte, offset int) int {
 	line := 1
 	for i := 0; i < offset && i < len(body); i++ {

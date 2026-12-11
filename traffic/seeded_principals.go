@@ -115,14 +115,24 @@ func parseSeededPrincipalBodies(reqBody, respBody []byte) (string, string) {
 		}
 	}
 	if code == "" {
-		for _, re := range oracleBodyPatterns {
-			if m := re.FindSubmatch(respBody); m != nil {
-				code = strings.ToLower(strings.TrimSpace(string(m[1])))
-				if code == "" {
-					code = "already_registered"
-				}
-				break
+		for i, re := range oracleBodyPatterns {
+			m := re.FindSubmatch(respBody)
+			if m == nil {
+				continue
 			}
+			if i == 0 {
+				// Pattern 1 group 1 IS the oracle code (email_taken, ...).
+				code = strings.ToLower(strings.TrimSpace(string(m[1])))
+			} else {
+				// TR-17: pattern 2 group 1 is the NOUN ("email", "username"),
+				// not a code — the old code stored e.g. OracleCode="email".
+				// The prose oracle means already_registered.
+				code = "already_registered"
+			}
+			if code == "" {
+				code = "already_registered"
+			}
+			break
 		}
 	}
 	if code == "" {

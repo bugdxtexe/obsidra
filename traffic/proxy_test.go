@@ -84,19 +84,43 @@ func TestProxyAddr(t *testing.T) {
 	}
 }
 
+// serveConnectProbe accepts connections and answers HTTP CONNECT with 200,
+// the minimum a real HTTP upstream must do to pass the TR-2 handshake probe.
+func serveConnectProbe(ln net.Listener) {
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 1024)
+				_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+				if _, err := c.Read(buf); err != nil {
+					return
+				}
+				_, _ = c.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
+				time.Sleep(50 * time.Millisecond)
+			}(c)
+		}
+	}()
+}
+
 func TestUpstreamProxyFailoverAndAutoRecovery(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 	addr := ln.Addr().String()
+	serveConnectProbe(ln)
 	tr := &Traffic{}
 	tr.SetUpstreamFailOpen(true)
 	if err := tr.SetUpstreamProxy("http://" + addr); err != nil {
 		t.Fatalf("SetUpstreamProxy: %v", err)
 	}
 
-	// 1. Upstream listener is alive -> returns the configured proxy URL.
+	// 1. Upstream answering CONNECT is alive -> returns the configured proxy URL.
 	if got := tr.healthyUpstream(); got == nil || got.Host != addr {
 		t.Fatalf("healthyUpstream when alive = %v, want %s", got, addr)
 	}
@@ -115,6 +139,7 @@ func TestUpstreamProxyFailoverAndAutoRecovery(t *testing.T) {
 		t.Skipf("could not rebind %s for recovery check: %v", addr, err)
 	}
 	defer ln2.Close()
+	serveConnectProbe(ln2)
 	tr.invalidateUpstreamHealth()
 	if got := tr.healthyUpstream(); got == nil || got.Host != addr {
 		t.Fatalf("healthyUpstream after recovery = %v, want %s", got, addr)

@@ -32,10 +32,10 @@ type ModuleSummary struct {
 }
 
 const (
-	maxUnpackedModules     = 120
-	maxSectionTargetLines  = 260
-	maxSectionHardLines    = 360
-	maxWebpackScanBytes    = 2 << 20
+	maxUnpackedModules    = 120
+	maxSectionTargetLines = 260
+	maxSectionHardLines   = 360
+	maxWebpackScanBytes   = 2 << 20
 )
 
 var (
@@ -188,6 +188,7 @@ func splitWebpackModules(beautified []byte) []LogicalModule {
 		return nil
 	}
 	var out []LogicalModule
+	lineIx := newLineIndex(src) // TR-15
 	lastEnd := 0
 	for _, m := range matches {
 		if len(out) >= maxUnpackedModules {
@@ -212,8 +213,8 @@ func splitWebpackModules(beautified []byte) []LogicalModule {
 		} else if m[4] >= 0 && m[5] > m[4] {
 			modID = string(src[m[4]:m[5]])
 		}
-		startLine := lineForOffset(src, m[0])
-		endLine := lineForOffset(src, closeBrace)
+		startLine := lineIx.lineAt(m[0])
+		endLine := lineIx.lineAt(closeBrace)
 		out = append(out, LogicalModule{
 			Name:      "webpack:" + modID,
 			Kind:      "webpack_module",

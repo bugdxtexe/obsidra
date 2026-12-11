@@ -17,6 +17,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	actool "obsidra-sdk/tool"
@@ -55,6 +56,63 @@ const (
 // jsProtectedSHAName is the only file name shape the protected task root
 // holds: the body's own SHA-256 plus the .js suffix.
 var jsProtectedSHAName = regexp.MustCompile(`^[0-9a-f]{64}\.js$`)
+
+// TR-9: per-task export watermarks + lazy-fetch negative cache, process-local
+// (the discovery loop is a single goroutine; the pipeline tool may race it,
+// hence the mutexes).
+var (
+	jsExportWatermarkMu sync.Mutex
+	jsExportWatermarks  = map[int64]int64{}
+	jsLazyMissMu        sync.Mutex
+	jsLazyMisses        = map[string]time.Time{}
+)
+
+const jsLazyMissTTL = 30 * time.Minute
+
+func jsWatermarkFor(taskID int64) int64 {
+	jsExportWatermarkMu.Lock()
+	defer jsExportWatermarkMu.Unlock()
+	return jsExportWatermarks[taskID]
+}
+
+func jsAdvanceWatermark(taskID, wm int64) {
+	if taskID <= 0 || wm <= 0 {
+		return
+	}
+	jsExportWatermarkMu.Lock()
+	defer jsExportWatermarkMu.Unlock()
+	if wm > jsExportWatermarks[taskID] {
+		jsExportWatermarks[taskID] = wm
+	}
+}
+
+func jsLazyMissRecent(url string) bool {
+	jsLazyMissMu.Lock()
+	defer jsLazyMissMu.Unlock()
+	exp, ok := jsLazyMisses[url]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(jsLazyMisses, url)
+		return false
+	}
+	return true
+}
+
+func jsMarkLazyMiss(url string) {
+	jsLazyMissMu.Lock()
+	defer jsLazyMissMu.Unlock()
+	if len(jsLazyMisses) > 8192 {
+		now := time.Now()
+		for k, exp := range jsLazyMisses {
+			if now.After(exp) {
+				delete(jsLazyMisses, k)
+			}
+		}
+	}
+	jsLazyMisses[url] = time.Now().Add(jsLazyMissTTL)
+}
 
 // jsTools builds the synchronous JavaScript pipeline and reverse-engineering workbench host tools.
 func (s *Server) jsTools() []actool.CoreTool {
@@ -318,6 +376,13 @@ func (s *Server) autoRunTaskJSPipeline(ctx context.Context, taskID, expID int64,
 	if trow, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok && trow != nil && trow.CreatedAt > 0 {
 		sinceTS = trow.CreatedAt
 	}
+	// TR-9 watermark: never re-export from task creation every cycle. The
+	// floor is the per-task watermark from the last auto export (records are
+	// also deduped by SHA in the loop below, but the traffic-side negative
+	// cache only covers rejected candidates, not analyzed duplicates).
+	if wm := jsWatermarkFor(taskID); wm > sinceTS {
+		sinceTS = wm
+	}
 	records, err := s.m.Traffic().ExportJavaScriptScoped(ctx, limit, s.protectedJSDir(taskID), hostSuffixes, sinceTS)
 	if err != nil {
 		records = nil
@@ -326,6 +391,25 @@ func (s *Server) autoRunTaskJSPipeline(ctx context.Context, taskID, expID int64,
 	// blocks from captured in-scope HTML pages.
 	if inlineRecs, ierr := s.m.Traffic().ExportInlineScriptsScoped(ctx, limit, s.protectedJSDir(taskID), hostSuffixes, sinceTS); ierr == nil && len(inlineRecs) > 0 {
 		records = append(records, inlineRecs...)
+	}
+	if len(records) > 0 {
+		// Export is DESC by ts: a full page means older candidates remain,
+		// so the watermark re-enters at the oldest exported ts (inclusive);
+		// a short page means the window drained, so advance past the newest.
+		var minTS, maxTS int64
+		for i, rec := range records {
+			if i == 0 || rec.TS < minTS {
+				minTS = rec.TS
+			}
+			if i == 0 || rec.TS > maxTS {
+				maxTS = rec.TS
+			}
+		}
+		if len(records) >= limit {
+			jsAdvanceWatermark(taskID, minTS)
+		} else {
+			jsAdvanceWatermark(taskID, maxTS+1)
+		}
 	}
 	if len(records) == 0 {
 		// Even if no new raw JS arrived, run bounded background deep RE on any pending first-party bundles.
@@ -557,6 +641,11 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 		if seen > 0 {
 			continue
 		}
+		// TR-9: a URL that 404'd (missing .js.map probes are the common case)
+		// stays negative-cached so every discovery cycle does not refetch it.
+		if jsLazyMissRecent(rawURL) {
+			continue
+		}
 		req, rerr := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 		if rerr != nil {
 			continue
@@ -567,6 +656,10 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 		}
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<20))
 		resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound {
+			jsMarkLazyMiss(rawURL)
+			continue
+		}
 		fetched++
 	}
 }

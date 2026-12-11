@@ -91,17 +91,48 @@ func inferCallSiteMethod(js []byte, matchStart, matchEnd int) string {
 	if preStart < 0 {
 		preStart = 0
 	}
-	if m := prefixVerbRE.FindSubmatch(js[preStart:matchStart]); len(m) == 2 {
+	// TR-10: never attribute a verb across a statement boundary. The prefix
+	// window starts after the last ';' before the literal, and the suffix
+	// window ends at the first ';' after it.
+	pre := js[preStart:matchStart]
+	if idx := lastIndexByte(pre, ';'); idx >= 0 {
+		pre = pre[idx+1:]
+	}
+	if m := prefixVerbRE.FindSubmatch(pre); len(m) == 2 {
 		return strings.ToUpper(string(m[1]))
 	}
 	sufEnd := matchEnd + 220
 	if sufEnd > len(js) {
 		sufEnd = len(js)
 	}
-	if m := suffixVerbRE.FindSubmatch(js[matchEnd:sufEnd]); len(m) == 2 {
+	suf := js[matchEnd:sufEnd]
+	if idx := indexByte(suf, ';'); idx >= 0 {
+		suf = suf[:idx]
+	}
+	if m := suffixVerbRE.FindSubmatch(suf); len(m) == 2 {
 		return strings.ToUpper(string(m[1]))
 	}
-	return "GET"
+	// TR-10: no evidenced verb -> empty method. Inventing GET promoted
+	// every bare route string to a GET endpoint the body never called.
+	return ""
+}
+
+func lastIndexByte(b []byte, c byte) int {
+	for i := len(b) - 1; i >= 0; i-- {
+		if b[i] == c {
+			return i
+		}
+	}
+	return -1
+}
+
+func indexByte(b []byte, c byte) int {
+	for i, x := range b {
+		if x == c {
+			return i
+		}
+	}
+	return -1
 }
 
 func normalizeRouteWithHostAndQuery(raw, defaultHost, baseDir string) (host, normPath string, queryKeys []string) {
