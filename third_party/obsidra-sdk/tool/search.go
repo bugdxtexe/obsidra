@@ -246,7 +246,7 @@ func runGrep(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 	typeGlobs := rgTypeGlobs(in.Type)
 	var results []grepHit
 	scan := func(p, base string) {
-		fh := scanFile(p, base, re, mode, showLines, in.Multiline, before, after)
+		fh := scanFile(p, base, re, mode, showLines, in.Multiline, before, after, sandboxRoot(tc))
 		if fh != nil {
 			results = append(results, *fh)
 		}
@@ -404,11 +404,11 @@ type grepHit struct {
 	count int
 }
 
-func scanFile(path, base string, re *regexp.Regexp, mode string, showLines, multiline bool, before, after int) *grepHit {
+func scanFile(path, base string, re *regexp.Regexp, mode string, showLines, multiline bool, before, after int, root string) *grepHit {
 	if li, err := os.Lstat(path); err != nil || li.Mode()&fs.ModeSymlink != 0 {
 		return nil // GD-4: symlink entries are never read by the Go fallback
 	}
-	data, err := openRead(path)
+	data, err := openReadRooted(path, root) // GD-15: rooted open, parent swaps cannot redirect the read outside the sandbox root
 	if err != nil || isBinary(data) {
 		return nil
 	}

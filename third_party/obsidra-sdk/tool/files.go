@@ -10,12 +10,19 @@ import (
 	"strings"
 )
 
-// verifyOpenedMatchesPath is the GD-15 TOCTOU guard for reads: resolvePathE
-// (inside the sandbox root) runs before the open, and an attacker who controls
-// the work dir can swap a path component for a symlink in between. Opening
-// first and then comparing the opened file's identity (os.SameFile) against a
-// fresh Stat of the path detects that swap — the fd we read is not the file
-// the path now names — so the read fails instead of following the plant.
+// verifyOpenedMatchesPath is one layer of the GD-15 TOCTOU guard for reads:
+// resolvePathE (inside the sandbox root) runs before the open, and an
+// attacker who controls the work dir can swap a path component for a symlink
+// in between. Opening first and then comparing the opened file's identity
+// (os.SameFile) against a fresh Stat of the path detects a swap that lands
+// between the open and this check — the fd we read is not the file the path
+// now names — so the read fails instead of following the plant.
+//
+// Honest limit: a parent swap that lands BEFORE the open and persists
+// through this check passes SameFile, because Stat follows the same swapped
+// path the open did. On linux the rooted open (openReadRooted → openat2
+// RESOLVE_BENEATH) closes that pre-open window in-kernel; on other platforms
+// and unrooted calls it remains the documented residual.
 func verifyOpenedMatchesPath(f *os.File, path string) error {
 	opened, err := f.Stat()
 	if err != nil {
@@ -32,9 +39,21 @@ func verifyOpenedMatchesPath(f *os.File, path string) error {
 }
 
 // openRead opens path, verifies the opened inode still matches the path, and
-// returns its contents.
+// returns its contents. Unrooted: callers without a sandbox root keep the
+// path-based open (final-component follows are already confined by
+// resolvePathE's check where a root exists).
 func openRead(path string) ([]byte, error) {
-	f, err := os.Open(path)
+	return openReadRooted(path, "")
+}
+
+// openReadRooted is openRead anchored at the sandbox root when one is known:
+// on linux the open is openat2(RESOLVE_BENEATH) relative to the root fd, so
+// a parent symlink swapped in after resolvePathE cannot redirect the read
+// outside the root. A final-component symlink is followed only while it
+// resolves beneath the root (reads keep their historical semantics there);
+// on non-linux platforms it degrades to the plain open.
+func openReadRooted(path, root string) ([]byte, error) {
+	f, err := openFileRooted(path, os.O_RDONLY, 0o644, root, false)
 	if err != nil {
 		return nil, err
 	}
@@ -45,14 +64,41 @@ func openRead(path string) ([]byte, error) {
 	return io.ReadAll(f)
 }
 
+// openFileNoFollow opens path refusing a final-component symlink (see
+// openFileRooted). Kept for unrooted callers; rooted callers use
+// openFileNoFollowRooted.
+func openFileNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
+	return openFileRooted(path, flag, perm, "", true)
+}
+
+// openFileNoFollowRooted is openFileNoFollow anchored at the sandbox root
+// when one is known: on linux the open is openat2(RESOLVE_BENEATH) relative
+// to the root fd with O_NOFOLLOW, so neither a final-component symlink nor a
+// parent-directory symlink swapped in after resolvePathE can redirect the
+// open outside the root. On non-linux platforms the root cannot anchor the
+// open and this degrades to the final-component-only protection.
+func openFileNoFollowRooted(path string, flag int, perm os.FileMode, root string) (*os.File, error) {
+	return openFileRooted(path, flag, perm, root, true)
+}
+
 // writeFileNoFollow is the GD-15 write-side guard (files.go's counterpart to
 // openRead): it writes through an O_NOFOLLOW fd (see openFileNoFollow), so a
 // final-component symlink swapped in after resolvePathE cannot redirect the
 // write outside the checked path. Overwrite of a regular file and creation
 // of a new file keep os.WriteFile semantics; only the symlink follow is
-// removed. Parent-dir component swaps remain a documented residual.
+// removed.
 func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
-	f, err := openFileNoFollow(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
+	return writeFileNoFollowRooted(path, data, perm, "")
+}
+
+// writeFileNoFollowRooted is writeFileNoFollow anchored at the sandbox root
+// when one is known (linux: openat2 RESOLVE_BENEATH + O_NOFOLLOW — parent
+// swaps escaping the root are refused in the same syscall as the open).
+// Residual on non-linux platforms and pre-openat2 kernels: parent-dir
+// component swaps after resolvePathE remain possible; a pre-planted
+// escaping parent symlink is still refused earlier by resolvePathE.
+func writeFileNoFollowRooted(path string, data []byte, perm os.FileMode, root string) error {
+	f, err := openFileNoFollowRooted(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm, root)
 	if err != nil {
 		return err
 	}
@@ -108,7 +154,7 @@ func runRead(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if info.IsDir() {
 		return Errorf(fmt.Sprintf("Error: %s is a directory, not a file. Use LS or Glob to list its contents.", in.FilePath)), nil
 	}
-	data, err := openRead(path) // GD-15: open-then-verify, no check-then-open gap
+	data, err := openReadRooted(path, sandboxRoot(tc)) // GD-15: rooted open-then-verify, no check-then-open gap
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
@@ -232,8 +278,8 @@ func runWrite(_ context.Context, input json.RawMessage, tc *ToolContext) (Result
 	existed := false
 	// Lstat, not Stat: a symlink final component is refused here for a clear
 	// message (dangling links included — Stat would miss those entirely).
-	// The race-proof half is writeFileNoFollow's O_NOFOLLOW open below; this
-	// check alone would still leave a check-to-open window.
+	// The race-proof half is writeFileNoFollowRooted's anchored open below;
+	// this check alone would still leave a check-to-open window.
 	if info, err := os.Lstat(path); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return Errorf(fmt.Sprintf("Error writing %s: refusing to write through a symlink: %s", in.FilePath, path)), nil
@@ -244,11 +290,17 @@ func runWrite(_ context.Context, input json.RawMessage, tc *ToolContext) (Result
 		existed = true
 	}
 	if dir := filepath.Dir(path); dir != "" {
+		// Residual: MkdirAll is path-based — a parent swapped to an escaping
+		// symlink between resolvePathE and here could create directories
+		// outside the root. The file open below is root-anchored on linux
+		// and refuses the escape, so no file content lands outside; only
+		// empty 0700 directories could be created (pre-planted escaping
+		// parents are refused by resolvePathE before this point).
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return Errorf(fmt.Sprintf("Error creating directory: %v", err)), nil
 		}
 	}
-	if err := writeFileNoFollow(path, []byte(in.Content), 0o600); err != nil {
+	if err := writeFileNoFollowRooted(path, []byte(in.Content), 0o600, sandboxRoot(tc)); err != nil {
 		return Errorf(fmt.Sprintf("Error writing %s: %v", in.FilePath, err)), nil
 	}
 	OwnSandboxTree(path, tc.Env)
@@ -301,7 +353,7 @@ func runEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	// symlink swapped in between the read and the write; writing through
 	// the verified fd makes that swap harmless — we write the inode we
 	// read, never whatever the path names later.
-	f, err := openFileNoFollow(path, os.O_RDWR, 0o644)
+	f, err := openFileNoFollowRooted(path, os.O_RDWR, 0o644, sandboxRoot(tc))
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}

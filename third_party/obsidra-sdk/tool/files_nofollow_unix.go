@@ -1,4 +1,4 @@
-//go:build unix
+//go:build unix && !linux
 
 package tool
 
@@ -9,19 +9,22 @@ import (
 	"syscall"
 )
 
-// openFileNoFollow opens path with O_NOFOLLOW: if the final component is a
-// symlink the open fails (ELOOP) instead of following it, so a symlink
-// swapped in after resolvePathE's checks cannot redirect a Write/Edit.
-// Regular-file overwrite and new-file creation are unaffected.
+// openFileRooted on non-linux unix (darwin has no openat2): the root
+// argument is accepted for signature parity with the linux implementation
+// but cannot anchor the open here, so this is the plain path-based open —
+// O_NOFOLLOW covers only the final component when noFollowFinal is set.
 //
-// Residual (all platforms): O_NOFOLLOW covers only the final component.
-// A symlink swapped into a parent directory still redirects the open;
-// closing that needs fd-relative resolution (openat2-style), which is out
-// of scope here.
-func openFileNoFollow(path string, flag int, perm os.FileMode) (*os.File, error) {
-	f, err := os.OpenFile(path, flag|syscall.O_NOFOLLOW, perm)
+// Residual (darwin/other-unix): a parent-directory symlink swapped in after
+// resolvePathE's check still redirects the open. A pre-planted escaping
+// parent symlink is refused earlier by resolvePathE/pathWithin; only the
+// swap-after-check window remains, and it closes only on linux.
+func openFileRooted(path string, flag int, perm os.FileMode, _ string, noFollowFinal bool) (*os.File, error) {
+	if noFollowFinal {
+		flag |= syscall.O_NOFOLLOW
+	}
+	f, err := os.OpenFile(path, flag, perm)
 	if err != nil {
-		if errors.Is(err, syscall.ELOOP) {
+		if noFollowFinal && errors.Is(err, syscall.ELOOP) {
 			return nil, fmt.Errorf("refusing to follow symlink: %s: %w", path, err)
 		}
 		return nil, err
