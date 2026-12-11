@@ -105,7 +105,11 @@ real-provider latency), insight suite panic (nil deref in test → guards; store
 board-wide tests), ingest/JS-promotion fixture rot vs the intentional AddAutoScope gate (seed
 authorized scope in fixtures), canonical-ingest fake-driver exclusion branch, JS-restore global
 orphan count, capture-downgrade fake recorder Traffic contract, admission revival (SV-12 ordering),
-pollster truncated-listing fall-through (IN-20 regression), naabu flake (3s ctx + swallowed error).
+pollster truncated-listing fall-through (IN-20 regression), naabu flake (3s ctx + swallowed error),
+and the intermittent full-suite `panic: assignment to entry in nil map` at `Planner.todoFor`
+(zero-value Planner from struct-literal factories; `p.todos` never lazy-initialized unlike
+`nextRound`/blindspot — fixed by lazy-init in `todoFor`, commit `e176580`, regression test
+`TestPlannerTodoForZeroValue`; full server suite then green with zero panics, 146.5s).
 **Verification (fresh, this pass):** `go build ./...`/`go vet ./...` clean; PG suites PASS — db
 (schema v47→48 migration on existing DB), agent, guard, intercept, traffic, jsanalysis, ingest,
 recon, server (**full suite green**, 194s; insight board tests skip on the shared dev DB by design);
