@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import type { InsightStatus } from "@/lib/types";
 
@@ -45,13 +46,13 @@ export function useInsightRun(onSettled: (status: InsightStatus) => void) {
   }, [refresh]);
 
   const running = status?.running === true;
-  React.useEffect(() => {
-    if (!running) return;
-    const timer = window.setInterval(() => {
-      void refresh();
-    }, POLL_MS);
-    return () => window.clearInterval(timer);
-  }, [running, refresh]);
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      await refresh();
+    },
+    { intervalMs: POLL_MS, immediate: false, enabled: running },
+  );
 
   return { status, refresh, markStarted };
 }

@@ -32,6 +32,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { usePolling } from "@/hooks/use-polling";
 import { useProgramFeedArrivals } from "@/hooks/use-program-feed";
 import { api } from "@/lib/api";
 import { type SummaryTone, summaryItems } from "@/lib/program-new";
@@ -444,9 +445,7 @@ function CredentialsSheet({
               </Field>
             )}
             <Field>
-              <FieldLabel htmlFor={tokenId}>
-                {isBugcrowd ? "Legacy session cookie (optional)" : "API token"}
-              </FieldLabel>
+              <FieldLabel htmlFor={tokenId}>{isBugcrowd ? "Legacy session cookie (optional)" : "API token"}</FieldLabel>
               <Input
                 id={tokenId}
                 type="password"
@@ -689,6 +688,7 @@ export default function ProgramsPage() {
 
   // Keeps the relative "last poll" labels and the next-poll countdown moving
   // without polling the backend for them.
+  // Intentional local tick: re-renders relative-time labels only, never fetches (FE-6 guard).
   React.useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 10000);
     return () => window.clearInterval(timer);
@@ -744,11 +744,13 @@ export default function ProgramsPage() {
 
   // A running poll finishes in the background; refresh the inventory while one
   // is in flight instead of asking the operator to reload.
-  React.useEffect(() => {
-    if (!busy) return;
-    const timer = window.setInterval(() => void load("reset"), 5000);
-    return () => window.clearInterval(timer);
-  }, [busy, load]);
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      await load("reset");
+    },
+    { intervalMs: 5000, enabled: busy },
+  );
 
   // A poll that just finished may have added assets, so the news panel reloads when busy ends.
   const wasBusy = React.useRef(false);

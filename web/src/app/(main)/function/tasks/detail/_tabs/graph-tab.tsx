@@ -7,6 +7,7 @@ import { RefreshCwIcon } from "lucide-react";
 import { ExplorationGraph } from "@/components/exploration-graph";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import type { Edge, TaskNode } from "@/lib/types";
 
@@ -45,14 +46,18 @@ export function GraphTab({ taskId }: { taskId: string }) {
     [taskId],
   );
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: load identity changes with taskId; the reset must run per task.
   React.useEffect(() => {
     sigRef.current = ""; // Task changed: force the next refresh
-    load();
-    const timer = setInterval(() => load(false), 5000);
-    return () => {
-      clearInterval(timer);
-    };
   }, [load]);
+
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      load(false);
+    },
+    { intervalMs: 5000 },
+  );
 
   const runningCount = nodes.filter((n) => !n.inherited && n.type === "intent" && n.state === "running").length;
   const findingCount = nodes.filter((n) => n.type === "finding").length;
@@ -77,13 +82,7 @@ export function GraphTab({ taskId }: { taskId: string }) {
             </span>
           )}
         </div>
-        <Button
-          size="sm"
-          variant="ghost"
-          className="h-6 px-2 text-xs"
-          disabled={refreshing}
-          onClick={() => load(true)}
-        >
+        <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" disabled={refreshing} onClick={() => load(true)}>
           <RefreshCwIcon className={`size-3 ${refreshing ? "animate-spin" : ""}`} />
           Refresh
         </Button>

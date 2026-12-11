@@ -18,6 +18,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import type { CanonicalHypothesis, CanonicalInput, CanonicalRoute, CanonicalSurfaceData } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -26,8 +27,10 @@ const METHOD_STYLES: Record<string, string> = {
   GET: "bg-emerald-500/15 text-emerald-700 shadow-[0_0_10px_-2px_rgb(0_255_163/0.5)] dark:text-emerald-300 border-emerald-400/40",
   POST: "bg-blue-500/15 text-blue-700 shadow-[0_0_10px_-2px_rgb(59_130_246/0.55)] dark:text-blue-300 border-blue-400/40",
   PUT: "bg-amber-500/15 text-amber-700 shadow-[0_0_10px_-2px_rgb(255_154_61/0.55)] dark:text-amber-300 border-amber-400/40",
-  PATCH: "bg-violet-500/15 text-violet-700 shadow-[0_0_10px_-2px_rgb(168_85_247/0.55)] dark:text-violet-300 border-violet-400/40",
-  DELETE: "bg-rose-500/15 text-rose-700 shadow-[0_0_10px_-2px_rgb(255_56_96/0.6)] dark:text-rose-300 border-rose-400/40",
+  PATCH:
+    "bg-violet-500/15 text-violet-700 shadow-[0_0_10px_-2px_rgb(168_85_247/0.55)] dark:text-violet-300 border-violet-400/40",
+  DELETE:
+    "bg-rose-500/15 text-rose-700 shadow-[0_0_10px_-2px_rgb(255_56_96/0.6)] dark:text-rose-300 border-rose-400/40",
   OPTIONS: "bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/30",
 };
 
@@ -105,11 +108,13 @@ export function CanonicalSurfaceCard({ taskId }: { taskId: string }) {
     [taskId],
   );
 
-  React.useEffect(() => {
-    void load(false);
-    const timer = setInterval(() => void load(false), 6000);
-    return () => clearInterval(timer);
-  }, [load]);
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      await load(false);
+    },
+    { intervalMs: 6000 },
+  );
 
   const inputsByRoute = React.useMemo(() => {
     const map = new Map<number, CanonicalInput[]>();
@@ -262,7 +267,9 @@ export function CanonicalSurfaceCard({ taskId }: { taskId: string }) {
                       onClick={() => setLocationFilter((cur) => (cur === loc ? null : loc))}
                       className={cn(
                         "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px] transition-all",
-                        active ? meta.color + " font-semibold ring-1 ring-primary/40" : "bg-background hover:bg-accent/50",
+                        active
+                          ? meta.color + " font-semibold ring-1 ring-primary/40"
+                          : "bg-background hover:bg-accent/50",
                       )}
                     >
                       <span className={cn("size-2 rounded-full", meta.bar)} />

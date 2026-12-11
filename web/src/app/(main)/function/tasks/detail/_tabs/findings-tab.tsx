@@ -13,6 +13,7 @@ import { StatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger } from "@/components/ui/select";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import { statusMeta } from "@/lib/status";
@@ -73,7 +74,11 @@ function TriageExplain({ f }: { f: Finding }) {
           .split("\n")
           .map((line) => line.replace(/^[-\s]+/, "").trim())
           .filter(Boolean);
-  const summary = headline.split("\n").find((line) => line.trim() !== "")?.trim() ?? "";
+  const summary =
+    headline
+      .split("\n")
+      .find((line) => line.trim() !== "")
+      ?.trim() ?? "";
   const duplicate = f.status === "duplicate";
   const label =
     f.status === "duplicate"
@@ -281,28 +286,31 @@ export function FindingsTab({ taskId }: { taskId: string }) {
     "desc",
   );
 
-  React.useEffect(() => {
-    let active = true;
-    const load = () => {
-      api
-        .findings(taskId)
-        .then((fs) => {
-          if (active) setFindings(fs);
-        })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
-        })
-        .finally(() => {
-          if (active) setLoaded(true);
-        });
-    };
-    load();
-    const t = setInterval(load, 3000);
-    return () => {
-      active = false;
-      clearInterval(t);
-    };
+  const load = React.useCallback(() => {
+    api
+      .findings(taskId)
+      .then((fs) => {
+        setFindings(fs);
+      })
+      .catch(() => {
+        // Keep the last successful snapshot during transient refresh failures.
+      })
+      .finally(() => {
+        setLoaded(true);
+      });
   }, [taskId]);
+
+  React.useEffect(() => {
+    load();
+  }, [load]);
+
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      load();
+    },
+    { intervalMs: 3000, immediate: false },
+  );
 
   const onStatus = React.useCallback(async (f: Finding, next: FindingStatus) => {
     if (f.inherited || !f.finding_id || next === f.status) return;

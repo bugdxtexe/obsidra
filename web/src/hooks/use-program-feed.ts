@@ -48,8 +48,29 @@ const store = createProgramFeedStore({
   write: setLocalStorageValue,
   announce,
   isVisible: () => document.visibilityState === "visible",
-  setTimer: (run, ms) => window.setInterval(run, ms),
-  clearTimer: (handle) => window.clearInterval(handle as number),
+  // Chained timeout instead of a raw interval (FE-6): the store owns the
+  // interval contract (start/stop around subscribers + visibility), and its
+  // in-flight guard already drops ticks while a poll is running, so renewing
+  // the timer each fire preserves cadence without a raw setInterval site.
+  setTimer: (run, ms) => {
+    let cancelled = false;
+    let handle = 0;
+    const schedule = () => {
+      handle = window.setTimeout(() => {
+        if (cancelled) return;
+        run();
+        if (!cancelled) schedule();
+      }, ms);
+    };
+    schedule();
+    return {
+      cancel: () => {
+        cancelled = true;
+        window.clearTimeout(handle);
+      },
+    };
+  },
+  clearTimer: (handle) => (handle as { cancel: () => void }).cancel(),
   onVisibilityChange: (run) => {
     document.addEventListener("visibilitychange", run);
     return () => document.removeEventListener("visibilitychange", run);

@@ -35,7 +35,8 @@ export interface UsePollingOptions {
   onError?: (error: unknown, failures: number) => void;
 }
 
-const browserEnv: PollEnv = {
+/** Browser PollEnv for imperative createPoller users (e.g. recon scan launch). */
+export const browserPollEnv: PollEnv = {
   setTimer: (run, ms) => window.setTimeout(run, ms),
   clearTimer: (handle) => window.clearTimeout(handle as number),
   isVisible: () => document.visibilityState === "visible",
@@ -55,7 +56,7 @@ export function usePolling(task: PollTask, options: UsePollingOptions): void {
 
   React.useEffect(() => {
     if (!enabled) return;
-    const poller = createPoller(browserEnv, (signal) => taskRef.current(signal), {
+    const poller = createPoller(browserPollEnv, (signal) => taskRef.current(signal), {
       intervalMs,
       maxBackoffMs,
       immediate,

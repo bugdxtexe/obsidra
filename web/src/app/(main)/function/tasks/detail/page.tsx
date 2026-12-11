@@ -47,6 +47,7 @@ import { SidebarTrigger } from "@/components/ui/sidebar";
 import { Spinner } from "@/components/ui/spinner";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import type { LLMProfile, Task } from "@/lib/types";
 
@@ -257,6 +258,7 @@ function TaskDetailInner() {
   }
 
   React.useEffect(() => {
+    // Intentional local tick: drives the elapsed-time clock display only, never fetches (FE-6 guard).
     const ticker = setInterval(() => {
       setNowUnix(Math.floor(Date.now() / 1000));
     }, 1000);
@@ -270,24 +272,28 @@ function TaskDetailInner() {
       .catch(() => setProfiles([]));
   }, []);
 
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .interceptTask(id)
-        .then((rows) => {
-          if (alive) setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
+  const loadInterceptCount = React.useCallback(() => {
+    api
+      .interceptTask(id)
+      .then((rows) => {
+        setInterceptPendingCount(rows.filter((r) => r.status === "pending").length);
+      })
+      .catch(() => {
+        // Polling is best-effort; the next poll retries automatically.
+      });
   }, [id]);
+
+  React.useEffect(() => {
+    loadInterceptCount();
+  }, [loadInterceptCount]);
+
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      loadInterceptCount();
+    },
+    { intervalMs: 5000, immediate: false },
+  );
 
   const taskLoadInFlight = React.useRef<string | null>(null);
   const statsInFlight = React.useRef<string | null>(null);
@@ -380,9 +386,15 @@ function TaskDetailInner() {
   }, [id]);
   React.useEffect(() => {
     load();
-    const timer = setInterval(load, 5000);
-    return () => clearInterval(timer);
   }, [load]);
+
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      load();
+    },
+    { intervalMs: 5000, immediate: false },
+  );
 
   async function togglePause() {
     if (task && ["done", "failed", "timeout"].includes(task.status)) return;
@@ -490,8 +502,7 @@ function TaskDetailInner() {
 
   const timeoutSec = task.timeout_seconds ?? 0;
   const deadlineUnix = task.deadline_unix ?? 0;
-  const remainingSec =
-    deadlineUnix > 0 ? Math.max(0, deadlineUnix - (terminal ? endRefUnix : nowUnix)) : null;
+  const remainingSec = deadlineUnix > 0 ? Math.max(0, deadlineUnix - (terminal ? endRefUnix : nowUnix)) : null;
   const budgetPctUsed =
     timeoutSec > 0 && remainingSec !== null
       ? Math.min(100, Math.max(0, Math.round(((timeoutSec - remainingSec) / timeoutSec) * 100)))
@@ -654,7 +665,10 @@ function TaskDetailInner() {
               )}
             </span>
             {!terminal && (
-              <span className="inline-flex items-center gap-0.5" title="Extend this task's wall-clock budget (no restart; coordinator re-arms within ~30s)">
+              <span
+                className="inline-flex items-center gap-0.5"
+                title="Extend this task's wall-clock budget (no restart; coordinator re-arms within ~30s)"
+              >
                 {[900, 1800, 3600].map((sec) => (
                   <button
                     key={sec}

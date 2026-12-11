@@ -1,4 +1,4 @@
-import { approvalCoversIntent, pendingIntentId, resolvePendingId } from "./approval-id.ts";
+import { approvalCoversIntent, pendingBelongsToSession, pendingIntentId, resolvePendingId } from "./approval-id.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -77,6 +77,82 @@ test("pendingIntentId falls back to the agent_name suffix with a warning", () =>
   assert.equal(messages.length, 1);
   assert.equal(pendingIntentId({ agent_name: "mainagent" }, { warn }), null);
   assert.equal(pendingIntentId({ agent_name: "planner" }, { warn }), null);
+});
+
+test("pendingBelongsToSession: worker structured intent wins over a contradicting agent_name", () => {
+  const { messages, warn } = warner();
+  const session = { role: "worker", intent_id: "42" };
+  assert.equal(pendingBelongsToSession({ intent_id: "42", agent_name: "work#1 · #99" }, session, { warn }), true);
+  assert.equal(
+    pendingBelongsToSession(
+      { intent_id: "42", agent_name: "work#1 · #99" },
+      { role: "worker", intent_id: "99" },
+      { warn },
+    ),
+    false,
+  );
+  assert.equal(
+    pendingBelongsToSession(
+      { session_key: "intent:7", agent_name: "work#1 · #99" },
+      { role: "worker", intent_id: "7" },
+      { warn },
+    ),
+    true,
+  );
+  assert.equal(
+    pendingBelongsToSession({ conv_agent_key: "intent:8" }, { role: "worker", intent_id: 8 }, { warn }),
+    true,
+  );
+  assert.deepEqual(messages, [], "structured hits never touch the regex or warn");
+});
+
+test("pendingBelongsToSession: worker falls back to the warned agent_name regex only without structured linkage", () => {
+  const { messages, warn } = warner();
+  const row = { agent_name: "work#2 · #17" };
+  assert.equal(pendingBelongsToSession(row, { role: "worker", intent_id: "17" }, { warn }), true);
+  assert.equal(messages.length, 1, "regex fallback warns once");
+  assert.equal(pendingBelongsToSession(row, { role: "worker", intent_id: "17" }, { warn }), true);
+  assert.equal(messages.length, 1, "repeated renders warn once per agent_name");
+  assert.equal(pendingBelongsToSession(row, { role: "worker", intent_id: "18" }, { warn }), false);
+  assert.equal(
+    pendingBelongsToSession(row, { role: "worker" }, { warn }),
+    false,
+    "a worker session with no intent id cannot be attributed",
+  );
+  assert.equal(
+    pendingBelongsToSession({ agent_name: "mainagent" }, { role: "worker", intent_id: "17" }, { warn }),
+    false,
+  );
+});
+
+test("pendingBelongsToSession: main/planner match structured session keys first, agent_name equality as warned fallback", () => {
+  const { messages, warn } = warner();
+  assert.equal(
+    pendingBelongsToSession({ session_key: "main:0", agent_name: "work#1 · #17" }, { role: "mainagent" }, { warn }),
+    true,
+  );
+  assert.equal(pendingBelongsToSession({ conv_agent_key: "mainagent" }, { role: "mainagent" }, { warn }), true);
+  assert.equal(pendingBelongsToSession({ session_key: "intent:7" }, { role: "mainagent" }, { warn }), false);
+  assert.equal(
+    pendingBelongsToSession({ session_key: "plan", agent_name: "mainagent" }, { role: "planner" }, { warn }),
+    true,
+  );
+  assert.equal(pendingBelongsToSession({ session_key: "main:0" }, { role: "planner" }, { warn }), false);
+  assert.deepEqual(messages, [], "structured session keys never warn");
+
+  assert.equal(pendingBelongsToSession({ agent_name: "mainagent" }, { role: "mainagent" }, { warn }), true);
+  assert.equal(messages.length, 1, "agent_name equality fallback warns");
+  assert.match(messages[0], /agent_name/);
+  assert.equal(pendingBelongsToSession({ agent_name: "mainagent" }, { role: "mainagent" }, { warn }), true);
+  assert.equal(messages.length, 1, "fallback warns once per agent_name");
+  assert.equal(pendingBelongsToSession({ agent_name: "planner" }, { role: "planner" }, { warn }), true);
+  assert.equal(pendingBelongsToSession({ agent_name: "planner" }, { role: "mainagent" }, { warn }), false);
+  assert.equal(
+    pendingBelongsToSession({ agent_name: "mainagent" }, { role: "system" }, { warn }),
+    false,
+    "system sessions never carry approvals",
+  );
+  assert.equal(pendingBelongsToSession({}, { role: "mainagent" }, { warn }), false);
 });
 
 test("approvalCoversIntent matches structured-first, regex last", () => {

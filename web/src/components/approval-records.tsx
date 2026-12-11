@@ -26,6 +26,7 @@ import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import type {
   InterceptApprovalFilter,
@@ -751,12 +752,18 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
 
   React.useEffect(() => {
     void load();
-    const timer = setInterval(() => void load(), 5000);
     return () => {
       request.current++;
-      clearInterval(timer);
     };
   }, [load]);
+
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      await load();
+    },
+    { intervalMs: 5000, immediate: false },
+  );
 
   const changePageSize = (next: number) => {
     setPageSize(next);

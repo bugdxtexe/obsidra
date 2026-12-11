@@ -29,6 +29,7 @@ import { Input } from "@/components/ui/input";
 import { NativeSelect, NativeSelectOption } from "@/components/ui/native-select";
 import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import type {
   AssetInterceptKind,
@@ -404,89 +405,81 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
 
+  // Snapshot loads shared by the one-shot effect and the 3s poll (FE-6:
+  // polling runs on usePolling below; the effect only does the immediate load).
+  const loadOverview = React.useCallback(async () => {
+    try {
+      const [taskResp, intentsResp, findingsResp] = await Promise.all([
+        api.task(taskId),
+        api.intents(taskId),
+        api.findings(taskId),
+      ]);
+      setTask((prev) =>
+        prev
+          ? {
+              ...taskResp,
+              in_flight: prev.in_flight ?? taskResp.in_flight,
+              goals_total: prev.goals_total ?? taskResp.goals_total,
+              goals_met: prev.goals_met ?? taskResp.goals_met,
+              engine_mode: prev.engine_mode ?? taskResp.engine_mode,
+            }
+          : taskResp,
+      );
+      setIntents(intentsResp);
+      setFindings(findingsResp);
+      api
+        .stats(taskId)
+        .then((statsResp) => {
+          if (!statsResp) return;
+          setStats(statsResp);
+          const activeTask = statsResp.active_task;
+          if (!activeTask) return;
+          setTask((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  in_flight: activeTask.in_flight,
+                  goals_total: activeTask.goals_total,
+                  goals_met: activeTask.goals_met,
+                  engine_mode: statsResp.engine_mode ?? activeTask.engine_mode,
+                  paused: typeof activeTask.paused === "boolean" ? activeTask.paused : prev.paused,
+                }
+              : prev,
+          );
+        })
+        .catch(() => {
+          // stats is supplementary; never block OverviewTab on it.
+        });
+      // coverage is independent + may 503 when no asset store — fetch separately so
+      // its failure never blocks the others.
+      api
+        .taskCoverage(taskId)
+        .then((c) => {
+          setCoverage(c);
+        })
+        .catch(() => {
+          // A transient coverage failure is retried by the next poll.
+        });
+    } catch {
+      // transient errors are ignored; the next poll will retry
+    }
+  }, [taskId]);
+
   React.useEffect(() => {
-    let cancelled = false;
-    let loading = false;
-
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const [taskResp, intentsResp, findingsResp] = await Promise.all([
-          api.task(taskId),
-          api.intents(taskId),
-          api.findings(taskId),
-        ]);
-        if (cancelled) return;
-        setTask((prev) =>
-          prev
-            ? {
-                ...taskResp,
-                in_flight: prev.in_flight ?? taskResp.in_flight,
-                goals_total: prev.goals_total ?? taskResp.goals_total,
-                goals_met: prev.goals_met ?? taskResp.goals_met,
-                engine_mode: prev.engine_mode ?? taskResp.engine_mode,
-              }
-            : taskResp,
-        );
-        setIntents(intentsResp);
-        setFindings(findingsResp);
-        api
-          .stats(taskId)
-          .then((statsResp) => {
-            if (cancelled || !statsResp) return;
-            setStats(statsResp);
-            const activeTask = statsResp.active_task;
-            if (!activeTask) return;
-            setTask((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    in_flight: activeTask.in_flight,
-                    goals_total: activeTask.goals_total,
-                    goals_met: activeTask.goals_met,
-                    engine_mode: statsResp.engine_mode ?? activeTask.engine_mode,
-                    paused: typeof activeTask.paused === "boolean" ? activeTask.paused : prev.paused,
-                  }
-                : prev,
-            );
-          })
-          .catch(() => {
-            // stats is supplementary; never block OverviewTab on it.
-          });
-        // coverage is independent + may 503 when no asset store — fetch separately so
-        // its failure never blocks the others.
-        api
-          .taskCoverage(taskId)
-          .then((c) => {
-            if (!cancelled) setCoverage(c);
-          })
-          .catch(() => {
-            // A transient coverage failure is retried by the next poll.
-          });
-      } catch {
-        // transient errors are ignored; the next poll will retry
-      } finally {
-        loading = false;
-      }
-    };
-
-    void load();
+    void loadOverview();
     void loadScope();
     void loadTokens();
     void loadGoals();
     void loadConstraints();
-    const timer = setInterval(() => {
-      void load();
-      void loadTokens();
-      void loadGoals();
-      void loadConstraints();
-    }, 3000);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-    };
-  }, [taskId, loadScope, loadTokens, loadGoals, loadConstraints]);
+  }, [loadOverview, loadScope, loadTokens, loadGoals, loadConstraints]);
+
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      await Promise.allSettled([loadOverview(), loadTokens(), loadGoals(), loadConstraints()]);
+    },
+    { intervalMs: 3000, immediate: false },
+  );
 
   const running = intents.filter((i) => i.state === "running");
   const open = intents.filter((i) => i.state === "open");
@@ -851,8 +844,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
             )}
             {(coverage.observed_templates ?? 0) > 0 && (
               <p className="text-xs text-muted-foreground">
-                {coverage.observed_templates} distinct request templates observed (route-level figure; asset coverage above
-                counts any fact anchor).
+                {coverage.observed_templates} distinct request templates observed (route-level figure; asset coverage
+                above counts any fact anchor).
               </p>
             )}
           </CardContent>

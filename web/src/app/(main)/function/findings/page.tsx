@@ -40,6 +40,7 @@ import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { statusMeta } from "@/lib/status";
@@ -545,26 +546,35 @@ export default function FindingsPage() {
   // Poll only the active view: flat refreshes its page, grouped refreshes the header and each expanded group (independent paging).
   // The asset view queries once (see the return below); its left tree is navigation, so no 5s recompute.
   // Wait for preference hydration before the first request, or it would fetch once with defaults.
+  const refreshActiveView = React.useCallback(() => {
+    if (view === "flat" || view === "asset") {
+      if (!flatStateRef.current.loading) void loadFlat();
+      return;
+    }
+    void refreshGroups();
+    for (const key of expandedGroupsRef.current) {
+      if (!visibleGroupKeysRef.current.has(key)) continue;
+      const state = groupFindingsRef.current[key];
+      if (state?.loaded && !state.loading) void loadGroup(key, state.page, state.pageSize);
+    }
+  }, [loadFlat, loadGroup, refreshGroups, view]);
+
+  // Immediate refresh on mount/deps change (incl. retest fingerprint); the 5s
+  // cadence runs on usePolling (FE-6), skipped entirely in the asset view.
+  // biome-ignore lint/correctness/useExhaustiveDependencies: activeRetestFingerprint intentionally re-runs the refresh when a retest ends.
   React.useEffect(() => {
     if (!preferencesHydrated) return;
     void activeRetestFingerprint; // covers the non-polling asset view too; disposition state refreshes after a retest ends.
-    const refresh = () => {
-      if (view === "flat" || view === "asset") {
-        if (!flatStateRef.current.loading) void loadFlat();
-        return;
-      }
-      void refreshGroups();
-      for (const key of expandedGroupsRef.current) {
-        if (!visibleGroupKeysRef.current.has(key)) continue;
-        const state = groupFindingsRef.current[key];
-        if (state?.loaded && !state.loading) void loadGroup(key, state.page, state.pageSize);
-      }
-    };
-    refresh();
-    if (view === "asset") return;
-    const timer = setInterval(refresh, 5000);
-    return () => clearInterval(timer);
-  }, [activeRetestFingerprint, loadFlat, loadGroup, preferencesHydrated, refreshGroups, view]);
+    refreshActiveView();
+  }, [refreshActiveView, preferencesHydrated, activeRetestFingerprint]);
+
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      refreshActiveView();
+    },
+    { intervalMs: 5000, immediate: false, enabled: preferencesHydrated && view !== "asset" },
+  );
 
   React.useEffect(() => {
     const lastPage = Math.max(1, Math.ceil(groupTotal / pageSize));
@@ -579,28 +589,20 @@ export default function FindingsPage() {
 
   // Whole-table aggregates (stat cards + vuln-class options) — independent of the
   // current page, so they stay exact.
-  React.useEffect(() => {
-    let alive = true;
-    const load = () => {
-      api
-        .findingStats()
-        .then((s) => {
-          if (alive) {
-            setStats(s);
-            setStatsLoaded(true);
-          }
-        })
-        .catch(() => {
-          // Keep the previous aggregate snapshot until the next poll.
-        });
-    };
-    load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, []);
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      try {
+        const s = await api.findingStats();
+        if (signal.aborted) return;
+        setStats(s);
+        setStatsLoaded(true);
+      } catch {
+        // Keep the previous aggregate snapshot until the next poll.
+      }
+    },
+    { intervalMs: 5000 },
+  );
 
   React.useEffect(() => {
     if (!statsLoaded) return;

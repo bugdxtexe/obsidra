@@ -5,6 +5,7 @@ import * as React from "react";
 import Link from "next/link";
 
 import { EngineStateGlyph, WorkerWaveGlyph } from "@/components/fx/animated-icons";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
@@ -19,29 +20,21 @@ export function LiveFleetIndicator({ className }: { className?: string }) {
   const [captureOn, setCaptureOn] = React.useState<boolean>(false);
   const [loaded, setLoaded] = React.useState<boolean>(false);
 
-  React.useEffect(() => {
-    let alive = true;
-    const poll = () => {
-      api
-        .stats()
-        .then((s) => {
-          if (!alive) return;
-          setMode(s.engine_mode ?? "idle");
-          setInFlight(s.active_task?.in_flight ?? 0);
-          setCaptureOn(Boolean(s.traffic_enabled));
-          setLoaded(true);
-        })
-        .catch(() => {
-          // Keep last known telemetry on transient failure.
-        });
-    };
-    poll();
-    const timer = window.setInterval(poll, 10_000);
-    return () => {
-      alive = false;
-      window.clearInterval(timer);
-    };
-  }, []);
+  usePolling(
+    async (signal) => {
+      try {
+        const s = await api.stats();
+        if (signal.aborted) return;
+        setMode(s.engine_mode ?? "idle");
+        setInFlight(s.active_task?.in_flight ?? 0);
+        setCaptureOn(Boolean(s.traffic_enabled));
+        setLoaded(true);
+      } catch {
+        // Keep last known telemetry on transient failure.
+      }
+    },
+    { intervalMs: 10_000 },
+  );
 
   if (!loaded) return null;
 

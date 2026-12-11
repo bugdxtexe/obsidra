@@ -30,6 +30,7 @@ import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from "@/components/ui/chart";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import type { SystemMetrics } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -176,11 +177,13 @@ export default function SystemMonitorPage() {
     void load();
   }, [load]);
 
-  React.useEffect(() => {
-    if (!live) return;
-    const id = setInterval(() => void load(), POLL_MS);
-    return () => clearInterval(id);
-  }, [live, load]);
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      await load();
+    },
+    { intervalMs: POLL_MS, immediate: false, enabled: live },
+  );
 
   const m = metrics;
   const sampledAt = m ? new Date(m.sampled_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";

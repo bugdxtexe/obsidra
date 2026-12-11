@@ -549,6 +549,7 @@ export default function TasksPage() {
   const hasRunning = React.useMemo(() => tasks.some((t) => t.status === "running"), [tasks]);
 
   // tick every second so running tasks' duration counts up live.
+  // Intentional local tick: duration labels only, never fetches (FE-6 guard).
   React.useEffect(() => {
     if (!hasRunning) return;
     setNowSec(Math.floor(Date.now() / 1000));

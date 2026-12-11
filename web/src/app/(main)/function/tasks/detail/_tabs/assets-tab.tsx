@@ -38,6 +38,7 @@ import { Spinner } from "@/components/ui/spinner";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import { taskAssetSourceLabel } from "@/lib/task-assets";
@@ -389,11 +390,9 @@ export function AssetsTab({ taskId }: { taskId: string }) {
     setLoaded(false);
   }, [taskId]);
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
-  React.useEffect(() => {
-    let active = true;
-    const dsl = query.trim();
-    const load = async (showSpinner: boolean) => {
+  const load = React.useCallback(
+    async (showSpinner: boolean) => {
+      const dsl = query.trim();
       const request = ++assetsRequestRef.current;
       if (showSpinner) setLoading(true);
       try {
@@ -405,13 +404,13 @@ export function AssetsTab({ taskId }: { taskId: string }) {
             : api.taskAssets(taskId, tab, size, page * size),
           api.assetCounts(taskId),
         ]);
-        if (!active || assetsRequestRef.current !== request) return;
+        if (assetsRequestRef.current !== request) return;
         setRows(current.assets);
         setTotal(current.total);
         setCounts(nextCounts ?? {});
         setDslError("");
       } catch (reason) {
-        if (!active || assetsRequestRef.current !== request) return;
+        if (assetsRequestRef.current !== request) return;
         const message = String((reason as Error)?.message ?? reason);
         if (dsl) {
           setDslError(message);
@@ -421,21 +420,30 @@ export function AssetsTab({ taskId }: { taskId: string }) {
           toast.error(`Failed to load task assets: ${message}`);
         }
       } finally {
-        if (active && assetsRequestRef.current === request) {
+        if (assetsRequestRef.current === request) {
           setLoading(false);
           setLoaded(true);
         }
       }
-    };
-    // Debounce DSL keystrokes; plain (re)loads show loading state once, while 10s polls refresh silently.
-    const debounce = setTimeout(() => void load(true), dsl ? 400 : 0);
-    const timer = setInterval(() => void load(false), 10_000);
-    return () => {
-      active = false;
-      clearTimeout(debounce);
-      clearInterval(timer);
-    };
-  }, [page, query, refreshKey, size, tab, taskId]);
+    },
+    [page, query, size, tab, taskId],
+  );
+
+  // Debounce DSL keystrokes; plain (re)loads show loading state once, while the
+  // 10s poll below refreshes silently on the usePolling engine (FE-6).
+  // biome-ignore lint/correctness/useExhaustiveDependencies: refreshKey is an explicit manual-reload trigger.
+  React.useEffect(() => {
+    const debounce = setTimeout(() => void load(true), query.trim() ? 400 : 0);
+    return () => clearTimeout(debounce);
+  }, [load, refreshKey]);
+
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      await load(false);
+    },
+    { intervalMs: 10_000, immediate: false },
+  );
 
   React.useEffect(() => {
     const maxPage = Math.max(0, Math.ceil(total / size) - 1);

@@ -29,6 +29,7 @@ import { toast } from "sonner";
 
 import { ApprovalExecutionFocus, useApprovalFocus, useApprovalHistory } from "@/components/approval-execution-focus";
 import { StructuredContent } from "@/components/content/structured-content";
+import { EngineStateGlyph, WorkerWaveGlyph } from "@/components/fx/animated-icons";
 import { MentionTextarea } from "@/components/mention-textarea";
 import { SideQuestionButton, SideQuestionWorkspace } from "@/components/side-question-workspace";
 import { TodoPopover } from "@/components/todo-popover";
@@ -47,17 +48,16 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { InputGroup, InputGroupAddon, InputGroupButton } from "@/components/ui/input-group";
 import { ScrollArea } from "@/components/ui/scroll-area";
-import { EngineStateGlyph, WorkerWaveGlyph } from "@/components/fx/animated-icons";
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { usePolling } from "@/hooks/use-polling";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api, sseUrl } from "@/lib/api";
-import { approvalCoversIntent } from "@/lib/approval-id";
-import { createRequestGuard } from "@/lib/request-guard";
+import { pendingBelongsToSession } from "@/lib/approval-id";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { MOCK } from "@/lib/mock/enabled";
+import { createRequestGuard } from "@/lib/request-guard";
 import { generatingElapsed } from "@/lib/session-generating";
 import { isBtwCommand } from "@/lib/side-questions";
 import { taskAssetSourceLabel, taskAssetTypeLabel } from "@/lib/task-assets";
@@ -1256,18 +1256,15 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     return map;
   }, [allIntents]);
 
-  // Returns true if any pending intercept belongs to this session.
-  // Worker agent_name format: "work#N · #intentID". Main/planner match by role key.
+  // Returns true if any pending intercept belongs to this session. Matching is
+  // structured-first for every role (intent_id / session_key / conv_agent_key);
+  // the agent_name forms ("work#N · #intentID", role names) are a warned
+  // fallback only (lib/approval-id.ts, FE-3).
   const hasPendingForSession = React.useCallback(
     (s: Session): boolean => {
       if (s.inherited) return false;
       if (!pendingIntercepts.length) return false;
-      if (s.role === "mainagent") return pendingIntercepts.some((r) => r.agent_name === "mainagent");
-      if (s.role === "planner") return pendingIntercepts.some((r) => r.agent_name === "planner");
-      // Worker: structured intent mapping first (intent_id/session_key when
-      // the backend emits them — FE-3 follow-up), agent_name regex fallback
-      // with a loud dev warning (lib/approval-id.ts).
-      return s.intent_id ? pendingIntercepts.some((r) => approvalCoversIntent(r, s.intent_id as string)) : false;
+      return pendingIntercepts.some((r) => pendingBelongsToSession(r, s));
     },
     [pendingIntercepts],
   );

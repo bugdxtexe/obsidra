@@ -15,7 +15,9 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { browserPollEnv } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
+import { createPoller, type Poller } from "@/lib/poller";
 
 type MSHost = Awaited<ReturnType<typeof api.msHosts>>["hosts"][number];
 type MSHostDetail = Awaited<ReturnType<typeof api.msHostDetail>>;
@@ -64,7 +66,11 @@ export default function ReconPage() {
     if (hostQuery && !h.host.toLowerCase().includes(hostQuery.toLowerCase())) return false;
     return true;
   });
-  const pollRef = React.useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollRef = React.useRef<Poller | null>(null);
+  const stopScanPoll = React.useCallback(() => {
+    pollRef.current?.stop();
+    pollRef.current = null;
+  }, []);
 
   const ready = !!status && status.exists && status.configured && status.enabled && status.reachable;
 
@@ -150,9 +156,7 @@ export default function ReconPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready, targetRoot]);
 
-  React.useEffect(() => () => {
-    if (pollRef.current) clearInterval(pollRef.current);
-  }, []);
+  React.useEffect(() => () => stopScanPoll(), [stopScanPoll]);
 
   const syncNow = async () => {
     if (!targetRoot) return toast.error("Select a target first");
@@ -195,7 +199,7 @@ export default function ReconPage() {
       await api.msCancelScan(job.id);
       const s2 = await api.msScanStatus(job.id);
       setJob(s2);
-      if (pollRef.current) clearInterval(pollRef.current);
+      stopScanPoll();
       toast.success("Job cancelled");
     } catch (e) {
       toast.error(`Cancel failed: ${(e as Error).message}`);
@@ -282,22 +286,28 @@ export default function ReconPage() {
     try {
       const launched = await api.msTriggerScan({ target: targetRoot, mode, rounds });
       toast.success(`Scan launched (${launched.id})`);
-      if (pollRef.current) clearInterval(pollRef.current);
-      const tick = async () => {
-        try {
+      stopScanPoll();
+      // Imperative poller (FE-6): chained after settle, aborts on stop/hide,
+      // backs off on failure instead of toasting at full cadence.
+      const poller = createPoller(
+        browserPollEnv,
+        async (signal) => {
           const s = await api.msScanStatus(launched.id);
+          if (signal.aborted) return;
           setJob(s);
           if (s.status !== "running") {
-            if (pollRef.current) clearInterval(pollRef.current);
+            stopScanPoll();
             loadHosts(offset);
             loadHealth();
           }
-        } catch (e) {
-          toast.error(`Status poll failed: ${(e as Error).message}`);
-        }
-      };
-      await tick();
-      pollRef.current = setInterval(tick, 2500);
+        },
+        {
+          intervalMs: 2500,
+          onError: (e) => toast.error(`Status poll failed: ${(e as Error).message}`),
+        },
+      );
+      pollRef.current = poller;
+      poller.start();
     } catch (e) {
       toast.error(`Launch failed: ${(e as Error).message}`);
     }

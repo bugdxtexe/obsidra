@@ -2,6 +2,7 @@
 
 import * as React from "react";
 
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 
 const POLL_MS = 5000;
@@ -14,26 +15,17 @@ const POLL_MS = 5000;
 export function usePendingApprovals(): number {
   const [count, setCount] = React.useState(0);
 
-  React.useEffect(() => {
-    let live = true;
-
-    async function poll() {
+  usePolling(
+    async (signal) => {
       try {
         const list = await api.interceptPending();
-        if (live) setCount(list.length);
+        if (!signal.aborted) setCount(list.length);
       } catch {
         // Keep the last known count; the next tick retries.
       }
-    }
-
-    void poll();
-    const timer = window.setInterval(() => void poll(), POLL_MS);
-
-    return () => {
-      live = false;
-      window.clearInterval(timer);
-    };
-  }, []);
+    },
+    { intervalMs: POLL_MS },
+  );
 
   return count;
 }

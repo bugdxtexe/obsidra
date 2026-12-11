@@ -27,6 +27,7 @@ import { Separator } from "@/components/ui/separator";
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import type { LLMPoolMember, LLMPoolStatus, LLMProfile, LLMRetryOverride } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -182,11 +183,17 @@ function PoolSheet({
 
   // The cooldown countdown is the remaining seconds computed by the backend; poll only while the
   // drawer is open and some profile is unhealthy, so the clock actually ticks.
-  React.useEffect(() => {
-    if (!open || !pool?.enabled || !pool.chain.some((m) => m.state !== "ok")) return;
-    const t = setInterval(() => void onReload(), 10_000);
-    return () => clearInterval(t);
-  }, [open, pool, onReload]);
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      await onReload();
+    },
+    {
+      intervalMs: 10_000,
+      immediate: false,
+      enabled: open && !!pool?.enabled && pool.chain.some((m) => m.state !== "ok"),
+    },
+  );
 
   async function toggle(patch: { llm_pool_enabled?: boolean; llm_pool_bind_fallback?: boolean }) {
     if (busy) return;

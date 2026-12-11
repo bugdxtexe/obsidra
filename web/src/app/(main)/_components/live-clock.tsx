@@ -12,6 +12,7 @@ export function LiveClock() {
 
   React.useEffect(() => {
     setNow(new Date());
+    // Intentional local tick: wall-clock display only, never fetches (FE-6 guard).
     const timer = window.setInterval(() => setNow(new Date()), 1000);
     return () => window.clearInterval(timer);
   }, []);

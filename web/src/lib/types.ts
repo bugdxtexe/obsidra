@@ -1591,8 +1591,11 @@ export interface InterceptPending {
   conversation_id?: number;
   task_id?: string;
   // Structured approval→intent mapping (FE-3). Backend emit is an integrator
-  // follow-up; when present the client uses these instead of parsing
-  // agent_name ("work#2 · #17"). Absent today — regex fallback warns loudly.
+  // item: server db.InterceptPending has no intent_id/session_key/node_id JSON
+  // fields today (the intercept layer knows the node id — it derives the
+  // "intent:<id>" session internally — but never emits it on pending rows).
+  // When present the client uses these instead of parsing agent_name
+  // ("work#2 · #17"); absent, the regex/equality fallback warns loudly.
   intent_id?: string | number;
   session_key?: string;
   agent_name: string;

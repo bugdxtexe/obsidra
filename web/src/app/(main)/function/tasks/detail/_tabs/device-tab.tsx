@@ -38,6 +38,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
 import { VSPhoneRootControls } from "@/components/vsphone-root-controls";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import type { TrafficDetail, TrafficExchange } from "@/lib/types";
 import { copyText } from "@/lib/utils";
@@ -146,7 +147,11 @@ function VSPhoneWebRTCPlayer({
       decreaseVolume: () => void;
       setPhoneRotation: (dir: 0 | 1) => void;
       sendInputClipper: (text: string) => void;
-      setStreamConfig: (cfg: { definitionId: number | null; framerateId: number | null; bitrateId: number | null }) => void;
+      setStreamConfig: (cfg: {
+        definitionId: number | null;
+        framerateId: number | null;
+        bitrateId: number | null;
+      }) => void;
       reshapeWindow: () => void;
     } | null = null;
     let gotFirstFrame = false;
@@ -203,7 +208,9 @@ function VSPhoneWebRTCPlayer({
             },
             onConnectFail: (payload) => {
               if (!cancelled) {
-                cbRef.current.onFallback(`WebRTC connect failed (${payload?.msg || payload?.code}); switched to Canvas`);
+                cbRef.current.onFallback(
+                  `WebRTC connect failed (${payload?.msg || payload?.code}); switched to Canvas`,
+                );
               }
             },
             onRenderedFirstFrame: (ev) => {
@@ -287,7 +294,8 @@ function VSPhoneWebRTCPlayer({
 
 function statusTone(code: number): string {
   if (code >= 500) return "text-rose-300 border-rose-400/40 bg-rose-500/15 shadow-[0_0_10px_-2px_rgb(255_56_96/0.6)]";
-  if (code >= 400) return "text-amber-300 border-amber-400/40 bg-amber-500/15 shadow-[0_0_10px_-2px_rgb(255_154_61/0.55)]";
+  if (code >= 400)
+    return "text-amber-300 border-amber-400/40 bg-amber-500/15 shadow-[0_0_10px_-2px_rgb(255_154_61/0.55)]";
   if (code >= 300) return "text-sky-300 border-sky-400/40 bg-sky-500/15 shadow-[0_0_10px_-2px_rgb(56_189_248/0.55)]";
   return "text-emerald-300 border-emerald-400/40 bg-emerald-500/15 shadow-[0_0_10px_-2px_rgb(0_255_163/0.5)]";
 }
@@ -428,6 +436,7 @@ function LiveDeviceCanvas({
     const ac = new AbortController();
     let frameTimes: number[] = [];
 
+    // Intentional local tick: derives FPS from local frame timestamps only, never fetches (FE-6 guard).
     const fpsTimer = window.setInterval(() => {
       const cutoff = performance.now() - 1000;
       frameTimes = frameTimes.filter((t) => t >= cutoff);
@@ -566,7 +575,11 @@ function LiveDeviceCanvas({
     }
 
     async function runH264() {
-      if (typeof window === "undefined" || typeof VideoDecoder === "undefined" || typeof EncodedVideoChunk === "undefined") {
+      if (
+        typeof window === "undefined" ||
+        typeof VideoDecoder === "undefined" ||
+        typeof EncodedVideoChunk === "undefined"
+      ) {
         cbRef.current.onFallbackToMjpeg("WebCodecs unavailable; using Canvas MJPEG");
         return;
       }
@@ -594,7 +607,9 @@ function LiveDeviceCanvas({
             error: (err) => {
               if (!cancelled) {
                 ac.abort();
-                cbRef.current.onFallbackToMjpeg(`H.264 decode fallback (${err?.message || "codec"}); using Canvas MJPEG`);
+                cbRef.current.onFallbackToMjpeg(
+                  `H.264 decode fallback (${err?.message || "codec"}); using Canvas MJPEG`,
+                );
               }
             },
           });
@@ -865,14 +880,17 @@ export function DeviceTab({
 
   React.useEffect(() => {
     void loadFleet(false);
-    const id = window.setInterval(() => void loadFleet(true), 8000);
-    return () => window.clearInterval(id);
   }, [loadFleet]);
 
-  const selectedCloud = React.useMemo(
-    () => devices.find((d) => d.id === selectedId) ?? null,
-    [devices, selectedId],
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      await loadFleet(true);
+    },
+    { intervalMs: 8000, immediate: false },
   );
+
+  const selectedCloud = React.useMemo(() => devices.find((d) => d.id === selectedId) ?? null, [devices, selectedId]);
 
   const resolvedSerial = React.useMemo(() => {
     if (selectedCloud) {
@@ -915,12 +933,16 @@ export function DeviceTab({
   React.useEffect(() => {
     if (!activeSerial) {
       setDeviceInfo(null);
-      return;
     }
-    void refreshDeviceInfo(activeSerial);
-    const id = window.setInterval(() => void refreshDeviceInfo(activeSerial), 10000);
-    return () => window.clearInterval(id);
-  }, [activeSerial, refreshDeviceInfo]);
+  }, [activeSerial]);
+
+  usePolling(
+    async (signal) => {
+      if (signal.aborted || !activeSerial) return;
+      await refreshDeviceInfo(activeSerial);
+    },
+    { intervalMs: 10_000, enabled: !!activeSerial },
+  );
 
   const loadTraffic = React.useCallback(async () => {
     try {
@@ -934,10 +956,15 @@ export function DeviceTab({
   React.useEffect(() => {
     if (!showSidePanel || sideTab !== "traffic") return;
     void loadTraffic();
-    if (!trafficLive) return;
-    const id = window.setInterval(() => void loadTraffic(), 2500);
-    return () => window.clearInterval(id);
-  }, [showSidePanel, sideTab, loadTraffic, trafficLive]);
+  }, [showSidePanel, sideTab, loadTraffic]);
+
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      await loadTraffic();
+    },
+    { intervalMs: 2500, immediate: false, enabled: showSidePanel && sideTab === "traffic" && trafficLive },
+  );
 
   const loadApps = React.useCallback(async () => {
     if (!activeSerial) {
@@ -1353,11 +1380,7 @@ export function DeviceTab({
     }
   }
 
-  async function sendControlAction(
-    action: "key" | "notifications" | "rotate",
-    label: string,
-    keycode?: string,
-  ) {
+  async function sendControlAction(action: "key" | "notifications" | "rotate", label: string, keycode?: string) {
     if (!activeSerial && !rtcHandleRef.current) return;
     if (!takeControl) {
       toast.info("Click 'Take Control' first");
@@ -1495,7 +1518,9 @@ export function DeviceTab({
                 : "border-border bg-muted/40 text-muted-foreground"
             }`}
           >
-            <span className={`size-1.5 rounded-full ${activeSerial ? "bg-emerald-400 shadow-[0_0_8px_rgb(0_255_163/0.9)]" : "bg-muted-foreground/60"}`} />
+            <span
+              className={`size-1.5 rounded-full ${activeSerial ? "bg-emerald-400 shadow-[0_0_8px_rgb(0_255_163/0.9)]" : "bg-muted-foreground/60"}`}
+            />
             {activeSerial || "Disconnected"}
           </span>
 
@@ -1540,7 +1565,9 @@ export function DeviceTab({
                 size="sm"
                 variant={takeControl ? "default" : "outline"}
                 className={`h-8 gap-1.5 ${
-                  takeControl ? "border-amber-400/60 bg-gradient-to-r from-amber-400 to-orange-500 text-zinc-950 shadow-[0_0_16px_-2px_rgb(255_154_61/0.7)] hover:from-amber-300 hover:to-orange-400" : ""
+                  takeControl
+                    ? "border-amber-400/60 bg-gradient-to-r from-amber-400 to-orange-500 text-zinc-950 shadow-[0_0_16px_-2px_rgb(255_154_61/0.7)] hover:from-amber-300 hover:to-orange-400"
+                    : ""
                 }`}
                 onClick={handleToggleControl}
               >
@@ -2102,7 +2129,11 @@ export function DeviceTab({
                     disabled={!activeSerial || busyAction !== ""}
                     onClick={() => apkInputRef.current?.click()}
                   >
-                    {busyAction === "install-apk" ? <Spinner className="size-3.5" /> : <UploadIcon className="size-3.5" />}
+                    {busyAction === "install-apk" ? (
+                      <Spinner className="size-3.5" />
+                    ) : (
+                      <UploadIcon className="size-3.5" />
+                    )}
                     Upload APK
                   </Button>
                 </div>

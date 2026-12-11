@@ -30,6 +30,7 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/h
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import { type Tone, toneClasses, toneDot } from "@/lib/status";
 import { taskAssetTypeLabel } from "@/lib/task-assets";
@@ -453,6 +454,7 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
 
   React.useEffect(() => {
     setNow(Date.now());
+    // Intentional local tick: refreshes relative-time labels only, never fetches (FE-6 guard, lib/no-raw-setinterval.test.mjs).
     const t = setInterval(() => setNow(Date.now()), 30000);
     return () => clearInterval(t);
   }, []);
@@ -466,26 +468,15 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
     return () => clearTimeout(t);
   }, [queryInput]);
 
-  React.useEffect(() => {
-    let alive = true;
-    let rendered = false; // whether this query already rendered content
-    // New task/filter/sort = a new stream: clear the "new" marker and unread baseline. Paging does not,
-    // otherwise there would be no unread count when returning to the top.
-    const stream = `${taskId}|${kinds.join(",")}|${query}|${order}`;
-    if (streamRef.current !== stream) {
-      streamRef.current = stream;
-      seenRef.current = new Set();
-      baselineRef.current = null;
-      setPending(0);
-    }
-    const load = () =>
+  const renderedRef = React.useRef(false); // whether this query already rendered content
+  const load = React.useCallback(
+    () =>
       api
         .explorationNodes(taskId, { page, size, kinds, q: query, order })
         .then((r) => {
-          if (!alive) return;
           // The live position refreshes every round; elsewhere render once, then polling only updates unread.
-          if (atLive || !rendered) {
-            rendered = true;
+          if (atLive || !renderedRef.current) {
+            renderedRef.current = true;
             setItems(r.items);
             setEdges(r.edges);
             setRefs(r.refs);
@@ -506,19 +497,32 @@ export function BroadcastTab({ taskId }: { taskId: string }) {
         })
         .catch(() => {
           // Polling is best-effort: keep the last successful broadcast rows and retry next round.
-        });
-    void load();
-    if (!live) {
-      return () => {
-        alive = false;
-      };
+        }),
+    [taskId, page, size, kinds, query, order, atLive],
+  );
+
+  // New task/filter/sort = a new stream: clear the "new" marker and unread baseline. Paging does not,
+  // otherwise there would be no unread count when returning to the top. Runs the immediate load;
+  // the live poll below continues on the usePolling engine (FE-6).
+  React.useEffect(() => {
+    const stream = `${taskId}|${kinds.join(",")}|${query}|${order}`;
+    if (streamRef.current !== stream) {
+      streamRef.current = stream;
+      seenRef.current = new Set();
+      baselineRef.current = null;
+      setPending(0);
     }
-    const timer = setInterval(load, POLL_MS);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [taskId, page, size, kinds, query, order, live, atLive]);
+    renderedRef.current = false;
+    void load();
+  }, [load, taskId, kinds, query, order]);
+
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      await load();
+    },
+    { intervalMs: POLL_MS, immediate: false, enabled: live },
+  );
 
   const toggleKind = (kind: ExploreKind) => {
     setKinds((cur) => (cur.includes(kind) ? cur.filter((k) => k !== kind) : [...cur, kind]));

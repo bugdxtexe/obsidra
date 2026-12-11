@@ -50,6 +50,7 @@ import { SortableHead } from "@/components/ui/sortable-head";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import { useStoredSortPreference } from "@/lib/sort-preference";
 import type { TrafficDetail, TrafficExchange, TrafficHost, TrafficResp } from "@/lib/types";
@@ -91,8 +92,10 @@ const METHOD_TONE: Record<string, string> = {
   GET: "border-emerald-400/40 bg-emerald-500/12 text-emerald-700 shadow-[0_0_10px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
   POST: "border-cyan-400/40 bg-cyan-500/12 text-cyan-700 shadow-[0_0_10px_-2px_rgb(34_211_238/0.5)] dark:text-cyan-300",
   PUT: "border-amber-400/45 bg-amber-500/12 text-amber-700 shadow-[0_0_10px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300",
-  PATCH: "border-violet-400/40 bg-violet-500/12 text-violet-700 shadow-[0_0_10px_-2px_rgb(168_85_247/0.5)] dark:text-violet-300",
-  DELETE: "border-rose-400/40 bg-rose-500/12 text-rose-700 shadow-[0_0_10px_-2px_rgb(255_56_96/0.55)] dark:text-rose-300",
+  PATCH:
+    "border-violet-400/40 bg-violet-500/12 text-violet-700 shadow-[0_0_10px_-2px_rgb(168_85_247/0.5)] dark:text-violet-300",
+  DELETE:
+    "border-rose-400/40 bg-rose-500/12 text-rose-700 shadow-[0_0_10px_-2px_rgb(255_56_96/0.55)] dark:text-rose-300",
   HEAD: "border-fuchsia-400/40 bg-fuchsia-500/12 text-fuchsia-700 shadow-[0_0_10px_-2px_rgb(255_77_255/0.45)] dark:text-fuchsia-300",
   OPTIONS: "border-slate-500/25 bg-slate-500/10 text-slate-700 dark:text-slate-300",
 };
@@ -113,10 +116,26 @@ function MethodBadge({ method }: { method: string }) {
 
 // Status bands drive both the dots and the value colour in the summary strip.
 const STATUS_SUMMARY = [
-  { key: "2xx", dot: "bg-emerald-400 shadow-[0_0_6px_rgb(0_255_163/0.85)]", tone: "text-emerald-700 [text-shadow:0_0_10px_rgb(0_255_163/0.4)] dark:text-emerald-300" },
-  { key: "3xx", dot: "bg-cyan-400 shadow-[0_0_6px_rgb(34_211_238/0.85)]", tone: "text-cyan-700 [text-shadow:0_0_10px_rgb(34_211_238/0.4)] dark:text-cyan-300" },
-  { key: "4xx", dot: "bg-amber-400 shadow-[0_0_6px_rgb(255_154_61/0.85)]", tone: "text-amber-700 [text-shadow:0_0_10px_rgb(255_154_61/0.45)] dark:text-amber-300" },
-  { key: "5xx", dot: "bg-rose-500 shadow-[0_0_6px_rgb(255_56_96/0.9)]", tone: "text-rose-700 [text-shadow:0_0_10px_rgb(255_56_96/0.5)] dark:text-rose-300" },
+  {
+    key: "2xx",
+    dot: "bg-emerald-400 shadow-[0_0_6px_rgb(0_255_163/0.85)]",
+    tone: "text-emerald-700 [text-shadow:0_0_10px_rgb(0_255_163/0.4)] dark:text-emerald-300",
+  },
+  {
+    key: "3xx",
+    dot: "bg-cyan-400 shadow-[0_0_6px_rgb(34_211_238/0.85)]",
+    tone: "text-cyan-700 [text-shadow:0_0_10px_rgb(34_211_238/0.4)] dark:text-cyan-300",
+  },
+  {
+    key: "4xx",
+    dot: "bg-amber-400 shadow-[0_0_6px_rgb(255_154_61/0.85)]",
+    tone: "text-amber-700 [text-shadow:0_0_10px_rgb(255_154_61/0.45)] dark:text-amber-300",
+  },
+  {
+    key: "5xx",
+    dot: "bg-rose-500 shadow-[0_0_6px_rgb(255_56_96/0.9)]",
+    tone: "text-rose-700 [text-shadow:0_0_10px_rgb(255_56_96/0.5)] dark:text-rose-300",
+  },
 ] as const;
 
 function StripMetric({
@@ -299,46 +318,48 @@ export default function TrafficPage() {
   }, [hostQ, queryQ, method, size, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort]);
 
   // Load the current page. Auto-refresh only on page 0 (newest) so paging back
-  // through history isn't yanked out from under the user.
+  // through history isn't yanked out from under the user. The one-shot effect
+  // preserves immediate loads on filter/page/reloadTick changes; the 5s
+  // auto-refresh runs on the shared usePolling engine (FE-6).
+  const loadPage = React.useCallback(() => {
+    api
+      .traffic(page, size, hostQ, method, queryQ, {
+        body: bodyQ,
+        path: pathQ,
+        status: statusFilter,
+        respMin: respMinQ,
+        respMax: respMaxQ,
+        sort: sort.field,
+        order: sort.direction,
+      })
+      .then((r) => {
+        setTraffic(r);
+      })
+      .catch(() => {
+        // Keep the last successful snapshot during transient refresh failures.
+      });
+    api
+      .trafficHosts()
+      .then((r) => {
+        setHosts(r.hosts ?? []);
+      })
+      .catch(() => {
+        // Keep the last successful host list during transient refresh failures.
+      });
+  }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort]);
+
   // biome-ignore lint/correctness/useExhaustiveDependencies: reloadTick is an explicit manual-refetch trigger.
   React.useEffect(() => {
-    let alive = true;
-    const load = () => {
-      api
-        .traffic(page, size, hostQ, method, queryQ, {
-          body: bodyQ,
-          path: pathQ,
-          status: statusFilter,
-          respMin: respMinQ,
-          respMax: respMaxQ,
-          sort: sort.field,
-          order: sort.direction,
-        })
-        .then((r) => {
-          if (alive) setTraffic(r);
-        })
-        .catch(() => {
-          // Keep the last successful snapshot during transient refresh failures.
-        });
-      api
-        .trafficHosts()
-        .then((r) => {
-          if (alive) setHosts(r.hosts ?? []);
-        })
-        .catch(() => {
-          // Keep the last successful host list during transient refresh failures.
-        });
-    };
-    load();
-    const t = setInterval(() => {
-      if (page !== 0) return; // only auto-refresh the newest page
-      load();
-    }, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [page, size, hostQ, method, queryQ, bodyQ, pathQ, statusFilter, respMinQ, respMaxQ, sort, reloadTick]);
+    loadPage();
+  }, [loadPage, reloadTick]);
+
+  usePolling(
+    async (signal) => {
+      if (signal.aborted || page !== 0) return; // only auto-refresh the newest page
+      loadPage();
+    },
+    { intervalMs: 5000, immediate: false, enabled: page === 0 },
+  );
 
   // Delete traffic for the current host filter (substring) or the checked
   // hosts (exact batch), then refetch.

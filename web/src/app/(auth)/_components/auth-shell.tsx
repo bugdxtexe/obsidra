@@ -18,6 +18,7 @@ function TypedTagline() {
       return;
     }
     let index = 0;
+    // Intentional local animation tick: typewriter effect only, never fetches (FE-6 guard).
     const timer = window.setInterval(() => {
       index += 1;
       setCount(index);
