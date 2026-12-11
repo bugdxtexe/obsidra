@@ -245,6 +245,9 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	delete(m, "task_id")
 	inner, _ := json.Marshal(m)
 	tsx := agent.NewToolSet(t.Store, "orchestrator")
+	if s.m != nil {
+		tsx.SetTrafficURLResolver(trafficURLResolverFor(s.m.Traffic())) // AG-4
+	}
 	if s.m.Assets() != nil {
 		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
 	}
@@ -281,7 +284,7 @@ func (s *Server) toolListTasks() actool.CoreTool {
 				} else if end > t.CreatedAt {
 					dur = end - t.CreatedAt
 				}
-				row := map[string]any{"id": t.ID, "description": t.Description, "goal": t.Goal, "status": status, "run_seconds": dur}
+				row := map[string]any{"id": t.ID, "description": t.Description, "goal": t.goalText(), "status": status, "run_seconds": dur}
 				if t.ParentRef != "" {
 					row["parent_ref"] = t.ParentRef
 				}

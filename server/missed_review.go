@@ -95,7 +95,7 @@ func missedPayloadStr(n *pgdb.Node, keys ...string) string {
 func (s *Server) buildMissedReviewPack(t *Task, taskID int64) missedReviewPack {
 	pack := missedReviewPack{ids: map[int64]bool{}}
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("task #%s %q status=%s goal=%s\n", t.ID, missedClip(t.Name, 80), t.Status, missedClip(t.Goal, 200)))
+	b.WriteString(fmt.Sprintf("task #%s %q status=%s goal=%s\n", t.ID, missedClip(t.Name, 80), t.Status, missedClip(t.goalText(), 200)))
 
 	store := t.Store
 	if fh, err := store.FindingHealthDigest(); err == nil && len(fh.Counts) > 0 {

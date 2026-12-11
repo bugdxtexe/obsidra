@@ -65,15 +65,16 @@ func TestPromoteCandidatePopulatesCanonicalRouteAndInputs(t *testing.T) {
 		func(req db.UpsertEndpointReq) (int64, error) {
 			return 777, nil
 		},
-		func(taskID int64, assetID *int64, rawURL, method string, params []map[string]any) error {
+		func(taskID int64, assetID *int64, rawURL, method string, params []map[string]any) (db.IngestDropReason, error) {
 			canonicalTaskID = taskID
 			if assetID != nil {
 				canonicalAssetID = *assetID
 			}
 			canonicalURL = rawURL
 			canonicalMethod = method
-			return nil
+			return db.IngestDropNone, nil
 		},
+		nil,
 	)
 	if !ok {
 		t.Fatal("expected upsertCandidateAcrossTasksWithCanonical to succeed")

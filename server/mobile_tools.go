@@ -115,6 +115,9 @@ func (s *Server) toolMobilePipeline() actool.CoreTool {
 			declaredHosts := 0
 			promotedRoutes := 0
 			outOfScopeRoutes := 0
+			// DB-11: typed canonical-ingest drops aggregate over this run and
+			// log once below, instead of counting silent drops as promotions.
+			ingestDrops := ingestDropCounts{}
 			var skippedThirdParty []string
 			if taskID > 0 && s.m.pg != nil && s.m.Assets() != nil {
 				as := s.m.Assets()
@@ -158,10 +161,13 @@ func (s *Server) toolMobilePipeline() actool.CoreTool {
 						id := aid
 						aidPtr = &id
 					}
-					if _, ierr := s.m.pg.IngestCanonicalEndpoint(ctx, taskID, aidPtr, rawURL, "GET", "mobile_pipeline", nil); ierr == nil {
+					_, reason, ierr := s.m.pg.IngestCanonicalEndpointWithAuthResult(ctx, taskID, aidPtr, rawURL, "GET", "mobile_pipeline", nil, "unknown")
+					ingestDrops.record(reason, ierr)
+					if ierr == nil && reason == pgdb.IngestDropNone {
 						promotedRoutes++
 					}
 				}
+				ingestDrops.logSummary("mobile pipeline")
 			}
 
 			// 2. Auto-handoff embedded RN / Capacitor / Cordova JS bundles into jsanalysis.

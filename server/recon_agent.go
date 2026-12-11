@@ -255,7 +255,7 @@ func (s *Server) maybeAutoDispatchRecon(t *Task) {
 			}
 		}
 	}
-	roots, ok := shouldAutoDispatchRecon(t.Description, t.Goal, scopeRows, companyDomains)
+	roots, ok := shouldAutoDispatchRecon(t.Description, t.goalText(), scopeRows, companyDomains)
 	if !ok {
 		return
 	}
@@ -287,7 +287,7 @@ func (s *Server) maybeAutoDispatchRecon(t *Task) {
 		"2. Run `hidden_gem_recon` (`permute` -> `thc_lookup` / `intel_pivot` -> `ports_and_tls` -> `vhost_and_cname` -> `specs_and_history` -> `cloud_and_maps`) on the authorized root domains above.\n" +
 		"3. Register verified live in-scope assets with `insert_assets`, re-rank with `wide_scope_triage`, and post a concise ranked `HIDDEN GEM PORTFOLIO:` handoff via `add_task_hint` for the Planner.\n" +
 		"4. Never actively probe out-of-scope hits from passive intel — note them passively only."
-	s.StartTriggeredRun(reconHunterAgentKey, "auto recon dispatch · task#"+t.ID, msg, taskID, true, t.Description, t.Goal)
+	s.StartTriggeredRun(reconHunterAgentKey, "auto recon dispatch · task#"+t.ID, msg, taskID, true, t.Description, t.goalText())
 	if t.Store != nil {
 		hint := fmt.Sprintf("The dedicated recon_hunter agent is already running in parallel for %s (finding non-CT permutations, non-standard ports, favicon/SSL/Postman pivots, hidden vhosts, and dangling CNAMEs). It will feed verified HIDDEN GEM targets into assets and hints automatically — do not waste exploit worker turns repeating basic crt.sh/subfinder sweeps.", strings.Join(roots, ", "))
 		if _, herr := t.Store.AddNode(db.KindHint, map[string]any{"text": hint}, 0, "active", "system", nil); herr == nil {

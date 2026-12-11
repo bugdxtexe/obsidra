@@ -22,9 +22,15 @@ const settingAccountAutoApprove = "account_auto_approve"
 func wireToolsWithAccounts(m *Manager) {
 	if m == nil {
 		agent.AuthorizeAccountAction = nil
+		wireTrafficURLResolver(nil)
 		return
 	}
-	domainReg := buildDomainReg(m.Assets())
+	// AG-4: traffic-id → URL resolver for ToolSet proof-role fingerprint
+	// keying, on both the server-level registry and (via the assembled seam)
+	// every task-bound ToolSet the wireTools closure builds.
+	trafficURLResolver := trafficURLResolverFor(m.Traffic())
+	wireTrafficURLResolver(trafficURLResolver)
+	domainReg := buildDomainReg(m.Assets(), trafficURLResolver)
 	wireTools(m.pg, domainReg)
 	configureSurfaceFetch(m)
 	// Agent prompts are DB-editable and seeded first-insert-only: refresh the goals

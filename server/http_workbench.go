@@ -875,7 +875,9 @@ func (s *Server) seedHTTPWorkbenchTools() {
 			log.Printf("[http-workbench] seed %s failed: %v", tl.Name(), err)
 			continue
 		}
-		_, _ = s.m.pg.Exec(`UPDATE tools SET deferred=false WHERE key=$1 AND system=true`, tl.Name())
+		if _, err := s.m.pg.Exec(`UPDATE tools SET deferred=false WHERE key=$1 AND system=true`, tl.Name()); err != nil {
+			log.Printf("[http-workbench] un-defer %s failed: %v", tl.Name(), err)
+		}
 		names = append(names, tl.Name())
 	}
 	const flag = "http_workbench_tools_v1"

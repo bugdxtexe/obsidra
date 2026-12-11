@@ -311,7 +311,7 @@ func TestAccountToolSeedParity(t *testing.T) {
 	}
 
 	wireToolsWithAccounts(m)
-	codeBound := buildDomainReg(m.Assets())["obsidra_test_account"]
+	codeBound := buildDomainReg(m.Assets(), nil)["obsidra_test_account"]
 	if codeBound == nil {
 		t.Fatal("production domain registry lacks the code-bound account handler")
 	}

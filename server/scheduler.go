@@ -21,11 +21,24 @@ import (
 // + finding watermark + fired-goal set) after successful enqueue (SV-4), so a
 // restart resumes at-least-once: a crash between enqueue and persist can
 // re-fire once, but a failed fire is never silently consumed.
+// SV-4 pass-3: fires go through the persistent outbox (see scheduler_outbox.go)
+// when the db v49 API is present — enqueue-then-fire-then-mark with dedup key
+// "<triggerID>:<kind>:<event identity>", replayed at tick start before any
+// watermark advances. Without it the pass-2 inline path above applies.
 // Triggers only attach to CUSTOM agents.
 type Scheduler struct {
 	s    *Server
 	pg   *db.DB
 	tick time.Duration
+	// outbox is the SV-4 persistent fire outbox (nil → pass-2 inline fallback).
+	outbox schedulerOutboxIface
+	// startRunFn is the fire seam (tests); nil → s.StartTriggeredRun.
+	startRunFn func(agentKey, title, message string, taskID int64, mergeable bool, taskDesc, taskGoal string) bool
+	// replayedKeys holds outbox keys fired by this tick's replay passes so a
+	// scan revisiting the same event does not re-enqueue/re-fire it.
+	replayedKeys map[string]bool
+	// replayFails counts consecutive failed replay fires per outbox key.
+	replayFails map[string]int
 	// triageLaneLast throttles each recovery lane (the sweep scans findings and can
 	// start expensive agent runs, so it must not run every 5s tick).
 	triageLaneLast map[string]time.Time
@@ -51,7 +64,12 @@ const (
 )
 
 func newScheduler(s *Server) *Scheduler {
-	return &Scheduler{s: s, pg: s.m.pg, tick: 5 * time.Second}
+	sc := &Scheduler{s: s, tick: 5 * time.Second}
+	if s != nil && s.m != nil {
+		sc.pg = s.m.pg
+	}
+	sc.outbox = schedulerOutboxFor(sc.pg)
+	return sc
 }
 
 // Run loops until ctx is done, ticking the scheduler. Started once from server New.
@@ -133,6 +151,10 @@ func (sc *Scheduler) init() {
 }
 
 func (sc *Scheduler) step() {
+	sc.replayedKeys = map[string]bool{}
+	// SV-4: replay pending outbox fires FIRST — crash leftovers must fire before
+	// any scan below advances a watermark past their source events.
+	sc.replayPendingSchedulerEvents(schedulerReplayLimit)
 	// Recovery runs before the trigger checks: a finding whose triage run died with
 	// the backend restart has no trigger row to re-fire it.
 	sc.recoverTriage()
@@ -144,15 +166,16 @@ func (sc *Scheduler) step() {
 		log.Printf("[scheduler] list enabled triggers: %v", err)
 		return
 	}
-	if len(triggers) == 0 {
-		return
+	if len(triggers) > 0 {
+		sc.fireIntervals(triggers)
+		sc.fireFindings(triggers)
+		sc.fireGoals(triggers)
+		sc.fireTaskTimeouts(triggers)
+		sc.fireToolCalls(triggers)
+		sc.fireTaskCreates(triggers)
 	}
-	sc.fireIntervals(triggers)
-	sc.fireFindings(triggers)
-	sc.fireGoals(triggers)
-	sc.fireTaskTimeouts(triggers)
-	sc.fireToolCalls(triggers)
-	sc.fireTaskCreates(triggers)
+	// Fire what the scans (and triage recovery) just enqueued, same tick.
+	sc.replayPendingSchedulerEvents(schedulerReplayLimit)
 }
 
 // triageRecoveryMark is the persisted recovery history for one finding: how many
@@ -243,9 +266,17 @@ func (sc *Scheduler) recoverTriageWindow(window triageRecoveryWindow) {
 			msg = fmt.Sprintf("[Cold backlog recovery: this finding has been pending since %s with no triage verdict, older than the interrupted-run window. It needs a verdict now - triage it.]\n\n"+
 				"finding_id=%d finding_node_id=%d task_id=%d\n\n%s", f.CreatedAt.UTC().Format(time.RFC3339), f.FindingID, f.NodeID, f.TaskID, triagerToolCallMessage)
 		}
-		if !sc.s.StartTriggeredRun("triager",
-			fmt.Sprintf("triage recovery · task#%d", f.TaskID),
-			msg, f.TaskID, true, f.TaskDesc, f.TaskGoal) {
+		// SV-4: route through the outbox (keyed by lane+finding+attempt, so a
+		// crash between enqueue and fire replays instead of losing the retry).
+		fire := triggerFire{
+			Key: fmt.Sprintf("triage-%s:%d:%d", window.Name, f.FindingID, mark.Count),
+			Payload: schedulerFirePayload{
+				Kind: "triage_recovery", AgentKey: "triager",
+				Title: fmt.Sprintf("triage recovery · task#%d", f.TaskID), Message: msg,
+				TaskID: f.TaskID, Mergeable: true, TaskDesc: f.TaskDesc, TaskGoal: f.TaskGoal,
+			},
+		}
+		if !sc.dispatchFires([]triggerFire{fire}) {
 			// Not enqueued: do not burn a recovery attempt on a fire that
 			// never happened (SV-4); the next window retries it.
 			continue
@@ -279,10 +310,22 @@ func (sc *Scheduler) fireIntervals(triggers []*db.AgentTrigger) {
 		// SV-4: persist last_fire only after the fire was enqueued. Touching
 		// first lost the event on start failure; ignoring its error hid
 		// scheduler stalls. (Crash between enqueue and touch can still
-		// double-fire once on restart: at-least-once beats lost.)
-		if sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("Scheduled trigger · %s", now.Format("15:04")), tr.IntervalMessage+ctx, 0, false, "", "") {
-			if err := sc.pg.TouchTriggerFire(tr.ID); err != nil {
-				log.Printf("[scheduler] touch trigger %d after fire: %v", tr.ID, err)
+		// double-fire once on restart: at-least-once beats lost.) With the
+		// outbox the touch moves to replay-fire time (scheduler_outbox.go);
+		// the inline fallback touches here as in pass 2.
+		fire := triggerFire{
+			Key: intervalSlotKey(tr.ID, tr.LastFire),
+			Payload: schedulerFirePayload{
+				TriggerID: tr.ID, Kind: "interval", AgentKey: tr.AgentKey,
+				Title:   fmt.Sprintf("Scheduled trigger · %s", now.Format("15:04")),
+				Message: tr.IntervalMessage + ctx,
+			},
+		}
+		if sc.dispatchFires([]triggerFire{fire}) {
+			if sc.outbox == nil {
+				if err := sc.pg.TouchTriggerFire(tr.ID); err != nil {
+					log.Printf("[scheduler] touch trigger %d after fire: %v", tr.ID, err)
+				}
 			}
 		} else {
 			log.Printf("[scheduler] interval trigger %d (agent %s) not enqueued; retries next tick", tr.ID, tr.AgentKey)
@@ -311,29 +354,30 @@ func (sc *Scheduler) fireFindings(triggers []*db.AgentTrigger) {
 	// Advance the watermark whether or not any on_finding trigger is active: a
 	// finding fires only for triggers live at the moment it appears. Otherwise a
 	// trigger enabled later would replay the entire historical backlog at once.
-	// SV-4: advance only past events whose fires were all enqueued; stop at the
-	// first failure so the event retries next tick instead of being lost.
-	advanced := last
-	for _, e := range events {
-		if len(want) > 0 {
+	// SV-4: advance only past events whose fires were all enqueued (outbox) or
+	// fired (inline fallback); stop at the first failure so the event retries
+	// next tick instead of being lost.
+	advanced := scanAdvance(events, last,
+		func(e db.TaskEvent) int64 { return e.NodeID },
+		func(e db.TaskEvent) []triggerFire {
+			if len(want) == 0 {
+				return nil
+			}
 			msgCtx := fmt.Sprintf("\n\n[This run was triggered by a finding in the task]\nFinding: [%s/%s] %s",
 				e.VulnClass, e.Severity, e.Summary)
-			enqueued := true
+			fires := make([]triggerFire, 0, len(want))
 			for _, tr := range want {
-				if !sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("finding trigger · task#%d", e.TaskID), tr.FindingMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal) {
-					enqueued = false
-					break
-				}
+				fires = append(fires, triggerFire{
+					Key: fmt.Sprintf("%d:finding:%d", tr.ID, e.NodeID),
+					Payload: schedulerFirePayload{
+						TriggerID: tr.ID, Kind: "finding", AgentKey: tr.AgentKey,
+						Title: fmt.Sprintf("finding trigger · task#%d", e.TaskID), Message: tr.FindingMessage + msgCtx,
+						TaskID: e.TaskID, Mergeable: true, TaskDesc: e.TaskDesc, TaskGoal: e.TaskGoal,
+					},
+				})
 			}
-			if !enqueued {
-				log.Printf("[scheduler] finding event %d not fully enqueued; watermark stays at %d", e.NodeID, advanced)
-				break
-			}
-		}
-		if e.NodeID > advanced {
-			advanced = e.NodeID
-		}
-	}
+			return fires
+		}, sc.dispatchFires)
 	sc.advanceWatermarkLogged(schedKeyLastFinding, last, advanced)
 }
 
@@ -355,7 +399,8 @@ func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {
 	}
 	// Mark goals as consumed whether or not a trigger is active, so enabling an
 	// on_goal_met trigger later doesn't replay every already-met goal.
-	// SV-4: mark consumed only after every fire for that goal was enqueued.
+	// SV-4: mark consumed only after every fire for that goal was enqueued
+	// (outbox) or fired (inline fallback).
 	fired := sc.firedGoalSet()
 	changed := false
 	for _, e := range events {
@@ -364,14 +409,18 @@ func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {
 		}
 		if len(want) > 0 {
 			msgCtx := fmt.Sprintf("\n\n[This run was triggered by the task meeting a goal]\nGoal met: %s", e.Summary)
-			enqueued := true
+			fires := make([]triggerFire, 0, len(want))
 			for _, tr := range want {
-				if !sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("goal trigger · task#%d", e.TaskID), tr.GoalMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal) {
-					enqueued = false
-					break
-				}
+				fires = append(fires, triggerFire{
+					Key: fmt.Sprintf("%d:goal:%d", tr.ID, e.NodeID),
+					Payload: schedulerFirePayload{
+						TriggerID: tr.ID, Kind: "goal", AgentKey: tr.AgentKey,
+						Title: fmt.Sprintf("goal trigger · task#%d", e.TaskID), Message: tr.GoalMessage + msgCtx,
+						TaskID: e.TaskID, Mergeable: true, TaskDesc: e.TaskDesc, TaskGoal: e.TaskGoal,
+					},
+				})
 			}
-			if !enqueued {
+			if !sc.dispatchFires(fires) {
 				log.Printf("[scheduler] goal event %d not fully enqueued; left unconsumed for retry", e.NodeID)
 				break
 			}
@@ -404,26 +453,26 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 	}
 	// Advance the watermark even with no active trigger — see fireFindings.
 	// SV-4: only past fully enqueued events.
-	advanced := last
-	for _, e := range events {
-		if len(want) > 0 {
+	advanced := scanAdvance(events, last,
+		func(e db.TaskEvent) int64 { return e.NodeID },
+		func(e db.TaskEvent) []triggerFire {
+			if len(want) == 0 {
+				return nil
+			}
 			msgCtx := "\n\n[This run was triggered by the task timing out]"
-			enqueued := true
+			fires := make([]triggerFire, 0, len(want))
 			for _, tr := range want {
-				if !sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("timeout trigger · task#%d", e.TaskID), tr.TaskTimeoutMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal) {
-					enqueued = false
-					break
-				}
+				fires = append(fires, triggerFire{
+					Key: fmt.Sprintf("%d:task_timeout:%d", tr.ID, e.NodeID),
+					Payload: schedulerFirePayload{
+						TriggerID: tr.ID, Kind: "task_timeout", AgentKey: tr.AgentKey,
+						Title: fmt.Sprintf("timeout trigger · task#%d", e.TaskID), Message: tr.TaskTimeoutMessage + msgCtx,
+						TaskID: e.TaskID, Mergeable: true, TaskDesc: e.TaskDesc, TaskGoal: e.TaskGoal,
+					},
+				})
 			}
-			if !enqueued {
-				log.Printf("[scheduler] timeout event %d not fully enqueued; watermark stays at %d", e.NodeID, advanced)
-				break
-			}
-		}
-		if e.NodeID > advanced {
-			advanced = e.NodeID
-		}
-	}
+			return fires
+		}, sc.dispatchFires)
 	sc.advanceWatermarkLogged(schedKeyLastTimeout, last, advanced)
 }
 
@@ -447,26 +496,26 @@ func (sc *Scheduler) fireTaskCreates(triggers []*db.AgentTrigger) {
 	}
 	// Advance the watermark even with no active trigger — see fireFindings.
 	// SV-4: only past fully enqueued events.
-	advanced := last
-	for _, e := range events {
-		if len(want) > 0 {
+	advanced := scanAdvance(events, last,
+		func(e db.TaskEvent) int64 { return e.NodeID },
+		func(e db.TaskEvent) []triggerFire {
+			if len(want) == 0 {
+				return nil
+			}
 			msgCtx := "\n\n[This run was triggered by task creation]"
-			enqueued := true
+			fires := make([]triggerFire, 0, len(want))
 			for _, tr := range want {
-				if !sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("task create trigger · task#%d", e.TaskID), tr.TaskCreateMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal) {
-					enqueued = false
-					break
-				}
+				fires = append(fires, triggerFire{
+					Key: fmt.Sprintf("%d:task_create:%d", tr.ID, e.NodeID),
+					Payload: schedulerFirePayload{
+						TriggerID: tr.ID, Kind: "task_create", AgentKey: tr.AgentKey,
+						Title: fmt.Sprintf("task create trigger · task#%d", e.TaskID), Message: tr.TaskCreateMessage + msgCtx,
+						TaskID: e.TaskID, Mergeable: true, TaskDesc: e.TaskDesc, TaskGoal: e.TaskGoal,
+					},
+				})
 			}
-			if !enqueued {
-				log.Printf("[scheduler] task-create event %d not fully enqueued; watermark stays at %d", e.NodeID, advanced)
-				break
-			}
-		}
-		if e.NodeID > advanced {
-			advanced = e.NodeID
-		}
-	}
+			return fires
+		}, sc.dispatchFires)
 	sc.advanceWatermarkLogged(schedKeyLastTaskCreate, last, advanced)
 }
 
@@ -491,51 +540,49 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 	}
 	// Advance the watermark even with no active trigger — see fireFindings.
 	// SV-4: only past fully enqueued events.
-	advanced := last
 	dedupToolFire := map[string]bool{}
-events:
-	for _, e := range events {
-		enqueued := true
-		if len(want) > 0 {
+	advanced := scanAdvance(events, last,
+		func(e db.TaskEvent) int64 { return e.NodeID },
+		func(e db.TaskEvent) []triggerFire {
+			if len(want) == 0 {
+				return nil
+			}
 			// A failed finding write or mobile handoff has nothing to trigger downstream.
 			if e.ToolIsErr && (e.Tool == "report_finding" || e.Tool == "request_mobile_pentest" || e.Tool == requestDeepReconToolName) {
-				enqueued = true
-			} else {
-				errTag := ""
-				if e.ToolIsErr {
-					errTag = "[error] "
+				return nil
+			}
+			errTag := ""
+			if e.ToolIsErr {
+				errTag = "[error] "
+			}
+			msgCtx := fmt.Sprintf("\n\n[This run was triggered by a tool call]\nTool: %s\nInput: %s\nOutput: %s%s",
+				e.Tool, trunc(e.ToolInput, 1500), errTag, trunc(e.ToolOutput, 1500))
+			var fires []triggerFire
+			for _, tr := range want {
+				if !containsFold(tr.ToolNames, e.Tool) {
+					continue
 				}
-				msgCtx := fmt.Sprintf("\n\n[This run was triggered by a tool call]\nTool: %s\nInput: %s\nOutput: %s%s",
-					e.Tool, trunc(e.ToolInput, 1500), errTag, trunc(e.ToolOutput, 1500))
-				for _, tr := range want {
-					if !containsFold(tr.ToolNames, e.Tool) {
+				// Collapse duplicate request_mobile_pentest triggers for the same task
+				// arriving in the same poll window so two mobile-pentest agents never
+				// race over the same cloud device.
+				if (strings.EqualFold(e.Tool, "request_mobile_pentest") || strings.EqualFold(e.Tool, requestDeepReconToolName)) && e.TaskID > 0 {
+					dk := fmt.Sprintf("%s|%s|%d", tr.AgentKey, strings.ToLower(e.Tool), e.TaskID)
+					if dedupToolFire[dk] {
 						continue
 					}
-					// Collapse duplicate request_mobile_pentest triggers for the same task
-					// arriving in the same poll window so two mobile-pentest agents never
-					// race over the same cloud device.
-					if (strings.EqualFold(e.Tool, "request_mobile_pentest") || strings.EqualFold(e.Tool, requestDeepReconToolName)) && e.TaskID > 0 {
-						dk := fmt.Sprintf("%s|%s|%d", tr.AgentKey, strings.ToLower(e.Tool), e.TaskID)
-						if dedupToolFire[dk] {
-							continue
-						}
-						dedupToolFire[dk] = true
-					}
-					if !sc.s.StartTriggeredRun(tr.AgentKey, fmt.Sprintf("tool trigger · %s · task#%d", e.Tool, e.TaskID), tr.ToolCallMessage+msgCtx, e.TaskID, true, e.TaskDesc, e.TaskGoal) {
-						enqueued = false
-						break
-					}
+					dedupToolFire[dk] = true
 				}
+				fires = append(fires, triggerFire{
+					Key: fmt.Sprintf("%d:tool_call:%d", tr.ID, e.NodeID),
+					Payload: schedulerFirePayload{
+						TriggerID: tr.ID, Kind: "tool_call", AgentKey: tr.AgentKey,
+						Title: fmt.Sprintf("tool trigger · %s · task#%d", e.Tool, e.TaskID), Message: tr.ToolCallMessage + msgCtx,
+						TaskID: e.TaskID, Mergeable: true, TaskDesc: e.TaskDesc, TaskGoal: e.TaskGoal,
+					},
+				})
 			}
-		}
-		if !enqueued {
-			log.Printf("[scheduler] tool-call event %d not fully enqueued; watermark stays at %d", e.NodeID, advanced)
-			break events
-		}
-		if e.NodeID > advanced {
-			advanced = e.NodeID
-		}
-	}
+			return fires
+		}, sc.dispatchFires)
 	sc.advanceWatermarkLogged(schedKeyLastToolCall, last, advanced)
 }
 

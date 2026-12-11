@@ -256,11 +256,13 @@ func (s *Server) deepAnalyzeJSFile(ctx context.Context, taskID, expID int64, fil
 				"failed_at": time.Now().UTC().Format(time.RFC3339),
 				"reason":    "all slices failed or returned incomplete JSON",
 			})
-			_, _ = s.m.PG().ExecContext(ctx, `
+			if _, err := s.m.PG().ExecContext(ctx, `
 UPDATE js_analysis_records
 SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{deep_re_failed}', $1::jsonb, true),
     updated_at = NOW()
-WHERE id = $2`, string(failBlob), recordID)
+WHERE id = $2`, string(failBlob), recordID); err != nil {
+				log.Printf("[js-deep-re] persist failure marker record %d failed: %v", recordID, err)
+			}
 		}
 		return nil, fmt.Errorf("deep JS reverse engineering did not produce a valid dossier")
 	}
@@ -270,11 +272,13 @@ WHERE id = $2`, string(failBlob), recordID)
 	// Persist dossier into js_analysis_records.metadata["deep_re"].
 	if recordID > 0 {
 		if blob, merr := json.Marshal(merged); merr == nil {
-			_, _ = s.m.PG().ExecContext(ctx, `
+			if _, err := s.m.PG().ExecContext(ctx, `
 UPDATE js_analysis_records
 SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{deep_re}', $1::jsonb, true),
     updated_at = NOW()
-WHERE id = $2`, string(blob), recordID)
+WHERE id = $2`, string(blob), recordID); err != nil {
+				log.Printf("[js-deep-re] persist dossier record %d failed: %v", recordID, err)
+			}
 		}
 	}
 
@@ -306,7 +310,9 @@ func (s *Server) emitDeepREHint(ctx context.Context, expID int64, file pgdb.JSFi
 	}
 	dedup := fmt.Sprintf("jsdeepre|%s", file.SHA256)
 	var existing int
-	_ = s.m.PG().QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing)
+	if err := s.m.PG().QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing); err != nil {
+		log.Printf("[js-deep-re] dedup count exp %d failed: %v", expID, err)
+	}
 	if existing > 0 {
 		return
 	}

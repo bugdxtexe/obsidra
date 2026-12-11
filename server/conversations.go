@@ -512,7 +512,9 @@ func (s *Server) runConversationSyncWithTask(c *db.Conversation, msg, busyKey st
 	if taskID > 0 {
 		var expID int64
 		if s.m != nil && s.m.pg != nil {
-			_ = s.m.pg.QueryRow(`SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, taskID).Scan(&expID)
+			if err := s.m.pg.QueryRow(`SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil {
+				log.Printf("[chat] task %d exploration lookup failed: %v", taskID, err)
+			}
 		}
 		ctx = agent.WithRunInfo(ctx, agent.RunInfo{TaskID: taskID, ExplorationID: expID})
 		ctx = runctx.With(ctx, runctx.Info{TaskID: taskID})

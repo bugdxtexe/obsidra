@@ -1062,7 +1062,9 @@ func (s *Server) seedAndroidStealthBrowserTool() {
 		log.Printf("[mobile] seed %s failed: %v", androidStealthToolName, err)
 		return
 	}
-	_, _ = s.m.pg.Exec(`UPDATE tools SET description=$2, schema=$3, deferred=false WHERE key=$1 AND system=true`, tool.Name(), tool.Description(), schema)
+	if _, err := s.m.pg.Exec(`UPDATE tools SET description=$2, schema=$3, deferred=false WHERE key=$1 AND system=true`, tool.Name(), tool.Description(), schema); err != nil {
+		log.Printf("[mobile] un-defer %s failed: %v", tool.Name(), err)
+	}
 	const flag = "android_stealth_browse_v1"
 	if v, _, _ := s.m.pg.GetSetting(flag); v != "true" {
 		for _, k := range []string{"auto", "worker", "planner", "triager", "pentest", mobilePentestAgentKey} {

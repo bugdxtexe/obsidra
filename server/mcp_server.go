@@ -226,6 +226,9 @@ func (b *mcpBackend) GetTask(_ context.Context, id string) (mcpserver.TaskDetail
 			ID: strconv.FormatInt(t.ID, 10), Name: t.Name, Description: t.Description,
 			Status: t.Status, CreatedAt: t.CreatedAt,
 		},
+		// t is a freshly loaded db.Task row (not the live server.Task), so the
+		// direct field read is race-free here; SV-5's snapshot accessor only
+		// applies to the in-memory lifecycle type.
 		Goal: t.Goal, CategoryName: t.CategoryName, CompletedAt: t.CompletedAt,
 		FindingsCount: total,
 	}, nil

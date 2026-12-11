@@ -323,6 +323,14 @@ func (e *Engine) StopTask(taskID string) {
 	e.deleting.Store(taskID, true)
 	e.deleteMu.Unlock()
 
+	// TR-13: drop this task's traffic host-policy registrations so required
+	// headers / RPS limits cannot bleed into other tasks sharing the hosts.
+	if e.m != nil {
+		if n, err := strconv.ParseInt(taskID, 10, 64); err == nil {
+			e.m.clearTaskHostPolicies(n)
+		}
+	}
+
 	e.cancelExec(taskID, agent.AbortTaskDeleted)
 	e.runtimeMu.Lock()
 	rt := e.runtimes[taskID]

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -255,8 +256,10 @@ func (s *Server) buildTrafficExchangeScreenshotInput(trafficID string) (evidence
 	var status int
 	var ts, durationMs int64
 	if trDB := tr.DB(); trDB != nil {
-		_ = trDB.QueryRow(`SELECT COALESCE(method,''), COALESCE(url,''), COALESCE(status,0), COALESCE(ts,0), COALESCE(duration_ms,0) FROM exchanges WHERE id = ?`, trafficID).
-			Scan(&method, &rawURL, &status, &ts, &durationMs)
+		if err := trDB.QueryRow(`SELECT COALESCE(method,''), COALESCE(url,''), COALESCE(status,0), COALESCE(ts,0), COALESCE(duration_ms,0) FROM exchanges WHERE id = ?`, trafficID).
+			Scan(&method, &rawURL, &status, &ts, &durationMs); err != nil {
+			log.Printf("[evidence-screenshot] exchange %s metadata lookup failed: %v", trafficID, err)
+		}
 	}
 	if method == "" {
 		if firstLine, _, _ := strings.Cut(reqHead, "\n"); firstLine != "" {

@@ -906,6 +906,46 @@ func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
 func (m *Manager) PG() *pgdb.DB              { return m.pg }
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 
+// taskScopeHosts extracts the host/domain values from scope rows for policy
+// teardown (TR-13). Company rows carry no domain (their hosts resolve via
+// company domains at registration time); an empty result means
+// ClearHostPoliciesForTask clears every host registered for the task.
+func taskScopeHosts(scopes []pgdb.TaskScope) []string {
+	hosts := make([]string, 0, len(scopes))
+	for _, s := range scopes {
+		if d := strings.TrimSpace(s.Domain); d != "" {
+			hosts = append(hosts, d)
+		}
+	}
+	return hosts
+}
+
+// clearTaskHostPoliciesFor removes one task's traffic host-policy
+// registrations (local + shared registry, TR-13 teardown) for the given hosts.
+func (m *Manager) clearTaskHostPoliciesFor(taskID int64, hosts []string) {
+	if m == nil || m.traffic == nil || taskID <= 0 {
+		return
+	}
+	m.traffic.ClearHostPoliciesForTask(taskID, hosts)
+}
+
+// clearTaskHostPolicies is clearTaskHostPoliciesFor with hosts resolved from
+// the task's current scope rows. After the task's pg rows are deleted the
+// scope list is empty and the clear falls back to all of the task's hosts —
+// still correct teardown, just broader.
+func (m *Manager) clearTaskHostPolicies(taskID int64) {
+	if m == nil || m.traffic == nil || taskID <= 0 {
+		return
+	}
+	var hosts []string
+	if m.assets != nil {
+		if scopes, err := m.assets.ListTaskScope(taskID); err == nil {
+			hosts = taskScopeHosts(scopes)
+		}
+	}
+	m.clearTaskHostPoliciesFor(taskID, hosts)
+}
+
 // ProxyAddr returns the egress proxy address agents route target traffic through:
 //   - capture ON  → the recording MITM proxy (which itself exits via the global
 //     proxy when one is set); agents also get its CA (see ProxyCACert).
@@ -1745,6 +1785,15 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 		}
 	}
 
+	// TR-13: capture scope hosts BEFORE the cascade deletes the scope rows,
+	// so the post-commit policy clear can be host-scoped.
+	var deleteScopeHosts []string
+	if m.assets != nil {
+		if scopes, serr := m.assets.ListTaskScope(n); serr == nil {
+			deleteScopeHosts = taskScopeHosts(scopes)
+		}
+	}
+
 	dbResult, err := m.pg.DeleteTaskCascadePrepared(
 		n, opts.DeleteAssets, opts.DeleteFindings, opts.DeleteLLMRecords, prepare,
 	)
@@ -1760,6 +1809,11 @@ func (m *Manager) DeleteTask(id string, opts DeleteTaskOptions) (DeleteTaskResul
 	result.FindingsDeleted = dbResult.FindingsDeleted
 	result.LLMRecordsDeleted = dbResult.LLMRecordsDeleted
 	log.Printf("[audit] task delete committed in PostgreSQL: id=%s assets=%d findings=%d llm_records=%d", id, result.AssetsDeleted, result.FindingsDeleted, result.LLMRecordsDeleted)
+
+	// TR-13: the task is gone from pg — drop its traffic host policies (the
+	// Engine.StopTask that follows repeats this idempotently; covering the
+	// Manager path keeps teardown correct if StopTask is ever skipped).
+	m.clearTaskHostPoliciesFor(n, deleteScopeHosts)
 
 	// PostgreSQL is now authoritative: finalize the staged external deletion and
 	// forget the live task even if a final purge reports an error. Such errors are

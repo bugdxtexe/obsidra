@@ -120,7 +120,7 @@ func TestBoundAccountToolInjectedForWorker(t *testing.T) {
 		t.Skipf("postgres unavailable (%v)", err)
 	}
 	defer pg.Close()
-	wireTools(pg, buildDomainReg(pg.Assets()))
+	wireTools(pg, buildDomainReg(pg.Assets(), nil))
 	t.Cleanup(func() { agent.SetToolResolve(nil) })
 	t.Setenv("AGENT_CORE_DISABLE_INTERACTIVE_SHELL", "1")
 
@@ -149,7 +149,7 @@ func TestBoundAccountToolInjectedForWorker(t *testing.T) {
 // taskID=0) never exposes exploration-only tools like add_hint that would fail
 // 100% of the time when injected into a session without a task ToolSet.
 func TestBuildDomainRegExcludesTasklessExplorationOnlyTools(t *testing.T) {
-	reg := buildDomainReg(&db.AssetStore{})
+	reg := buildDomainReg(&db.AssetStore{}, nil)
 	if reg == nil {
 		t.Fatal("buildDomainReg returned nil for non-nil AssetStore")
 	}

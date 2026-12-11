@@ -64,7 +64,7 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 				if !ok {
 					return actool.Errorf("task not found: " + taskID), nil
 				}
-				app = mobileTargetFromText(t.Description + "\n" + t.Goal)
+				app = mobileTargetFromText(t.Description + "\n" + t.goalText())
 			}
 			// Allow connecting a device without an app argument when the caller explicitly
 			// targets a device_id or cloud pool (e.g. reconnecting a cloud pad mid-session).

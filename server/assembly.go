@@ -25,6 +25,37 @@ func wireAssembledVision(fn func(ctx context.Context, imagePath, question string
 	assembledVisionAnalyzer = fn
 }
 
+// assembledTrafficURLResolver (AG-4) resolves a recorded traffic exchange id
+// to its URL for ToolSet proof-role fingerprint keying. Installed at startup
+// by wireToolsWithAccounts (which holds the Manager/traffic store); the
+// wireTools closure has no Manager handle, hence the package-level seam,
+// mirroring assembledVisionAnalyzer above. Nil → agent keeps its heuristic.
+var assembledTrafficURLResolver func(id string) (string, bool)
+
+func wireTrafficURLResolver(fn func(id string) (string, bool)) {
+	assembledTrafficURLResolver = fn
+}
+
+// trafficURLResolverFor adapts the traffic store to the agent seam:
+// exchange id → recorded URL via ReadEvidence (the store's by-id reader).
+// Nil store (capture disabled) resolves nothing.
+func trafficURLResolverFor(tr *traffic.Traffic) func(id string) (string, bool) {
+	return func(id string) (string, bool) {
+		if tr == nil || strings.TrimSpace(id) == "" {
+			return "", false
+		}
+		var found string
+		err := tr.ReadEvidence(context.Background(), []string{id}, func(e traffic.EvidenceExchange) error {
+			found = e.URL
+			return nil
+		})
+		if err != nil || found == "" {
+			return "", false
+		}
+		return found, true
+	}
+}
+
 // wireAgentAugment connects the PG agent_visibility table into the agent runtime:
 // an agent's visible skills are loaded from the filesystem and packed into one
 // Skill meta-tool; its visible stdio MCP servers are spawned and expanded to
@@ -349,6 +380,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 						taskTS = agent.NewToolSet(pg.Exploration(runInfo.ExplorationID), agentKey)
 						taskTS.SetTaskID(runInfo.TaskID)
 						taskTS.SetOwnerNode(runInfo.IntentID)
+						taskTS.SetTrafficURLResolver(assembledTrafficURLResolver) // AG-4: proof-role URL keying
 						if assembledVisionAnalyzer != nil {
 							taskTS.SetVisionAnalyzer(assembledVisionAnalyzer)
 						}
@@ -436,11 +468,12 @@ func contains(ss []string, v string) bool {
 // (they only need the AssetStore); the exploration-graph tools refuse with a
 // clear message via ToolSet.needExploration. Binding one of them to a task-less
 // agent in the tools table is therefore a useless tool, not a crash.
-func buildDomainReg(as *db.AssetStore) map[string]actool.CoreTool {
+func buildDomainReg(as *db.AssetStore, trafficURLResolver func(id string) (string, bool)) map[string]actool.CoreTool {
 	if as == nil {
 		return nil
 	}
 	serverTS := agent.NewToolSet(nil, "")
+	serverTS.SetTrafficURLResolver(trafficURLResolver) // AG-4: proof-role URL keying (nil-safe in agent)
 	serverTS.SetAssetStore(as, as.Companies())
 	if assembledVisionAnalyzer != nil {
 		serverTS.SetVisionAnalyzer(assembledVisionAnalyzer)
