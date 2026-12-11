@@ -1,8 +1,10 @@
-const TOKEN_KEY = "obsidra_token";
-const COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 days (seconds)
+// FE-1: the JWT lives in memory only. The persistent browser session is the
+// server-set HttpOnly cookie (login/init set it; JS cannot read it), so an
+// XSS payload cannot exfiltrate a long-lived credential from storage. The
+// login JSON response token seeds memory for same-page API calls; after a
+// reload, probeSession() revalidates via the cookie instead. Legacy
+// localStorage values are deliberately ignored (one re-login on upgrade).
 
-// JWT segments are base64url without padding; atob requires padded base64
-// (a segment length mod 4 of 1 stays invalid and atob throws, as it should).
 export function decodeBase64Url(segment: string): string {
   const base64 = segment.replace(/-/g, "+").replace(/_/g, "/");
   return atob(base64 + "=".repeat((4 - (base64.length % 4)) % 4));
@@ -17,22 +19,32 @@ export interface CurrentUser {
   role: string;
 }
 
+let memoryToken: string | null = null;
+
 export const auth = {
   getToken(): string | null {
-    if (typeof window === "undefined") return null;
+    if (memoryToken) return memoryToken;
     // Mock demo: no real login; return a fake token so the route guard passes and we go straight to the main UI.
-    return localStorage.getItem(TOKEN_KEY) ?? (process.env.NEXT_PUBLIC_MOCK === "1" ? "mock-demo" : null);
+    return process.env.NEXT_PUBLIC_MOCK === "1" ? "mock-demo" : null;
   },
 
   setToken(token: string): void {
-    localStorage.setItem(TOKEN_KEY, token);
-    // Also write the cookie so Next.js middleware can read it server-side
-    document.cookie = `${TOKEN_KEY}=${encodeURIComponent(token)}; path=/; max-age=${COOKIE_MAX_AGE}; SameSite=Lax`;
+    memoryToken = token;
   },
 
   clearToken(): void {
-    localStorage.removeItem(TOKEN_KEY);
-    document.cookie = `${TOKEN_KEY}=; path=/; max-age=0`;
+    memoryToken = null;
+  },
+
+  // True when the HttpOnly session cookie still validates (post-reload).
+  async probeSession(): Promise<boolean> {
+    if (memoryToken) return true;
+    try {
+      const r = await fetch("/api/auth/me", { credentials: "same-origin" });
+      return r.ok;
+    } catch {
+      return false;
+    }
   },
 
   // Parse the current user from the JWT payload's sub field; display only, no signature verification.

@@ -8,6 +8,7 @@ import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { api, sseUrl } from "@/lib/api";
+import { appendLogLine, logLineKey, oldestDbCursor, prependLogPage } from "@/lib/log-lines";
 import { MOCK } from "@/lib/mock/enabled";
 import type { LogLine } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -91,14 +92,10 @@ export default function LogsPage() {
   // whenever minDbId shifts from prepending older rows or receiving live frames.
   const historyExhaustedRef = React.useRef(false);
 
-  // Minimum db_id seen — used as the cursor for loading older history.
-  const minDbId = React.useMemo(() => {
-    let min = 0;
-    for (const l of lines) {
-      if (l.db_id && (min === 0 || l.db_id < min)) min = l.db_id;
-    }
-    return min;
-  }, [lines]);
+  // Minimum db_id seen — the server cursor (before=) for older history.
+  // Lines keep their server seq/db_id end to end (FE-7); nothing is renumbered.
+  const minDbId = React.useMemo(() => oldestDbCursor(lines), [lines]);
+  const loadingHistoryRef = React.useRef(false);
 
   // Live tail via SSE. on connect, replays whatever is in the ring (includes
   // DB-restored history from the last 100 rows written before restart).
@@ -112,7 +109,9 @@ export default function LogsPage() {
       if (pausedRef.current) return;
       try {
         const l = JSON.parse(e.data) as LogLine;
-        setLines((prev) => (prev.some((x) => x.seq === l.seq) ? prev : [...prev, l].slice(-3000)));
+        // Dedup by server identity (db_id when persisted, else seq): a
+        // reconnect replays the ring, and DB-restored rows overlap history.
+        setLines((prev) => appendLogLine(prev, l));
       } catch {
         /* ignore malformed frame */
       }
@@ -128,29 +127,15 @@ export default function LogsPage() {
   }, [minDbId]);
 
   async function loadOlderHistory() {
-    if (loadingHistory) return;
+    if (loadingHistoryRef.current) return;
+    loadingHistoryRef.current = true;
     setLoadingHistory(true);
     try {
       const data = await api.logsHistory(minDbId > 0 ? minDbId : undefined, 200);
       if (data.items?.length) {
-        // Assign synthetic seq numbers below current minimum to keep dedup working.
-        setLines((prev) => {
-          const minSeq = prev.reduce((m, l) => Math.min(m, l.seq ?? 0), 0);
-          const older = data.items.map((l, i) => ({
-            ...l,
-            seq: minSeq - data.items.length + i,
-          }));
-          // Prepend, dedup by db_id, cap at 5000.
-          const merged = [...older, ...prev];
-          const seen = new Set<number>();
-          const deduped = merged.filter((l) => {
-            if (!l.db_id) return true;
-            if (seen.has(l.db_id)) return false;
-            seen.add(l.db_id);
-            return true;
-          });
-          return deduped.slice(-5000);
-        });
+        // Prepend the page with its server seq/db_id intact (FE-7) — dedup
+        // by identity handles overlap with live lines already on screen.
+        setLines((prev) => prependLogPage(prev, data.items));
       }
       const more = Boolean(data.has_more);
       if (!more) {
@@ -160,6 +145,7 @@ export default function LogsPage() {
     } catch (err) {
       toast.error(`Failed to load earlier logs: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
+      loadingHistoryRef.current = false;
       setLoadingHistory(false);
     }
   }
@@ -220,6 +206,7 @@ export default function LogsPage() {
             size="sm"
             variant={paused ? "default" : "outline"}
             className="h-8"
+            aria-pressed={paused}
             onClick={() => setPaused((p) => !p)}
           >
             {paused ? "Paused" : "Pause"}
@@ -269,7 +256,7 @@ export default function LogsPage() {
               const body =
                 l.tag && l.text.startsWith("[" + l.tag + "]") ? l.text.slice(l.tag.length + 2).trimStart() : l.text;
               return (
-                <div key={l.seq} className="flex items-start gap-2 px-1 py-0.5 hover:bg-muted/40">
+                <div key={logLineKey(l)} className="flex items-start gap-2 px-1 py-0.5 hover:bg-muted/40">
                   <span className={cn("mt-1.5 size-1.5 shrink-0 rounded-full", levelDot[l.level])} />
                   <span className="shrink-0 tabular-nums text-muted-foreground">{fmtTime(l.ts)}</span>
                   {l.tag && (

@@ -367,6 +367,23 @@ function previewValue(value: unknown): string {
   return JSON.stringify(value);
 }
 
+/**
+ * Stable React key for a ContentValue section (FE-14). Derived from the
+ * section's label + text (FNV-1a), so identity follows content across
+ * re-renders/reorders instead of shifting with array index. Identical
+ * duplicate sections share a base key; the renderer appends an occurrence
+ * suffix for those (see content-value.tsx). Pure and position-independent.
+ */
+export function sectionKey(section: { label: string; text: string }): string {
+  const input = `${section.label}\n${section.text}`;
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < input.length; i += 1) {
+    hash ^= input.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return `${section.label}:${(hash >>> 0).toString(16).padStart(8, "0")}`;
+}
+
 export function toolInputPreview(input: unknown): string {
   if (typeof input === "string") return input;
   if (!input || typeof input !== "object" || Array.isArray(input)) return "No arguments";

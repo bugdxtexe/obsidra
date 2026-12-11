@@ -23,6 +23,35 @@ function setStatus(text) {
   el("status").textContent = text;
 }
 
+// Pure helpers from lib.js (loaded before this script): base-URL validation
+// (https only, http for localhost) and token/access_token stripping (FE-13).
+const lib = window.ObsidraCaptureLib;
+if (!lib) setStatus("capture library failed to load — lib.js missing from the extension package");
+
+function checkedBase() {
+  if (!lib) return null;
+  const result = lib.validateBaseUrl(el("base").value);
+  if (!result.ok) {
+    setStatus(result.reason);
+    return null;
+  }
+  return result.base;
+}
+
+function refreshImportState() {
+  const valid = lib ? lib.validateBaseUrl(el("base").value).ok : false;
+  el("import").disabled = !valid || !el("task").value || state.selected < 0;
+  el("load").disabled = !valid;
+}
+
+function headerValue(headers, name) {
+  const wanted = name.toLowerCase();
+  for (const [key, value] of Object.entries(headers || {})) {
+    if (key.toLowerCase() === wanted) return value;
+  }
+  return "";
+}
+
 function headerMap(headers) {
   const out = {};
   for (const h of headers || []) {
@@ -54,7 +83,12 @@ function render() {
   list.textContent = "";
   state.requests.forEach((entry, index) => {
     const li = document.createElement("li");
+    li.setAttribute("role", "option");
     li.setAttribute("aria-selected", index === state.selected ? "true" : "false");
+    // Roving tabindex (FE-13): the selected row (or the first) is tabbable;
+    // arrow keys move selection + focus (see the list keydown handler below).
+    const focusIndex = state.selected < 0 ? 0 : state.selected;
+    li.tabIndex = index === focusIndex ? 0 : -1;
     const method = document.createElement("span");
     method.className = "method";
     method.textContent = entry.request?.method || "?";
@@ -62,14 +96,22 @@ function render() {
     url.className = "url";
     url.textContent = entry.request?.url || "";
     li.append(method, url);
-    li.addEventListener("click", () => {
-      state.selected = index;
-      el("import").disabled = !el("task").value || !el("base").value.trim();
-      render();
-      setStatus(`selected ${entry.request?.method} ${entry.request?.url}`);
-    });
+    li.addEventListener("click", () => selectRequest(index, false));
     list.append(li);
   });
+}
+
+function selectRequest(index, focus) {
+  if (index < 0 || index >= state.requests.length) return;
+  state.selected = index;
+  render();
+  refreshImportState();
+  const entry = state.requests[index];
+  setStatus(`selected ${entry.request?.method} ${entry.request?.url}`);
+  if (focus) {
+    const row = document.querySelectorAll("#requests li")[index];
+    row?.focus();
+  }
 }
 
 // Feed the list from the Network panel. onRequestFinished gives the request and, when the
@@ -97,10 +139,10 @@ chrome.devtools.network.onRequestFinished.addListener((entry) => {
 });
 
 async function loadTasks() {
-  const base = el("base").value.trim().replace(/\/+$/, "");
+  const base = checkedBase();
   const token = el("token").value.trim();
   if (!base || !token) {
-    setStatus("set the URL and token first");
+    if (base) setStatus("set the URL and token first");
     return;
   }
   setStatus("loading tasks...");
@@ -132,24 +174,32 @@ async function loadTasks() {
 async function importSelected() {
   const index = state.selected;
   const entry = state.requests[index];
-  const base = el("base").value.trim().replace(/\/+$/, "");
+  const base = checkedBase();
   const token = el("token").value.trim();
   const taskId = el("task").value;
   if (!entry || !base || !token || !taskId) {
-    setStatus("pick a request, a task and a connected instance first");
+    if (base) setStatus("pick a request, a task and a connected instance first");
     return;
   }
   const includeIdentity = el("identity").checked;
   const requestHeaders = includeIdentity ? entry.request.headers : withoutIdentity(entry.request.headers);
   const responseHeaders = includeIdentity ? entry.response.headers : withoutIdentity(entry.response.headers);
+  // Token-bearing URL/body params are stripped by default (FE-13) — the
+  // checkbox is an explicit opt-in for the rare case the evidence needs them.
+  let url = entry.request.url;
+  let requestBody = entry.requestBody || undefined;
+  if (!el("tokenparams").checked && lib) {
+    url = lib.stripTokenParams(url);
+    if (requestBody) requestBody = lib.stripTokenBody(requestBody, headerValue(entry.request.headers, "Content-Type"));
+  }
   const body = {
     task_id: taskId,
     create_intent: true,
     exchange: {
-      url: entry.request.url,
+      url,
       method: entry.request.method,
       headers: requestHeaders,
-      body: entry.requestBody || undefined,
+      body: requestBody,
       status: entry.response.status || undefined,
       response_headers: entry.response.status ? responseHeaders : undefined,
       response_body: entry.response.status ? entry.response.body || undefined : undefined,
@@ -175,9 +225,9 @@ async function importSelected() {
 }
 
 function saveSettings() {
-  chrome.storage.local.set(
-    { obsidraBase: el("base").value.trim(), obsidraToken: el("token").value.trim() },
-    () => setStatus("settings saved in this browser profile"),
+  if (!checkedBase()) return;
+  chrome.storage.local.set({ obsidraBase: el("base").value.trim(), obsidraToken: el("token").value.trim() }, () =>
+    setStatus("settings saved in this browser profile"),
   );
 }
 
@@ -186,12 +236,34 @@ function saveSettings() {
 chrome.storage.local.get(["obsidraBase", "obsidraToken"], (stored) => {
   if (stored?.obsidraBase) el("base").value = stored.obsidraBase;
   if (stored?.obsidraToken) el("token").value = stored.obsidraToken;
+  refreshImportState();
 });
 
 el("load").addEventListener("click", loadTasks);
 el("save").addEventListener("click", saveSettings);
 el("import").addEventListener("click", importSelected);
-el("task").addEventListener("change", () => {
-  el("import").disabled = !el("task").value || state.selected < 0 || !el("base").value.trim();
+el("task").addEventListener("change", refreshImportState);
+el("base").addEventListener("input", refreshImportState);
+
+// Keyboard operation for the request list (FE-13): arrows move the
+// selection (focus follows), Home/End jump to the ends.
+el("requests").addEventListener("keydown", (event) => {
+  const count = state.requests.length;
+  if (!count) return;
+  const current = state.selected < 0 ? 0 : state.selected;
+  if (event.key === "ArrowDown") {
+    event.preventDefault();
+    selectRequest(Math.min(count - 1, current + 1), true);
+  } else if (event.key === "ArrowUp") {
+    event.preventDefault();
+    selectRequest(Math.max(0, current - 1), true);
+  } else if (event.key === "Home") {
+    event.preventDefault();
+    selectRequest(0, true);
+  } else if (event.key === "End") {
+    event.preventDefault();
+    selectRequest(count - 1, true);
+  }
 });
 render();
+refreshImportState();

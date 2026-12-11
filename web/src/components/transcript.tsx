@@ -25,6 +25,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { api } from "@/lib/api";
+import { resolvePendingId } from "@/lib/approval-id";
 import type { Activity, InterceptPending } from "@/lib/types";
 
 // ---- per-agent lane color (planner + work#1/#2/#3 …) ---------------------------
@@ -185,22 +186,23 @@ function toolInputText(tool: string, raw: string): string {
   return raw;
 }
 
-// InterceptCard renders an inline intercept_request approval card. The pending_id
-// is extracted from the summary (format: "Tool X requests approval (#N)") so buttons are
-// available immediately without waiting for the detail load.
+// InterceptCard renders an inline intercept_request approval card. The target
+// approval id resolves structured-first (FE-3): activity metadata.pending_id,
+// then the persisted detail JSON's pending_id — the backend emit is an
+// integrator follow-up, so until it lands the summary regex remains as a
+// warned fallback (lib/approval-id.ts). Buttons enable as soon as any source
+// resolves; a stricter structured id arriving with the detail load wins.
 function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: number) => Promise<string> }) {
-  // extract pending_id from summary: "Tool Bash requests approval (#42)"
-  const pendingId = React.useMemo(() => {
-    const m = /\(#(\d+)\)/.exec(step.summary);
-    return m ? parseInt(m[1], 10) : null;
-  }, [step.summary]);
-
   const toolName = React.useMemo(() => {
     const m = /Tool\s+(\S+)\s+requests/i.exec(step.summary);
     return m ? m[1] : step.summary;
   }, [step.summary]);
 
   const [detail, setDetail] = React.useState<Record<string, unknown> | null>(null);
+  const pendingId = React.useMemo(
+    () => resolvePendingId({ metadata: step.metadata, detail, summary: step.summary }),
+    [step.metadata, detail, step.summary],
+  );
   const [decided, setDecided] = React.useState<"allowed" | "denied" | "timeout" | null>(null);
   const [deciding, setDeciding] = React.useState(false);
   const [expanded, setExpanded] = React.useState(false);
@@ -328,7 +330,12 @@ function InterceptCard({ step, getDetail }: { step: Activity; getDetail: (seq: n
       {pendingId ? (
         <Collapsible open={expanded} onOpenChange={setExpanded} className="mt-2 min-w-0">
           <CollapsibleTrigger asChild>
-            <Button variant="ghost" size="sm" aria-label={expanded ? "Hide approval details" : "Show approval details"}>
+            <Button
+              variant="ghost"
+              size="sm"
+              aria-expanded={expanded}
+              aria-label={expanded ? "Hide approval details" : "Show approval details"}
+            >
               {expanded ? <ChevronDown data-icon="inline-start" /> : <ChevronRight data-icon="inline-start" />}
               {expanded ? "Hide approval details" : "Show approval details"}
             </Button>

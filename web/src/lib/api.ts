@@ -3,6 +3,7 @@
 // a few fields the backend serializes differently (e.g. created_at as a unix int)
 // are passed through and formatted at the call site.
 
+import { auth } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
@@ -144,8 +145,7 @@ import type {
 } from "@/lib/types";
 
 function getToken(): string | null {
-  if (typeof window === "undefined") return null;
-  return localStorage.getItem("obsidra_token");
+  return auth.getToken();
 }
 
 // Single-flight: a burst of concurrent 401s (pollers + in-flight requests)
@@ -161,8 +161,7 @@ function resetUnauthorizedRedirect(): void {
 function handleUnauthorized(): never {
   if (typeof window !== "undefined" && !unauthorizedRedirecting) {
     unauthorizedRedirecting = true;
-    localStorage.removeItem("obsidra_token");
-    document.cookie = "obsidra_token=; path=/; max-age=0";
+    auth.clearToken();
     window.location.replace("/login");
   }
   throw new Error("Unauthorized");
@@ -249,23 +248,70 @@ function mockReport(_task?: string): string {
 > (demo) This report is generated from mock data and is for UI demonstration only.`;
 }
 
-export function sseUrl(path: string): string {
-  const base =
+function sseBase(): string {
+  return (
     process.env.NEXT_PUBLIC_SSE_BASE ??
     (process.env.NODE_ENV !== "production" && typeof window !== "undefined"
       ? `${window.location.protocol}//${window.location.hostname}:8787`
-      : "");
-  const token = getToken();
+      : "")
+  );
+}
+
+// FE-2: single-use 60s SSE tickets minted by POST /api/auth/sse-ticket bound
+// to the validated session, so cross-origin dev EventSource URLs never carry
+// the long-lived JWT. Same-origin deployments just send the HttpOnly cookie
+// and need no credential in the URL at all; the legacy ?token= fallback
+// (streaming routes only, server-side) covers the not-yet-primed cache.
+let sseTicket: { id: string; expiresAt: number } | null = null;
+let sseTicketPromise: Promise<string | null> | null = null;
+
+async function fetchSseTicket(): Promise<string | null> {
+  if (sseTicket && sseTicket.expiresAt > Date.now() + 5000) return sseTicket.id;
+  if (sseTicketPromise) return sseTicketPromise;
+  sseTicketPromise = (async () => {
+    try {
+      const token = getToken();
+      const r = await fetch(`${sseBase()}/api/auth/sse-ticket`, {
+        method: "POST",
+        credentials: "include",
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!r.ok) return null;
+      const j = (await r.json()) as { ticket?: string; expires_in?: number };
+      if (!j.ticket) return null;
+      sseTicket = { id: j.ticket, expiresAt: Date.now() + (j.expires_in ?? 60) * 1000 - 5000 };
+      return j.ticket;
+    } catch {
+      return null;
+    } finally {
+      sseTicketPromise = null;
+    }
+  })();
+  return sseTicketPromise;
+}
+
+/** Warm the SSE ticket cache (call after login / on app mount). */
+export function primeSseTicket(): void {
+  void fetchSseTicket();
+}
+
+export function sseUrl(path: string): string {
+  const base = sseBase();
   const sep = path.includes("?") ? "&" : "?";
+  if (sseTicket && sseTicket.expiresAt > Date.now()) {
+    return `${base}${path}${sep}ticket=${encodeURIComponent(sseTicket.id)}`;
+  }
+  void fetchSseTicket();
+  const token = getToken();
   return token ? `${base}${path}${sep}token=${encodeURIComponent(token)}` : `${base}${path}`;
 }
 
-// Task files download through the authenticated file API; the token rides as a
-// query parameter because a plain <a href> cannot set an Authorization header.
+// Task files download through the authenticated file API. Same-origin (incl.
+// the dev rewrite proxy) the HttpOnly session cookie authenticates the
+// navigation, so no credential rides in the URL (FE-2: ?token= is accepted
+// server-side on streaming routes only).
 export function taskFileDownloadUrl(taskId: string, path: string): string {
-  const base = `/api/tasks/${encodeURIComponent(taskId)}/files/download?path=${encodeURIComponent(path)}`;
-  const token = getToken();
-  return token ? `${base}&token=${encodeURIComponent(token)}` : base;
+  return `/api/tasks/${encodeURIComponent(taskId)}/files/download?path=${encodeURIComponent(path)}`;
 }
 
 const get = <T>(p: string) => http<T>(p);

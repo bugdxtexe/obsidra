@@ -9,7 +9,7 @@ import { EvidenceViewer } from "@/components/evidence/evidence-viewer";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 
-import { detectContentKind, parseJsonDocument, parseProbeSegments } from "./content-model";
+import { detectContentKind, parseJsonDocument, parseProbeSegments, sectionKey } from "./content-model";
 import { HttpMessageViewer } from "./http-message-viewer";
 import { ScrollableJson } from "./json-value";
 import { ProbeOutputViewer, ProbeSegmentsList } from "./probe-output-viewer";
@@ -115,6 +115,18 @@ function SectionedView({
   className?: string;
 }) {
   const [view, setView] = React.useState<"structured" | "raw">("structured");
+  // Stable per-section keys (FE-14): identity follows label+content, not array
+  // position, so reordered/refreshed sections keep their DOM state. Truly
+  // identical duplicate sections get an occurrence suffix to stay unique.
+  const keys = React.useMemo(() => {
+    const counts = new Map<string, number>();
+    return sections.map((section) => {
+      const base = sectionKey(section);
+      const seen = counts.get(base) ?? 0;
+      counts.set(base, seen + 1);
+      return seen === 0 ? base : `${base}#${seen}`;
+    });
+  }, [sections]);
 
   return (
     <div className={cn("flex min-w-0 flex-col gap-3 py-1.5", className)}>
@@ -154,7 +166,7 @@ function SectionedView({
             const isOk = section.tone === "ok";
             return (
               <li
-                key={`${section.label}-${index}`}
+                key={keys[index]}
                 className={cn(
                   "overflow-hidden rounded-lg border bg-card/70",
                   isError && "border-destructive/35",

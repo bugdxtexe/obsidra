@@ -31,6 +31,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card } from "@/components/ui/card";
 import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { Progress } from "@/components/ui/progress";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import type {
   Activity,
@@ -202,121 +203,87 @@ export default function DashboardPage() {
   const [feedState, setFeedState] = React.useState<"loading" | "live" | "stale">("loading");
 
   // The task list is the most expensive dashboard source. Poll it independently
-  // so a large history cannot hold back every other dashboard panel.
-  React.useEffect(() => {
-    let alive = true;
-    let loading = false;
-    let signature = "";
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const tr = await api.tasks();
-        if (!alive) return;
-        const nextSignature = JSON.stringify(tr.tasks);
-        if (nextSignature !== signature) {
-          signature = nextSignature;
-          setTasks(tr.tasks);
-        }
-      } catch {
-        /* transient errors — next poll retries */
-      } finally {
-        loading = false;
+  // so a large history cannot hold back every other dashboard panel. All three
+  // dashboard polls run on the shared usePolling engine (FE-6): chained after
+  // settle (no overlap), hidden-tab pause, backoff on failure.
+  const tasksSignatureRef = React.useRef("");
+  usePolling(
+    async (signal) => {
+      const tr = await api.tasks();
+      if (signal.aborted) return;
+      const nextSignature = JSON.stringify(tr.tasks);
+      if (nextSignature !== tasksSignatureRef.current) {
+        tasksSignatureRef.current = nextSignature;
+        setTasks(tr.tasks);
       }
-    };
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, []);
+    },
+    { intervalMs: 5000 },
+  );
 
   // The remaining fast sources stay batched so one poll causes a single render,
   // while Promise.allSettled isolates individual failures from blanking healthy panels.
-  React.useEffect(() => {
-    let alive = true;
-    let loading = false;
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const results = await Promise.allSettled([
-          api.findings(),
-          api.settings(),
-          api.interceptPending(),
-          api.activity(undefined, { limit: 30 }),
-          api.tokenStats(),
-          api.conversationTokens(),
-        ]);
-        if (!alive) return;
-        const [findingsRes, settingsRes, pendingRes, activityRes, tokensRes, convTokensRes] = results;
-        if (findingsRes.status === "fulfilled") setFindings(findingsRes.value);
-        if (settingsRes.status === "fulfilled") setSettings(settingsRes.value);
-        if (pendingRes.status === "fulfilled") setPending(pendingRes.value);
-        if (activityRes.status === "fulfilled") setActivity(activityRes.value.items);
-        if (tokensRes.status === "fulfilled") setTokens(tokensRes.value.total ?? null);
-        if (convTokensRes.status === "fulfilled") setConvTokens(convTokensRes.value);
-        setFeedState(results.some((r) => r.status === "fulfilled") ? "live" : "stale");
-        api
-          .stats()
-          .then((s) => {
-            if (alive && s) setStats(s);
-          })
-          .catch(() => {
-            // stats is supplementary; never block the primary dashboard feed on it.
-          });
-      } finally {
-        loading = false;
-      }
-    };
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, []);
+  usePolling(
+    async (signal) => {
+      const results = await Promise.allSettled([
+        api.findings(),
+        api.settings(),
+        api.interceptPending(),
+        api.activity(undefined, { limit: 30 }),
+        api.tokenStats(),
+        api.conversationTokens(),
+      ]);
+      if (signal.aborted) return;
+      const [findingsRes, settingsRes, pendingRes, activityRes, tokensRes, convTokensRes] = results;
+      if (findingsRes.status === "fulfilled") setFindings(findingsRes.value);
+      if (settingsRes.status === "fulfilled") setSettings(settingsRes.value);
+      if (pendingRes.status === "fulfilled") setPending(pendingRes.value);
+      if (activityRes.status === "fulfilled") setActivity(activityRes.value.items);
+      if (tokensRes.status === "fulfilled") setTokens(tokensRes.value.total ?? null);
+      if (convTokensRes.status === "fulfilled") setConvTokens(convTokensRes.value);
+      const anyFulfilled = results.some((r) => r.status === "fulfilled");
+      setFeedState(anyFulfilled ? "live" : "stale");
+      api
+        .stats()
+        .then((s) => {
+          if (!signal.aborted && s) setStats(s);
+        })
+        .catch(() => {
+          // stats is supplementary; never block the primary dashboard feed on it.
+        });
+      // Every source down: throw so the poller backs off instead of retrying
+      // the whole batch at full cadence against a dead backend.
+      if (!anyFulfilled) throw new Error("dashboard feed unavailable");
+    },
+    { intervalMs: 5000 },
+  );
 
   // slow poll: traffic, assets, system-static (every 15s)
-  React.useEffect(() => {
-    let alive = true;
-    let loading = false;
-    const load = async () => {
-      if (loading) return;
-      loading = true;
-      try {
-        const [trafRes, countsRes, agentRes, mcpRes, skillRes, toolRes, profileRes, usageRes] =
-          await Promise.allSettled([
-            api.traffic(0, 50),
-            api.assetCounts(),
-            api.agents(),
-            api.mcpServers(),
-            api.skills(),
-            api.tools(),
-            api.llmProfiles(),
-            api.usageStats(365),
-          ]);
-        if (!alive) return;
-        if (trafRes.status === "fulfilled") setTraffic(trafRes.value.exchanges ?? []);
-        if (countsRes.status === "fulfilled") setAssetCounts(countsRes.value ?? {});
-        if (agentRes.status === "fulfilled") setAgents(agentRes.value);
-        if (mcpRes.status === "fulfilled") setMcpServers(mcpRes.value);
-        if (skillRes.status === "fulfilled") setSkills(skillRes.value);
-        if (toolRes.status === "fulfilled") setTools(toolRes.value);
-        if (profileRes.status === "fulfilled") setLLMProfiles(profileRes.value);
-        if (usageRes.status === "fulfilled") setUsageStats(usageRes.value);
-      } finally {
-        loading = false;
-      }
-    };
-    void load();
-    const t = setInterval(load, 15000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, []);
+  usePolling(
+    async (signal) => {
+      const results = await Promise.allSettled([
+        api.traffic(0, 50),
+        api.assetCounts(),
+        api.agents(),
+        api.mcpServers(),
+        api.skills(),
+        api.tools(),
+        api.llmProfiles(),
+        api.usageStats(365),
+      ]);
+      if (signal.aborted) return;
+      const [trafRes, countsRes, agentRes, mcpRes, skillRes, toolRes, profileRes, usageRes] = results;
+      if (trafRes.status === "fulfilled") setTraffic(trafRes.value.exchanges ?? []);
+      if (countsRes.status === "fulfilled") setAssetCounts(countsRes.value ?? {});
+      if (agentRes.status === "fulfilled") setAgents(agentRes.value);
+      if (mcpRes.status === "fulfilled") setMcpServers(mcpRes.value);
+      if (skillRes.status === "fulfilled") setSkills(skillRes.value);
+      if (toolRes.status === "fulfilled") setTools(toolRes.value);
+      if (profileRes.status === "fulfilled") setLLMProfiles(profileRes.value);
+      if (usageRes.status === "fulfilled") setUsageStats(usageRes.value);
+      if (results.every((r) => r.status === "rejected")) throw new Error("dashboard slow feed unavailable");
+    },
+    { intervalMs: 15000 },
+  );
 
   // ── derived ───────────────────────────────────────────────────────────────
 

@@ -7,6 +7,7 @@ import Link from "next/link";
 import { PlayIcon, RefreshCwIcon, SearchIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { ContentValue } from "@/components/content/content-value";
 import { PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -460,7 +461,7 @@ export default function ReconPage() {
                         </Button>
                       )}
                     </p>
-                    <pre className="max-h-40 overflow-auto rounded-md border bg-muted/40 p-2 font-mono text-xs">{job.lines.join("\n") || "(no output yet)"}</pre>
+                    <div className="max-h-40 overflow-auto rounded-md border bg-muted/40 p-2 font-mono text-xs whitespace-pre-wrap break-all">{job.lines.join("\n") || "(no output yet)"}</div>
                   </div>
                 )}
               </div>
@@ -602,7 +603,7 @@ export default function ReconPage() {
                     {Object.keys(detail.attrs ?? {}).length > 0 && (
                       <div className="space-y-1">
                         <p className="font-medium text-sm">Attributes</p>
-                        <pre className="max-h-64 overflow-auto rounded-md border bg-muted/40 p-2 font-mono text-xs">{JSON.stringify(detail.attrs, null, 2)}</pre>
+                        <ContentValue text={JSON.stringify(detail.attrs, null, 2)} label="Host attributes" />
                       </div>
                     )}
                   </div>

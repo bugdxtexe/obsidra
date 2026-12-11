@@ -6,6 +6,7 @@ import {
   parseJsonDocument,
   parseProbeSegments,
   payloadSummary,
+  sectionKey,
   toolInputPreview,
 } from "./content-model.ts";
 import assert from "node:assert/strict";
@@ -207,5 +208,23 @@ HTTP 422`;
     assert.equal(segs.length, 1);
     assert.deepEqual(segs[0].badges, [{ text: "exit=0", tone: "ok" }]);
     assert.equal(segs[0].blocks[0].kind, "json");
+  });
+});
+
+describe("sectionKey", () => {
+  it("is stable for the same label+text regardless of position", () => {
+    const section = { label: "Command", text: "curl -s https://example.com" };
+    assert.equal(sectionKey(section), sectionKey({ ...section }));
+    assert.equal(sectionKey(section), sectionKey(section));
+  });
+
+  it("changes when the text or the label changes", () => {
+    const base = { label: "Command", text: "curl -s https://example.com" };
+    assert.notEqual(sectionKey(base), sectionKey({ ...base, text: "curl -s https://other.example" }));
+    assert.notEqual(sectionKey(base), sectionKey({ ...base, label: "Output" }));
+  });
+
+  it("carries the label so keys stay readable in devtools", () => {
+    assert.match(sectionKey({ label: "Tool output", text: "hello" }), /^Tool output:/);
   });
 });

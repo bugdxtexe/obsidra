@@ -1,5 +1,7 @@
 // Mock routing: maps (method, path) to the static data in lib/mock/data.
-// Anything unmatched returns a safe default ([] / {} / {ok:true}) so no page can crash.
+// Anything unmatched THROWS loudly (FE-10 strictness, lib/mock/mode.ts) so
+// api/mock drift is visible instead of masquerading as a fake success; the
+// historic lenient fallback requires NEXT_PUBLIC_MOCK_LENIENT=1.
 // Only reached when NEXT_PUBLIC_MOCK=1 short-circuits http() in api.ts.
 
 import {
@@ -34,6 +36,7 @@ import type {
   TrafficEvidenceSnapshot,
 } from "../types";
 import * as D from "./data";
+import { unhandledMock } from "./mode";
 
 const delay = (ms = 120) => new Promise((r) => setTimeout(r, ms));
 
@@ -2242,10 +2245,45 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const a = mockActivity.find((x) => x.seq === Number(seg[2]));
     return { detail: a?.detail ?? a?.summary ?? "" };
   }
+  // Demo has one main-agent segment; newMainSession posts hit the strict tail below.
+  if (path === "/exploration/main-sessions" && m === "GET")
+    return { sessions: [{ seq: 0, created_at: "" }], current: 0 };
   if (path === "/tokens/daily") return D.dailyTokens;
   if (path === "/tokens/conversations") return D.convTokens;
 
   // ── traffic / audit / settings ──
+  if (path === "/health" && m === "GET") return { ok: true, service: "obsidra-mock", version: "mock" };
+  if (path === "/logs/history" && m === "GET") {
+    const limit = Math.min(500, Math.max(1, Number(q.get("limit") ?? 200) || 200));
+    const before = Number(q.get("before") ?? 0) || 0;
+    const all = [
+      {
+        seq: 1,
+        db_id: 1,
+        ts: "2026-07-26T03:55:00Z",
+        level: "info",
+        tag: "engine",
+        text: "Obsidra (demo) backend listening",
+      },
+      {
+        seq: 2,
+        db_id: 2,
+        ts: "2026-07-26T03:55:01Z",
+        level: "info",
+        tag: "config",
+        text: "LLM configured from DB: demo profile",
+      },
+      {
+        seq: 3,
+        db_id: 3,
+        ts: "2026-07-26T03:56:10Z",
+        level: "warn",
+        tag: "guard",
+        text: "demo: out-of-scope target blocked",
+      },
+    ].filter((line) => before === 0 || line.db_id < before);
+    return { items: all.slice(-limit), has_more: false };
+  }
   if (path === "/audit") return D.audit;
   if (path === "/traffic" && m === "DELETE") return { deleted: 0 };
   if (path === "/traffic/hosts" && m === "DELETE") return { deleted: (b.hosts as unknown[])?.length ?? 0 };
@@ -2537,13 +2575,8 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (m === "POST") throw new Error("Demo mode does not support side questions");
   }
 
-  // -- write fallback: succeeds without persisting --
-  if (["POST", "PUT", "PATCH", "DELETE"].includes(m)) return { ok: true };
-
-  // -- read fallback: [] for collections, {} otherwise --
-  return /(\/(tasks|profiles|conversations|rules|history|projects|tokens|agents|servers|skills|tools|findings|intents)s?$)|s$/.test(
-    path,
-  )
-    ? []
-    : {};
+  // -- strict tail (FE-10): no silent fake success. Throws unless the
+  // operator opted into NEXT_PUBLIC_MOCK_LENIENT=1 (see lib/mock/mode.ts
+  // and the coverage contract in lib/mock-contract.test.mjs). --
+  return unhandledMock(m, path) as unknown;
 }

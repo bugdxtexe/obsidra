@@ -28,7 +28,9 @@ describe("decodeBase64Url", () => {
   });
 
   it("getCurrentUser parses tokens for every padding class", () => {
-    const store = new Map([["obsidra_token", null]]);
+    // FE-1: tokens live in memory only — setToken must not persist anywhere
+    // JS-readable (no localStorage writes).
+    const store = new Map();
     globalThis.localStorage = {
       getItem: (key) => store.get(key) ?? null,
       setItem: (key, value) => store.set(key, value),
@@ -38,12 +40,16 @@ describe("decodeBase64Url", () => {
     try {
       for (const mod of [0, 2, 3]) {
         const { sub, segment } = segmentForMod(mod);
-        store.set("obsidra_token", `hdr.${segment}.sig`);
+        auth.setToken(`hdr.${segment}.sig`);
         assert.equal(auth.getCurrentUser()?.username, sub, `mod ${mod}`);
       }
-      store.set("obsidra_token", "not-a-jwt");
+      assert.equal(store.size, 0, "setToken must not write localStorage");
+      auth.setToken("not-a-jwt");
       assert.equal(auth.getCurrentUser(), null);
+      auth.clearToken();
+      assert.equal(auth.getToken(), null);
     } finally {
+      auth.clearToken();
       delete globalThis.window;
       delete globalThis.localStorage;
     }

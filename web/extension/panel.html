@@ -22,6 +22,7 @@
         </span>
       </label>
       <label class="row"><input id="identity" type="checkbox" /> <span>Include cookie and authorization headers</span></label>
+      <label class="row"><input id="tokenparams" type="checkbox" /> <span>Include token / access_token URL and body parameters</span></label>
       <div class="actions">
         <button id="save" type="button">Save settings</button>
         <button id="import" type="button" disabled>Import selected request</button>
@@ -37,9 +38,11 @@
         <span>Captured requests</span>
         <span id="count">0</span>
       </div>
-      <ol id="requests"></ol>
+      <ol id="requests" role="listbox" aria-label="Captured requests" aria-describedby="list-hint"></ol>
+      <p id="list-hint" class="hint">Keyboard: Tab to the list, arrow keys move, selection follows focus.</p>
     </section>
 
+    <script src="lib.js"></script>
     <script src="panel.js"></script>
   </body>
 </html>

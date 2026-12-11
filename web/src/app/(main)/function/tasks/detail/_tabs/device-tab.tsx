@@ -33,6 +33,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
+import { ContentValue } from "@/components/content/content-value";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
@@ -2027,9 +2028,7 @@ export function DeviceTab({
                               <CopyIcon className="mr-1 size-3" /> Copy
                             </Button>
                           </div>
-                          <pre className="max-h-52 overflow-auto rounded border border-border/60 bg-background p-2 font-mono text-[11px] whitespace-pre-wrap break-all">
-                            {exchangeDetail.req}
-                          </pre>
+                          <ContentValue text={exchangeDetail.req} label="Captured request" />
                         </div>
                         <div className="min-w-0">
                           <div className="mb-1 flex items-center justify-between">
@@ -2047,9 +2046,7 @@ export function DeviceTab({
                               <CopyIcon className="mr-1 size-3" /> Copy
                             </Button>
                           </div>
-                          <pre className="max-h-52 overflow-auto rounded border border-border/60 bg-background p-2 font-mono text-[11px] whitespace-pre-wrap break-all">
-                            {exchangeDetail.resp}
-                          </pre>
+                          <ContentValue text={exchangeDetail.resp} label="Captured response" />
                         </div>
                       </>
                     ) : (

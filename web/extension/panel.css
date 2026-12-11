@@ -87,6 +87,10 @@ li:last-child {
 li[aria-selected="true"] {
   background: color-mix(in srgb, currentColor 10%, transparent);
 }
+li:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
 .method {
   font-weight: 600;
   font-variant-numeric: tabular-nums;

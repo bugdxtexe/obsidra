@@ -5,6 +5,7 @@ package server
 import (
 	"embed"
 	"io/fs"
+	"log/slog"
 	"net/http"
 )
 
@@ -22,7 +23,14 @@ var webuiDist embed.FS
 func (s *Server) webuiHandler() http.Handler {
 	root, err := fs.Sub(webuiDist, "webui/dist")
 	if err != nil {
-		panic(err)
+		// A failed Sub means the embedded tree is unusable; serve a plain 500
+		// instead of panicking at startup so the API stays up and the error is
+		// visible in the process log.
+		slog.Error("webui: fs.Sub failed, serving fallback error handler", "error", err)
+		return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			applyWebuiSecurityHeaders(w.Header())
+			http.Error(w, "web UI unavailable", http.StatusInternalServerError)
+		})
 	}
 	return webuiFileHandler(root)
 }

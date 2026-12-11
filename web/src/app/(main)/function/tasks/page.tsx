@@ -124,6 +124,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import { canGenerateGoal, composeIncludedGoals, type GoalLine, shouldGenerateGoal } from "@/lib/goal-autofill";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
@@ -477,20 +478,22 @@ export default function TasksPage() {
   // re-render the whole page for nothing. Bail out when it matches.
   const lastRef = React.useRef<string>("");
 
-  const load = React.useCallback(() => {
-    api
-      .tasks()
-      .then((r) => {
-        const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
-        const sig = JSON.stringify(next);
-        if (sig === lastRef.current) return;
-        lastRef.current = sig;
-        setTasks(next);
-      })
-      .catch(() => {
-        // Polling is best-effort; the next interval retries automatically.
-      });
+  // loadTasks throws so the shared poller can back off on outage (FE-6);
+  // the manual-refresh callers go through `load`, which swallows as before.
+  const loadTasks = React.useCallback(async () => {
+    const r = await api.tasks();
+    const next = r.tasks.map((t) => (t.id === r.active ? { ...t, active: true } : t));
+    const sig = JSON.stringify(next);
+    if (sig === lastRef.current) return;
+    lastRef.current = sig;
+    setTasks(next);
   }, []);
+
+  const load = React.useCallback(() => {
+    void loadTasks().catch(() => {
+      // Manual refresh is best-effort; the poller keeps retrying with backoff.
+    });
+  }, [loadTasks]);
 
   const loadCategories = React.useCallback(() => {
     api
@@ -505,11 +508,15 @@ export default function TasksPage() {
   }, []);
 
   React.useEffect(() => {
-    load();
     loadCategories();
-    const i = setInterval(load, POLL_MS);
-    return () => clearInterval(i);
-  }, [load, loadCategories]);
+  }, [loadCategories]);
+
+  usePolling(
+    async () => {
+      await loadTasks();
+    },
+    { intervalMs: POLL_MS },
+  );
 
   const refreshCategoriesAndTasks = React.useCallback(() => {
     lastRef.current = "";
@@ -2017,16 +2024,20 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
       }
     } catch (error) {
       toast.error(`Failed to load archives: ${(error as Error).message}`);
+      // Rethrow so the shared poller backs off instead of toast-spamming
+      // every 2s while the backend is down (FE-6). Manual callers catch.
+      throw error;
     } finally {
       setLoading(false);
     }
   }, [onChanged, page, pageSize, query, stateFilter]);
 
-  React.useEffect(() => {
-    void load();
-    const timer = setInterval(() => void load(), 2_000);
-    return () => clearInterval(timer);
-  }, [load]);
+  usePolling(
+    async () => {
+      await load();
+    },
+    { intervalMs: 2_000 },
+  );
 
   const selectable = React.useMemo(
     () => archives.filter((archive) => !ARCHIVE_PROCESSING_STATES.has(archive.state)),
@@ -2047,7 +2058,9 @@ function TaskArchivesPanel({ onChanged }: { onChanged: () => void }) {
 
   const afterAction = React.useCallback(() => {
     setSelected(new Set());
-    void load();
+    void load().catch(() => {
+      // load() already toasted; the poller will retry with backoff.
+    });
     onChanged();
   }, [load, onChanged]);
 

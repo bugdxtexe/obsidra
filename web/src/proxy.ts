@@ -1,3 +1,10 @@
+// DEV-ONLY guard (FE-11): this Next proxy runs only under `next dev` /
+// `next start`. The shipped builds (static export, Go-embedded webui) never
+// execute it — there the only gate is the client-side check in
+// app/(main)/layout.tsx. Treat this file as a convenience redirect for local
+// development, NOT a security boundary: it checks cookie *presence* only,
+// and the backend remains responsible for validating the token on every API
+// call. Do not add authorization decisions here.
 import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 

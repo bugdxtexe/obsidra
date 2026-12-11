@@ -1,0 +1,116 @@
+import { isMockLenient, mockFallback, unhandledMock } from "./mock/mode.ts";
+import assert from "node:assert/strict";
+import { register } from "node:module";
+import test from "node:test";
+
+// The mock handler uses extensionless bundler imports; register the resolve
+// hook that retries them with ".ts" so the real handler can run under node.
+register(new URL("./mock-loader.mjs", import.meta.url).href, import.meta.url);
+const { mockHandle } = await import("./mock/handler.ts");
+
+async function withLenient(value, fn) {
+  const previous = process.env.NEXT_PUBLIC_MOCK_LENIENT;
+  if (value === undefined) delete process.env.NEXT_PUBLIC_MOCK_LENIENT;
+  else process.env.NEXT_PUBLIC_MOCK_LENIENT = value;
+  try {
+    return await fn();
+  } finally {
+    if (previous === undefined) delete process.env.NEXT_PUBLIC_MOCK_LENIENT;
+    else process.env.NEXT_PUBLIC_MOCK_LENIENT = previous;
+  }
+}
+
+test("mock leniency is opt-in only, via NEXT_PUBLIC_MOCK_LENIENT=1 (or MOCK_LENIENT=1)", () => {
+  assert.equal(isMockLenient({}), false);
+  assert.equal(isMockLenient({ NEXT_PUBLIC_MOCK_LENIENT: "1" }), true);
+  assert.equal(isMockLenient({ MOCK_LENIENT: "1" }), true);
+  assert.equal(isMockLenient({ NEXT_PUBLIC_MOCK_LENIENT: "0" }), false);
+  assert.equal(isMockLenient({ NEXT_PUBLIC_MOCK_LENIENT: "true" }), false);
+});
+
+test("the lenient fallback keeps the historic shapes: writes ok, collections [], items {}", () => {
+  assert.deepEqual(mockFallback("POST", "/nope"), { ok: true });
+  assert.deepEqual(mockFallback("DELETE", "/nope/1"), { ok: true });
+  assert.deepEqual(mockFallback("GET", "/things"), []);
+  assert.deepEqual(mockFallback("GET", "/things/1"), {});
+});
+
+test("strict mode throws loudly on an unhandled route; lenient mode falls back", async () => {
+  await withLenient(undefined, async () => {
+    await assert.rejects(
+      () => mockHandle("GET", "/definitely-not-a-mock-route"),
+      /unhandled.*GET \/definitely-not-a-mock-route/i,
+    );
+    await assert.rejects(() => mockHandle("POST", "/definitely-not-a-mock-route"), /unhandled.*POST/i);
+  });
+  await withLenient("1", async () => {
+    assert.deepEqual(await mockHandle("POST", "/definitely-not-a-mock-route"), { ok: true });
+    assert.deepEqual(await mockHandle("GET", "/definitely-not-a-mock-routes"), []);
+  });
+});
+
+test("unhandledMock throws in strict mode and returns the fallback when lenient", () => {
+  assert.throws(() => unhandledMock("PUT", "/nope", { lenient: false }), /PUT \/nope/);
+  assert.deepEqual(unhandledMock("PUT", "/nope", { lenient: true }), { ok: true });
+});
+
+// Contract: every api.* method the UI calls in normal flows must have an
+// explicit mock handler. Curated by hand from lib/api.ts (method name -> the
+// HTTP method + concrete path it issues, /api prefix stripped as http() does).
+// When you add an api method used by a page, add a row here; a missing handler
+// now fails loudly instead of silently returning a fake success.
+//
+// Body is the JSON string http() would send, or null for bodyless calls.
+const CONTRACT = [
+  ["health", "GET", "/health"],
+  ["authStatus", "GET", "/auth/status"],
+  ["login", "POST", "/auth/login", '{"username":"demo","password":"demo"}'],
+  ["tasks", "GET", "/tasks"],
+  ["task", "GET", "/tasks/t-vpn-edge"],
+  ["taskCategories", "GET", "/task-categories"],
+  ["taskTemplates", "GET", "/task-templates"],
+  ["createTask", "POST", "/tasks", '{"description":"demo task"}'],
+  ["stats", "GET", "/stats"],
+  ["findings", "GET", "/exploration/findings"],
+  ["settings", "GET", "/settings"],
+  ["setSettings", "PUT", "/settings", "{}"],
+  ["agents", "GET", "/agents"],
+  ["skills", "GET", "/skills"],
+  ["tools", "GET", "/tools"],
+  ["llmProfiles", "GET", "/llm/profiles"],
+  ["mcpServers", "GET", "/mcp"],
+  ["assetCounts", "GET", "/assets/counts"],
+  ["usageStats", "GET", "/tokens/usage?days=365"],
+  ["tokenStats", "GET", "/exploration/tokens"],
+  ["conversationTokens", "GET", "/tokens/conversations"],
+  ["interceptPending", "GET", "/intercept/pending"],
+  ["interceptHistory", "GET", "/intercept/history"],
+  ["interceptTask", "GET", "/intercept/task/t-vpn-edge"],
+  ["activity", "GET", "/exploration/activity?task=t-vpn-edge&limit=30"],
+  ["activityHistory", "GET", "/exploration/activity/history?task=t-vpn-edge&session=main%3A0&limit=200"],
+  ["activityDetail", "GET", "/exploration/activity/1?task=t-vpn-edge"],
+  ["mainSessions", "GET", "/exploration/main-sessions?task=t-vpn-edge"],
+  ["intentsPage", "GET", "/exploration/intents?task=t-vpn-edge&limit=300&before=0&page=1"],
+  ["taskLLMResolution", "GET", "/tasks/t-vpn-edge/llm/resolution"],
+  ["chatStatus", "GET", "/tasks/t-vpn-edge/chat/status"],
+  ["traffic", "GET", "/traffic?page=0&size=50"],
+  ["logsHistory", "GET", "/logs/history?limit=200"],
+  ["conversations", "GET", "/conversations"],
+  ["companies", "GET", "/companies"],
+  ["taskArchives", "GET", "/task-archives?page=1&size=20"],
+  ["taskIntentAssets", "GET", "/tasks/t-vpn-edge/intent-assets"],
+];
+
+test("every curated api route has an explicit mock handler (no silent fallback)", async () => {
+  const missing = [];
+  await withLenient(undefined, async () => {
+    for (const [apiName, method, path, body] of CONTRACT) {
+      try {
+        await mockHandle(method, path, body ?? null);
+      } catch (error) {
+        missing.push(`api.${apiName} (${method} ${path}): ${error.message}`);
+      }
+    }
+  });
+  assert.deepEqual(missing, [], "add a mock handler in lib/mock/handler.ts for each missing route");
+});

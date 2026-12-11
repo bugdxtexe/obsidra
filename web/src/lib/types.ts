@@ -799,6 +799,9 @@ export interface Activity {
   detail?: string;
   metadata?: {
     llm_transition?: LLMTransition;
+    // Structured approval id (FE-3). Backend emit is an integrator follow-up;
+    // the client prefers this over scraping "(#N)" out of the summary text.
+    pending_id?: number;
   };
   source_task_id?: string;
   inherited?: boolean;
@@ -1587,6 +1590,11 @@ export interface InterceptPending {
   rule_id?: number;
   conversation_id?: number;
   task_id?: string;
+  // Structured approval→intent mapping (FE-3). Backend emit is an integrator
+  // follow-up; when present the client uses these instead of parsing
+  // agent_name ("work#2 · #17"). Absent today — regex fallback warns loudly.
+  intent_id?: string | number;
+  session_key?: string;
   agent_name: string;
   tool_name: string;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any

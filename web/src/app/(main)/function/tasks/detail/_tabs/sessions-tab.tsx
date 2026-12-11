@@ -51,8 +51,11 @@ import { EngineStateGlyph, WorkerWaveGlyph } from "@/components/fx/animated-icon
 import { Spinner } from "@/components/ui/spinner";
 import { Textarea } from "@/components/ui/textarea";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { usePolling } from "@/hooks/use-polling";
 import { useSideQuestions } from "@/hooks/use-side-questions";
 import { api, sseUrl } from "@/lib/api";
+import { approvalCoversIntent } from "@/lib/approval-id";
+import { createRequestGuard } from "@/lib/request-guard";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
 import { MOCK } from "@/lib/mock/enabled";
 import { generatingElapsed } from "@/lib/session-generating";
@@ -663,8 +666,27 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   const activeKeyRef = React.useRef(mainSessionKey(0)); // current session key (for SSE dispatch/unread)
   const atBottomRef = React.useRef(true); // transcript pinned to bottom?
   const llmToastSeqRef = React.useRef<Set<number>>(new Set());
-  const chatStatusRequestRef = React.useRef(0);
   const firstIntentsRef = React.useRef<TaskNode[]>([]);
+  // Current taskId for poll guards: the shared poller survives a task switch,
+  // so an in-flight response for the previous task must not write state here.
+  const taskIdRef = React.useRef(taskId);
+  taskIdRef.current = taskId;
+  // Chat-status epoch: send() bumps it so a status poll issued before the
+  // send cannot overwrite the running flag the send response just set.
+  const chatStatusEpochRef = React.useRef(0);
+  // Request tokens + in-flight locks for loadEarlier / intents lists (FE-8).
+  const requestGuardRef = React.useRef<ReturnType<typeof createRequestGuard> | null>(null);
+  requestGuardRef.current ??= createRequestGuard();
+  const loadingMoreKeysRef = React.useRef<Set<string>>(new Set());
+  const olderIntentsLockRef = React.useRef(false);
+  const intentsRef = React.useRef<TaskNode[]>([]);
+  const olderIntentsRef = React.useRef<TaskNode[]>([]);
+  React.useEffect(() => {
+    intentsRef.current = intents;
+  }, [intents]);
+  React.useEffect(() => {
+    olderIntentsRef.current = olderIntents;
+  }, [olderIntents]);
   // Per-key request token: a stale response for a key is ignored (guards fast
   // latest/older interleaving). Writes are ALWAYS keyed, so a late response can only
   // touch its own session cache — never the currently-viewed one (see §7.5).
@@ -677,6 +699,13 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   // ── store helpers ──────────────────────────────────────────────────────────────
   const patchStore = React.useCallback((key: string, fn: (s: SessionState) => SessionState) => {
     setStore((prev) => ({ ...prev, [key]: fn(prev[key] ?? emptyState()) }));
+  }, []);
+
+  // Single owner of the snapshot cursor (FE-7): every writer advances it
+  // monotonically through here — history loads, the boot snapshot, live SSE
+  // frames, and DB catch-up — so no path can move it backwards or race it.
+  const advanceSnapshot = React.useCallback((seq: number) => {
+    if (seq > snapshotRef.current) snapshotRef.current = seq;
   }, []);
 
   // Load a session's LATEST page (before=0) on first open. Keyed + request-token
@@ -738,7 +767,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         .activityHistory(taskId, key, 0, PAGE)
         .then((r) => {
           if (reqTokenRef.current[key] !== token) return; // superseded
-          if (r.snapshotCursor > snapshotRef.current) snapshotRef.current = r.snapshotCursor;
+          advanceSnapshot(r.snapshotCursor);
           patchStore(key, (s) => {
             const items = mergeBySeq(r.items, s.items); // keep any live frames arrived meanwhile
             return {
@@ -759,21 +788,32 @@ export function SessionsTab({ taskId }: { taskId: string }) {
         })
         .finally(() => loadingKeysRef.current.delete(key));
     },
-    [taskId, patchStore],
+    [taskId, patchStore, advanceSnapshot],
   );
 
   // Load one older page (scroll-up) for a session, preserving scroll position.
+  // Guarded like loadSession (FE-8): a per-key request token plus a ref
+  // in-flight lock, so a fast scroll-up double-fire (state loadingMore has
+  // not re-rendered yet) or a task switch mid-flight cannot merge a stale
+  // or foreign page into this session. The boot effect invalidates tokens.
   const loadEarlier = React.useCallback(
     (key: string, viewport: () => HTMLElement | null) => {
+      const guard = requestGuardRef.current;
+      if (!guard || loadingMoreKeysRef.current.has(key)) return;
       const st = store[key];
       if (!st || st.loadingMore || !st.hasMore || !st.earliestSeq) return;
+      const token = guard.next(`earlier:${key}`);
+      const forTask = taskId;
+      const before = st.earliestSeq;
+      loadingMoreKeysRef.current.add(key);
       const vp = viewport();
       const prevH = vp?.scrollHeight ?? 0;
       const prevTop = vp?.scrollTop ?? 0;
       patchStore(key, (s) => ({ ...s, loadingMore: true }));
       api
-        .activityHistory(taskId, key, st.earliestSeq, PAGE)
+        .activityHistory(forTask, key, before, PAGE)
         .then((r) => {
+          if (!guard.isCurrent(`earlier:${key}`, token)) return; // superseded / task switched
           patchStore(key, (s) => {
             const items = mergeBySeq(r.items, s.items);
             return {
@@ -790,101 +830,74 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           });
         })
         .catch(() => {
+          if (!guard.isCurrent(`earlier:${key}`, token)) return;
           patchStore(key, (s) => ({ ...s, loadingMore: false }));
-        });
+        })
+        .finally(() => loadingMoreKeysRef.current.delete(key));
     },
     [taskId, store, patchStore],
   );
 
   // ── task token total (whole task, all agents) ───────────────────────────────────
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .tokenStats(taskId)
-        .then((r) => {
-          if (!alive) return;
-          setTaskTokens(r.total);
-          setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [taskId]);
+  // All periodic refetches below run on the shared usePolling engine (FE-6):
+  // chained after settle (no overlap), hidden-tab pause, backoff on failure.
+  // Each task captures its taskId and re-checks taskIdRef before writing, so a
+  // response for the previous task cannot land after the boot reset.
+  usePolling(
+    async (signal) => {
+      const forTask = taskId;
+      const r = await api.tokenStats(forTask);
+      if (signal.aborted || taskIdRef.current !== forTask) return;
+      setTaskTokens(r.total);
+      setSessionTokens(Object.fromEntries(r.sessions.map((item) => [item.session, item])));
+    },
+    { intervalMs: 5000 },
+  );
 
   React.useEffect(() => {
-    let alive = true;
     setMainChatRunning(null);
-    const load = () => {
-      const request = ++chatStatusRequestRef.current;
-      return api
-        .chatStatus(taskId)
-        .then(({ running }) => {
-          if (alive && chatStatusRequestRef.current === request) setMainChatRunning(running);
-        })
-        .catch(() => {
-          // Keep the last authoritative value. Before the first success, recent
-          // activity remains a conservative fallback.
-        });
-    };
-    void load();
-    const timer = setInterval(load, 2000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
   }, [taskId]);
 
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .taskLLMResolution(taskId)
-        .then((value) => {
-          if (alive) setLLMResolutions(value);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const timer = setInterval(load, 10_000);
-    return () => {
-      alive = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
+  usePolling(
+    async (signal) => {
+      const forTask = taskId;
+      const epoch = chatStatusEpochRef.current;
+      const { running } = await api.chatStatus(forTask);
+      if (!signal.aborted && taskIdRef.current === forTask && chatStatusEpochRef.current === epoch) {
+        setMainChatRunning(running);
+      }
+    },
+    { intervalMs: 2000 },
+  );
 
-  React.useEffect(() => {
-    let alive = true;
-    const load = () =>
-      api
-        .interceptTask(taskId)
-        .then((rows) => {
-          if (alive) setPendingIntercepts(rows.filter((r) => r.status === "pending"));
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
-        });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      alive = false;
-      clearInterval(t);
-    };
-  }, [taskId]);
+  usePolling(
+    async (signal) => {
+      const forTask = taskId;
+      const value = await api.taskLLMResolution(forTask);
+      if (!signal.aborted && taskIdRef.current === forTask) setLLMResolutions(value);
+    },
+    { intervalMs: 10_000 },
+  );
+
+  usePolling(
+    async (signal) => {
+      const forTask = taskId;
+      const rows = await api.interceptTask(forTask);
+      if (!signal.aborted && taskIdRef.current === forTask) {
+        setPendingIntercepts(rows.filter((r) => r.status === "pending"));
+      }
+    },
+    { intervalMs: 5000 },
+  );
 
   // Re-render on a timer so "streaming" liveness recomputes as activity goes stale.
   const [, setTick] = React.useState(0);
-  React.useEffect(() => {
-    const id = setInterval(() => setTick((t) => t + 1), 1500);
-    return () => clearInterval(id);
-  }, []);
+  usePolling(
+    () => {
+      setTick((t) => t + 1);
+    },
+    { intervalMs: 1500 },
+  );
 
   // ── first load + single task SSE ────────────────────────────────────────────────
   // On task open: load Main's latest page, take the task-level snapshot cursor from
@@ -897,6 +910,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     setIntents([]);
     setIntentAssets([]);
     setOlderIntents([]);
+    firstIntentsRef.current = [];
     setFirstIntentsHasMore(false);
     setOlderIntentsHasMore(false);
     setHasLoadedOlderIntentsPage(false);
@@ -910,6 +924,11 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     snapshotRef.current = 0;
     llmToastSeqRef.current = new Set();
     reqTokenRef.current = {};
+    // Supersede in-flight loadEarlier / intents work from the previous task (FE-8).
+    requestGuardRef.current?.invalidate();
+    loadingMoreKeysRef.current.clear();
+    olderIntentsLockRef.current = false;
+    setLoadingOlderIntents(false);
     // Reserve the initial main key so the active-session effect (which fires for main on
     // mount) won't double-load it and pre-empt the SSE opened here.
     loadingKeysRef.current = new Set([mainSessionKey(0)]);
@@ -973,7 +992,7 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       })
       .then((r) => {
         if (!alive || reqTokenRef.current.mainboot !== token) return;
-        snapshotRef.current = r.snapshotCursor;
+        advanceSnapshot(r.snapshotCursor);
         patchStore(bootKey, (s) => {
           const items = mergeBySeq(r.items, s.items);
           return {
@@ -991,19 +1010,11 @@ export function SessionsTab({ taskId }: { taskId: string }) {
           sseUrl(`/api/exploration/activity/stream?task=${encodeURIComponent(taskId)}&since=${snapshotRef.current}`),
         );
         esRef.current = es;
-        es.onopen = () => setSseLive(true);
-        es.onerror = () => setSseLive(false); // EventSource auto-reconnects; DB compensates the gap
-        es.onmessage = (e) => {
-          setSseLive(true);
-          let a: Activity;
-          try {
-            a = JSON.parse(e.data) as Activity;
-          } catch {
-            return; // ignore malformed frame
-          }
-          if (a.seq > snapshotRef.current) {
-            snapshotRef.current = a.seq;
-          }
+        // Live-frame dispatch, shared by SSE and DB catch-up (FE-7): every
+        // record merges by seq into its session cache and advances the
+        // single snapshot-cursor owner.
+        const dispatchActivity = (a: Activity) => {
+          advanceSnapshot(a.seq);
           if ((a.kind === "llm_switch" || a.kind === "llm_failover") && !llmToastSeqRef.current.has(a.seq)) {
             llmToastSeqRef.current.add(a.seq);
             const transition = a.metadata?.llm_transition;
@@ -1054,6 +1065,56 @@ export function SessionsTab({ taskId }: { taskId: string }) {
             return { ...prev, [k]: { ...cur, items, lastTs: a.ts, lastKind: a.kind, unread, hasMore, earliestSeq } };
           });
         };
+
+        // DB catch-up (FE-7): before the stream is trusted as live, refetch
+        // everything after the snapshot cursor over HTTP (activity?since=…)
+        // and merge by seq, paged until the server cursor stops advancing.
+        // Runs on (re)connect and on error; concurrent calls coalesce into
+        // one in-flight pass. EventSource's own Last-Event-ID resume is a
+        // second belt, never the only gap cover.
+        let catchUpPromise: Promise<void> | null = null;
+        const catchUp = (): Promise<void> => {
+          if (catchUpPromise !== null) return catchUpPromise;
+          catchUpPromise = (async () => {
+            try {
+              let since = snapshotRef.current;
+              for (;;) {
+                const page = await api.activity(taskId, { since, limit: 500 });
+                if (!alive) return;
+                for (const item of page.items) dispatchActivity(item);
+                if (page.items.length < 500 || page.cursor <= since) break;
+                since = page.cursor;
+              }
+            } catch {
+              // HTTP catch-up failed (backend down); the next reconnect or
+              // error retries. Live frames still merge by seq meanwhile.
+            } finally {
+              catchUpPromise = null;
+            }
+          })();
+          return catchUpPromise;
+        };
+        es.onopen = () => {
+          // Mark live only after catch-up, so the UI never claims a gap-free
+          // transcript while records between snapshot and stream are missing.
+          void catchUp().then(() => {
+            if (alive) setSseLive(true);
+          });
+        };
+        es.onerror = () => {
+          setSseLive(false);
+          void catchUp();
+        };
+        es.onmessage = (e) => {
+          setSseLive(true);
+          let a: Activity;
+          try {
+            a = JSON.parse(e.data) as Activity;
+          } catch {
+            return; // ignore malformed frame
+          }
+          dispatchActivity(a);
+        };
       })
       .catch((err) => {
         if (!alive || reqTokenRef.current.mainboot !== token) return;
@@ -1067,26 +1128,16 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       esRef.current?.close();
       esRef.current = null;
     };
-  }, [taskId, patchStore]);
+  }, [taskId, patchStore, advanceSnapshot]);
 
-  React.useEffect(() => {
-    let active = true;
-    const load = () =>
-      api
-        .taskIntentAssets(taskId)
-        .then((assets) => {
-          if (active) setIntentAssets(assets);
-        })
-        .catch(() => {
-          // The next poll retries; Worker controls and transcripts remain available.
-        });
-    void load();
-    const timer = setInterval(load, 5000);
-    return () => {
-      active = false;
-      clearInterval(timer);
-    };
-  }, [taskId]);
+  usePolling(
+    async (signal) => {
+      const forTask = taskId;
+      const assets = await api.taskIntentAssets(forTask);
+      if (!signal.aborted && taskIdRef.current === forTask) setIntentAssets(assets);
+    },
+    { intervalMs: 5000 },
+  );
 
   // Preload the planner session so its generating status shows without opening it. This must
   // stay after the snapshot/SSE effect, which resets the request tokens.
@@ -1095,56 +1146,56 @@ export function SessionsTab({ taskId }: { taskId: string }) {
   }, [taskId, loadSession]);
 
   // ── worker (intent) session list — paged, poll first page lightly ───────────────
-  React.useEffect(() => {
-    let active = true;
-    firstIntentsRef.current = [];
-    setIntents([]);
-    setOlderIntents([]);
-    setFirstIntentsHasMore(false);
-    setOlderIntentsHasMore(false);
-    const load = () =>
-      api
-        .intentsPage(taskId, 0, 300)
-        .then((r) => {
-          if (!active) return;
-          const freshIds = new Set(r.items.map((item) => item.id));
-          const oldestFreshId = r.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
-          const displaced = r.hasMore
-            ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
-            : [];
-          if (displaced.length > 0) {
-            setOlderIntents((previous) => {
-              const byId = new Map(previous.map((item) => [item.id, item]));
-              for (const item of displaced) byId.set(item.id, item);
-              return [...byId.values()];
-            });
-          }
-          firstIntentsRef.current = r.items;
-          setIntents(r.items);
-          setFirstIntentsHasMore(r.hasMore);
-        })
-        .catch(() => {
-          // Polling is best-effort; the next interval retries automatically.
+  // Token-guarded (FE-8): only the latest issued poll may apply, so a slow
+  // older response resolving after a fresher one (or after a task switch,
+  // which invalidates the guard in the boot effect) is dropped. The poller
+  // itself never overlaps runs; the token covers task-switch staleness,
+  // which the taskIdRef check also catches.
+  usePolling(
+    async (signal) => {
+      const guard = requestGuardRef.current;
+      if (!guard) return;
+      const forTask = taskId;
+      const token = guard.next("intents");
+      const r = await api.intentsPage(forTask, 0, 300);
+      if (signal.aborted || taskIdRef.current !== forTask || !guard.isCurrent("intents", token)) return;
+      const freshIds = new Set(r.items.map((item) => item.id));
+      const oldestFreshId = r.items.reduce((minimum, item) => Math.min(minimum, Number(item.id)), Infinity);
+      const displaced = r.hasMore
+        ? firstIntentsRef.current.filter((item) => !freshIds.has(item.id) && Number(item.id) < oldestFreshId)
+        : [];
+      if (displaced.length > 0) {
+        setOlderIntents((previous) => {
+          const byId = new Map(previous.map((item) => [item.id, item]));
+          for (const item of displaced) byId.set(item.id, item);
+          return [...byId.values()];
         });
-    void load();
-    const t = setInterval(load, 5000);
-    return () => {
-      active = false;
-      clearInterval(t);
-    };
-  }, [taskId]);
+      }
+      firstIntentsRef.current = r.items;
+      setIntents(r.items);
+      setFirstIntentsHasMore(r.hasMore);
+    },
+    { intervalMs: 5000 },
+  );
 
   const loadOlderIntents = React.useCallback(() => {
-    if (loadingOlderIntents) return;
-    const all = [...intents, ...olderIntents];
+    const guard = requestGuardRef.current;
+    if (!guard || olderIntentsLockRef.current) return;
+    // Read the mirrors, not state closures: a click landing between render
+    // and effect-sync must page from the ids actually on screen.
+    const all = [...intentsRef.current, ...olderIntentsRef.current];
     const minId = all.reduce((m, n) => Math.min(m, Number(n.id)), Infinity);
     if (!Number.isFinite(minId)) return;
+    olderIntentsLockRef.current = true;
+    const token = guard.next("older-intents");
+    const forTask = taskId;
     setLoadingOlderIntents(true);
     api
-      .intentsPage(taskId, minId, 300)
+      .intentsPage(forTask, minId, 300)
       .then((r) => {
+        if (!guard.isCurrent("older-intents", token)) return; // superseded / task switched
         setOlderIntents((prev) => {
-          const seen = new Set([...intents, ...prev].map((n) => n.id));
+          const seen = new Set([...intentsRef.current, ...prev].map((n) => n.id));
           return [...prev, ...r.items.filter((n) => !seen.has(n.id))];
         });
         setOlderIntentsHasMore(r.hasMore);
@@ -1153,8 +1204,11 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       .catch(() => {
         // A later manual retry can fetch this page again.
       })
-      .finally(() => setLoadingOlderIntents(false));
-  }, [taskId, intents, olderIntents, loadingOlderIntents]);
+      .finally(() => {
+        olderIntentsLockRef.current = false;
+        setLoadingOlderIntents(false);
+      });
+  }, [taskId]);
 
   // Combined, de-duplicated worker list (newest first page + older loaded pages).
   const allIntents = React.useMemo(() => {
@@ -1210,11 +1264,10 @@ export function SessionsTab({ taskId }: { taskId: string }) {
       if (!pendingIntercepts.length) return false;
       if (s.role === "mainagent") return pendingIntercepts.some((r) => r.agent_name === "mainagent");
       if (s.role === "planner") return pendingIntercepts.some((r) => r.agent_name === "planner");
-      // Worker: extract intent ID from "work#N · #<intentID>"
-      return pendingIntercepts.some((r) => {
-        const m = r.agent_name.match(/·\s*#(\d+)$/);
-        return m ? m[1] === s.intent_id : false;
-      });
+      // Worker: structured intent mapping first (intent_id/session_key when
+      // the backend emits them — FE-3 follow-up), agent_name regex fallback
+      // with a loud dev warning (lib/approval-id.ts).
+      return s.intent_id ? pendingIntercepts.some((r) => approvalCoversIntent(r, s.intent_id as string)) : false;
     },
     [pendingIntercepts],
   );
@@ -1539,11 +1592,11 @@ export function SessionsTab({ taskId }: { taskId: string }) {
     setInput("");
     setAttachments([]);
     setSending(true);
-    chatStatusRequestRef.current++;
+    chatStatusEpochRef.current++;
     api
       .chat(text, taskId, atts.length > 0 ? atts : undefined, active.seg ?? 0)
       .then(({ mode }) => {
-        chatStatusRequestRef.current++;
+        chatStatusEpochRef.current++;
         setMainChatRunning(mode === "llm");
       })
       .catch((e) => {

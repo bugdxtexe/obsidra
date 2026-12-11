@@ -22,22 +22,30 @@ export default function LoginPage() {
 
   useEffect(() => {
     // Already signed in: go straight to the main UI (static export, so no middleware redirect).
-    const token = auth.getToken();
-    if (token) {
-      // localStorage may still hold a token while the cookie is gone. Re-sync it, then make
-      // a fresh request, so the server guard or a cached route cannot bounce us back to
-      // this still-checking login page.
-      auth.setToken(token);
+    // FE-1: the token is memory-only now; after a reload probe the HttpOnly
+    // session cookie instead of trusting JS-readable storage.
+    if (auth.getToken()) {
       window.location.replace("/function/tasks");
       return;
     }
-    api
-      .authStatus()
-      .then(({ initialized }) => {
-        if (!initialized) router.replace("/setup");
-      })
-      .catch(() => setError("Cannot reach the backend"))
-      .finally(() => setChecking(false));
+    let cancelled = false;
+    void (async () => {
+      if (await auth.probeSession()) {
+        if (!cancelled) window.location.replace("/function/tasks");
+        return;
+      }
+      try {
+        const { initialized } = await api.authStatus();
+        if (!cancelled && !initialized) router.replace("/setup");
+      } catch {
+        if (!cancelled) setError("Cannot reach the backend");
+      } finally {
+        if (!cancelled) setChecking(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
   }, [router]);
 
   async function handleSubmit(e: React.FormEvent) {

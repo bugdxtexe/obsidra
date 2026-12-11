@@ -6,6 +6,7 @@ import * as React from "react";
 import { AppSidebar } from "@/app/(main)/_components/sidebar/app-sidebar";
 import { SpaceBackground } from "@/components/fx/space-background";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
+import { primeSseTicket } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import { getClientCookie } from "@/lib/cookie.client";
 import {
@@ -29,37 +30,64 @@ function readPref<T extends string>(key: string, allowed: readonly T[], fallback
   return value && (allowed as readonly string[]).includes(value) ? (value as T) : fallback;
 }
 
+interface LayoutPrefs {
+  defaultOpen: boolean;
+  variant: SidebarVariant;
+  collapsible: SidebarCollapsible;
+}
+
 export default function Layout({ children }: Readonly<{ children: ReactNode }>) {
   // Client-side auth gate — replaces the Next proxy/middleware that static export
   // disables. No token → bounce to /login; render nothing until confirmed so no
   // protected UI (or its API calls) flashes for a logged-out visitor.
-  const [authed, setAuthed] = React.useState(false);
+  //
+  // Layout prefs are read in this same effect, not during render (FE-11):
+  // cookie reads during render disagree with the prerendered defaults and
+  // SidebarProvider only honors defaultOpen at mount, so the first committed
+  // render must already carry the real prefs. Render null until ready.
+  const [prefs, setPrefs] = React.useState<LayoutPrefs | null>(null);
   React.useEffect(() => {
+    let cancelled = false;
+    const ready = () => {
+      if (cancelled) return;
+      primeSseTicket();
+      setPrefs({
+        defaultOpen: getClientCookie("sidebar_state") !== "false",
+        variant: readPref<SidebarVariant>(
+          "sidebar_variant",
+          SIDEBAR_VARIANT_VALUES,
+          PREFERENCE_DEFAULTS.sidebar_variant,
+        ),
+        collapsible: readPref<SidebarCollapsible>(
+          "sidebar_collapsible",
+          SIDEBAR_COLLAPSIBLE_VALUES,
+          PREFERENCE_DEFAULTS.sidebar_collapsible,
+        ),
+      });
+    };
     if (auth.getToken()) {
-      setAuthed(true);
+      ready();
     } else {
-      // When the client guard thinks we are signed out, the cookie must be cleared too:
-      // otherwise proxy.ts sees "a cookie exists" and bounces us from /login back to
-      // the main UI, looping through this guard forever -> blank page (happens when
-      // the cookie and localStorage disagree).
-      auth.clearToken();
-      window.location.href = "/login";
+      // FE-1: no in-memory token after a reload — the HttpOnly session
+      // cookie may still be valid. Probe it before bouncing to /login; a
+      // failed probe means genuinely signed out.
+      void auth.probeSession().then((ok) => {
+        if (cancelled) return;
+        if (ok) {
+          ready();
+        } else {
+          auth.clearToken();
+          window.location.href = "/login";
+        }
+      });
     }
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
-  const defaultOpen = typeof document === "undefined" ? true : getClientCookie("sidebar_state") !== "false";
-  const variant = readPref<SidebarVariant>(
-    "sidebar_variant",
-    SIDEBAR_VARIANT_VALUES,
-    PREFERENCE_DEFAULTS.sidebar_variant,
-  );
-  const collapsible = readPref<SidebarCollapsible>(
-    "sidebar_collapsible",
-    SIDEBAR_COLLAPSIBLE_VALUES,
-    PREFERENCE_DEFAULTS.sidebar_collapsible,
-  );
-
-  if (!authed) return null;
+  if (!prefs) return null;
+  const { defaultOpen, variant, collapsible } = prefs;
 
   return (
     <SidebarProvider
