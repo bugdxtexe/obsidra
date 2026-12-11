@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -116,33 +117,59 @@ func (s *Server) taskEvidenceHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, h)
 }
 
-// evidenceScopeAllows reports whether host falls inside any declared task scope row
-// (wildcards match subdomains; exact rows match exactly; ip/cidr cover literal IPs).
+// evidenceScopeAllows reports whether host is authorized by any declared
+// task scope row, mirroring the canonical gate
+// (db.AssetStore.TaskAllowsHostAuthorized) for the row kinds a pure
+// in-memory check can decide:
+//
+//   - root_domain authorizes the host and its whole subtree;
+//   - subdomain and dependency authorize exactly the declared host —
+//     "app.example.com" does NOT make "evil.app.example.com" in scope
+//     (the previous wildcard-suffix matching here was broader than the
+//     gate every other path enforces);
+//   - ip/cidr authorize addresses inside the declared prefix;
+//   - keyword rows authorize host-shaped globs (path.Match), as canonical.
+//
+// Rows accumulated automatically from discovery (source="auto") never
+// authorize, matching the canonical gate's authorized-only filter. Note
+// the deliberate asymmetry when ONLY auto rows exist: the canonical gate
+// falls back to the task's declared targets, which this pure predicate
+// cannot see, so it fails closed (false) instead.
+//
+// company and icp rows are decided by DB lookups in the canonical gate
+// and have no pure equivalent; they never match here. Callers needing
+// those must use TaskAllowsHostAuthorized directly.
 func evidenceScopeAllows(scopes []db.TaskScope, host string) bool {
 	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" {
+		return false
+	}
 	ip := net.ParseIP(host)
 	for _, sc := range scopes {
+		if strings.EqualFold(strings.TrimSpace(sc.Source), "auto") {
+			continue
+		}
 		switch sc.Kind {
-		case "root_domain", "subdomain", "domain":
-			d := strings.ToLower(strings.TrimSpace(sc.Domain))
-			if d == "" || host == "" {
-				continue
-			}
-			if host == d || strings.HasSuffix(host, "."+d) {
+		case "root_domain":
+			d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sc.Domain), "."))
+			if d != "" && (host == d || strings.HasSuffix(host, "."+d)) {
 				return true
 			}
-		case "dependency":
-			if strings.EqualFold(strings.TrimSpace(sc.Domain), host) {
+		case "subdomain", "dependency":
+			d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(sc.Domain), "."))
+			if d != "" && host == d {
 				return true
 			}
 		case "ip", "cidr":
-			netStr := strings.TrimSpace(sc.Net)
-			if netStr != "" {
-				if _, network, err := net.ParseCIDR(netStr); err == nil && ip != nil && network.Contains(ip) {
-					return true
-				}
+			if _, network, err := net.ParseCIDR(strings.TrimSpace(sc.Net)); err == nil && ip != nil && network.Contains(ip) {
+				return true
 			}
-			if ip != nil && strings.EqualFold(strings.TrimSpace(sc.Value), host) {
+		case "keyword":
+			v := sc.Value
+			if v == "" || strings.ContainsAny(v, " \t") || !strings.Contains(v, ".") {
+				continue
+			}
+			if ok, err := path.Match(v, host); err == nil && ok {
 				return true
 			}
 		}

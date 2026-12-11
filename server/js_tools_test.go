@@ -68,6 +68,13 @@ func newJSPipelineFixture(t *testing.T, withTraffic bool) *jsPipelineFixture {
 		_ = manager.Close()
 		t.Fatalf("create js pipeline owner intent: %v", err)
 	}
+	// TR-5 fix: JS export fails closed without scope rows. Seed a root_domain
+	// scope row so the fixture's unscoped-export assumptions hold explicitly.
+	baseHost := fmt.Sprintf("jspipe-%d.example", time.Now().UnixNano())
+	if _, err := manager.PG().Exec(`INSERT INTO task_scope(task_id,kind,domain,source) VALUES($1,'root_domain',$2,'manual')`, taskID, baseHost); err != nil {
+		_ = manager.Close()
+		t.Fatalf("seed js pipeline task scope: %v", err)
+	}
 	server := &Server{m: manager}
 	oldResolve := agent.CurrentToolResolve()
 	wireTools(manager.PG(), nil)
@@ -84,7 +91,7 @@ func newJSPipelineFixture(t *testing.T, withTraffic bool) *jsPipelineFixture {
 		taskID:   taskID,
 		expID:    task.ExpID,
 		intentID: intentID,
-		baseHost: fmt.Sprintf("jspipe-%d.example", time.Now().UnixNano()),
+		baseHost: baseHost,
 	}
 }
 

@@ -59,9 +59,14 @@ func parseRequirements(content, source string) []PackageDep {
 		} else if idx, opLen := requirementOperator(line); idx >= 0 {
 			name = strings.TrimSpace(line[:idx])
 			rest := strings.TrimSpace(line[idx+opLen:])
-			version = strings.FieldsFunc(rest, func(r rune) bool {
+			// rest can be empty ("foo==") or consist only of separators:
+			// FieldsFunc then returns no fields, and an unchecked [0]
+			// panics on one malformed untrusted line.
+			if fields := strings.FieldsFunc(rest, func(r rune) bool {
 				return r == ',' || r == ' ' || r == '\t' || r == ';'
-			})[0]
+			}); len(fields) > 0 {
+				version = fields[0]
+			}
 		} else {
 			name = line
 		}

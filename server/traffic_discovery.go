@@ -69,6 +69,22 @@ func (s *Server) promoteCapturedEndpoints(ctx context.Context, since time.Time) 
 	return promoted, skipped
 }
 
+// TR-4 (partial, ingest routing deferred): promotion still upserts via
+// AssetStore.UpsertEndpoint directly instead of the ingest.Insert gate.
+// Routing through Insert is not a drop-in swap here: Insert reloads the
+// asset intercept rules on every call, and promotion runs per
+// (candidate × task) at up to 50k candidates per cycle, so each pair
+// would re-load global + task rules; the canonical-route ingest must
+// also be sequenced from Insert's per-item Outcome IDs, and Insert's
+// source attribution (Worker/OwnerNode intent anchoring) has no
+// equivalent for a background loop with no intent. That needs a batched
+// gate API in ingest/ (rules loaded once per cycle) — outside this
+// change's ownership. What does match the canonical gate now is which
+// tasks a candidate may promote into: captureCandidateTasks routes via
+// evidenceScopeAllows, whose semantics mirror
+// TaskAllowsHostAuthorized (exact subdomain/dependency, root_domain
+// tree, ip/cidr prefix, auto rows ignored). The residual delta versus
+// Insert is the intercept-rule gate only.
 func (s *Server) promoteCapturedEndpointsWithStatus(ctx context.Context, since time.Time) (promoted, skipped int, ok bool) {
 	if s == nil || s.m == nil {
 		return 0, 0, false

@@ -56,7 +56,7 @@ func (b *WAFBreaker) now() time.Time {
 //
 // Returns the applied cooldown duration (0 if not tripped).
 func (b *WAFBreaker) ObserveResponse(host string, statusCode int, hdr http.Header) time.Duration {
-	host = strings.ToLower(strings.TrimSpace(host))
+	host = canonicalRateHost(host)
 	if b == nil || host == "" {
 		return 0
 	}
@@ -122,7 +122,7 @@ func (b *WAFBreaker) ObserveResponse(host string, statusCode int, hdr http.Heade
 
 // CooldownRemaining reports how long requests to host should pause right now.
 func (b *WAFBreaker) CooldownRemaining(host string) time.Duration {
-	host = strings.ToLower(strings.TrimSpace(host))
+	host = canonicalRateHost(host)
 	if b == nil || host == "" {
 		return 0
 	}

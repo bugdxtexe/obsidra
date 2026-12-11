@@ -258,8 +258,17 @@ func Open(dir, addr string) (*Traffic, error) {
 
 // OpenWithOptions is Open with construction options.
 func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
+	// The tree holds full plaintext capture (Authorization/Cookie headers and
+	// bodies), so it is owner-only from creation: 0700 directories, unlike the
+	// 0755 the recorder originally used. Existing subdirectories are tightened
+	// too — MkdirAll alone leaves a previously-created 0755 tree world-readable.
 	for _, d := range []string{dir, filepath.Join(dir, "_index"), filepath.Join(dir, "_blobs"), filepath.Join(dir, "_ca")} {
-		if err := os.MkdirAll(d, 0o755); err != nil {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			return nil, err
+		}
+	}
+	for _, d := range []string{filepath.Join(dir, "_index"), filepath.Join(dir, "_blobs"), filepath.Join(dir, "_ca")} {
+		if err := os.Chmod(d, 0o700); err != nil {
 			return nil, err
 		}
 	}
@@ -299,6 +308,18 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 	if err := t.initIndex(); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// Limitation: the SQLite driver creates index.sqlite/-wal/-shm with
+	// umask-derived modes (typically 0644) and offers no DSN knob for the
+	// file mode. Tighten what initIndex created to 0600 here; a sidecar
+	// recreated later by the driver (e.g. a fresh -wal after a checkpoint
+	// cycle that unlinks it) reverts to the umask mode until the next Open.
+	// The 0700 _index directory above is the barrier that keeps other
+	// users out regardless.
+	for _, suffix := range []string{"", "-wal", "-shm"} {
+		if err := os.Chmod(index+suffix, 0o600); err != nil && !os.IsNotExist(err) {
+			log.Printf("[traffic] tighten index file mode %s: %v", index+suffix, err)
+		}
 	}
 	if t.fts && !t.ftsPendingOnly {
 		t.ftsq = newFTSQueue(t)
@@ -402,10 +423,10 @@ func takeCleanShutdownMarker(dir string) bool {
 }
 
 func writeCleanShutdownMarker(dir string) {
-	if err := os.MkdirAll(filepath.Join(dir, "_index"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "_index"), 0o700); err != nil {
 		return
 	}
-	_ = os.WriteFile(filepath.Join(dir, "_index", cleanShutdownMarkerName), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(dir, "_index", cleanShutdownMarkerName), []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o600)
 }
 
 // logIndexHealth records the storage state that matters for the SQLite SIGBUS class:
@@ -619,6 +640,15 @@ LEFT JOIN exchange_bodies b ON b.id = e.id`, maxIndexBody*2); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// canonicalRateHost is the single key form for every per-host limiter
+// (rate bucket, penalize cooldown, WAF breaker, rotate flag): port
+// stripped, lowercased, trailing dot removed. Keying any of those by the
+// raw hostname while policies canonicalize let EXAMPLE.com. and
+// example.com each draw a full bucket/cooldown of their own.
+func canonicalRateHost(host string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(hostOnly(host))), ".")
 }
 
 // hostOnly strips an optional :port, so passthrough keys match whether the host
@@ -1016,13 +1046,14 @@ func (t *Traffic) applyHostPolicyHeaders(host string, req *http.Request) {
 // waitHost blocks until any adaptive WAF circuit-breaker cooldown clears AND
 // this target host has a rate-limit token.
 func (t *Traffic) waitHost(host string) {
-	if host == "" {
+	key := canonicalRateHost(host)
+	if key == "" {
 		return
 	}
 	// Always honor adaptive WAF backoff even when static RPS pacing is disabled.
 	if t.wafBreaker != nil {
 		for {
-			rem := t.wafBreaker.CooldownRemaining(host)
+			rem := t.wafBreaker.CooldownRemaining(key)
 			if rem <= 0 {
 				break
 			}
@@ -1034,7 +1065,7 @@ func (t *Traffic) waitHost(host string) {
 	}
 	rps := t.hostRPS
 	burst := t.hostBurst
-	if pol, ok := t.hostPolicyFor(host); ok && pol.MaxRPS > 0 && (rps <= 0 || pol.MaxRPS < rps) {
+	if pol, ok := t.hostPolicyFor(key); ok && pol.MaxRPS > 0 && (rps <= 0 || pol.MaxRPS < rps) {
 		rps = pol.MaxRPS
 		if pol.Burst > 0 {
 			burst = pol.Burst
@@ -1044,6 +1075,23 @@ func (t *Traffic) waitHost(host string) {
 				burst = 1
 			}
 		}
+	}
+	// Honor a penalizeHost cooldown even when static pacing is disabled
+	// (hostRPS==0, the default): previously waitHost returned above this
+	// check, so penalizeHost's cooldown could never be observed unpaced.
+	for {
+		t.hostRateMu.Lock()
+		st := t.hostRate[key]
+		if st == nil || !time.Now().Before(st.until) {
+			t.hostRateMu.Unlock()
+			break
+		}
+		wait := time.Until(st.until)
+		t.hostRateMu.Unlock()
+		if wait > 2*time.Second {
+			wait = 2 * time.Second
+		}
+		time.Sleep(wait)
 	}
 	if rps <= 0 {
 		return
@@ -1056,10 +1104,10 @@ func (t *Traffic) waitHost(host string) {
 		if t.hostRate == nil {
 			t.hostRate = map[string]*hostRateState{}
 		}
-		st := t.hostRate[host]
+		st := t.hostRate[key]
 		if st == nil {
 			st = &hostRateState{tokens: burst, last: time.Now()}
-			t.hostRate[host] = st
+			t.hostRate[key] = st
 		}
 		now := time.Now()
 		if now.Before(st.until) {
@@ -1091,9 +1139,12 @@ func (t *Traffic) waitHost(host string) {
 }
 
 // penalizeHost applies a short cooldown after a WAF block (403/429) so the other workers
-// do not keep hammering the same host.
+// do not keep hammering the same host. It is deliberately not gated on
+// hostRPS: the default configuration has static pacing off (hostRPS==0),
+// which previously made this cooldown a no-op in exactly that default.
 func (t *Traffic) penalizeHost(host string) {
-	if t.hostRPS <= 0 || host == "" {
+	key := canonicalRateHost(host)
+	if key == "" {
 		return
 	}
 	t.hostRateMu.Lock()
@@ -1101,10 +1152,14 @@ func (t *Traffic) penalizeHost(host string) {
 	if t.hostRate == nil {
 		t.hostRate = map[string]*hostRateState{}
 	}
-	st := t.hostRate[host]
+	st := t.hostRate[key]
 	if st == nil {
-		st = &hostRateState{tokens: t.hostBurst, last: time.Now()}
-		t.hostRate[host] = st
+		tokens := t.hostBurst
+		if tokens < 1 {
+			tokens = 1
+		}
+		st = &hostRateState{tokens: tokens, last: time.Now()}
+		t.hostRate[key] = st
 	}
 	st.until = time.Now().Add(5 * time.Second)
 }
@@ -1130,7 +1185,7 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if host != "" {
 		// If this host just tripped a WAF 403/429, break keep-alive so the upstream
 		// rotating egress gateway (:18080) dials a fresh exit IP instead of pinning.
-		if _, rotate := s.t.wafRotateHost.LoadAndDelete(strings.ToLower(host)); rotate {
+		if _, rotate := s.t.wafRotateHost.LoadAndDelete(canonicalRateHost(host)); rotate {
 			req.Header.Set("Connection", "close")
 		}
 		s.t.applyHostPolicyHeaders(host, req)
@@ -1148,14 +1203,14 @@ func (s *sink) Response(f *mproxy.Flow) {
 			if delay := s.t.wafBreaker.ObserveResponse(host, f.Response.StatusCode, f.Response.Header); delay > 0 {
 				log.Printf("[waf-breaker] %s HTTP %d -> adaptive cooldown %s", host, f.Response.StatusCode, delay.Round(time.Millisecond))
 				if host != "" {
-					s.t.wafRotateHost.Store(strings.ToLower(host), struct{}{})
+					s.t.wafRotateHost.Store(canonicalRateHost(host), struct{}{})
 				}
 			}
 		}
 		if f.Response.StatusCode == 403 || f.Response.StatusCode == 429 {
 			s.t.penalizeHost(host)
 			if host != "" {
-				s.t.wafRotateHost.Store(strings.ToLower(host), struct{}{})
+				s.t.wafRotateHost.Store(canonicalRateHost(host), struct{}{})
 			}
 		}
 	}
@@ -1945,13 +2000,13 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 	// One bucket level (256 buckets) is enough to keep any single directory small;
 	// the store only ever holds bodies above maxInlineBody, deduplicated by hash.
 	blobDir := filepath.Join(t.dir, "_blobs", "sha256", h[:2])
-	if err := os.MkdirAll(blobDir, 0o755); err != nil {
+	if err := os.MkdirAll(blobDir, 0o700); err != nil {
 		log.Printf("[traffic] failed to create blob directory: %v", err)
 		return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 	}
 	blobPath := filepath.Join(blobDir, h+".bin")
 	if _, err := os.Stat(blobPath); os.IsNotExist(err) {
-		if err := os.WriteFile(blobPath, body, 0o644); err != nil {
+		if err := os.WriteFile(blobPath, body, 0o600); err != nil {
 			log.Printf("[traffic] failed to write blob %s: %v", h, err)
 			return storedBody{inline: clipBytes(body, blobPreview), index: indexText()}
 		}

@@ -235,6 +235,11 @@ func (s *Server) runJSPipelineFiles(ctx context.Context, runInfo agent.RunInfo, 
 // expanding company-scoped rows via company_scope so company-linked tasks (like
 // HackerOne programs) never pass an empty hostSuffixes slice to ExportJavaScriptScoped
 // (which would otherwise export JavaScript captured by concurrent tasks).
+//
+// hasScope=false conflates three cases — no scope rows, a scope-query
+// error, and missing stores — and every caller must treat it as fail
+// closed: passing the nil suffix list onward exports the shared recorder
+// unscoped.
 func (s *Server) taskAuthorizedJSHostSuffixes(taskID int64) (suffixes []string, hasScope bool) {
 	if s == nil || s.m == nil || taskID <= 0 {
 		return nil, false
@@ -300,9 +305,12 @@ func (s *Server) autoRunTaskJSPipeline(ctx context.Context, taskID, expID int64,
 		limit = 25
 	}
 	hostSuffixes, hasScope := s.taskAuthorizedJSHostSuffixes(taskID)
-	if hasScope && len(hostSuffixes) == 0 {
-		// Fail closed: task has scope rows (e.g. IP/app only) with no domain suffixes;
-		// never fall back to an unscoped export across the shared traffic DB.
+	if !hasScope || len(hostSuffixes) == 0 {
+		// Fail closed: no scope rows OR the scope query failed (both are
+		// hasScope=false), or scope rows carry no domain suffixes (IP/app
+		// only). Never fall back to an unscoped export across the shared
+		// traffic DB. Deep RE below only reads files already registered
+		// for this task, so it is safe to keep running.
 		s.autoDeepRETaskJS(ctx, taskID, expID)
 		return 0, 0
 	}
@@ -625,7 +633,11 @@ func (s *Server) toolJSPipeline() actool.CoreTool {
 						sinceTS = trow.CreatedAt
 					}
 				}
-				if hasScope && len(hostSuffixes) == 0 {
+				if !hasScope || len(hostSuffixes) == 0 {
+					// Fail closed on no scope rows and on scope-query error
+					// alike (both are hasScope=false): an unscoped export
+					// would pull other tasks' JavaScript from the shared
+					// recorder.
 					run.Warnings = append(run.Warnings, "No domain scope rules exist on this task yet, so traffic JS export was skipped to prevent cross-task leakage.")
 					return jsonResult(run)
 				}

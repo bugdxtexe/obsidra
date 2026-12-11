@@ -24,8 +24,7 @@ const redactedPlaceholder = "[redacted]"
 // credential. Matching is deliberately broad: a false positive costs one redacted
 // value, a false negative leaks a credential.
 func sensitiveParamName(name string) bool {
-	normalised := strings.ToLower(strings.TrimSpace(name))
-	normalised = strings.NewReplacer("-", "_", ".", "_").Replace(normalised)
+	normalised := normaliseParamName(name)
 	switch normalised {
 	case "api_key", "apikey", "secret", "token", "password", "passwd", "pwd",
 		"access_token", "refresh_token", "id_token", "auth", "authorization",
@@ -33,10 +32,47 @@ func sensitiveParamName(name string) bool {
 		"x_api_key", "key", "sig", "signature":
 		return true
 	}
+	// Substring rules catch compound names the exact list cannot enumerate
+	// (authToken -> auth_token already normalises above, but e.g.
+	// "tokenized" spellings and glued forms like "mytokenvalue" still
+	// name a credential). Deliberately broad, same trade-off as the list.
+	if strings.Contains(normalised, "token") ||
+		strings.Contains(normalised, "secret") ||
+		strings.Contains(normalised, "password") {
+		return true
+	}
 	return strings.HasSuffix(normalised, "_key") ||
 		strings.HasSuffix(normalised, "_secret") ||
 		strings.HasSuffix(normalised, "_token") ||
 		strings.HasSuffix(normalised, "_password")
+}
+
+// normaliseParamName lowercases a parameter name and folds camelCase and
+// separators to snake_case, so authToken/accessToken match the same rules
+// as auth_token/access_token.
+func normaliseParamName(name string) string {
+	name = strings.TrimSpace(name)
+	var b strings.Builder
+	runes := []rune(name)
+	for i, r := range runes {
+		if r >= 'A' && r <= 'Z' {
+			if i > 0 {
+				prev := runes[i-1]
+				nextLower := i+1 < len(runes) && runes[i+1] >= 'a' && runes[i+1] <= 'z'
+				prevLower := prev >= 'a' && prev <= 'z' || prev >= '0' && prev <= '9'
+				prevUpper := prev >= 'A' && prev <= 'Z'
+				if prevLower || prevUpper && nextLower {
+					b.WriteByte('_')
+				}
+			}
+			r += 'a' - 'A'
+		}
+		if r == '-' || r == '.' {
+			r = '_'
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
 }
 
 // secretValuePatterns are the unambiguous token shapes: a value matching one of
