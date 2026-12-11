@@ -30,7 +30,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -241,9 +240,11 @@ type Traffic struct {
 	hostBurst  float64
 	// hostPolicies enforces per-program/per-host mandatory headers (e.g. X-HackerOne,
 	// custom User-Agent) and per-host RPS rate limits parsed from task_constraints /
-	// program policies. Keyed by lower-case domain suffix (exact or *.domain).
+	// program policies. Keyed by lower-case domain suffix (exact or *.domain), with
+	// one entry per registering task (TR-13) merged on read in hostPolicyFor, so
+	// ClearHostPoliciesForTask can drop a single task's registration.
 	hostPolicyMu sync.RWMutex
-	hostPolicies map[string]HostTrafficPolicy
+	hostPolicies map[string][]sharedPolicyEntry
 	// policyTaskID associates this instance with one task's shared policies
 	// (TR-13; 0 = process-wide main instance). Set via SetPolicyTaskID before
 	// Start; jump/pool secondary instances set it to their task.
@@ -461,11 +462,7 @@ func (t *Traffic) logIndexHealth(when string) {
 	if fi, err := os.Stat(filepath.Join(dir, "index.sqlite-shm")); err == nil {
 		shmSize = fi.Size()
 	}
-	var freeGB int64 = -1
-	var st syscall.Statfs_t
-	if err := syscall.Statfs(t.dir, &st); err == nil {
-		freeGB = int64(st.Bavail) * int64(st.Bsize) / (1 << 30)
-	}
+	freeGB := diskFreeGB(t.dir)
 	stats := t.db.Stats()
 	log.Printf("[traffic-health] %s db=%dB wal=%dB shm=%dB free=%dGB conns=%d inUse=%d",
 		when, dbSize, walSize, shmSize, freeGB, stats.OpenConnections, stats.InUse)
@@ -1179,17 +1176,59 @@ func ClearSharedHostPolicies(taskID int64) {
 	}
 }
 
+// mergeHostTrafficPolicyOwner merges next into prev for a single registering
+// owner: stricter (lower positive) RPS wins, headers union with next winning
+// key conflicts, ForceOverrideIdentityHeaders ORs. Cross-owner merging happens
+// on read in hostPolicyFor (TR-13).
+func mergeHostTrafficPolicyOwner(prev, next HostTrafficPolicy) HostTrafficPolicy {
+	out := next
+	if prev.MaxRPS > 0 && (out.MaxRPS <= 0 || prev.MaxRPS < out.MaxRPS) {
+		out.MaxRPS = prev.MaxRPS
+		if prev.Burst > 0 {
+			out.Burst = prev.Burst
+		}
+	}
+	if len(prev.RequiredHeaders) > 0 {
+		if out.RequiredHeaders == nil {
+			out.RequiredHeaders = map[string]string{}
+		}
+		for k, v := range prev.RequiredHeaders {
+			if _, exists := out.RequiredHeaders[k]; !exists {
+				out.RequiredHeaders[k] = v
+			}
+		}
+	}
+	if prev.ForceOverrideIdentityHeaders {
+		out.ForceOverrideIdentityHeaders = true
+	}
+	return out
+}
+
 // SetHostPolicy registers a deterministic wire-level policy (required headers and/or
 // per-host RPS cap) for host (exact host or domain suffix when prefixed with "*.").
+// The registration is attributed to this instance's policy task (see
+// SetPolicyTaskID; 0 for the main recorder). Prefer SetHostPolicyForTask when
+// registering on behalf of a specific task so teardown can remove exactly
+// that task's entries.
 func (t *Traffic) SetHostPolicy(host string, pol HostTrafficPolicy) {
 	if t == nil {
 		return
 	}
-	key := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if key == "" {
+	t.SetHostPolicyForTask(t.policyTaskID.Load(), host, pol)
+}
+
+// SetHostPolicyForTask registers a host policy under an explicit taskID
+// (TR-13 provenance): the entry is stored per-task locally and mirrored into
+// the shared registry under taskID, so ClearHostPoliciesForTask(taskID, ...)
+// removes exactly this registration without touching other tasks' policies
+// for the same host. Re-registering for the same task merges into that
+// task's existing entry (strictest RPS, header union) as before.
+func (t *Traffic) SetHostPolicyForTask(taskID int64, host string, pol HostTrafficPolicy) {
+	if t == nil {
 		return
 	}
-	if pol.MaxRPS <= 0 && len(pol.RequiredHeaders) == 0 {
+	key := normalizePolicyHostKey(host)
+	if key == "" {
 		return
 	}
 	copied := HostTrafficPolicy{
@@ -1205,38 +1244,105 @@ func (t *Traffic) SetHostPolicy(host string, pol HostTrafficPolicy) {
 			}
 		}
 	}
+	if copied.MaxRPS <= 0 && len(copied.RequiredHeaders) == 0 {
+		return
+	}
 	t.hostPolicyMu.Lock()
 	if t.hostPolicies == nil {
-		t.hostPolicies = map[string]HostTrafficPolicy{}
+		t.hostPolicies = map[string][]sharedPolicyEntry{}
 	}
-	// If an existing policy already applies to this key, keep the stricter RPS and merge headers.
-	if prev, ok := t.hostPolicies[key]; ok {
-		if prev.MaxRPS > 0 && (copied.MaxRPS <= 0 || prev.MaxRPS < copied.MaxRPS) {
-			copied.MaxRPS = prev.MaxRPS
-			if prev.Burst > 0 {
-				copied.Burst = prev.Burst
-			}
-		}
-		if len(prev.RequiredHeaders) > 0 {
-			if copied.RequiredHeaders == nil {
-				copied.RequiredHeaders = map[string]string{}
-			}
-			for k, v := range prev.RequiredHeaders {
-				if _, exists := copied.RequiredHeaders[k]; !exists {
-					copied.RequiredHeaders[k] = v
-				}
-			}
-		}
-		if prev.ForceOverrideIdentityHeaders {
-			copied.ForceOverrideIdentityHeaders = true
+	var ownerMerged HostTrafficPolicy
+	found := false
+	for i := range t.hostPolicies[key] {
+		if t.hostPolicies[key][i].taskID == taskID {
+			ownerMerged = mergeHostTrafficPolicyOwner(t.hostPolicies[key][i].pol, copied)
+			t.hostPolicies[key][i].pol = ownerMerged
+			found = true
+			break
 		}
 	}
-	t.hostPolicies[key] = copied
+	if !found {
+		ownerMerged = copied
+		t.hostPolicies[key] = append(t.hostPolicies[key], sharedPolicyEntry{taskID: taskID, pol: copied})
+	}
 	t.hostPolicyMu.Unlock()
-	// TR-13: mirror into the shared registry under this instance's task so
-	// per-task jump/pool proxies (which never see this call) apply the same
-	// policies as the main proxy.
-	SetSharedHostPolicy(t.policyTaskID.Load(), key, copied)
+	// TR-13: mirror this task's entry into the shared registry so per-task
+	// jump/pool proxies (which never see this call) apply the same policies
+	// as the main proxy. Only this owner's merged policy is mirrored, never
+	// a cross-task merge.
+	SetSharedHostPolicy(taskID, key, ownerMerged)
+}
+
+// ClearHostPoliciesForTask removes host-policy registrations made for taskID
+// (TR-13 teardown on the main recorder): per-task entries in this instance's
+// local map and in the shared registry, for the given hosts. Other tasks'
+// entries for the same hosts (including task-0 main registrations, removed
+// only when taskID == 0) are untouched; reads re-merge the survivors, so
+// strictest-RPS and header unions recompute after a clear. Each host may be
+// an exact host, a "*.suffix" pattern, or a bare domain (which clears both
+// that task's exact and "*.domain" registrations — task_policy registers
+// root domains as "*.domain"). An empty hosts list clears every host
+// registered for taskID.
+func (t *Traffic) ClearHostPoliciesForTask(taskID int64, hosts []string) {
+	if t == nil {
+		return
+	}
+	keys, all := policyClearKeys(hosts)
+	t.hostPolicyMu.Lock()
+	for key, entries := range t.hostPolicies {
+		if !all && !keys[key] {
+			continue
+		}
+		kept := make([]sharedPolicyEntry, 0, len(entries))
+		for _, e := range entries {
+			if e.taskID != taskID {
+				kept = append(kept, e)
+			}
+		}
+		if len(kept) == 0 {
+			delete(t.hostPolicies, key)
+		} else {
+			t.hostPolicies[key] = kept
+		}
+	}
+	t.hostPolicyMu.Unlock()
+
+	sharedHostPolicies.Lock()
+	for key, entries := range sharedHostPolicies.byHost {
+		if !all && !keys[key] {
+			continue
+		}
+		kept := make([]sharedPolicyEntry, 0, len(entries))
+		for _, e := range entries {
+			if e.taskID != taskID {
+				kept = append(kept, e)
+			}
+		}
+		if len(kept) == 0 {
+			delete(sharedHostPolicies.byHost, key)
+		} else {
+			sharedHostPolicies.byHost[key] = kept
+		}
+	}
+	sharedHostPolicies.Unlock()
+}
+
+func policyClearKeys(hosts []string) (map[string]bool, bool) {
+	if len(hosts) == 0 {
+		return nil, true
+	}
+	keys := map[string]bool{}
+	for _, h := range hosts {
+		key := normalizePolicyHostKey(h)
+		if key == "" {
+			continue
+		}
+		keys[key] = true
+		if !strings.HasPrefix(key, "*.") {
+			keys["*."+key] = true
+		}
+	}
+	return keys, false
 }
 
 // hostPolicyFor returns the merged HostTrafficPolicy matching host (exact host first,
@@ -1250,26 +1356,35 @@ func (t *Traffic) hostPolicyFor(host string) (HostTrafficPolicy, bool) {
 		return HostTrafficPolicy{}, false
 	}
 	// Gather matching policies from the local map and the shared registry
-	// (TR-13), then merge: strictest RPS wins, headers union.
+	// (TR-13), then merge: strictest RPS wins, headers union. Visibility
+	// mirrors the shared registry below: an entry is visible to its owning
+	// task and to task 0, and the main instance (task 0) reads every task's
+	// entries as it serves all tasks through one proxy.
+	mine := t.policyTaskID.Load()
 	var candidates []HostTrafficPolicy
 	t.hostPolicyMu.RLock()
-	if p, ok := t.hostPolicies[h]; ok {
-		candidates = append(candidates, p)
+	if entries, ok := t.hostPolicies[h]; ok {
+		for _, e := range entries {
+			if mine == 0 || e.taskID == 0 || e.taskID == mine {
+				candidates = append(candidates, e.pol)
+			}
+		}
 	}
-	for k, p := range t.hostPolicies {
+	for k, entries := range t.hostPolicies {
 		if strings.HasPrefix(k, "*.") {
 			suffix := strings.TrimPrefix(k, "*.")
 			if h == suffix || strings.HasSuffix(h, "."+suffix) {
-				candidates = append(candidates, p)
+				for _, e := range entries {
+					if mine == 0 || e.taskID == 0 || e.taskID == mine {
+						candidates = append(candidates, e.pol)
+					}
+				}
 			}
 		}
 	}
 	t.hostPolicyMu.RUnlock()
 
-	// Shared registry: this instance reads its own task's entries plus the
-	// main instance's (task 0). The main instance (task 0) reads all tasks'
-	// entries, as it serves every task's traffic through one proxy.
-	mine := t.policyTaskID.Load()
+	// Shared registry: same visibility rule as the local map above.
 	sharedHostPolicies.RLock()
 	if p, ok := sharedHostPolicies.byHost[h]; ok {
 		for _, e := range p {

@@ -498,10 +498,12 @@ WHERE ts.task_id = $1 AND ts.kind = 'company' AND cps.eligible_for_submission = 
 		if dom == "" {
 			continue
 		}
+		// TR-13: register under the owning task so task teardown can remove
+		// exactly this task's policies via ClearHostPoliciesForTask.
 		if r.Kind == "root_domain" {
-			tr.SetHostPolicy("*."+dom, pol)
+			tr.SetHostPolicyForTask(tid, "*."+dom, pol)
 		} else {
-			tr.SetHostPolicy(dom, pol)
+			tr.SetHostPolicyForTask(tid, dom, pol)
 		}
 		registered++
 	}

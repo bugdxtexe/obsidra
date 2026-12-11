@@ -110,6 +110,11 @@ func (s *Server) promoteCapturedEndpointsWithStatus(ctx context.Context, since t
 		// tasks still get the 24h provenance rescans in the other extractors.
 		return 0, 0, true, time.Unix(time.Now().Unix(), 0)
 	}
+	// DB-11: typed canonical-ingest drops aggregate per cycle and log once
+	// (deferred summary), instead of silent success or per-row spam.
+	drops := ingestDropCounts{}
+	defer drops.logSummary("traffic promotion")
+
 	const pageLimit = 5000
 	const maxPages = 20
 	cursorTS := since.Unix()
@@ -134,10 +139,11 @@ func (s *Server) promoteCapturedEndpointsWithStatus(ctx context.Context, since t
 				func(req db.UpsertEndpointReq) (int64, error) {
 					return as.UpsertEndpoint(req)
 				},
-				func(taskID int64, assetID *int64, rawURL, method string, params []map[string]any) error {
-					_, cerr := s.m.pg.IngestCanonicalEndpointWithAuth(ctx, taskID, assetID, rawURL, method, "traffic", params, c.AuthScheme)
-					return cerr
+				func(taskID int64, assetID *int64, rawURL, method string, params []map[string]any) (db.IngestDropReason, error) {
+					_, reason, err := s.m.pg.IngestCanonicalEndpointWithAuthResult(ctx, taskID, assetID, rawURL, method, "traffic", params, c.AuthScheme)
+					return reason, err
 				},
+				drops,
 			) {
 				skipped++
 				continue
@@ -162,6 +168,45 @@ func (s *Server) promoteCapturedEndpointsWithStatus(ctx context.Context, since t
 	return promoted, skipped, true, time.Unix(cursorTS, 0)
 }
 
+// ingestDropCounts aggregates DB-11 canonical-ingest drop reasons over one
+// promotion cycle (or one mobile pipeline run) so drops are visible in a
+// single summary line instead of being indistinguishable from success
+// (per-row logging at promotion scale would drown the log).
+type ingestDropCounts map[db.IngestDropReason]int
+
+// ingestDropErrorKey buckets real ingest errors (non-nil err) separately from
+// typed silent drops so a broken store cannot masquerade as noise filtering.
+const ingestDropErrorKey = db.IngestDropReason("error")
+
+func (c ingestDropCounts) record(reason db.IngestDropReason, err error) {
+	if c == nil {
+		return
+	}
+	if err != nil {
+		c[ingestDropErrorKey]++
+		return
+	}
+	if reason != db.IngestDropNone {
+		c[reason]++
+	}
+}
+
+func (c ingestDropCounts) logSummary(cycle string) {
+	if len(c) == 0 {
+		return
+	}
+	reasons := make([]string, 0, len(c))
+	for r := range c {
+		reasons = append(reasons, string(r))
+	}
+	sort.Strings(reasons)
+	parts := make([]string, 0, len(reasons))
+	for _, r := range reasons {
+		parts = append(parts, fmt.Sprintf("%s=%d", r, c[db.IngestDropReason(r)]))
+	}
+	log.Printf("[discovery] canonical ingest drops (%s): %s", cycle, strings.Join(parts, " "))
+}
+
 // upsertCandidateAcrossTasks attaches a discovered endpoint candidate to every
 // active task whose authorized scope covers the host, rather than only tasks[0].
 func upsertCandidateAcrossTasks(c traffic.CapturedEndpoint, tasks []int64, upsert func(db.UpsertEndpointReq) error) bool {
@@ -172,6 +217,7 @@ func upsertCandidateAcrossTasks(c traffic.CapturedEndpoint, tasks []int64, upser
 			return 0, upsert(req)
 		},
 		nil,
+		nil,
 	)
 }
 
@@ -179,7 +225,8 @@ func upsertCandidateAcrossTasksWithCanonical(
 	c traffic.CapturedEndpoint,
 	tasks []int64,
 	upsert func(db.UpsertEndpointReq) (int64, error),
-	ingestCanonical func(taskID int64, assetID *int64, rawURL, method string, params []map[string]any) error,
+	ingestCanonical func(taskID int64, assetID *int64, rawURL, method string, params []map[string]any) (db.IngestDropReason, error),
+	drops ingestDropCounts,
 ) bool {
 	anyOK := false
 	for _, taskID := range tasks {
@@ -199,9 +246,11 @@ func upsertCandidateAcrossTasksWithCanonical(
 				aid := assetID
 				aidPtr = &aid
 			}
-			if cerr := ingestCanonical(taskID, aidPtr, c.URL, c.Method, c.Params); cerr != nil {
-				log.Printf("[discovery] canonical ingest %s %s for task %d: %v", c.Method, c.URL, taskID, cerr)
-			}
+			// DB-11: record into the per-cycle aggregate (summary logged once
+			// by the promotion loop); no per-row logging at this scale. The
+			// db layer already logs scope-lookup failures with context.
+			reason, cerr := ingestCanonical(taskID, aidPtr, c.URL, c.Method, c.Params)
+			drops.record(reason, cerr)
 		}
 		anyOK = true
 	}
