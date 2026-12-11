@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 
 	actool "obsidra-sdk/tool"
@@ -36,6 +37,49 @@ type SurfaceSummary struct {
 // surfaceAllow reports whether a host may be fetched: task scope plus learned
 // dependencies, exactly like the egress gate.
 type surfaceAllow func(host string) bool
+
+// canonicalDropAggregate counts IngestCanonicalEndpointWithAuthResult drops
+// (DB-11) so map_surface surfaces ONE aggregate Skipped note per reason
+// instead of silence (the old (0,nil)-discarding calls) or one line per route.
+type canonicalDropAggregate struct {
+	counts map[db.IngestDropReason]int
+	errs   int
+}
+
+func (a *canonicalDropAggregate) note(reason db.IngestDropReason, err error) {
+	if err != nil {
+		a.errs++
+		return
+	}
+	if reason == db.IngestDropNone {
+		return
+	}
+	if a.counts == nil {
+		a.counts = map[db.IngestDropReason]int{}
+	}
+	a.counts[reason]++
+}
+
+// notes renders deterministic aggregate Skipped entries (reasons sorted,
+// error count last).
+func (a *canonicalDropAggregate) notes() []string {
+	if len(a.counts) == 0 && a.errs == 0 {
+		return nil
+	}
+	reasons := make([]string, 0, len(a.counts))
+	for r := range a.counts {
+		reasons = append(reasons, string(r))
+	}
+	sort.Strings(reasons)
+	out := make([]string, 0, len(reasons)+1)
+	for _, r := range reasons {
+		out = append(out, fmt.Sprintf("canonical ingest dropped %dx (%s)", a.counts[db.IngestDropReason(r)], r))
+	}
+	if a.errs > 0 {
+		out = append(out, fmt.Sprintf("canonical ingest errored %dx", a.errs))
+	}
+	return out
+}
 
 // mineSurface fetches one page, follows its script tags (including dependency-host
 // bundles), and mines routes from each bundle. Pure of DB writes so it is testable.
@@ -199,6 +243,7 @@ func (t *ToolSet) mapSurface() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("%v", err)), nil
 			}
+			var drops canonicalDropAggregate // DB-11: aggregate drop reasons, surfaced once below
 			for _, g := range groups {
 				var n int
 				var ierr error
@@ -215,7 +260,8 @@ func (t *ToolSet) mapSurface() actool.CoreTool {
 							// empty method to GET internally — that seam is
 							// db-owned (see report), agent-side we pass empty.
 							if t.ts != nil && t.ts.DB() != nil {
-								_, _ = t.ts.DB().IngestCanonicalEndpoint(ctx, t.taskID, nil, rawURL, "", "js_bundle", sp.Params)
+								_, reason, cerr := t.ts.DB().IngestCanonicalEndpointWithAuthResult(ctx, t.taskID, nil, rawURL, "", "js_bundle", sp.Params, "unknown")
+								drops.note(reason, cerr)
 							}
 							summary.Skipped = append(summary.Skipped, rawURL+" (method unevidenced; canonical-only, no endpoint asset)")
 							continue
@@ -228,7 +274,8 @@ func (t *ToolSet) mapSurface() actool.CoreTool {
 							break
 						}
 						if t.ts != nil && t.ts.DB() != nil {
-							_, _ = t.ts.DB().IngestCanonicalEndpoint(ctx, t.taskID, &aid, rawURL, method, "js_bundle", sp.Params)
+							_, reason, cerr := t.ts.DB().IngestCanonicalEndpointWithAuthResult(ctx, t.taskID, &aid, rawURL, method, "js_bundle", sp.Params, "unknown")
+							drops.note(reason, cerr)
 						}
 						n++
 					}
@@ -240,6 +287,7 @@ func (t *ToolSet) mapSurface() actool.CoreTool {
 				}
 				summary.AssetsRegistered += n
 			}
+			summary.Skipped = append(summary.Skipped, drops.notes()...)
 			out, _ := json.Marshal(summary)
 			return actool.Text(string(out)), nil
 		},

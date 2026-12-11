@@ -402,6 +402,50 @@ const (
 	maxColdGraphEdges = 40_000
 )
 
+// coldEdgesPageSize bounds one EdgesPage query. It is deliberately far
+// above any realistic edges-per-src count: the EdgesPage cursor is
+// src-granular (afterSrcID = last edge's From, WHERE src_id > cursor), so
+// a page ending mid-src would skip that src's remaining edges — a limit
+// comfortably above max edges-per-src keeps that caveat theoretical.
+const coldEdgesPageSize = 5_000
+
+// edgesPageFunc is one cursor page fetch (db EdgesPage semantics).
+type edgesPageFunc func(afterSrcID int64, limit int) ([]db.Edge, error)
+
+// loadEdgesPaged iterates cursor pages until a short page, the cap, or a
+// non-advancing cursor (stall guard against a broken fetcher looping
+// forever). capped reports the hard maxColdGraphEdges stop was hit.
+func loadEdgesPaged(fetch edgesPageFunc, pageSize, cap int) ([]db.Edge, bool, error) {
+	if pageSize <= 0 {
+		pageSize = coldEdgesPageSize
+	}
+	var out []db.Edge
+	var after int64
+	for len(out) < cap {
+		limit := pageSize
+		if remain := cap - len(out); remain < limit {
+			limit = remain
+		}
+		page, err := fetch(after, limit)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(page) == 0 {
+			break
+		}
+		next := page[len(page)-1].From
+		if next <= after {
+			break // non-advancing cursor: discard the stale page, never spin
+		}
+		out = append(out, page...)
+		if len(page) < limit {
+			break // short page = last page
+		}
+		after = next
+	}
+	return out, len(out) >= cap, nil
+}
+
 // loadColdGraph reads the exploration's nodes + edges (paginated, bounded)
 // and builds the cold-graph view plus an id→node index (for
 // summaries/payload during compression).
@@ -420,11 +464,11 @@ func loadColdGraph(ts *db.ExplorationStore) (*coldGraph, map[int64]*db.Node, err
 	if len(nodes) >= maxColdGraphNodes {
 		log.Printf("[compaction] cold graph node load capped at %d (exp=%d); older/newer tail excluded this round", maxColdGraphNodes, ts.ID())
 	}
-	edges, err := ts.Edges(maxColdGraphEdges)
+	edges, capped, err := loadEdgesPaged(ts.EdgesPage, coldEdgesPageSize, maxColdGraphEdges)
 	if err != nil {
 		return nil, nil, err
 	}
-	if len(edges) >= maxColdGraphEdges {
+	if capped {
 		log.Printf("[compaction] cold graph edge load capped at %d (exp=%d)", maxColdGraphEdges, ts.ID())
 	}
 	cgNodes := make([]cgNode, 0, len(nodes))

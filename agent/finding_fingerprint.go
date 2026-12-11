@@ -44,8 +44,104 @@ func FindingFingerprint(in db.RecordFindingInput) string {
 	if !ok {
 		return ""
 	}
+	return fingerprintFromComponents(c)
+}
+
+// fingerprintFromComponents hashes decomposed axes (shared by the
+// text-only fingerprint and the traffic-aware candidate path).
+func fingerprintFromComponents(c fpComponents) string {
+	if c.class == "" || c.endpoint == "" || len(c.assetKeys) == 0 {
+		return ""
+	}
 	h := sha256.Sum256([]byte(c.class + "\x00" + c.assetKeys[0] + "\x00" + c.method + "\x00" + c.endpoint))
 	return "fp:" + hex.EncodeToString(h[:16])
+}
+
+// SetTrafficURLResolver wires the traffic-ID → URL seam used to key a
+// finding's endpoint by its PROOF-role traffic_ref instead of the last URL
+// quoted in prose (AG-4). Nil-safe: a nil ToolSet or nil resolver simply
+// leaves the heuristic in place. Server wiring:
+// ts.SetTrafficURLResolver(func(id string) (string, bool) { ... traffic lookup ... })
+func (t *ToolSet) SetTrafficURLResolver(fn func(id string) (string, bool)) {
+	if t == nil {
+		return
+	}
+	t.trafficURLResolver = fn
+}
+
+// proofTrafficURL returns the first resolvable URL among the refs whose
+// role is proof (refs arrive in reproduction order: baseline|proof|
+// verification|supporting). "" when no proof ref resolves.
+func proofTrafficURL(refs []db.TrafficRef, resolve func(id string) (string, bool)) string {
+	if resolve == nil {
+		return ""
+	}
+	for _, r := range refs {
+		if !strings.EqualFold(strings.TrimSpace(r.Role), "proof") {
+			continue
+		}
+		if u, ok := resolve(strings.TrimSpace(r.TrafficID)); ok && strings.TrimSpace(u) != "" {
+			return strings.TrimSpace(u)
+		}
+	}
+	return ""
+}
+
+// mergeEndpointParams folds param names mentioned in the finding prose
+// (fpParamRe) into an endpoint key derived from a resolved proof URL — the
+// text heuristic merged those names too, and stored records keyed by prose
+// must stay comparable.
+func mergeEndpointParams(endpointKey, corpus string) string {
+	pathPart, paramsPart, _ := strings.Cut(endpointKey, "|params:")
+	pathSig := strings.TrimPrefix(pathPart, "path:")
+	var names []string
+	if paramsPart != "" {
+		names = append(names, strings.Split(paramsPart, ",")...)
+	}
+	for _, m := range fpParamRe.FindAllStringSubmatch(corpus, 4) {
+		if len(m) == 2 {
+			if name := strings.ToLower(strings.TrimSpace(m[1])); name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+	names = dedupSortedStrings(names)
+	if len(names) == 0 {
+		return "path:" + pathSig
+	}
+	return "path:" + pathSig + "|params:" + strings.Join(names, ",")
+}
+
+// fingerprintComponentsWithRefs is fingerprintComponents plus the AG-4
+// proof-role override: when the finding carries traffic_refs and a proof
+// ref resolves to a URL with a usable path, the endpoint axis keys that
+// URL; otherwise the last-URL heuristic stands unchanged.
+func fingerprintComponentsWithRefs(in db.RecordFindingInput, refs []db.TrafficRef, resolve func(id string) (string, bool)) (fpComponents, bool) {
+	c, ok := fingerprintComponents(in)
+	if !ok {
+		return c, false
+	}
+	proofURL := proofTrafficURL(refs, resolve)
+	if proofURL == "" {
+		return c, true
+	}
+	key := canonicalFindingEndpointKey(proofURL)
+	if key == "" {
+		return c, true
+	}
+	corpus := strings.Join([]string{in.Name, in.Summary, in.Evidence}, "\n")
+	c.endpoint = mergeEndpointParams(key, corpus)
+	return c, true
+}
+
+// fingerprintComponentsWithTraffic applies the ToolSet's resolver seam
+// (nil ToolSet / nil resolver = heuristic only).
+func (t *ToolSet) fingerprintComponentsWithTraffic(in db.RecordFindingInput, refs []db.TrafficRef) (fpComponents, bool) {
+	var resolve func(id string) (string, bool)
+	if t != nil {
+		resolve = t.trafficURLResolver
+	}
+	return fingerprintComponentsWithRefs(in, refs, resolve)
 }
 
 // fpComponents is a finding's fingerprint decomposed into its axes, so
@@ -170,8 +266,9 @@ func canonicalFindingEndpointKey(corpus string) string {
 	// Prefer explicit URLs so scheme/host are stripped cleanly. AG-4: take
 	// the LAST URL with a path — findings routinely quote the baseline /
 	// control request first and the proof request last, and the proof
-	// endpoint is the finding's identity. (Proof-role traffic_refs would
-	// be stronger still; resolving them needs a traffic-URL seam, deferred.)
+	// endpoint is the finding's identity. (When traffic_refs are present,
+	// fingerprintComponentsWithRefs overrides this heuristic with the
+	// proof-role URL resolved through the ToolSet seam.)
 	urls := fpURLRe.FindAllString(corpus, 16)
 	for i := len(urls) - 1; i >= 0; i-- {
 		raw := strings.TrimRight(urls[i], ".,;:!?)")
@@ -299,23 +396,32 @@ func isDismissedFindingStatus(status string) bool {
 
 // findingPayloadForFingerprint decodes the fields a recorded finding node carries
 // (written by ReportFinding: vulnclass, name, summary, evidence.poc, severity).
+// A payload that also carries structured traffic_refs (browser-imported
+// findings do) returns them so the stored side can take the same
+// proof-role override as the candidate.
 func findingPayloadForFingerprint(payload json.RawMessage) (db.RecordFindingInput, string, bool) {
+	in, status, _, ok := findingPayloadAndRefs(payload)
+	return in, status, ok
+}
+
+func findingPayloadAndRefs(payload json.RawMessage) (db.RecordFindingInput, string, []db.TrafficRef, bool) {
 	var p struct {
-		VulnClass string `json:"vulnclass"`
-		Name      string `json:"name"`
-		Summary   string `json:"summary"`
-		Severity  string `json:"severity"`
-		Status    string `json:"status"`
-		Evidence  struct {
+		VulnClass   string          `json:"vulnclass"`
+		Name        string          `json:"name"`
+		Summary     string          `json:"summary"`
+		Severity    string          `json:"severity"`
+		Status      string          `json:"status"`
+		TrafficRefs []db.TrafficRef `json:"traffic_refs"`
+		Evidence    struct {
 			PoC string `json:"poc"`
 		} `json:"evidence"`
 	}
 	if json.Unmarshal(payload, &p) != nil {
-		return db.RecordFindingInput{}, "", false
+		return db.RecordFindingInput{}, "", nil, false
 	}
 	return db.RecordFindingInput{
 		VulnClass: p.VulnClass, Name: p.Name, Summary: p.Summary, Evidence: p.Evidence.PoC,
-	}, p.Status, true
+	}, p.Status, p.TrafficRefs, true
 }
 
 // fingerprintDuplicate compares a candidate finding against every active finding of
@@ -323,10 +429,17 @@ func findingPayloadForFingerprint(payload json.RawMessage) (db.RecordFindingInpu
 // reworded re-verification of the same class on the same endpoint is not registered
 // twice even when no LLM triage client is configured.
 func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerprintMatch, bool) {
+	return t.fingerprintDuplicateWithRefs(in, nil)
+}
+
+// fingerprintDuplicateWithRefs is fingerprintDuplicate with the candidate's
+// traffic_refs (report path): a resolvable proof-role ref keys the
+// candidate endpoint (and any stored payload carrying structured refs).
+func (t *ToolSet) fingerprintDuplicateWithRefs(in db.RecordFindingInput, refs []db.TrafficRef) (findingFingerprintMatch, bool) {
 	if t.ts == nil {
 		return findingFingerprintMatch{}, false
 	}
-	candComp, ok := fingerprintComponents(in)
+	candComp, ok := t.fingerprintComponentsWithTraffic(in, refs)
 	if !ok {
 		return findingFingerprintMatch{}, false
 	}
@@ -340,7 +453,7 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 		if n == nil || n.ID == 0 {
 			continue
 		}
-		cand, status, ok := findingPayloadForFingerprint(n.Payload)
+		cand, status, storedRefs, ok := findingPayloadAndRefs(n.Payload)
 		if !ok || isDismissedFindingStatus(status) {
 			continue
 		}
@@ -348,8 +461,8 @@ func (t *ToolSet) fingerprintDuplicate(in db.RecordFindingInput) (findingFingerp
 		// AG-4: component compatibility bridges id-keyed vs host-keyed
 		// records and stated-vs-unstated methods, while two stated
 		// different methods never match.
-		if storedComp, sok := fingerprintComponents(cand); sok && candComp.compatible(storedComp) {
-			return findingFingerprintMatch{FindingID: n.FindingID, NodeID: n.ID, Fingerprint: FindingFingerprint(in)}, true
+		if storedComp, sok := fingerprintComponentsWithRefs(cand, storedRefs, t.trafficURLResolver); sok && candComp.compatible(storedComp) {
+			return findingFingerprintMatch{FindingID: n.FindingID, NodeID: n.ID, Fingerprint: fingerprintFromComponents(candComp)}, true
 		}
 	}
 	return findingFingerprintMatch{}, false

@@ -172,7 +172,7 @@ func (t *ToolSet) ingestNmapXML() actool.CoreTool {
 func (t *ToolSet) ingestNucleiJSONL() actool.CoreTool {
 	return writeTool(
 		"ingest_nuclei_jsonl",
-		"Parse nuclei JSONL output (one finding JSON per line) and record each finding as a fact with its severity, matched URL and curl evidence. Critical/high findings are also promoted to finding records. Returns {facts, promoted, findings, errors}.",
+		"Parse nuclei JSONL output (one finding JSON per line) and record each finding as a fact with its severity, matched URL and curl evidence. Critical/high findings are also promoted to finding records. Returns {facts, promoted, findings, skipped, errors}; skipped counts malformed lines dropped during parse.",
 		obj(map[string]any{
 			"path": str("Path to the nuclei JSONL file (absolute preferred)"),
 		}),
@@ -185,12 +185,15 @@ func (t *ToolSet) ingestNucleiJSONL() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			findings, err := scannerparse.ParseNucleiJSONL(data)
+			findings, skipped, err := scannerparse.ParseNucleiJSONLReport(data)
 			if err != nil {
 				return actool.Errorf("parse nuclei jsonl: " + err.Error()), nil
 			}
 			recorded, promoted, errs := t.ingestFindings(ctx, "nuclei", findings, true)
-			return jsonResult(map[string]any{"facts": recorded, "promoted": promoted, "findings": len(findings), "errors": errs})
+			if skipped > 0 {
+				errs = append(errs, fmt.Sprintf("skipped %d malformed nuclei line(s)", skipped))
+			}
+			return jsonResult(map[string]any{"facts": recorded, "promoted": promoted, "findings": len(findings), "skipped": skipped, "errors": errs})
 		},
 	)
 }

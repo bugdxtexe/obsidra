@@ -69,6 +69,12 @@ type ToolSet struct {
 	// for bare tool sets); the server wires the real capture state so
 	// capture-off HTTP findings downgrade instead of filing confirmed (AG-15).
 	captureEnabledFn func() bool
+	// trafficURLResolver maps a traffic/exchange ID to its captured URL
+	// (the AG-4 proof-role seam). Nil = unresolved: fingerprinting falls
+	// back to the last-URL-in-prose heuristic. Wired by the server lane via
+	// SetTrafficURLResolver; agent code never reads the traffic store
+	// directly.
+	trafficURLResolver func(id string) (string, bool)
 	// visionAnalyze, when set, lets the model read a screenshot: it returns a text summary
 	// from a separate vision profile, so image bytes never enter the main model history.
 	visionAnalyze func(ctx context.Context, imagePath, question string) (string, error)
@@ -2287,7 +2293,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		// re-verification of the same class on the same endpoint and parameter is a
 		// duplicate, and registering it again buries the canonical finding on the board.
 		if !a.ForceNew {
-			if match, dup := t.fingerprintDuplicate(input); dup {
+			if match, dup := t.fingerprintDuplicateWithRefs(input, refs); dup {
 				return jsonResult(map[string]any{
 					"finding_id":                   0,
 					"duplicate_not_registered":     true,
