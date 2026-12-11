@@ -420,7 +420,10 @@ function fakeEnv({ visible = true, storage = {} } = {}) {
     visible,
     after: [],
     limits: [],
+    delays: [],
     announced: [],
+    // Neutral jitter (+/-20% -> x1.0) so backoff delays are exact, per poller.test.mjs.
+    random: () => 0.5,
     fetchFeed: async (after, limit) => {
       env.after.push(after);
       env.limits.push(limit);
@@ -437,8 +440,9 @@ function fakeEnv({ visible = true, storage = {} } = {}) {
       env.announced.push(plan);
     },
     isVisible: () => env.visible,
-    setTimer: (run) => {
+    setTimer: (run, ms) => {
       timerId += 1;
+      env.delays.push(ms);
       timers.set(timerId, run);
       return timerId;
     },
@@ -455,8 +459,13 @@ function fakeEnv({ visible = true, storage = {} } = {}) {
     },
     respond: (...responses) => queue.push(...responses),
     timers,
+    // One-shot timeout semantics, as in poller.test.mjs: firing consumes the timer, and the
+    // poller chains the next one only after the run settles.
     tick: () => {
-      for (const run of [...timers.values()]) run();
+      for (const [id, run] of [...timers.entries()]) {
+        timers.delete(id);
+        run();
+      }
     },
     setVisible: (value) => {
       env.visible = value;
@@ -489,6 +498,7 @@ test("one interval serves every subscriber and stops with the last one", async (
 
   env.respond({ events: [], latest_id: 5 });
   const again = store.subscribe(() => undefined);
+  await flush();
   assert.equal(env.timers.size, 1);
   again();
 });
@@ -736,6 +746,89 @@ test("a failed request keeps the last state and the next tick retries from the s
   await flush();
   assert.deepEqual(env.after, [5, 5]);
   assert.equal(store.getUnseen(), 1);
+  off();
+});
+
+test("a failed poll backs off exponentially through the shared poller and success resets the cadence", async () => {
+  const env = fakeEnv({ storage: { [FEED_SEEN_KEY]: "5" } });
+  env.respond(new Error("network down"), new Error("still down"), { events: [event(6)], latest_id: 6 });
+  const store = createProgramFeedStore(env);
+  const off = store.subscribe(() => undefined);
+  await flush();
+  assert.deepEqual(env.after, [5]);
+  assert.equal(store.getUnseen(), 0);
+  assert.deepEqual(env.announced, []);
+  assert.equal(env.delays.at(-1), FEED_POLL_MS * 2, "first failure doubles the 15s cadence");
+
+  env.tick();
+  await flush();
+  assert.deepEqual(env.after, [5, 5], "the retry asks from the same anchored cursor");
+  assert.equal(env.delays.at(-1), FEED_POLL_MS * 4, "second consecutive failure doubles again (60s cap)");
+
+  env.tick();
+  await flush();
+  assert.deepEqual(env.after, [5, 5, 5]);
+  assert.equal(store.getUnseen(), 1);
+  assert.equal(env.announced.length, 1);
+  assert.equal(env.delays.at(-1), FEED_POLL_MS, "success resets the backoff to the plain cadence");
+  off();
+});
+
+test("backoff pauses while the tab is hidden and becoming visible polls at once", async () => {
+  const env = fakeEnv({ storage: { [FEED_SEEN_KEY]: "5" } });
+  env.respond(new Error("network down"));
+  const store = createProgramFeedStore(env);
+  const off = store.subscribe(() => undefined);
+  await flush();
+  assert.deepEqual(env.after, [5]);
+  assert.equal(env.delays.at(-1), FEED_POLL_MS * 2, "the failed poll scheduled a backed-off retry");
+  assert.equal(env.timers.size, 1);
+
+  env.setVisible(false);
+  assert.equal(env.timers.size, 0, "hiding clears the pending retry");
+  env.tick();
+  await flush();
+  assert.deepEqual(env.after, [5], "nothing polls while hidden, backoff or not");
+
+  env.respond({ events: [event(6)], latest_id: 6 });
+  env.setVisible(true);
+  await flush();
+  assert.deepEqual(env.after, [5, 5], "becoming visible polls immediately instead of waiting out the backoff");
+  assert.equal(store.getUnseen(), 1);
+  assert.equal(env.announced.length, 1);
+  assert.equal(env.delays.at(-1), FEED_POLL_MS, "the successful visible poll resets the cadence");
+  assert.equal(env.timers.size, 1);
+  off();
+});
+
+test("a poll superseded by hiding drops its page instead of committing or announcing it", async () => {
+  const env = fakeEnv({ storage: { [FEED_SEEN_KEY]: "10" } });
+  const originalFetch = env.fetchFeed;
+  let release = () => undefined;
+  env.fetchFeed = (after) => {
+    env.after.push(after);
+    return new Promise((resolve) => {
+      release = () => resolve({ events: [event(11)], latest_id: 11 });
+    });
+  };
+  const store = createProgramFeedStore(env);
+  const off = store.subscribe(() => undefined);
+  assert.deepEqual(env.after, [10]);
+
+  env.setVisible(false);
+  release();
+  await flush();
+  assert.equal(store.getUnseen(), 0, "the superseded page never reaches the badge");
+  assert.deepEqual(env.announced, [], "the superseded page never announces");
+  assert.equal(env.stored(FEED_TOASTED_KEY), undefined, "the superseded page never moves the cursors");
+
+  env.fetchFeed = originalFetch;
+  env.respond({ events: [event(11)], latest_id: 11 });
+  env.setVisible(true);
+  await flush();
+  assert.deepEqual(env.after, [10, 10], "the next visible poll refetches from the same cursor");
+  assert.equal(store.getUnseen(), 1);
+  assert.equal(env.announced.length, 1);
   off();
 });
 

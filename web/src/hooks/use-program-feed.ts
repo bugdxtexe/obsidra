@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 
 import { toast } from "sonner";
 
+import { browserPollEnv } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import { getLocalStorageValue, setLocalStorageValue } from "@/lib/local-storage.client";
 import { createProgramFeedStore, type FeedToastPlan } from "@/lib/program-feed";
@@ -41,40 +42,15 @@ function announce(plan: FeedToastPlan) {
   }
 }
 
-// One store per page load: however many components ask for the feed, a single interval polls it.
+// One store per page load: however many components ask for the feed, a single shared poller
+// (FE-6 pass-4: lib/poller.ts via the store) polls it — chained one-shot timeouts, hidden-tab
+// pause, failure backoff. The browser env below is the same one-shot adapter usePolling uses.
 const store = createProgramFeedStore({
   fetchFeed: (after, limit) => api.programs.feed({ after, limit }),
   read: getLocalStorageValue,
   write: setLocalStorageValue,
   announce,
-  isVisible: () => document.visibilityState === "visible",
-  // Chained timeout instead of a raw interval (FE-6): the store owns the
-  // interval contract (start/stop around subscribers + visibility), and its
-  // in-flight guard already drops ticks while a poll is running, so renewing
-  // the timer each fire preserves cadence without a raw setInterval site.
-  setTimer: (run, ms) => {
-    let cancelled = false;
-    let handle = 0;
-    const schedule = () => {
-      handle = window.setTimeout(() => {
-        if (cancelled) return;
-        run();
-        if (!cancelled) schedule();
-      }, ms);
-    };
-    schedule();
-    return {
-      cancel: () => {
-        cancelled = true;
-        window.clearTimeout(handle);
-      },
-    };
-  },
-  clearTimer: (handle) => (handle as { cancel: () => void }).cancel(),
-  onVisibilityChange: (run) => {
-    document.addEventListener("visibilitychange", run);
-    return () => document.removeEventListener("visibilitychange", run);
-  },
+  ...browserPollEnv,
   onStorage: (run) => {
     const listener = (event: StorageEvent) => run(event.key);
     window.addEventListener("storage", listener);

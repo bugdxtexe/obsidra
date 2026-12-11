@@ -1,3 +1,6 @@
+// Explicit .ts extension: the node --test harness (native ESM type stripping) cannot
+// resolve extensionless value imports; type-only imports elsewhere are erased before resolution.
+import { createPoller } from "./poller.ts";
 import type { ProgramFeedEvent, ProgramFeedResponse } from "./types";
 
 /** Newest feed id the operator has acknowledged by visiting a page that shows program news. */
@@ -318,16 +321,20 @@ export function planFeedToasts(events: readonly ProgramFeedEvent[], max = FEED_M
   };
 }
 
-/** Everything the store touches outside itself, so one interval and the cursor rules can be tested without a browser. */
+/** Everything the store touches outside itself, so one poller and the cursor rules can be tested without a browser. */
 export interface FeedEnv {
   fetchFeed(after: number, limit: number): Promise<ProgramFeedResponse>;
   read(key: string): string | null;
   write(key: string, value: string): void;
   announce(plan: FeedToastPlan): void;
-  isVisible(): boolean;
+  // Timer + visibility are consumed by the shared poller (lib/poller.ts): one-shot
+  // timeouts chained after each run settles, never a raw interval.
   setTimer(run: () => void, ms: number): unknown;
   clearTimer(handle: unknown): void;
+  isVisible(): boolean;
   onVisibilityChange(run: () => void): () => void;
+  /** Jitter source in [0, 1) forwarded to the poller. Defaults to Math.random. */
+  random?: () => number;
   onStorage(run: (key: string | null) => void): () => void;
 }
 
@@ -339,16 +346,15 @@ export interface ProgramFeedStore {
 }
 
 /**
- * One store serves every component that asks for the feed. It polls while at least one listener is
- * subscribed and the tab is visible, with a single interval however many listeners there are.
+ * One store serves every component that asks for the feed. While at least one listener is
+ * subscribed, the shared poller (lib/poller.ts) polls at FEED_POLL_MS however many listeners
+ * there are: chained after each run settles (no overlap), paused while the tab is hidden,
+ * aborted when superseded, and backed off exponentially on failure.
  */
 export function createProgramFeedStore(env: FeedEnv): ProgramFeedStore {
   const listeners = new Set<() => void>();
   let state: FeedState | null = null;
-  let timer: unknown = null;
-  let timerOn = false;
-  let inFlight = false;
-  let detach: (() => void)[] = [];
+  let detachStorage: (() => void) | null = null;
   let unseen = 0;
   let arrivals = 0;
 
@@ -371,16 +377,21 @@ export function createProgramFeedStore(env: FeedEnv): ProgramFeedStore {
     for (const listener of listeners) listener();
   }
 
-  async function poll() {
-    if (inFlight || !env.isVisible()) return;
-    inFlight = true;
+  async function poll(signal: AbortSignal) {
+    if (signal.aborted || !env.isVisible()) return;
     const announce: ProgramFeedEvent[] = [];
+    let failure: unknown = null;
+    let failed = false;
     try {
       // A backlog arrives in pages, oldest first. Draining it here shows one set of toasts for the
       // poll instead of a fresh set every tick until the operator has caught up.
       for (let page = 0; page < FEED_MAX_PAGES; page++) {
+        if (signal.aborted) break;
         const before = load();
         const response = await env.fetchFeed(pollAfter(before), FEED_PAGE);
+        // Superseded (tab hidden or last listener left) while the request was out: drop this
+        // page uncommitted, so the next poll refetches it from the same cursor.
+        if (signal.aborted) break;
         // Read the state again: markSeen or another tab can move it while the request is out.
         const step = applyFeedResponse(load(), response);
         commit(step.state);
@@ -388,40 +399,34 @@ export function createProgramFeedStore(env: FeedEnv): ProgramFeedStore {
         const fullPage = feedEvents(response.events).length >= FEED_PAGE;
         if (!fullPage || step.state.newest === before.newest) break;
       }
-    } catch {
-      // The last state stands and the next tick retries.
-    } finally {
-      inFlight = false;
+    } catch (caught) {
+      // The last committed state stands; the failure is rethrown below so the poller backs off.
+      failed = true;
+      failure = caught;
     }
-    if (announce.length === 0) return;
-    try {
-      env.announce(planFeedToasts(announce));
-    } catch {
-      // A toast that fails to show must not stop the feed.
+    if (announce.length > 0) {
+      try {
+        env.announce(planFeedToasts(announce));
+      } catch {
+        // A toast that fails to show must not stop the feed.
+      }
     }
+    // Let the poller count the failure and delay the retry (exponential backoff). Pages already
+    // committed above keep their state and their toasts; the next poll resumes from the cursor.
+    if (failed) throw failure;
   }
 
-  function startTimer() {
-    if (timerOn) return;
-    timer = env.setTimer(() => void poll(), FEED_POLL_MS);
-    timerOn = true;
-  }
-
-  function stopTimer() {
-    if (!timerOn) return;
-    env.clearTimer(timer);
-    timer = null;
-    timerOn = false;
-  }
-
-  function onVisibility() {
-    if (env.isVisible()) {
-      void poll();
-      startTimer();
-    } else {
-      stopTimer();
-    }
-  }
+  const poller = createPoller(
+    {
+      setTimer: env.setTimer,
+      clearTimer: env.clearTimer,
+      isVisible: env.isVisible,
+      onVisibilityChange: env.onVisibilityChange,
+      random: env.random,
+    },
+    (signal) => poll(signal),
+    { intervalMs: FEED_POLL_MS },
+  );
 
   function onStorage(key: string | null) {
     if (key !== FEED_SEEN_KEY) return;
@@ -429,16 +434,14 @@ export function createProgramFeedStore(env: FeedEnv): ProgramFeedStore {
   }
 
   function start() {
-    detach = [env.onVisibilityChange(onVisibility), env.onStorage(onStorage)];
-    if (!env.isVisible()) return;
-    void poll();
-    startTimer();
+    detachStorage = env.onStorage(onStorage);
+    poller.start();
   }
 
   function stop() {
-    stopTimer();
-    for (const off of detach) off();
-    detach = [];
+    poller.stop();
+    detachStorage?.();
+    detachStorage = null;
   }
 
   function subscribe(listener: () => void): () => void {
