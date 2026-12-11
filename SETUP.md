@@ -90,17 +90,15 @@ A first run should also show the loop working: create a task, let the planner
 dispatch, watch a worker claim an intent, and see the exploration graph gain
 assets and facts from real tool output.
 
-## Build notes (native compile fails on this host)
+## Build notes
 
-`go build` for **darwin** dies at the post-link step on this machine:
-
-```
-go: link ok → go tool buildid -w .../a.out: operation not permitted
-```
-
-The Mach-O code-signature rewrite in `buildid` is refused by the host's file layer, and the
-output file disappears afterwards. The **linux/arm64** cross-build hits no Mach-O path and
-succeeds, which is what the image needs anyway:
+Retested 2026-12-11 (go1.27.1, darwin/arm64): both `go build ./...` and the embedded
+frontend build (`go build -tags embedui ./cmd/obsidra`) succeed on this host. An earlier
+note here recorded a darwin post-link failure (`go tool buildid -w ...: operation not
+permitted` — the Mach-O code-signature rewrite refused by the host file layer); that
+failure did not reproduce in the 2026-12-11 retest, but may still occur on hosts with the
+same restriction, in which case use the **linux/arm64** cross-build below (no Mach-O path),
+which is what the Docker image needs anyway:
 
 ```bash
 cd web && npm ci && NEXT_EXPORT=1 npx next build && cd ..

@@ -1,0 +1,91 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go vet
+        run: go vet ./...
+      # PG-free packages run without a database. guard/intercept/agent/
+      # traffic/config suites that need Postgres skip when OBSIDRA_PG_DSN is
+      # unset (this job sets no DSN), so they are safe to include here.
+      - name: go test (no-DSN packages)
+        run: >-
+          go test -count=1
+          ./jsanalysis/ ./jsroute/ ./scannerparse/ ./ingest/ ./netguard/
+          ./honeydetect/ ./pathguard/ ./requestpolicy/ ./archivestore/
+          ./llmpool/ ./llmrec/ ./mcphttp/
+          ./guard/ ./intercept/ ./agent/ ./traffic/ ./config/
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - name: web node tests
+        working-directory: web
+        # NOTE (2026-12-11): several web tests were failing mid-pass in the
+        # web lane (poller/request-guard/approval-id/log-lines imported
+        # not-yet-landed src/lib modules, extension-capture imported a
+        # missing web/extension/lib.js, no-raw-passthrough had a failing
+        # assertion). The web lane owns fixing those; this step intentionally
+        # runs the full suite with no exclusions so the gate stays honest.
+        run: node --test $(find src -name '*.test.mjs' | sort)
+
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # Grep-based credential guard (no external secret-scanner action, so no
+      # unpinned third-party action runs). Test fixtures under *_test.go and
+      # the skills/ docs that describe credential shapes are excluded, as are
+      # well-known dummy values (AKIA...EXAMPLE, sequential alphabets).
+      - name: secret-shape guard
+        run: |
+          fail=0
+          if git ls-files | grep -qx '.env'; then
+            echo "::error::.env is tracked by git; keep it untracked and commit .env.example only"
+            fail=1
+          fi
+          hits=$(git grep -n -E 'BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{32,}|ghp_[A-Za-z0-9]{36}|xox[bpas]-[A-Za-z0-9-]{10,}' -- ':!go.sum' ':!web/package-lock.json' ':!*_test.go' ':!skills/' | grep -vE 'EXAMPLE|abcdefghijklmnopqrstuvwxyz' || true)
+          if [ -n "$hits" ]; then
+            echo "::error::credential-shaped lines in tracked files:"
+            echo "$hits"
+            fail=1
+          fi
+          assigns=$(git grep -n -i -E '(api[_-]?key|secret_key|client_secret|access_token)\s*[:=]\s*["'\''][A-Za-z0-9_\-]{16,}["'\'']' -- ':!go.sum' ':!web/package-lock.json' ':!*_test.go' | grep -vE 'your-|example|placeholder|changeme|xxxx' || true)
+          if [ -n "$assigns" ]; then
+            echo "::error::hardcoded credential assignments in tracked files:"
+            echo "$assigns"
+            fail=1
+          fi
+          exit $fail
+      # XC-12 (AUDIT cross-cutting): discarded Exec/QueryRow/Scan errors in
+      # db/ and server/ are tracked there and owned by the db/server fixers.
+      # This step only surfaces them as a warning; it never fails the build.
+      - name: XC-12 swallowed-error warning (non-blocking)
+        run: |
+          echo "::warning::XC-12 discarded DB error sites in db/ and server/ (see AUDIT.md):"
+          git grep -n -E '_ = .*QueryRow|_, _ = .*Exec|_ = .*\.Scan\(&' -- 'db/*.go' 'server/*.go' ':(exclude)*_test.go' || true
