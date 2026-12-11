@@ -136,14 +136,28 @@ publishes none). Verification (fresh): build/vet/GOOS=windows build exit 0; PG s
 (v49 migration), server (full suite), agent, guard, intercept, traffic batch, misc batch; node
 303/303 + `tsc --noEmit` clean; python 34 + 4 OK. Red→green spot-checked (TR-11, SV-1, purge, expOnly,
 todoFor).
-**Still deferred (explicit, pass-3 residuals):** SV-4 fired-row retention/GC + fire→mark duplicate
-window (at-least-once documented), AG-10 src-granular cursor caveat (>5000 edges from one src can
-skip a remainder; page size mitigates), DB-11 wholly-internal callers beyond the three wired sites,
-TR-8 runtime verification on a Windows host + plan9-class GOOS (sqlite dep blocks anyway),
-GD-15 parent-dir component swaps (needs openat2-style resolution), XC-12 remaining ~46 discards
-(31 db json-decodes need a deliberate policy; server json-decodes likewise), FE-6 program-feed store
-internals (adapter shipped), IN-4 docker-run attach latency via proxy 0.2.0, IN-23 npm globals
-version-only + no full image build in this environment (hashes verified at download/container level).
+**Pass 4 (better-brief: crash-window tests, tuple cursors, live A/B smokes):** SV-4 delete-on-fire +
+24h fired-row GC (once-per-tick sweep; residual fire→delete millisecond window documented in code),
+AG-10 tuple cursor `(src_id, rel, dst_id)` (`EdgesPageAfter`, no schema change — PK index supports it)
++ single-src fan-out regression test, DB-11 zero wrapper callers remain in server/+agent/ (guard test),
+TR-8 Windows lock reviewed correct against MS docs + `traffic-windows` CI job added (runtime proof
+pending first CI run), TR-13 doc line for first-registered-wins, GD-15 parent-swap closed on Linux via
+`openat2(RESOLVE_BENEATH)` rooted opens (raw syscall, in-root symlinks still work; darwin/windows keep
+final-component protection, documented), XC-12 db JSON decodes 31→0 (aggregated discarder) + server
+material sites converted (18; counts now: server json 41 classified, Exec 1, Scan 9 — see lane report),
+FE-6 program-feed store on shared poller (backoff/visibility/supersede semantics, 54/54 feed tests),
+FE-3 client structured session matcher for all roles, IN-4 proxy upgraded 0.2.0→3.4
+(`sha256:ce560482…`) after A/B smoke (attach/timeout fixed: 0.58s vs >90s; EXEC stays 403),
+IN-23 npm globals tarball+sha256 pinned (registry integrity cross-verified, temp-prefix install OK).
+Verification (fresh): build/vet/`GOOS=windows` build exit 0; PG suites PASS — db, server (full),
+agent, guard, intercept, traffic batch, misc batch; node 303/303 + tsc clean; python 34 + 4 OK.
+**Still deferred (explicit, pass-4 residuals):** SV-4 exact-once is impossible without consumer-side
+idempotency (duplicate window is now milliseconds, documented), TR-8 Windows/plan9 runtime proof
+(CI job pending first run; sqlite dep blocks plan9 regardless), GD-15 parent swaps on darwin/windows
++ pre-5.6 kernels (final-component only), XC-12 remaining classified discards (server validated
+tool-input decodes fail-closed deliberately; cosmetic/DTO decodes), IN-4 full-stack lease launch
+through new proxy at next deploy (smoke used temp projects), IN-23 npm transitive closure unpinned +
+no full image build in this environment (hashes verified at download/container level).
 
 ---
 
