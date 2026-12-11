@@ -446,7 +446,9 @@ VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,COALESCE(NULLIF($13,''),
 	})
 	// Same transaction as the finding: the worker's report path used to skip case
 	// linking entirely, so duplicates from report_finding never consolidated.
-	_, _, _ = linkFindingCase(ctx, tx, out.FindingID)
+	if _, _, err := linkFindingCase(ctx, tx, out.FindingID); err != nil {
+		logDiscarded(fmt.Sprintf("RecordFindingTx linkFindingCase finding_id=%d", out.FindingID), err)
+	}
 	if err := AddFindingTrafficTx(tx, out.FindingID, prepared); err != nil {
 		return nil, err
 	}
@@ -522,10 +524,10 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 		}
 		n, err = res.RowsAffected()
 		if err == nil && n > 0 {
-			_ = appendFindingEventTx(ctx, tx, FindingEvent{
+			logDiscarded(fmt.Sprintf("SetFindingReportVersionByNodeID appendFindingEvent finding_node_id=%d", nodeID), appendFindingEventTx(ctx, tx, FindingEvent{
 				FindingID: id, Kind: "report", Actor: "system", Field: "report",
 				NewValue: fmt.Sprintf("len=%d", len(report)),
-			})
+			}))
 		}
 		return err
 	})

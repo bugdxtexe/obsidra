@@ -42,6 +42,10 @@ type InterceptAudit struct {
 	Output           string                  `json:"output,omitempty"`
 	OutputTruncated  bool                    `json:"output_truncated,omitempty"`
 	ExecutionEndedAt *time.Time              `json:"execution_ended_at,omitempty"`
+	// FE-3: structured session linkage so approval clients never regex-parse
+	// agent_name/summary text to find the owning session.
+	IntentID   int64  `json:"intent_id,omitempty"`
+	SessionKey string `json:"session_key,omitempty"` // intent:<id> | main:<convID> | plan
 }
 
 type InterceptDetail struct {
@@ -52,7 +56,7 @@ type InterceptDetail struct {
 func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 	var out InterceptDetail
 	var raw []byte
-	err := d.QueryRow(approvalRowSelectWithAudit+` WHERE ip.id=$1`, id).Scan(
+	err := d.QueryRow(approvalRowSelect+` WHERE ip.id=$1`, id).Scan(
 		&out.ID, &out.RuleID, &out.ConversationID, &out.TaskID, &out.AgentName,
 		&out.ToolName, &out.ToolInput, &out.Status, &out.Reason, &out.DecidedAt, &out.CreatedAt,
 		&out.DecisionSource, &out.ConvTitle, &out.ConvAgentKey, &out.RuleName, &raw,
@@ -66,6 +70,13 @@ func (d *DB) GetInterceptDetail(id int64) (*InterceptDetail, error) {
 	if len(raw) > 0 {
 		if err := json.Unmarshal(raw, &out.Audit); err != nil {
 			return nil, err
+		}
+		if out.Audit != nil {
+			if out.Audit.IntentID > 0 {
+				intentID := out.Audit.IntentID
+				out.IntentID = &intentID
+			}
+			out.SessionKey = out.Audit.SessionKey
 		}
 	}
 	return &out, nil

@@ -807,18 +807,22 @@ func (d *DB) markHypothesisCoordinatesTested(ctx context.Context, h Hypothesis) 
 		return
 	}
 	if h.InputID != nil {
-		_, _ = d.ExecContext(ctx, `
+		if _, err := d.ExecContext(ctx, `
 UPDATE canonical_inputs
 SET tested_classes = (SELECT array(SELECT DISTINCT c FROM unnest(tested_classes || ARRAY[$2]::text[]) AS c)),
     last_seen_at = now()
-WHERE id = $1 AND NOT ($2 = ANY(tested_classes))`, *h.InputID, class)
+WHERE id = $1 AND NOT ($2 = ANY(tested_classes))`, *h.InputID, class); err != nil {
+			logDiscarded(fmt.Sprintf("markHypothesisCoordinatesTested input_id=%d class=%s", *h.InputID, class), err)
+		}
 	}
 	if h.RouteID != nil {
-		_, _ = d.ExecContext(ctx, `
+		if _, err := d.ExecContext(ctx, `
 UPDATE canonical_inputs
 SET tested_classes = (SELECT array(SELECT DISTINCT c FROM unnest(tested_classes || ARRAY[$2]::text[]) AS c)),
     last_seen_at = now()
-WHERE route_id = $1 AND NOT ($2 = ANY(tested_classes))`, *h.RouteID, class)
+WHERE route_id = $1 AND NOT ($2 = ANY(tested_classes))`, *h.RouteID, class); err != nil {
+			logDiscarded(fmt.Sprintf("markHypothesisCoordinatesTested route_id=%d class=%s", *h.RouteID, class), err)
+		}
 	}
 }
 

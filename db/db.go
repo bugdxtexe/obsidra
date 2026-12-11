@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/url"
 	"regexp"
 	"strings"
@@ -44,6 +45,18 @@ var schemaDeadlockRetryDelays = [...]time.Duration{
 
 type schemaExecer interface {
 	ExecContext(context.Context, string, ...any) (sql.Result, error)
+}
+
+// logDiscarded reports a best-effort operation's error instead of silently
+// discarding it (XC-12): the caller keeps going (log-and-continue), but the
+// failure — with its op label and keys — lands in the log. nil and
+// sql.ErrNoRows are silent: ErrNoRows on a QueryRow scan is the expected
+// "no such row yet" outcome, not a failure.
+func logDiscarded(op string, err error) {
+	if err == nil || errors.Is(err, sql.ErrNoRows) {
+		return
+	}
+	log.Printf("[db] discarded error (%s): %v", op, err)
 }
 
 func isPostgresDeadlock(err error) bool {
@@ -328,7 +341,7 @@ ON CONFLICT (agent_id, var_name) DO UPDATE
 		if _, err := d.Exec(`UPDATE agents SET interactive_shell=true WHERE key IN ('planner','worker','mainagent','auto')`); err != nil {
 			return fmt.Errorf("seed interactive_shell defaults: %w", err)
 		}
-		_ = d.SetSetting("interactive_shell_default_v1", "true")
+		logDiscarded("seed interactive_shell_default_v1 setting", d.SetSetting("interactive_shell_default_v1", "true"))
 	}
 	// Seed the built-in browser (Playwright) MCP once — DISABLED by default (users enable it when
 	// needed), no proxy by default. The traffic-capture toggle injects/strips

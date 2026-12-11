@@ -445,7 +445,7 @@ func rowExists(tx *sql.Tx, table string, id int64) bool {
 		return false
 	}
 	var exists bool
-	_ = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM `+table+` WHERE id=$1)`, id).Scan(&exists)
+	logDiscarded(fmt.Sprintf("restore rowExists table=%s id=%d", table, id), tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM `+table+` WHERE id=$1)`, id).Scan(&exists))
 	return exists
 }
 
@@ -1092,7 +1092,7 @@ func restoreInterceptRows(tx *sql.Tx, raw json.RawMessage) error {
 
 func liveTaskExists(tx *sql.Tx, id int64) bool {
 	var exists bool
-	_ = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, id).Scan(&exists)
+	logDiscarded(fmt.Sprintf("restore liveTaskExists id=%d", id), tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE id=$1 AND deleted_at IS NULL)`, id).Scan(&exists))
 	return exists
 }
 

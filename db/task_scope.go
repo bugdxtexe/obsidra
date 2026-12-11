@@ -447,7 +447,7 @@ func (d *DB) ObservedTemplateCount(expID int64) int {
 		return 0
 	}
 	var n int
-	_ = d.QueryRow(`SELECT count(DISTINCT tpl) FROM (
+	logDiscarded(fmt.Sprintf("ObservedTemplateCount exploration_id=%d", expID), d.QueryRow(`SELECT count(DISTINCT tpl) FROM (
   SELECT concat(
     COALESCE((regexp_match(payload->>'detail','host=([^ ]+)'))[1],''),'|',
     COALESCE((regexp_match(payload->>'detail','method=([A-Z]+)'))[1],''),'|',
@@ -465,7 +465,7 @@ func (d *DB) ObservedTemplateCount(expID int64) int {
   JOIN exploration_nodes en ON en.id = ea.node_id
   JOIN assets a ON a.id = ea.asset_id
   WHERE en.exploration_id=$1 AND en.kind='fact' AND a.type='endpoint' AND COALESCE(a.url,'')<>''
-) shapes WHERE tpl <> '||'`, expID).Scan(&n)
+) shapes WHERE tpl <> '||'`, expID).Scan(&n))
 	return n
 }
 
@@ -473,7 +473,7 @@ func (d *DB) ObservedTemplateCount(expID int64) int {
 // task_scope + assets; expID indexes the fact anchors. Reference figure only.
 func (s *AssetStore) TaskCoverage(taskID, expID int64) (*Coverage, error) {
 	cov := &Coverage{ByType: []CoverageByType{}}
-	_ = s.db.QueryRow(`SELECT count(*) FROM task_scope WHERE task_id=$1`, taskID).Scan(&cov.ScopeRows)
+	logDiscarded(fmt.Sprintf("TaskCoverage scope rows task_id=%d", taskID), s.db.QueryRow(`SELECT count(*) FROM task_scope WHERE task_id=$1`, taskID).Scan(&cov.ScopeRows))
 	rows, err := s.db.Query(`WITH `+covTargetCTE+`
 SELECT t.type, count(*) AS total,
        count(*) FILTER (WHERE t.id IN (SELECT asset_id FROM tested)) AS tested
@@ -766,8 +766,8 @@ func (s *AssetStore) ListUntestedAssets(taskID, expID int64, typ string, limit, 
 		args = append(args, typ)
 	}
 	var total int
-	_ = s.db.QueryRow(`WITH `+covTargetCTE+`
-SELECT count(*) FROM target t WHERE t.id NOT IN (SELECT asset_id FROM tested)`+typeFilter, args...).Scan(&total)
+	logDiscarded(fmt.Sprintf("ListUntestedAssets untested total task_id=%d", taskID), s.db.QueryRow(`WITH `+covTargetCTE+`
+SELECT count(*) FROM target t WHERE t.id NOT IN (SELECT asset_id FROM tested)`+typeFilter, args...).Scan(&total))
 	pageArgs := append(append([]any{}, args...), limit, offset)
 	limPos := strconv.Itoa(len(args) + 1)
 	offPos := strconv.Itoa(len(args) + 2)
@@ -1039,7 +1039,7 @@ WHERE (lower(COALESCE(domain,''))=$1 OR lower(COALESCE(root_domain,''))=$1 OR $1
 			// subtree; no declared target authorizes no host. Discovery never widens
 			// this, which is what kept the planner from attacking an APK's backend.
 			var desc, goal string
-			_ = s.db.QueryRow(`SELECT COALESCE(description,''), COALESCE(goal,'') FROM tasks WHERE id=$1`, taskID).Scan(&desc, &goal)
+			logDiscarded(fmt.Sprintf("taskTargetsAllow fallback task desc/goal task_id=%d", taskID), s.db.QueryRow(`SELECT COALESCE(description,''), COALESCE(goal,'') FROM tasks WHERE id=$1`, taskID).Scan(&desc, &goal))
 			targets := ParseTaskTargets(desc + "\n" + goal)
 			if len(targets) == 0 {
 				return false, nil

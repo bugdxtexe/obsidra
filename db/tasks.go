@@ -743,27 +743,43 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 		if err != nil {
 			return result, err
 		}
-		result.AssetsDeleted, _ = res.RowsAffected()
+		if n, rerr := res.RowsAffected(); rerr != nil {
+			logDiscarded(fmt.Sprintf("DeleteTask assets deleted count task_id=%d", id), rerr)
+		} else {
+			result.AssetsDeleted = n
+		}
 
 		res, err = tx.Exec(`UPDATE assets SET task_ids = array_remove(task_ids, $1) WHERE $1 = ANY(task_ids)`, id)
 		if err != nil {
 			return result, err
 		}
-		result.AssetsDetached, _ = res.RowsAffected()
+		if n, rerr := res.RowsAffected(); rerr != nil {
+			logDiscarded(fmt.Sprintf("DeleteTask assets detached count task_id=%d", id), rerr)
+		} else {
+			result.AssetsDetached = n
+		}
 	}
 	if deleteFindings {
 		res, err := tx.Exec(`DELETE FROM findings WHERE task_id = $1`, id)
 		if err != nil {
 			return result, err
 		}
-		result.FindingsDeleted, _ = res.RowsAffected()
+		if n, rerr := res.RowsAffected(); rerr != nil {
+			logDiscarded(fmt.Sprintf("DeleteTask findings deleted count task_id=%d", id), rerr)
+		} else {
+			result.FindingsDeleted = n
+		}
 	}
 	if deleteLLMRecords {
 		res, err := tx.Exec(`DELETE FROM llm_records WHERE COALESCE(task_id,'')=$1`, strconv.FormatInt(id, 10))
 		if err != nil {
 			return result, err
 		}
-		result.LLMRecordsDeleted, _ = res.RowsAffected()
+		if n, rerr := res.RowsAffected(); rerr != nil {
+			logDiscarded(fmt.Sprintf("DeleteTask llm records deleted count task_id=%d", id), rerr)
+		} else {
+			result.LLMRecordsDeleted = n
+		}
 	}
 	// llm_usage (the token metering ledger) is intentionally NOT deleted with the
 	// task — it is kept as historical accounting even after the task is gone.

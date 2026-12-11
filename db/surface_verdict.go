@@ -28,7 +28,7 @@ func (s *AssetStore) SetSurfaceVerdict(taskID int64, surface, verdict, note stri
 	default:
 		return "", false, fmt.Errorf("invalid verdict %q", verdict)
 	}
-	_ = s.db.QueryRow(`SELECT verdict FROM surface_verdict WHERE task_id=$1 AND surface=$2`, taskID, surface).Scan(&prev)
+	logDiscarded(fmt.Sprintf("SetSurfaceVerdict prev verdict task_id=%d surface=%s", taskID, surface), s.db.QueryRow(`SELECT verdict FROM surface_verdict WHERE task_id=$1 AND surface=$2`, taskID, surface).Scan(&prev))
 	changed = prev != verdict
 	_, err = s.db.Exec(`INSERT INTO surface_verdict (task_id, surface, verdict, note, updated_at)
 VALUES ($1,$2,$3,$4,now())

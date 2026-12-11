@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"hash/fnv"
 	"log"
 	"strings"
@@ -343,13 +344,13 @@ func (d *DB) AuthMatrixSummaryForTask(ctx context.Context, taskID int64) (AuthMa
 	if d == nil || taskID <= 0 {
 		return out, nil
 	}
-	_ = d.QueryRowContext(ctx, `SELECT COUNT(*) FROM test_principals WHERE task_id=$1`, taskID).Scan(&out.PrincipalsCount)
-	_ = d.QueryRowContext(ctx, `SELECT COUNT(*) FROM observed_objects WHERE task_id=$1`, taskID).Scan(&out.ObservedObjectsCount)
-	_ = d.QueryRowContext(ctx, `
+	logDiscarded(fmt.Sprintf("AuthMatrixSummaryForTask principals count task_id=%d", taskID), d.QueryRowContext(ctx, `SELECT COUNT(*) FROM test_principals WHERE task_id=$1`, taskID).Scan(&out.PrincipalsCount))
+	logDiscarded(fmt.Sprintf("AuthMatrixSummaryForTask observed objects count task_id=%d", taskID), d.QueryRowContext(ctx, `SELECT COUNT(*) FROM observed_objects WHERE task_id=$1`, taskID).Scan(&out.ObservedObjectsCount))
+	logDiscarded(fmt.Sprintf("AuthMatrixSummaryForTask matrix cells count task_id=%d", taskID), d.QueryRowContext(ctx, `
 SELECT COUNT(*),
        COUNT(*) FILTER (WHERE verdict = 'untested'),
        COUNT(*) FILTER (WHERE verdict = 'anomaly_candidate')
-FROM auth_matrix_cells WHERE task_id=$1`, taskID).Scan(&out.TotalCells, &out.UntestedCells, &out.AnomalyCells)
+FROM auth_matrix_cells WHERE task_id=$1`, taskID).Scan(&out.TotalCells, &out.UntestedCells, &out.AnomalyCells))
 
 	if pRows, err := d.QueryContext(ctx, `
 SELECT id, role_label, tenant_label, vault_account_id, session_status

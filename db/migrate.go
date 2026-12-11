@@ -27,7 +27,7 @@ import (
 // database (a new column, constraint, index or trigger, or a data backfill) and bump
 // schemaVersion. Even a new CREATE TABLE IF NOT EXISTS needs a bump: a database created
 // before it must run the script once more to get the table.
-const schemaVersion = 48 // 47: integrity constraints (findings status/severity/verification/poe CHECKs + duplicate_of FK, audit_chain UNIQUE(prev_hash), exclusions UNIQUE, task_scope payload CHECK, goal_proofs/oob_hits/cold_reviews FKs, coverage-history outcome CHECK, escalation parent CHECK), pg_trgm + GIN indexes, sync-trigger provenance fix; 48: findings verification CHECK also allows legacy '' (unset, e.g. pre-column archive restores)
+const schemaVersion = 49 // 47: integrity constraints (findings status/severity/verification/poe CHECKs + duplicate_of FK, audit_chain UNIQUE(prev_hash), exclusions UNIQUE, task_scope payload CHECK, goal_proofs/oob_hits/cold_reviews FKs, coverage-history outcome CHECK, escalation parent CHECK), pg_trgm + GIN indexes, sync-trigger provenance fix; 48: findings verification CHECK also allows legacy '' (unset, e.g. pre-column archive restores); 49: scheduler_events outbox table (SV-4)
 // 46: factory_metrics on task_reviews + evidence-gated target_learnings + finding_cold_reviews
 // 45: hypotheses close/reopen lifecycle columns (close_reason, new_evidence, reopen_reason)
 // 44: capability_gates + seeded_principals (generic authz provenance)
@@ -126,7 +126,7 @@ func applySchemaMigration(ctx context.Context, conn *sql.Conn) error {
 	// in the log; the recorded value takes over on the next real migration.
 	if stored == schemaVersion {
 		var recorded string
-		_ = conn.QueryRowContext(ctx, `SELECT COALESCE(checksum,'') FROM schema_migrations WHERE version=$1`, stored).Scan(&recorded)
+		logDiscarded(fmt.Sprintf("migrate read recorded schema checksum version=%d", stored), conn.QueryRowContext(ctx, `SELECT COALESCE(checksum,'') FROM schema_migrations WHERE version=$1`, stored).Scan(&recorded))
 		if recorded != "" && recorded != schemaChecksum() {
 			log.Printf("[migrate] WARNING: schema.sql checksum mismatch at version %d (stored %s…, binary %s…): schema.sql was likely edited without bumping schemaVersion", stored, recorded[:minInt(12, len(recorded))], schemaChecksum()[:12])
 		}

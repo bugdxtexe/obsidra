@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"strings"
 )
 
@@ -70,8 +71,8 @@ func (s *AssetStore) RecordSurfaceAccess(ctx context.Context, taskID int64, host
 	if len(evidence) > 4000 {
 		evidence = evidence[:4000]
 	}
-	_ = s.db.QueryRowContext(ctx, `SELECT state FROM surface_access_state WHERE task_id=$1 AND host=$2 AND path=$3`,
-		taskID, host, path).Scan(&prev)
+	logDiscarded(fmt.Sprintf("RecordSurfaceAccessState prev state task_id=%d host=%s path=%s", taskID, host, path), s.db.QueryRowContext(ctx, `SELECT state FROM surface_access_state WHERE task_id=$1 AND host=$2 AND path=$3`,
+		taskID, host, path).Scan(&prev))
 	changed = prev != state
 	if _, err = s.db.ExecContext(ctx, `INSERT INTO surface_access_state
 (task_id, host, path, state, http_status, challenge, evidence, checked_at)

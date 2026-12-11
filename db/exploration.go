@@ -337,7 +337,9 @@ func (s *ExplorationStore) recordIntentSurfaceSpend(anchors []int64) {
 			continue
 		}
 		seen[surface] = true
-		_, _, _ = as.RecordSurfaceIntentSpend(taskID, surface)
+		if _, _, err := as.RecordSurfaceIntentSpend(taskID, surface); err != nil {
+			logDiscarded(fmt.Sprintf("recordIntentSurfaceSpend task_id=%d surface=%s", taskID, surface), err)
+		}
 	}
 }
 
@@ -1185,6 +1187,52 @@ type Edge struct {
 	To   int64
 }
 
+// edgesPageQuery is the AG-10 cursor page: edges strictly after the
+// src_id cursor, in (src_id, rel, dst_id) order, capped at limit.
+const edgesPageQuery = `SELECT src_id, rel, dst_id FROM exploration_edges
+WHERE exploration_id=$1 AND src_id > $2
+ORDER BY src_id, rel, dst_id LIMIT $3`
+
+// edgeAfterCursor mirrors the edgesPageQuery predicate in Go: an edge is on
+// a later page iff its src_id is strictly greater than the cursor. It is
+// applied defensively while scanning (the SQL already filters), and pins
+// the cursor semantics for tests/callers reasoning about page boundaries.
+func edgeAfterCursor(e Edge, afterSrcID int64) bool {
+	return e.From > afterSrcID
+}
+
+// EdgesPage returns one cursor page of exploration edges (AG-10), ordered
+// by (src_id, rel, dst_id). afterSrcID is an exclusive src_id cursor: only
+// edges with src_id > afterSrcID are returned, so pass 0 for the first page
+// and then the last returned edge's From as the next cursor. limit <= 0
+// means the same 5000 default as Edges. The cursor is src-granular —
+// exploration_edges has no row id to key a finer cursor on — so a page must
+// not end in the middle of one src_id group or the remainder of that
+// group's edges is skipped; pick a limit above the largest per-src edge
+// count. Edges (above) is unchanged for compat.
+func (s *ExplorationStore) EdgesPage(afterSrcID int64, limit int) ([]Edge, error) {
+	if limit <= 0 {
+		limit = 5000
+	}
+	rows, err := s.db.Query(edgesPageQuery, s.expID, afterSrcID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Edge
+	for rows.Next() {
+		var e Edge
+		if err := rows.Scan(&e.From, &e.Rel, &e.To); err != nil {
+			return nil, err
+		}
+		if !edgeAfterCursor(e, afterSrcID) {
+			continue
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
 // Edges lists exploration edges (for graph viz).
 func (s *ExplorationStore) Edges(limit int) ([]Edge, error) {
 	if limit <= 0 {
@@ -1467,8 +1515,10 @@ VALUES ($1,$2,NULLIF($3,''),NULLIF($4,''),NULLIF($5,''),NULLIF($6,''),$7,NULLIF(
 RETURNING id`, s.expID, a.NodeID, utf8Clean(a.Worker), utf8Clean(a.Kind), utf8Clean(a.Tool), utf8Clean(a.ToolUseID), a.IsError, utf8Clean(a.Summary), utf8Clean(a.Detail),
 		metadata, a.InputTokens, a.OutputTokens, a.CacheReadTokens, a.CacheWriteTokens, a.MainSeg).Scan(&id)
 	if err == nil && a.Kind == "tool_result" && a.IsError && strings.TrimSpace(a.ToolUseID) != "" {
-		_, _ = s.db.Exec(`UPDATE activity SET is_error = true WHERE exploration_id = $1 AND kind = 'tool_use' AND tool_use_id = $2`,
-			s.expID, utf8Clean(a.ToolUseID))
+		if _, err := s.db.Exec(`UPDATE activity SET is_error = true WHERE exploration_id = $1 AND kind = 'tool_use' AND tool_use_id = $2`,
+			s.expID, utf8Clean(a.ToolUseID)); err != nil {
+			logDiscarded(fmt.Sprintf("AppendActivity backfill is_error exploration_id=%d tool_use_id=%s", s.expID, a.ToolUseID), err)
+		}
 	}
 	return id, err
 }

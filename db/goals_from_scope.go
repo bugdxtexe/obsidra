@@ -40,7 +40,7 @@ ORDER BY 1 LIMIT 15`, taskID)
 	}
 	ts := d.Exploration(expID)
 	var desc string
-	_ = d.QueryRow(`SELECT COALESCE(description,'') FROM tasks WHERE id=$1`, taskID).Scan(&desc)
+	logDiscarded(fmt.Sprintf("CreateGoalsFromScope task description task_id=%d", taskID), d.QueryRow(`SELECT COALESCE(description,'') FROM tasks WHERE id=$1`, taskID).Scan(&desc))
 	drafts := goalspec.DeriveAreaGoals(hosts, desc)
 	created := 0
 	for _, draft := range drafts {

@@ -164,10 +164,10 @@ func (d *DB) rememberFinding(ctx context.Context, taskID int64, vulnclass, name,
 		technique = summary
 	}
 	for _, host := range hosts {
-		_ = d.RecordHuntMemory(ctx, HuntMemoryEntry{
+		logDiscarded(fmt.Sprintf("rememberFinding RecordHuntMemory host=%s task_id=%d", host, taskID), d.RecordHuntMemory(ctx, HuntMemoryEntry{
 			ScopeHost: host, VulnClass: vulnclass, Technique: technique,
 			Outcome: HuntWorked, Note: summary, TaskID: taskID,
-		})
+		}))
 	}
 }
 
@@ -1096,7 +1096,9 @@ func (d *DB) emitFindingTriageStatusNotification(id int64, fromStatus, toStatus 
 	var assets []int64
 	_ = json.Unmarshal(rawAssets, &assets)
 	if snap, ok := buildFindingStatusChangeSnapshot(id, taskID.Int64, vulnClass, name, severity, summary, assets, fromStatus, toStatus); ok {
-		_, _ = d.AddNotificationEvent(context.Background(), notify.EventFindingStatusChanged, id, snap)
+		if _, err := d.AddNotificationEvent(context.Background(), notify.EventFindingStatusChanged, id, snap); err != nil {
+			logDiscarded(fmt.Sprintf("finding status-change notification finding_id=%d", id), err)
+		}
 	}
 }
 
@@ -1177,7 +1179,9 @@ FROM finding_traffic_bindings b
 WHERE b.finding_id = $1
 ON CONFLICT (finding_id, snapshot_id) DO NOTHING`, dupID, canonicalID); err == nil {
 		if n, rerr := res.RowsAffected(); rerr == nil && n > 0 {
-			_, _ = d.Exec(`UPDATE findings SET evidence_version = evidence_version + 1 WHERE id = $1`, canonicalID)
+			if _, err := d.Exec(`UPDATE findings SET evidence_version = evidence_version + 1 WHERE id = $1`, canonicalID); err != nil {
+				logDiscarded(fmt.Sprintf("mergeDuplicateIntoCanonical evidence_version finding_id=%d", canonicalID), err)
+			}
 		}
 	}
 }
@@ -1221,9 +1225,11 @@ func (d *DB) setFindingCol(id int64, col, jsonKey, val string) (int64, error) {
 	if nodeID != nil {
 		// Node-payload sync stays best-effort (the findings row is the
 		// projection of record); the audit event below is not.
-		_, _ = tx.Exec(`UPDATE exploration_nodes
+		if _, err := tx.Exec(`UPDATE exploration_nodes
 			SET payload = jsonb_set(payload, '{`+jsonKey+`}', to_jsonb($1::text))
-			WHERE id = $2`, val, *nodeID)
+			WHERE id = $2`, val, *nodeID); err != nil {
+			logDiscarded(fmt.Sprintf("finding field node-payload sync finding_id=%d node_id=%d field=%s", id, *nodeID, col), err)
+		}
 	}
 	if oldValue != val {
 		if err := appendFindingEventTx(context.Background(), tx, FindingEvent{

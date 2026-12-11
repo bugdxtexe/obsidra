@@ -176,7 +176,9 @@ VALUES($1,$2,'duplicate') ON CONFLICT (case_id, finding_id) DO UPDATE SET role='
 // LinkFindingCaseIfPossible is the best-effort hook finding creation uses: a
 // consolidation failure must never lose the finding itself.
 func (d *DB) LinkFindingCaseIfPossible(findingID int64) {
-	_, _, _ = d.LinkFindingCase(context.Background(), findingID)
+	if _, _, err := d.LinkFindingCase(context.Background(), findingID); err != nil {
+		logDiscarded(fmt.Sprintf("LinkFindingCaseIfPossible finding_id=%d", findingID), err)
+	}
 }
 
 // endpointTokens extracts normalised endpoint paths mentioned in free text, e.g.

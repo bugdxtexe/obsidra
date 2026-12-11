@@ -473,10 +473,12 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 	}
 
 	// side effect 1: ensure root domain exists
-	_, _ = s.UpsertRootDomain(UpsertRootDomainReq{
+	if _, err := s.UpsertRootDomain(UpsertRootDomainReq{
 		Domain: rootDomain,
 		TaskID: req.TaskID,
-	})
+	}); err != nil {
+		logDiscarded(fmt.Sprintf("UpsertSubdomain side-effect UpsertRootDomain domain=%s", rootDomain), err)
+	}
 
 	// side effect 2: if A/AAAA record, upsert each IP + bind domain.
 	// RecordValue is []string; each element may itself be comma-separated (legacy).
@@ -491,18 +493,24 @@ func (s *AssetStore) UpsertSubdomain(req UpsertSubdomainReq) (id int64, err erro
 				if ipStr == "" {
 					ipStr = candidate
 				}
-				_, _ = s.UpsertIP(UpsertIPReq{
+				if _, err := s.UpsertIP(UpsertIPReq{
 					IP:           candidate,
 					BoundDomains: []string{domain},
 					TaskID:       req.TaskID,
-				})
+				}); err != nil {
+					logDiscarded(fmt.Sprintf("UpsertSubdomain side-effect UpsertIP ip=%s domain=%s", candidate, domain), err)
+				}
 			}
 		}
 	}
 
 	cseg := calcCSegment(ipStr)
 	if companyID == nil && ipStr != "" {
-		companyID, _ = s.resolveCompanyWithICP("", ipStr, "")
+		if cid, err := s.resolveCompanyWithICP("", ipStr, ""); err != nil {
+			logDiscarded(fmt.Sprintf("UpsertSubdomain resolveCompanyWithICP ip=%s", ipStr), err)
+		} else {
+			companyID = cid
+		}
 	}
 
 	var taskIDs string
@@ -792,12 +800,14 @@ RETURNING id`,
 		if port > 0 {
 			openPorts = []PortService{{Port: port, Service: serviceName}}
 		}
-		_, _ = s.UpsertIP(UpsertIPReq{
+		if _, err := s.UpsertIP(UpsertIPReq{
 			IP:           req.IP,
 			BoundDomains: boundDomains,
 			OpenPorts:    openPorts,
 			TaskID:       req.TaskID,
-		})
+		}); err != nil {
+			logDiscarded(fmt.Sprintf("UpsertService side-effect UpsertIP ip=%s", req.IP), err)
+		}
 	}
 	return id, nil
 }
@@ -922,12 +932,14 @@ RETURNING id`,
 		if domain != "" {
 			boundDomains = []string{domain}
 		}
-		_, _ = s.UpsertIP(UpsertIPReq{
+		if _, err := s.UpsertIP(UpsertIPReq{
 			IP:           req.IP,
 			BoundDomains: boundDomains,
 			OpenPorts:    []PortService{{Port: req.Port, Service: serviceName}},
 			TaskID:       req.TaskID,
-		})
+		}); err != nil {
+			logDiscarded(fmt.Sprintf("UpsertOtherService side-effect UpsertIP ip=%s", req.IP), err)
+		}
 	}
 	s.linkHostAssets(domain, rootDomain, req.TaskID)
 	return id, nil
@@ -938,10 +950,14 @@ RETURNING id`,
 // asset — so those asset types stay populated and can anchor task scope. Best-effort.
 func (s *AssetStore) linkHostAssets(domain, rootDomain string, taskID int64) {
 	if rootDomain != "" {
-		_, _ = s.UpsertRootDomain(UpsertRootDomainReq{Domain: rootDomain, TaskID: taskID})
+		if _, err := s.UpsertRootDomain(UpsertRootDomainReq{Domain: rootDomain, TaskID: taskID}); err != nil {
+			logDiscarded(fmt.Sprintf("linkHostAssets UpsertRootDomain domain=%s", rootDomain), err)
+		}
 	}
 	if domain != "" && domain != rootDomain && net.ParseIP(domain) == nil {
-		_, _ = s.UpsertSubdomain(UpsertSubdomainReq{Domain: domain, TaskID: taskID})
+		if _, err := s.UpsertSubdomain(UpsertSubdomainReq{Domain: domain, TaskID: taskID}); err != nil {
+			logDiscarded(fmt.Sprintf("linkHostAssets UpsertSubdomain domain=%s", domain), err)
+		}
 	}
 }
 
@@ -1054,7 +1070,9 @@ RETURNING id`,
 	// root_domain + subdomain(+IP) so those asset types get populated too.
 	s.linkHostAssets(domain, rootDomain, req.TaskID)
 	if req.IP != "" {
-		_, _ = s.UpsertIP(UpsertIPReq{IP: req.IP, TaskID: req.TaskID})
+		if _, err := s.UpsertIP(UpsertIPReq{IP: req.IP, TaskID: req.TaskID}); err != nil {
+			logDiscarded(fmt.Sprintf("UpsertEndpoint side-effect UpsertIP ip=%s", req.IP), err)
+		}
 	}
 	return id, nil
 }

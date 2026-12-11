@@ -47,6 +47,8 @@ func (d *DB) autoVerifyFindingSurfaces(ctx context.Context, taskID, findingID in
 			continue
 		}
 		seen[surface] = true
-		_, _, _ = as.SetSurfaceVerdict(taskID, surface, VerdictVerified, fmt.Sprintf("finding #%d proved this surface", findingID))
+		if _, _, err := as.SetSurfaceVerdict(taskID, surface, VerdictVerified, fmt.Sprintf("finding #%d proved this surface", findingID)); err != nil {
+			logDiscarded(fmt.Sprintf("markFindingSurfacesVerified task_id=%d surface=%s finding_id=%d", taskID, surface, findingID), err)
+		}
 	}
 }

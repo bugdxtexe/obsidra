@@ -5,6 +5,7 @@ package config
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net"
 	"net/url"
 	"os"
@@ -133,7 +134,12 @@ func SkillDir() string {
 	if d == "" {
 		d = filepath.Join(BaseDir(), "skills")
 	}
-	_ = os.MkdirAll(d, 0o755)
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		// SkillDir has no error return (callers read a path, not a result):
+		// log-and-continue so a permission failure is visible here instead
+		// of surfacing later as an unexplained skill-load miss.
+		log.Printf("[config] SkillDir: create skill dir %s: %v", d, err)
+	}
 	return d
 }
 

@@ -47,6 +47,6 @@ func (s *AssetStore) SurfaceSpendFor(taskID int64, surface string) int {
 		return 0
 	}
 	var n int
-	_ = s.db.QueryRow(`SELECT intents FROM surface_spend WHERE task_id=$1 AND surface=$2`, taskID, surface).Scan(&n)
+	logDiscarded(fmt.Sprintf("SurfaceSpendFor task_id=%d surface=%s", taskID, surface), s.db.QueryRow(`SELECT intents FROM surface_spend WHERE task_id=$1 AND surface=$2`, taskID, surface).Scan(&n))
 	return n
 }

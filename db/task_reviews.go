@@ -176,10 +176,10 @@ WHERE exploration_id = $1 AND kind IN ('tool_use', 'tool_result') AND COALESCE(t
 		}
 
 		// Blocked-unverified intents (blocked != covered recall gap).
-		_ = d.QueryRowContext(ctx, `
+		logDiscarded(fmt.Sprintf("TaskReview blocked-unverified count exploration_id=%d", expID), d.QueryRowContext(ctx, `
 SELECT count(*) FROM exploration_nodes
 WHERE exploration_id = $1 AND kind = 'intent'
-  AND (state = 'blocked' OR COALESCE(payload->>'terminal_cause','') IN ('blocked','waf_blocked','auth_blocked','out_of_budget'))`, expID).Scan(&m.BlockedUnverifiedCount)
+  AND (state = 'blocked' OR COALESCE(payload->>'terminal_cause','') IN ('blocked','waf_blocked','auth_blocked','out_of_budget'))`, expID).Scan(&m.BlockedUnverifiedCount))
 	}
 
 	// 2. Token re-read economics from llm_usage.

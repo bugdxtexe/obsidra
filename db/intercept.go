@@ -40,6 +40,10 @@ type InterceptPending struct {
 	Reason         string          `json:"reason"` // rule message, or the model verdict reason (prefix [model])
 	DecidedAt      *time.Time      `json:"decided_at"`
 	CreatedAt      time.Time       `json:"created_at"`
+	// FE-3: structured session linkage derived from the audit blob at scan
+	// time (no schema change). IntentID is the owning intent/work node.
+	IntentID   *int64 `json:"intent_id,omitempty"`
+	SessionKey string `json:"session_key,omitempty"`
 }
 
 const interceptRuleCols = `id, name, enabled, priority, match_target, match_type, pattern, action, message, timeout_enabled, timeout_seconds, timeout_action, created_at, updated_at`
@@ -196,11 +200,35 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW(), $9, $10) RETURNING id`,
 	return id, nil
 }
 
-const interceptPendingCols = `id, rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, created_at, decision_source`
+const interceptPendingCols = `id, rule_id, conversation_id, task_id, agent_name, tool_name, tool_input, status, reason, decided_at, created_at, decision_source, audit`
+
+// derivePendingLinkage fills IntentID/SessionKey from the audit blob (FE-3).
+func derivePendingLinkage(p *InterceptPending, auditRaw []byte) {
+	if len(auditRaw) == 0 {
+		return
+	}
+	var a struct {
+		IntentID   int64  `json:"intent_id"`
+		SessionKey string `json:"session_key"`
+	}
+	if json.Unmarshal(auditRaw, &a) != nil {
+		return
+	}
+	if a.IntentID > 0 {
+		id := a.IntentID
+		p.IntentID = &id
+	}
+	p.SessionKey = a.SessionKey
+}
 
 func scanInterceptPending(s interface{ Scan(...any) error }, p *InterceptPending) error {
-	return s.Scan(&p.ID, &p.RuleID, &p.ConversationID, &p.TaskID, &p.AgentName,
-		&p.ToolName, &p.ToolInput, &p.Status, &p.Reason, &p.DecidedAt, &p.CreatedAt, &p.DecisionSource)
+	var auditRaw []byte
+	if err := s.Scan(&p.ID, &p.RuleID, &p.ConversationID, &p.TaskID, &p.AgentName,
+		&p.ToolName, &p.ToolInput, &p.Status, &p.Reason, &p.DecidedAt, &p.CreatedAt, &p.DecisionSource, &auditRaw); err != nil {
+		return err
+	}
+	derivePendingLinkage(p, auditRaw)
+	return nil
 }
 
 // ListPendingIntercepts returns all unresolved approval requests, newest first.
@@ -243,11 +271,16 @@ type InterceptApprovalRow struct {
 }
 
 func scanInterceptApprovalRow(rows interface{ Scan(...any) error }, r *InterceptApprovalRow) error {
-	return rows.Scan(
+	var auditRaw []byte
+	if err := rows.Scan(
 		&r.ID, &r.RuleID, &r.ConversationID, &r.TaskID, &r.AgentName,
 		&r.ToolName, &r.ToolInput, &r.Status, &r.Reason, &r.DecidedAt, &r.CreatedAt,
-		&r.DecisionSource, &r.ConvTitle, &r.ConvAgentKey, &r.RuleName,
-	)
+		&r.DecisionSource, &r.ConvTitle, &r.ConvAgentKey, &r.RuleName, &auditRaw,
+	); err != nil {
+		return err
+	}
+	derivePendingLinkage(&r.InterceptPending, auditRaw)
+	return nil
 }
 
 // Keep legacy rows without decision_source consistent with their displayed source.
@@ -259,7 +292,8 @@ const approvalRowColumns = `ip.id, ip.rule_id, ip.conversation_id, ip.task_id, i
        ip.tool_name, ip.tool_input, ip.status, ip.reason, ip.decided_at, ip.created_at, ` + approvalDecisionSource + `,
        COALESCE(c.title,'') AS conv_title,
        COALESCE(c.agent_key,'') AS conv_agent_key,
-       COALESCE(ir.name,'') AS rule_name`
+       COALESCE(ir.name,'') AS rule_name,
+       ip.audit AS audit_raw`
 
 const approvalRowJoins = `
 FROM intercept_pending ip
