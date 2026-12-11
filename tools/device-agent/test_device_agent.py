@@ -628,3 +628,63 @@ class TestCloudDeviceHardeningFixes(unittest.TestCase):
         self.assertFalse(device_agent.match_android_version(d10, "12-15"))
         self.assertFalse(device_agent.match_android_version(d12, "garbage-spec"))
 
+
+class TestAdbAllInterfacesGuard(unittest.TestCase):
+    """The adb server must listen on a wildcard address or the published port is unusable.
+
+    Live failure (2026-12-11): the server inside the device agent was running as
+    `adb -L tcp:5037 fork-server server` with no -a, so it bound 127.0.0.1 only. The
+    published 172.17.0.1:5037 therefore had no backend (connection refused) while the
+    agent's own HTTP port 8799 stayed reachable, and Obsidra's adb client failed with
+    "protocol fault ... Connection reset by peer". The provisioner repaired this only
+    at startup, so any later daemon restart left it broken until the agent restarted.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _make_prov(self):
+        with patch.object(device_agent, "find_tool", side_effect=lambda name, *a, **kw: "/usr/bin/" + name):
+            return device_agent.Provisioner(self.tmp.name, "test-avd", 5, lambda m: None, start_adb=False)
+
+    def _write_tcp(self, rows):
+        path = os.path.join(self.tmp.name, "tcp")
+        with open(path, "w") as f:
+            f.write("  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n")
+            for row in rows:
+                f.write(row + "\n")
+        return path
+
+    def test_loopback_only_is_detected_as_broken(self):
+        p = self._make_prov()
+        path = self._write_tcp(["   0: 0100007F:139D 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345"])
+        empty6 = os.path.join(self.tmp.name, "tcp6")
+        open(empty6, "w").write("header\n")
+        self.assertFalse(p._adb_listening_all_interfaces(path, empty6),
+                         "a loopback-only adb listener must be repaired, not trusted")
+
+    def test_wildcard_bind_is_accepted(self):
+        p = self._make_prov()
+        path = self._write_tcp(["   0: 00000000:139D 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345"])
+        empty6 = os.path.join(self.tmp.name, "tcp6")
+        open(empty6, "w").write("header\n")
+        self.assertTrue(p._adb_listening_all_interfaces(path, empty6))
+
+    def test_unreadable_proc_table_does_not_churn_the_daemon(self):
+        p = self._make_prov()
+        missing = os.path.join(self.tmp.name, "nope")
+        self.assertTrue(p._adb_listening_all_interfaces(missing, missing),
+                        "unknown state must not kill a possibly healthy daemon")
+
+    def test_ensure_repairs_when_server_is_loopback_only(self):
+        p = self._make_prov()
+        p._adb_listening_all_interfaces = lambda *a, **kw: False
+        repaired = []
+        p._ensure_adb_all_interfaces = lambda: repaired.append(True)
+        p._reap_expired_leases = lambda: None
+        try:
+            p.ensure({"prefer": "local", "avd": "test-avd"})
+        except Exception:
+            pass  # downstream device provisioning is irrelevant here
+        self.assertEqual(repaired, [True], "ensure() must repair a loopback-only adb server before use")

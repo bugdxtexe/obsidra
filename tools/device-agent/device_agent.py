@@ -462,6 +462,46 @@ class Provisioner:
         subprocess.run([self.adb, "kill-server"], capture_output=True, text=True, timeout=15)
         subprocess.run([self.adb, "-a", "-P", "5037", "start-server"], capture_output=True, text=True, timeout=30)
 
+    def _adb_listening_all_interfaces(self, tcp_path="/proc/net/tcp", tcp6_path="/proc/net/tcp6"):
+        """True when some adb server listens on a wildcard address.
+
+        The published 172.17.0.1:5037 is only usable if the daemon binds 0.0.0.0:
+        a loopback-only daemon leaves docker-proxy with no backend, so callers get
+        connection refused or "protocol fault ... Connection reset by peer" while the
+        agent's own HTTP port still answers. That is exactly how android_stealth_browse
+        failed on 2026-12-11 — the daemon had been auto-started by a bare `adb` call
+        without -a, and nothing re-checked it until the agent restarted.
+
+        Unknown state (unreadable table) counts as healthy: never restart a possibly
+        working daemon on a guess.
+        """
+        wildcards = ("00000000", "00000000000000000000000000000000")
+        readable = False
+        saw_listener = False
+        for path in (tcp_path, tcp6_path):
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    lines = f.readlines()[1:]
+            except OSError:
+                continue
+            readable = True
+            for line in lines:
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                local, state = parts[1], parts[3]
+                if state != "0A":  # LISTEN
+                    continue
+                addr, _, port = local.partition(":")
+                if port.upper() != "139D":  # 5037
+                    continue
+                saw_listener = True
+                if addr.upper() in wildcards:
+                    return True
+        if not readable:
+            return True  # unknown state: leave the daemon alone
+        return False  # readable, and any listener found is loopback-only
+
     def _run(self, args, timeout=120, check=False):
         p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
         if check and p.returncode != 0:
@@ -1623,6 +1663,13 @@ class Provisioner:
         if (req.get("platform") or "").strip().lower() == "ios":
             with self._device_lock("__ios__"):
                 return self._ensure_ios(req)
+        # android_stealth_browse needs adb reachable through the published 172.17.0.1:5037,
+        # which only works when the daemon binds a wildcard address. Startup repairs this
+        # once; a later daemon restart (crash, adb kill-server) silently reverts it to a
+        # loopback-only server that nothing re-checks. Verify at use time.
+        if not self._adb_listening_all_interfaces():
+            self.log("adb server is not listening on all interfaces; restarting it")
+            self._ensure_adb_all_interfaces()
         avd = (req.get("avd") or "").strip() or self.avd
         prefer = (req.get("prefer") or "auto").strip().lower()
         if prefer not in ("auto", "cloud", "local"):
