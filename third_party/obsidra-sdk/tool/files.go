@@ -4,10 +4,46 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 )
+
+// verifyOpenedMatchesPath is the GD-15 TOCTOU guard for reads: resolvePathE
+// (inside the sandbox root) runs before the open, and an attacker who controls
+// the work dir can swap a path component for a symlink in between. Opening
+// first and then comparing the opened file's identity (os.SameFile) against a
+// fresh Stat of the path detects that swap — the fd we read is not the file
+// the path now names — so the read fails instead of following the plant.
+func verifyOpenedMatchesPath(f *os.File, path string) error {
+	opened, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	current, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(opened, current) {
+		return fmt.Errorf("path changed during read (possible symlink swap): %s", path)
+	}
+	return nil
+}
+
+// openRead opens path, verifies the opened inode still matches the path, and
+// returns its contents.
+func openRead(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if err := verifyOpenedMatchesPath(f, path); err != nil {
+		return nil, err
+	}
+	return io.ReadAll(f)
+}
 
 // NewRead builds the Read tool: reads a file with cat -n style line numbers and
 // optional offset/limit.
@@ -54,7 +90,7 @@ func runRead(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if info.IsDir() {
 		return Errorf(fmt.Sprintf("Error: %s is a directory, not a file. Use LS or Glob to list its contents.", in.FilePath)), nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := openRead(path) // GD-15: open-then-verify, no check-then-open gap
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
@@ -235,7 +271,7 @@ func runEdit(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}
-	data, err := os.ReadFile(path)
+	data, err := openRead(path) // GD-15: open-then-verify
 	if err != nil {
 		return Errorf(fmt.Sprintf("Error reading %s: %v", in.FilePath, err)), nil
 	}

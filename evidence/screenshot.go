@@ -187,10 +187,18 @@ func NormalizeScreenshotOptions(opts ScreenshotOptions) ScreenshotOptions {
 	switch strings.ToLower(strings.TrimSpace(opts.RedactMode)) {
 	case "opaque":
 		opts.RedactMode = "opaque"
+	case "off", "none":
+		// Explicit opt-out: the only way to render unredacted. Export paths
+		// (RenderEvidencePNG and the HTML it renders from) must never emit a
+		// shareable image carrying live tokens by default (GD-16).
+		opts.RedactMode = "off"
+		opts.Redact = false
 	case "replace":
 		opts.RedactMode = "replace"
+		opts.Redact = true
 	default:
 		opts.RedactMode = "blur"
+		opts.Redact = true // GD-16: redaction defaults ON for export paths
 	}
 
 	// Merge shorthand string highlights into HighlightRules.
@@ -350,6 +358,9 @@ func RenderEvidenceHTML(in ScreenshotInput, opts ScreenshotOptions) (string, int
 	respEditorHTML, respLines := renderCaidoEditorHTML(respHead, in.RespBody, in.RespTruncated, in.RespBytes, false, opts.Redact, opts.RedactMode, opts.PrettyJSON, respHighlights, respRedactions)
 
 	displayURL := formatCaidoDisplayURL(in.URL)
+	if opts.Redact {
+		displayURL = formatCaidoDisplayURL(redactURLForDisplay(in.URL))
+	}
 	sni := strings.TrimSpace(in.SNI)
 	if sni == "" {
 		if u, err := url.Parse(strings.TrimSpace(in.URL)); err == nil && strings.EqualFold(u.Scheme, "https") && u.Hostname() != "" {
@@ -605,6 +616,11 @@ type textSpan struct {
 var (
 	reXMLTag      = regexp.MustCompile(`(</?)([A-Za-z_][A-Za-z0-9_.:-]*)([^>]*?)(/?>)`)
 	reSensitiveKV = regexp.MustCompile(sensitiveHeaderValueRegex)
+	// GD-16: quick-redact also covers secret VALUES in bodies — JSON string
+	// fields and form-encoded pairs named password/token/secret/etc. Only
+	// the value span is redacted; keys stay visible for triage.
+	reJSONSecretKV = regexp.MustCompile(`(?i)"(?:password|passwd|pwd|token|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|authorization|otp|verification[_-]?code|session[_-]?id|cookie)"\s*:\s*"([^"]*)"`)
+	reFormSecretKV = regexp.MustCompile(`(?i)\b(?:password|passwd|pwd|token|secret|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|client[_-]?secret|otp|code)=([^&\s"'<]+)`)
 )
 
 func renderCaidoEditorHTML(
@@ -794,6 +810,20 @@ func collectLineDecorations(
 		}
 	}
 
+	// Quick-redact secret values in bodies (JSON KV + form pairs), GD-16.
+	if quickRedact && isBody {
+		for _, re := range []*regexp.Regexp{reJSONSecretKV, reFormSecretKV} {
+			for _, loc := range re.FindAllStringSubmatchIndex(line, -1) {
+				if len(loc) == 4 && loc[2] >= 0 && loc[3] > loc[2] {
+					redSpans = append(redSpans, textSpan{
+						from: loc[2], to: loc[3], kind: "redact",
+						red: RedactionRule{Mode: quickRedactMode, Color: "#000000", Replacement: "[REDACTED]"},
+					})
+				}
+			}
+		}
+	}
+
 	// Custom redaction rules (priority over highlights, matching Caido decorations.ts).
 	for _, r := range redactions {
 		re := compileRuleRegex(r.Pattern, r.MatchMode)
@@ -872,8 +902,12 @@ func renderRedactedSpan(text string, rule RedactionRule) string {
 			rep = "[REDACTED]"
 		}
 		return `<span class="sm-red-replace">` + html.EscapeString(rep) + `</span>`
-	default: // "blur" — Caido's signature blur redaction
-		return `<span class="sm-red-blur">` + html.EscapeString(text) + `</span>`
+	default: // "blur"
+		// GD-16: blur must not embed the plaintext under CSS — the HTML is a
+		// shareable artifact. Emit same-rune-count blocks instead of the
+		// secret text (the visual is a solid bar, close to Caido's blur).
+		blocks := strings.Repeat("█", len([]rune(text)))
+		return `<span class="sm-red-blur">` + html.EscapeString(blocks) + `</span>`
 	}
 }
 
@@ -1029,6 +1063,40 @@ func filterRedactionsFor(rules []RedactionRule, target string) []RedactionRule {
 		}
 	}
 	return out
+}
+
+// sensitiveQueryKeys are pill query parameters whose values are never shown
+// in an exported screenshot (GD-16).
+var sensitiveQueryKeys = map[string]bool{
+	"token": true, "password": true, "passwd": true, "pwd": true, "secret": true,
+	"key": true, "apikey": true, "api_key": true, "auth": true, "authorization": true,
+	"access_token": true, "refresh_token": true, "session": true, "sessionid": true,
+	"otp": true, "code": true, "sig": true, "signature": true, "credential": true,
+}
+
+// redactURLForDisplay strips userinfo and sensitive query values (and the
+// fragment) from a URL shown in the export pill.
+func redactURLForDisplay(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	u.User = nil
+	u.Fragment = ""
+	if u.RawQuery != "" {
+		q := u.Query()
+		changed := false
+		for key := range q {
+			if sensitiveQueryKeys[strings.ToLower(key)] {
+				q[key] = []string{"[REDACTED]"}
+				changed = true
+			}
+		}
+		if changed {
+			u.RawQuery = q.Encode()
+		}
+	}
+	return u.String()
 }
 
 func formatCaidoDisplayURL(raw string) string {

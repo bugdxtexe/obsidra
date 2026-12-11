@@ -17,6 +17,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -221,6 +222,9 @@ var defaultEnabledTools = []string{
 	"Bash", "WebFetch", "web_search",
 	"shell_open", "shell_send",
 	"Write", "Edit", "MultiEdit",
+	// GD-8: host read/search tools are in the mandatory floor — rules written
+	// for Read/Grep/LS/Glob were silently inert while they were opt-in only.
+	"Read", "Grep", "LS", "Glob",
 }
 
 // mandatoryInterceptedTools is the floor: these tools enter rule evaluation no
@@ -743,10 +747,32 @@ func ruleMatches(r compiledRule, toolName string, input []byte, workingDir strin
 	return false
 }
 
-// pathArgRe finds absolute and dot-relative path arguments inside a command or
-// JSON string: a token that starts with "/" or "./" or "../" at a word boundary.
-// Deliberately narrow, so URLs (scheme://...) and ordinary words are left alone.
-var pathArgRe = regexp.MustCompile(`(?:^|[\s"'=(,])((?:\.{1,2}/|/)[^\s"'|;&(){}<>,]*)`)
+// pathArgRe finds absolute, dot-relative, ~/-rooted and $VAR-rooted path
+// arguments inside a command or JSON string (GD-24), including after a `<`
+// redirection. Deliberately narrow, so URLs (scheme://...) and ordinary words
+// are left alone.
+var pathArgRe = regexp.MustCompile(`(?:^|[\s"'=(,<])((?:\.{1,2}/|~/|/|\$[A-Za-z_][A-Za-z0-9_]*(?:/[^\s"'|;&(){}<>,]*)?|\$\{[^}]+\}(?:/[^\s"'|;&(){}<>,]*)?)[^\s"'|;&(){}<>,]*)`)
+
+// expandPathToken expands a leading ~/ (per-user home only; ~user is left
+// alone) and $VAR/${VAR} via the process environment (GD-24). The intercept
+// match path carries no request-scoped env map, so os env is the source —
+// the same env the agent's shell would expand with.
+func expandPathToken(token string) string {
+	if token == "~" || strings.HasPrefix(token, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			return home + token[1:]
+		}
+		return token
+	}
+	if strings.HasPrefix(token, "$") {
+		return os.ExpandEnv(token)
+	}
+	return token
+}
+
+// ResolvedPathForm is resolvedPathForm exported for the guard's deterministic
+// Bash protected-path scan (GD-13), which needs the same expansion.
+func ResolvedPathForm(s, workingDir string) string { return resolvedPathForm(s, workingDir) }
 
 // resolvedPathForm returns s with every absolute or dot-relative path argument
 // cleaned against workingDir, or "" when nothing changed (so the caller does not
@@ -754,7 +780,7 @@ var pathArgRe = regexp.MustCompile(`(?:^|[\s"'=(,])((?:\.{1,2}/|/)[^\s"'|;&(){}<
 // that string in "cat ../../jwt.key"; the resolved form is what makes it visible.
 // This is a text-level heuristic for rule matching, not a filesystem jail.
 func resolvedPathForm(s, workingDir string) string {
-	if s == "" || workingDir == "" {
+	if s == "" {
 		return ""
 	}
 	var b strings.Builder
@@ -763,9 +789,13 @@ func resolvedPathForm(s, workingDir string) string {
 	for _, m := range pathArgRe.FindAllStringSubmatchIndex(s, -1) {
 		start, end := m[2], m[3]
 		token := s[start:end]
-		resolved := token
-		if !strings.HasPrefix(token, "/") {
-			resolved = filepath.Join(workingDir, token)
+		resolved := expandPathToken(token)
+		if filepath.IsAbs(resolved) {
+			// ~/$VAR expansions and absolute paths: clean only.
+		} else if workingDir != "" {
+			resolved = filepath.Join(workingDir, resolved)
+		} else {
+			continue
 		}
 		resolved = filepath.Clean(resolved)
 		if resolved == token {

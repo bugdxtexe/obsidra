@@ -117,7 +117,12 @@ func SanitizeOutboundHeaders(req *http.Request, replacementUA string) {
 	ApplyAssessmentUserAgent(req, replacementUA)
 	for name, values := range req.Header {
 		low := strings.ToLower(name)
-		if low == "via" || low == "proxy-connection" || strings.HasPrefix(low, "x-obsidra-") {
+		// GD-23: strip platform/proxy leak headers — Via, Proxy-Connection,
+		// X-Obsidra-* and the dashless XObsidra* spellings, plus Forwarded /
+		// X-Forwarded-* (agent-set forwarding chains leak internal topology).
+		if low == "via" || low == "proxy-connection" || low == "x-obsidra" ||
+			strings.HasPrefix(low, "x-obsidra-") || strings.HasPrefix(low, "xobsidra") ||
+			low == "forwarded" || strings.HasPrefix(low, "x-forwarded-") {
 			req.Header.Del(name)
 			continue
 		}
@@ -160,18 +165,28 @@ func ApplyAssessmentUserAgent(req *http.Request, explicit string) {
 	if req.Header == nil {
 		req.Header = make(http.Header)
 	}
+	replacement := ResolveAssessmentUserAgent(explicit)
+	// GD-23: sanitize EVERY UA-valued key. Header maps built by hand can carry
+	// the canonical key plus non-canonical duplicates ("user-agent",
+	// "X-User-Agent"); the old loop returned after the first User-Agent entry
+	// and left the duplicates carrying the tool fingerprint to the target.
+	sawCanonical := false
 	for name, values := range req.Header {
-		if !strings.EqualFold(name, "User-Agent") {
+		low := strings.ToLower(name)
+		if low == "user-agent" {
+			sawCanonical = true
+		}
+		if !strings.Contains(low, "user-agent") {
 			continue
 		}
-		if len(values) == 1 && IsToolUserAgent(values[0]) {
-			// Tool default (curl/7.88.1, python-requests/…, ffuf, …): replace it. This is
-			// the single egress point, so it also covers tools the image wrappers do not
-			// know and absolute binaries that bypass them.
-			req.Header.Set("User-Agent", ResolveAssessmentUserAgent(explicit))
-			return
+		for i, v := range values {
+			if IsToolUserAgent(v) {
+				values[i] = replacement
+			}
 		}
-		return
+		req.Header[name] = values
 	}
-	req.Header.Set("User-Agent", ResolveAssessmentUserAgent(explicit))
+	if !sawCanonical {
+		req.Header.Set("User-Agent", replacement)
+	}
 }

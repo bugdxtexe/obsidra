@@ -162,6 +162,8 @@ func (s *Store) Validate(uri string) error { _, err := s.key(uri); return err }
 // Upload verifies the entire uploaded object by reading it back, including
 // multipart uploads whose ETag is not a checksum. Callers retain source data
 // until verification succeeds and PostgreSQL commits the remote location.
+// Immutability additionally requires bucket-level S3 Object Lock — see
+// Delete for the operator contract (GD-22).
 func (s *Store) Upload(ctx context.Context, uri, filename, checksum string) error {
 	key, err := s.key(uri)
 	if err != nil {
@@ -356,12 +358,23 @@ func (s *Store) Download(ctx context.Context, uri, filename, checksum string, si
 			_ = os.Remove(filename)
 		}
 	}()
-	if err = s.readVerified(ctx, key, f, checksum, size, false); err != nil {
+	// GD-22: downloads require the same confirmed server-side encryption as
+	// uploads — an object written without SSE (other writer, migrated
+	// bucket) must not be accepted into a restore.
+	if err = s.readVerified(ctx, key, f, checksum, size, true); err != nil {
 		return err
 	}
 	return f.Sync()
 }
 
+// Delete removes an archive object. "Immutable" cold storage is an
+// OPERATOR obligation, not a code property (GD-22): the bucket must have S3
+// Object Lock enabled (compliance mode preferred) with a retention period
+// covering the restore window. Under Object Lock this Delete will fail for
+// retained objects — that failure is the control working, and break-glass
+// removal belongs to bucket admins shortening retention, not to this API.
+// Without Object Lock configured, Delete succeeds and archives are merely
+// versioned.
 func (s *Store) Delete(ctx context.Context, uri string) error {
 	key, err := s.key(uri)
 	if err != nil {

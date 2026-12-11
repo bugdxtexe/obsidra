@@ -19,10 +19,21 @@ func TestWebFetchDefaultUserAgent(t *testing.T) {
 }
 
 func TestWebFetchDirectRetryDefaultUserAgent(t *testing.T) {
+	// GD-17: there is no direct retry — a dead proxy is an error, and the
+	// target must never see a request.
 	unsetAssessmentUserAgent(t)
-
-	got := captureWebFetchUserAgent(t, WebFetchConfig{Proxy: "http://127.0.0.1:1"})
-	assertCommonWebFetchUserAgent(t, got)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("target contacted despite dead proxy (direct retry?): %s", r.URL)
+	}))
+	defer srv.Close()
+	raw, _ := json.Marshal(map[string]any{"url": srv.URL})
+	res, err := NewWebFetch(WebFetchConfig{Proxy: "http://127.0.0.1:1"}).Call(context.Background(), raw, &ToolContext{})
+	if err != nil {
+		t.Fatalf("webfetch: %v", err)
+	}
+	if !res.IsError {
+		t.Fatalf("dead proxy must error without direct retry, got %q", res.Flatten())
+	}
 }
 
 func TestWebFetchEnvironmentUserAgent(t *testing.T) {
@@ -42,7 +53,6 @@ func TestWebFetchExplicitUserAgent(t *testing.T) {
 		cfg  WebFetchConfig
 	}{
 		{name: "initial request", cfg: WebFetchConfig{UserAgent: "  explicit-agent  "}},
-		{name: "direct retry", cfg: WebFetchConfig{Proxy: "http://127.0.0.1:1", UserAgent: "  explicit-agent  "}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			got := captureWebFetchUserAgent(t, test.cfg)

@@ -18,10 +18,12 @@ import (
 // that are hard-denied regardless of mode (NFR-10). This is a safety floor, not
 // a full sandbox — hosts should still gate Bash via CanUseTool.
 var catastrophicBash = []*regexp.Regexp{
-	regexp.MustCompile(`\brm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*[rf][a-zA-Z]*\s+(-[a-zA-Z]+\s+)*/(\s|$)`), // rm -rf /
-	regexp.MustCompile(`:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;`),                               // fork bomb
-	regexp.MustCompile(`\bmkfs\.\w+\s+/dev/`),                                                      // format a device
-	regexp.MustCompile(`\bdd\b[^\n]*\bof=/dev/(sd|nvme|hd)`),                                       // overwrite a disk
+	regexp.MustCompile(`\brm\s+(-[a-zA-Z]*\s+)*-[a-zA-Z]*[rf][a-zA-Z]*\s+(-[a-zA-Z]+\s+)*(?:/\*|/\.|/)(\s|$)`), // rm -rf /, /*, /.
+	regexp.MustCompile(`\brm\b[^\n;|&]*--no-preserve-root`),                                                    // rm --no-preserve-root …
+	regexp.MustCompile(`\bfind\s+/[^ \n]*[^\n;|&]*\s-delete\b`),                                                // find / … -delete
+	regexp.MustCompile(`:\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;`),                                           // fork bomb
+	regexp.MustCompile(`\bmkfs\.\w+\s+/dev/`),                                                                  // format a device
+	regexp.MustCompile(`\bdd\b[^\n]*\bof=/dev/(sd|nvme|hd)`),                                                   // overwrite a disk
 }
 
 // disallowedAutoBackground lists commands that must never be silently moved to
@@ -167,7 +169,9 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 		cmd.Env = withEnv(nil)
 	}
 	if sb != nil {
-		sb.apply(cmd)
+		if err := sb.apply(cmd); err != nil {
+			return Errorf("Error: " + err.Error()), nil // GD-14: never run unconfined
+		}
 	}
 	var buf bytes.Buffer
 	cmd.Stdout = &buf

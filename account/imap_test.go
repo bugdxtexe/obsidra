@@ -87,27 +87,45 @@ func (s *fakeIMAP) setCloseLoginAt(attempt int) {
 	s.closeLoginAt = attempt
 }
 
+// fakeIMAPCertDer is the shared fixture certificate (GD-21: production no
+// longer inherits InsecureSkipVerify, so tests trust this cert via RootCAs
+// instead of skipping verification).
+var (
+	fakeIMAPCertMu  sync.Mutex
+	fakeIMAPCertDER []byte
+	fakeIMAPCertCfg *tls.Config
+)
+
 func selfSignedTLSConfig(t *testing.T) *tls.Config {
 	t.Helper()
+	fakeIMAPCertMu.Lock()
+	defer fakeIMAPCertMu.Unlock()
+	if fakeIMAPCertCfg != nil {
+		return fakeIMAPCertCfg
+	}
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatalf("generate key: %v", err)
 	}
 	tmpl := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "fakeimap.test"},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-		DNSNames:     []string{"localhost"},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "fakeimap.test"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		DNSNames:              []string{"localhost"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {
 		t.Fatalf("create certificate: %v", err)
 	}
-	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	fakeIMAPCertDER = der
+	fakeIMAPCertCfg = &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: key}}}
+	return fakeIMAPCertCfg
 }
 
 func startFakeIMAP(t *testing.T) *fakeIMAP {
@@ -420,9 +438,20 @@ func (s *fakeIMAP) serve(conn net.Conn) {
 // ---------------------------------------------------------------------------
 
 // insecureIMAPClient is the test seam: the adapter draws TLS settings from
-// the HTTP client's transport.
+// the HTTP client's transport. GD-21: it now trusts the shared fixture CA
+// via RootCAs (verification ON) instead of InsecureSkipVerify, which the
+// production clone deliberately clears.
 func insecureIMAPClient() *http.Client {
-	return &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}
+	der := func() []byte {
+		fakeIMAPCertMu.Lock()
+		defer fakeIMAPCertMu.Unlock()
+		return fakeIMAPCertDER
+	}()
+	pool := x509.NewCertPool()
+	if cert, err := x509.ParseCertificate(der); err == nil {
+		pool.AddCert(cert)
+	}
+	return &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{RootCAs: pool}}}
 }
 
 func imapTestConfig(s *fakeIMAP) Config {

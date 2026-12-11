@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -48,6 +49,13 @@ type WebFetchConfig struct {
 	// InsecureTLS skips TLS certificate verification entirely (equivalent to
 	// curl -k). A blunt fallback when no CA cert is available; prefer CACert.
 	InsecureTLS bool
+	// DialContext, when set, overrides the transport dialer. When nil and a
+	// URLPolicy is wired, direct (non-proxy) connections use the validating
+	// dialer (GD-11): it resolves the name, refuses blocked IPs, and dials
+	// the validated address — closing the check-time/dial-time DNS rebinding
+	// gap. The SDK cannot import obsidra/netguard (module boundary), so the
+	// blocked categories mirror netguard.BlockedIP; keep them in sync.
+	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
 }
 
 // NewWebFetch builds the WebFetch tool: fetches a URL over HTTP(S) and returns
@@ -153,17 +161,27 @@ func fetchRedirectPolicy(policy func(string) error) func(*http.Request, []*http.
 	}
 }
 
-// newFetchTransportClient builds the client without a redirect policy, so the
-// direct-retry path can share the same transport configuration.
+// errTransport fails every request with a fixed configuration error. GD-17:
+// a malformed proxy URL or an unloadable CA file must hard-fail the fetch;
+// the previous code silently dropped the proxy/CA and dialed direct.
+type errTransport struct{ err error }
+
+func (t errTransport) RoundTrip(*http.Request) (*http.Response, error) { return nil, t.err }
+
+// newFetchTransportClient builds the client without a redirect policy.
+// Configuration failures (bad proxy URL, unreadable/unparseable CA) yield an
+// erroring transport rather than a silent direct dial (GD-17).
 func newFetchTransportClient(cfg WebFetchConfig) *http.Client {
-	if cfg.Proxy == "" && !cfg.InsecureTLS && cfg.CACert == "" {
-		return &http.Client{}
-	}
 	tr := &http.Transport{}
+	if cfg.Proxy == "" && cfg.URLPolicy == nil {
+		tr.Proxy = http.ProxyFromEnvironment // standalone SDK behavior, unchanged
+	}
 	if cfg.Proxy != "" {
-		if pu, err := url.Parse(cfg.Proxy); err == nil {
-			tr.Proxy = http.ProxyURL(pu)
+		pu, err := url.Parse(cfg.Proxy)
+		if err != nil || pu.Scheme == "" || pu.Host == "" {
+			return &http.Client{Transport: errTransport{fmt.Errorf("invalid proxy URL %q: %v", cfg.Proxy, err)}}
 		}
+		tr.Proxy = http.ProxyURL(pu)
 	}
 	switch {
 	case cfg.InsecureTLS:
@@ -171,24 +189,114 @@ func newFetchTransportClient(cfg WebFetchConfig) *http.Client {
 	case cfg.CACert != "":
 		// Trust the proxy's CA in addition to the system roots, so certs it
 		// re-signs verify while every other connection stays fully checked.
-		if pem, err := os.ReadFile(cfg.CACert); err == nil {
-			pool, _ := x509.SystemCertPool()
-			if pool == nil {
-				pool = x509.NewCertPool()
-			}
-			if pool.AppendCertsFromPEM(pem) {
-				tr.TLSClientConfig = &tls.Config{RootCAs: pool}
-			}
+		pem, err := os.ReadFile(cfg.CACert)
+		if err != nil {
+			return &http.Client{Transport: errTransport{fmt.Errorf("load CA cert %q: %w", cfg.CACert, err)}}
 		}
+		pool, _ := x509.SystemCertPool()
+		if pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(pem) {
+			return &http.Client{Transport: errTransport{fmt.Errorf("CA cert %q contains no PEM certificates", cfg.CACert)}}
+		}
+		tr.TLSClientConfig = &tls.Config{RootCAs: pool}
+	}
+	switch {
+	case cfg.DialContext != nil:
+		tr.DialContext = cfg.DialContext
+	case cfg.Proxy == "" && cfg.URLPolicy != nil:
+		// GD-11: validating dial for direct fetches under an egress policy.
+		// Proxied fetches dial the operator's proxy (often a private recording
+		// gateway by design) and check the target via URLPolicy instead.
+		tr.DialContext = validatingDialContext
 	}
 	return &http.Client{Transport: tr}
 }
 
-// proxyLikelyErr reports whether a fetch error is the kind a recording/MITM proxy
-// introduces — a closed tunnel (EOF / connection reset), a failed CONNECT, or a
-// TLS/HTTP2 mismatch — so a direct (no-proxy) retry may succeed. Name-resolution
-// failures and caller cancellation/timeout are target- or caller-side problems a
-// direct retry won't fix, so those return false (no retry).
+// blockedFetchIP mirrors obsidra/netguard.BlockedIP categories (the SDK module
+// cannot import the parent module): unspecified, loopback, link-local,
+// multicast, RFC1918 private, 0/8, CGNAT 100.64/10, and the Azure wire-server
+// / IETF protocol-assignment metadata literals.
+func blockedFetchIP(ip net.IP) (string, bool) {
+	switch {
+	case ip == nil:
+		return "", false
+	case ip.IsUnspecified():
+		return "unspecified address", true
+	case ip.IsLoopback():
+		return "loopback address", true
+	case ip.IsLinkLocalUnicast(), ip.IsLinkLocalMulticast():
+		return "link-local address", true
+	case ip.IsInterfaceLocalMulticast(), ip.IsMulticast():
+		return "multicast address", true
+	case ip.IsPrivate():
+		return "private address", true
+	case ip.To4() != nil && ip.To4()[0] == 0:
+		return "this-network address", true
+	}
+	if v4 := ip.To4(); v4 != nil {
+		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
+			return "carrier-grade NAT address", true
+		}
+		switch {
+		case v4[0] == 168 && v4[1] == 63 && v4[2] == 129 && v4[3] == 16:
+			return "cloud metadata endpoint (Azure wire server)", true
+		case v4[0] == 192 && v4[1] == 0 && v4[2] == 0 && v4[3] == 192:
+			return "IETF protocol assignment address", true
+		}
+	}
+	return "", false
+}
+
+// validatingDialContext resolves addr's host, refuses the dial when ANY
+// resolved address is blocked (fail closed on resolution error or an empty
+// result), and dials a validated IP directly. TLS ServerName still comes
+// from the URL host because http.Transport derives it from the addr passed
+// to DialContext, not from the IP we connect to.
+func validatingDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return nil, fmt.Errorf("validating dial: bad address %q: %w", addr, err)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if reason, blocked := blockedFetchIP(ip); blocked {
+			return nil, fmt.Errorf("refusing to dial %s: %s", host, reason)
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil {
+		return nil, fmt.Errorf("validating dial: resolve %s: %w", host, err)
+	}
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("validating dial: resolve %s: no addresses", host)
+	}
+	for _, a := range addrs {
+		if reason, blocked := blockedFetchIP(a.IP); blocked {
+			return nil, fmt.Errorf("refusing to dial %s: it resolves to %s (%s)", host, a.IP, reason)
+		}
+	}
+	d := &net.Dialer{Timeout: 30 * time.Second}
+	var lastErr error
+	for _, a := range addrs {
+		target := net.JoinHostPort(a.IP.String(), port)
+		if a.Zone != "" {
+			// JoinHostPort strips/keeps zone only on the literal form; rebuild.
+			target = net.JoinHostPort(a.IP.String()+"%"+a.Zone, port)
+		}
+		conn, derr := d.DialContext(ctx, network, target)
+		if derr == nil {
+			return conn, nil
+		}
+		lastErr = derr
+	}
+	return nil, lastErr
+}
+
+// proxyLikelyErr reports whether a fetch error looks proxy-caused. Retained
+// for callers/tests that classify errors; it no longer drives any retry —
+// GD-17 removed the direct fallback it used to trigger.
 func proxyLikelyErr(err error) bool {
 	if err == nil {
 		return false
@@ -249,20 +357,17 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 	}
 	clients := make([]*http.Client, 0, len(proxies))
 	for _, proxy := range proxies {
-		clients = append(clients, newFetchClient(WebFetchConfig{Proxy: proxy, CACert: cfg.CACert, InsecureTLS: cfg.InsecureTLS, URLPolicy: cfg.URLPolicy}))
+		clients = append(clients, newFetchClient(WebFetchConfig{Proxy: proxy, CACert: cfg.CACert, InsecureTLS: cfg.InsecureTLS, URLPolicy: cfg.URLPolicy, DialContext: cfg.DialContext}))
 	}
 	if len(clients) == 0 {
-		clients = []*http.Client{newFetchClient(WebFetchConfig{CACert: cfg.CACert, InsecureTLS: cfg.InsecureTLS, URLPolicy: cfg.URLPolicy})}
+		clients = []*http.Client{newFetchClient(WebFetchConfig{CACert: cfg.CACert, InsecureTLS: cfg.InsecureTLS, URLPolicy: cfg.URLPolicy, DialContext: cfg.DialContext})}
 	}
 	var rotate atomic.Uint64
-	// direct is the no-proxy fallback used when a proxied fetch fails for a
-	// proxy-caused reason (closed tunnel / failed CONNECT / TLS or HTTP2 mismatch):
-	// it bypasses the configured proxy so a recording/MITM hiccup doesn't fail an
-	// otherwise-reachable URL. nil when no proxy is configured (nothing to bypass).
-	var direct *http.Client
-	if len(proxies) > 0 {
-		direct = newFetchClient(WebFetchConfig{InsecureTLS: cfg.InsecureTLS, URLPolicy: cfg.URLPolicy})
-	}
+	// GD-17: there is deliberately NO direct retry. A proxy-shaped failure
+	// used to fall back to an unrecorded, unsanitized direct dial, bypassing
+	// the egress gateway that exists precisely so fetches are captured and
+	// policy-checked. Proxy failures now surface as errors; retrying is the
+	// operator's/model's decision, through the proxy, never around it.
 	return func(ctx context.Context, input json.RawMessage, _ *ToolContext) (Result, error) {
 		var in struct {
 			URL     string `json:"url"`
@@ -291,19 +396,6 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 		applyWebFetchUserAgent(req, cfg.UserAgent, cfg.UserAgents)
 		client := clients[int((rotate.Add(1)-1)%uint64(len(clients)))]
 		resp, err := client.Do(req)
-		// One direct retry when the proxied attempt failed for a proxy-caused reason.
-		// A non-proxy error (bad host, caller timeout/cancel) is returned as-is — a
-		// direct retry wouldn't fix it. The direct response is NOT captured by the proxy.
-		if err != nil && direct != nil && proxyLikelyErr(err) {
-			if r2, e2 := http.NewRequestWithContext(cctx, http.MethodGet, in.URL, nil); e2 == nil {
-				applyWebFetchUserAgent(r2, cfg.UserAgent, cfg.UserAgents)
-				if resp2, err2 := direct.Do(r2); err2 == nil {
-					resp, err = resp2, nil
-				} else {
-					err = err2 // surface the direct failure (more representative of the target)
-				}
-			}
-		}
 		if err != nil {
 			return Errorf("Error fetching URL: " + err.Error()), nil
 		}

@@ -86,15 +86,17 @@ func TestGuardAllowsOrdinaryWorkspaceRead(t *testing.T) {
 	}
 }
 
-// TestGuardPathCheckDoesNotParseShellCommands pins the documented scope: Bash is
-// not path-checked, that surface belongs to the intercept rules and the judge.
+// TestGuardPathCheckDoesNotParseShellCommands pins the GD-13 contract: a Bash
+// command naming a protected path IS deterministically blocked (the former
+// "Bash is out of scope" behavior let `cat <vault>` sail past the file-tool
+// check to the judge alone).
 func TestGuardPathCheckDoesNotParseShellCommands(t *testing.T) {
 	g, workDir, secret := pathGuardFixture(t)
 	input, _ := json.Marshal(map[string]string{"command": "cat " + secret})
 	ctx := intercept.WithReviewWorkingDirectory(context.Background(), workDir)
 	ev := hook.Event{Type: hook.PreToolUse, ToolName: "Bash", Input: input}
-	if res := g.preToolUse(ctx, ev); res.Decision == "block" {
-		t.Fatalf("Bash is out of the path guard's scope but was blocked: %+v", res)
+	if res := g.preToolUse(ctx, ev); res.Decision != "block" {
+		t.Fatalf("Bash cat of a protected path must be blocked (GD-13): %+v", res)
 	}
 }
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,7 +21,10 @@ import (
 
 // fetchToolFor builds the real WebFetch tool with the given policy.
 func fetchToolFor(policy func(string) error) CoreTool {
-	return NewWebFetch(WebFetchConfig{URLPolicy: policy})
+	// GD-11: URLPolicy now also arms the validating dialer, which would refuse
+	// the loopback fixture IPs before redirect policy is exercised. These
+	// tests target redirect policy, so they dial plainly via the seam.
+	return NewWebFetch(WebFetchConfig{URLPolicy: policy, DialContext: (&net.Dialer{}).DialContext})
 }
 
 func TestWebFetchRefusesARedirectToABlockedHost(t *testing.T) {

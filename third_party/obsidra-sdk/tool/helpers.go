@@ -90,12 +90,28 @@ func spillOutput(dir, s string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(abs, 0o755); err != nil {
+	// GD-27: spilled tool output can carry sensitive target/server data, so
+	// the spill dir is owner-only (0700) and each file 0600 — matching the
+	// vault/evidence stores — instead of world-readable 0755/0644.
+	if err := os.MkdirAll(abs, 0o700); err != nil {
 		return "", err
 	}
+	_ = os.Chmod(abs, 0o700)
 	name := fmt.Sprintf("output-%d-%d.txt", time.Now().Unix(), spillSeq.Add(1))
 	path := filepath.Join(abs, name)
-	if err := os.WriteFile(path, []byte(s), 0o644); err != nil {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return "", err
+	}
+	if err := f.Chmod(0o600); err != nil {
+		f.Close()
+		return "", err
+	}
+	if _, err := f.WriteString(s); err != nil {
+		f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
 		return "", err
 	}
 	return path, nil

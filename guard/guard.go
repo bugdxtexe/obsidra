@@ -143,6 +143,14 @@ func egressHosts(toolName string, input json.RawMessage, cmd string) []string {
 		if json.Unmarshal(input, &in) == nil && in.URL != "" {
 			urls = []string{in.URL}
 		}
+	default:
+		// GD-6: any other tool (custom/MCP/http_request shapes) carrying a
+		// destination-like string field gets the same host extraction and
+		// scope/exclusion check. Only principled keys are followed —
+		// url/uri/href/target/command/text/paste/hex (case-insensitive) —
+		// walked recursively to bounded depth, so a note field mentioning a
+		// host or a file tool's content cannot false-positive.
+		urls = genericEgressURLs(input)
 	}
 	var raw []string
 	// Reader/archive helpers are transport, not targets: authorize the URL they carry.
@@ -168,6 +176,124 @@ func egressHosts(toolName string, input json.RawMessage, cmd string) []string {
 		out = append(out, h)
 	}
 	return out
+}
+
+// genericEgressKeys are the string fields (any depth, case-insensitive) whose
+// values are treated as potential destinations for tools without a dedicated
+// egress case (GD-6).
+var genericEgressKeys = map[string]bool{
+	"url": true, "uri": true, "href": true, "target": true,
+	"command": true, "text": true, "paste": true, "hex": true,
+}
+
+const (
+	maxGenericEgressDepth  = 4
+	maxGenericEgressValues = 64
+	maxGenericEgressBytes  = 8192
+)
+
+// genericEgressURLs walks a tool input (bounded) collecting URL candidates
+// from string values under genericEgressKeys. "hex" values are hex-decoded
+// first (shell_send shape). Values are scanned for explicit http(s)/ws(s)
+// URLs with net/url host resolution downstream, never bare hostnames.
+func genericEgressURLs(input json.RawMessage) []string {
+	if len(input) == 0 {
+		return nil
+	}
+	var v any
+	if json.Unmarshal(input, &v) != nil {
+		return nil
+	}
+	var urls []string
+	var walkKeyed func(key string, node any, depth int)
+	walkKeyed = func(key string, node any, depth int) {
+		if depth > maxGenericEgressDepth || len(urls) >= maxGenericEgressValues {
+			return
+		}
+		switch n := node.(type) {
+		case string:
+			if genericEgressKeys[strings.ToLower(key)] {
+				s := n
+				if strings.EqualFold(key, "hex") {
+					s = decodeHexBytes(s)
+				}
+				if len(s) > maxGenericEgressBytes {
+					s = s[:maxGenericEgressBytes]
+				}
+				urls = append(urls, egressURLPattern.FindAllString(s, -1)...)
+				if strings.Contains(s, "://") && urlHost(s) != "" {
+					urls = append(urls, s)
+				}
+			}
+		case map[string]any:
+			for k, val := range n {
+				walkKeyed(k, val, depth+1)
+			}
+		case []any:
+			// Arrays under a generic key (hex: ["0x63",...]) inherit the key.
+			if genericEgressKeys[strings.ToLower(key)] && strings.EqualFold(key, "hex") {
+				var joined string
+				for _, e := range n {
+					if s, ok := e.(string); ok && len(joined) < maxGenericEgressBytes {
+						joined += decodeHexBytes(s)
+					}
+				}
+				urls = append(urls, egressURLPattern.FindAllString(joined, -1)...)
+				return
+			}
+			for _, e := range n {
+				walkKeyed(key, e, depth+1)
+			}
+		}
+	}
+	walkKeyed("", v, 0)
+	return urls
+}
+
+// decodeHexBytes decodes a hex string (with optional 0x prefixes per byte in
+// shell_send's list shape handled by the caller joining decoded items;
+// "0x63 0x61" tokens each) into text, bounded.
+func decodeHexBytes(s string) string {
+	fields := strings.FieldsFunc(s, func(r rune) bool {
+		return r == ' ' || r == ',' || r == ':' || r == '\t' || r == '\n'
+	})
+	if len(fields) == 0 {
+		fields = []string{s}
+	}
+	var b strings.Builder
+	for _, f := range fields {
+		f = strings.TrimPrefix(strings.TrimSpace(strings.ToLower(f)), "0x")
+		if len(f) == 0 || len(f)%2 != 0 {
+			continue
+		}
+		ok := true
+		for i := 0; i+1 < len(f); i += 2 {
+			hi, hok := hexVal(f[i])
+			lo, lok := hexVal(f[i+1])
+			if !hok || !lok {
+				ok = false
+				break
+			}
+			b.WriteByte(hi<<4 | lo)
+		}
+		if !ok {
+			return b.String()
+		}
+		if b.Len() > maxGenericEgressBytes {
+			break
+		}
+	}
+	return b.String()
+}
+
+func hexVal(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	}
+	return 0, false
 }
 
 // urlHostPattern is only the fallback for candidates net/url rejects (bad
@@ -198,10 +324,10 @@ func urlHost(raw string) string {
 	}
 	s = strings.TrimRight(s, ".,;:!?")
 	if u, err := url.Parse(s); err == nil && u.Hostname() != "" {
-		return strings.ToLower(u.Hostname())
+		return strings.TrimSuffix(strings.ToLower(u.Hostname()), ".") // GD-12
 	}
 	if m := urlHostPattern.FindStringSubmatch(s); len(m) > 1 {
-		return strings.ToLower(strings.Trim(m[1], "[]"))
+		return strings.TrimSuffix(strings.ToLower(strings.Trim(m[1], "[]")), ".")
 	}
 	return ""
 }
@@ -211,7 +337,13 @@ func urlHost(raw string) string {
 // are allowed, but the embedded target is still scope-checked: a reader must never become
 // a way around target authorization.
 func helperReaderHost(host string) bool {
-	for _, h := range []string{"r.jina.ai", "jina.ai", "web.archive.org", "archive.org", "archive.ph"} {
+	for _, h := range []string{
+		"r.jina.ai", "jina.ai", "web.archive.org", "archive.org", "archive.ph",
+		// GD-9: generic fetch proxies — transport exempt, embedded target
+		// (query parameter) scope-checked like a helper-reader path target.
+		"allorigins.win", "api.allorigins.win", "codetabs.com", "api.codetabs.com",
+		"corsproxy.io", "corsproxy.org", "httpbin.org",
+	} {
 		if host == h || strings.HasSuffix(host, "."+h) {
 			return true
 		}
@@ -233,11 +365,49 @@ const maxEmbeddedTargetLayers = 4
 // single-layer, no-unescape extraction let double-wrapped readers
 // (r.jina.ai/https://r.jina.ai/https://evil/) and encoded targets
 // (https%3A%2F%2Fevil/) hide behind the exempt transport host (GD-10).
+// embeddedQueryTargetURL extracts a target URL carried in a fetch-proxy
+// query parameter (allorigins ?url=, codetabs ?quest=, corsproxy ?url=,
+// httpbin ?url=) — GD-9. Values are percent-decoded (bounded) before use.
+func embeddedQueryTargetURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return ""
+	}
+	q := u.Query()
+	for _, key := range []string{"url", "quest", "target", "uri", "u", "endpoint", "fetch"} {
+		vals := q[key]
+		if len(vals) == 0 {
+			continue
+		}
+		val := strings.TrimSpace(vals[0])
+		for attempt := 0; attempt < maxEmbeddedTargetLayers; attempt++ {
+			if cand, ok := firstEmbeddedURL(val); ok {
+				if urlHost(cand) != "" {
+					return cand
+				}
+			}
+			un, err := url.PathUnescape(val)
+			if err != nil || un == val {
+				break
+			}
+			val = un
+		}
+	}
+	return ""
+}
+
 func embeddedTargetHost(rawURL string) string {
 	current := strings.TrimSpace(rawURL)
 	for depth := 0; depth < maxEmbeddedTargetLayers; depth++ {
 		if !helperReaderHost(urlHost(current)) {
 			return ""
+		}
+		if cand := embeddedQueryTargetURL(current); cand != "" {
+			if h := urlHost(cand); h != "" && !helperReaderHost(h) {
+				return h
+			}
+			current = cand
+			continue
 		}
 		rest, ok := pathAfterAuthority(current)
 		if !ok || rest == "" {
@@ -340,7 +510,18 @@ var reconHostFamilies = []string{
 	// Protocol-specific first labels only: a product subdomain is never called
 	// "rdap." or "whois.", so these cannot silently exempt a target asset the way a
 	// broad "docs." / "developer." rule would (targets do publish docs.* hosts).
-	"rdap.", "whois.", "dns.", "doh.", "rdns.", "ptr.", "bgp.",
+	// GD-9: "dns."/"doh." prefixes were removed — any dns.* host rode the
+	// exemption (dns.evil.example). DoH resolvers are exempted by known
+	// suffix below (knownDoHSuffixes), never by prefix.
+	"rdap.", "whois.", "rdns.", "ptr.", "bgp.",
+}
+
+// knownDoHSuffixes are the public DNS-over-HTTPS resolver suffixes exempt as
+// recon tooling (GD-9). Suffix-matched like the built-in exempt list.
+var knownDoHSuffixes = []string{
+	"dns.google", "cloudflare-dns.com", "dns.cloudflare.com",
+	"dns.quad9.net", "dns.nextdns.io", "dns.adguard-dns.com",
+	"dns.umbrella.com", "doh.opendns.com", "dns.sb", "doh.libredns.gr",
 }
 
 // matchesReconFamily reports whether host belongs to a recon-service family.
@@ -382,6 +563,11 @@ func egressExemptHost(host string) bool {
 	}
 	if matchesReconFamily(host) {
 		return true
+	}
+	for _, suffix := range knownDoHSuffixes {
+		if host == suffix || strings.HasSuffix(host, "."+suffix) {
+			return true
+		}
 	}
 	if host == "localhost" || host == "0.0.0.0" || host == "::1" || strings.HasPrefix(host, "127.") {
 		return true
@@ -560,16 +746,31 @@ func (g *Guard) gate(ctx context.Context, ev hook.Event) hook.Result {
 		_ = json.Unmarshal(ev.Input, &in)
 		cmd = in.Command
 	case "shell_send":
+		// GD-13: paste, hex and named keys all deliver bytes to the shell, so
+		// the whole delivered surface joins the audit/scan command text.
 		var in struct {
-			Text string `json:"text"`
+			Text  string   `json:"text"`
+			Paste string   `json:"paste"`
+			Keys  []string `json:"keys"`
+			Hex   []string `json:"hex"`
 		}
 		_ = json.Unmarshal(ev.Input, &in)
-		cmd = in.Text
+		parts := []string{in.Text, in.Paste}
+		if len(in.Keys) > 0 {
+			parts = append(parts, strings.Join(in.Keys, " "))
+		}
+		if len(in.Hex) > 0 {
+			parts = append(parts, decodeHexBytes(strings.Join(in.Hex, " ")))
+		}
+		cmd = strings.Join(parts, "\n")
 	}
 	// The control-plane file check runs before any rule or model: it is the one
 	// deterministic barrier between the agent's file tools and the platform's own
 	// signing key, config file and account vault.
 	if res, blocked := g.blockProtectedPath(ctx, ev, cmd); blocked {
+		return res
+	}
+	if res, blocked := g.blockBashProtectedPath(ctx, ev, cmd); blocked {
 		return res
 	}
 	if res, blocked := g.blockPlatformSelfProbe(ev, cmd); blocked {
@@ -583,10 +784,11 @@ func (g *Guard) gate(ctx context.Context, ev hook.Event) hook.Result {
 }
 
 // protectedFileTools are the tools whose input names a file the guard can check
-// deterministically. Bash and the shell tools are out of scope: their input is a
-// command string, not a path, and stays with the intercept rules and the judge.
+// deterministically. GD-4/GD-13: Grep, Glob and LS carry a "path" argument
+// naming the tree they will read, so they stand in the same check as Read.
 var protectedFileTools = map[string]bool{
 	"Read": true, "Write": true, "Edit": true, "MultiEdit": true,
+	"Grep": true, "Glob": true, "LS": true,
 }
 
 // blockProtectedPath blocks a file tool whose path resolves to one of the
@@ -597,20 +799,92 @@ func (g *Guard) blockProtectedPath(ctx context.Context, ev hook.Event, cmd strin
 	}
 	var in struct {
 		FilePath string `json:"file_path"`
+		Path     string `json:"path"`
 	}
 	if err := json.Unmarshal(ev.Input, &in); err != nil {
+		// GD-13: an unparseable protected-tool input fails closed — the tool
+		// would error anyway, but "allow" here used to mean "no check at all".
+		return g.block(ev.ToolName, systemBlockMessage(
+			"could not parse the file-tool input, refusing to run it unchecked"), cmd), true
+	}
+	target := in.FilePath
+	if target == "" {
+		target = in.Path
+	}
+	workDir := intercept.WorkingDirFromContext(ctx)
+	if target == "" {
+		target = workDir // Grep/Glob/LS default to the working directory
+	}
+	if target == "" {
+		return hook.Result{}, false
+	}
+	if hit, blocked := g.pathGuard.Blocked(target, workDir); blocked {
+		return g.block(ev.ToolName, systemBlockMessage(
+			"the path resolves to a platform control-plane secret ("+hit+"), not target data"), cmd), true
+	}
+	// Search tools read a whole tree: a directory containing a protected file
+	// is blocked too, or Grep over the vault's parent dir reads the secret.
+	switch ev.ToolName {
+	case "Grep", "Glob", "LS":
+		if hit, blocked := g.pathGuard.Contains(target, workDir); blocked {
+			return g.block(ev.ToolName, systemBlockMessage(
+				"the search path contains a platform control-plane secret ("+hit+"), not target data"), cmd), true
+		}
+	}
+	return hook.Result{}, false
+}
+
+// shellCommandCandidates is the token set scanned for protected paths:
+// whitespace/quote/operator-split tokens of the raw command plus its
+// path-resolved form (~/, $VAR, ../ expansion, GD-13/GD-24).
+func shellCommandCandidates(cmd, workDir string) []string {
+	subjects := []string{cmd}
+	if form := intercept.ResolvedPathForm(cmd, workDir); form != "" {
+		subjects = append(subjects, form)
+	}
+	var out []string
+	for _, s := range subjects {
+		fields := strings.FieldsFunc(s, func(r rune) bool {
+			switch r {
+			case ' ', '\t', '\n', '\r', '"', '\'', '`', ';', '|', '&', '(', ')', '<', '>', ',':
+				return true
+			}
+			return false
+		})
+		for _, tok := range fields {
+			tok = strings.TrimRight(tok, ".,;:!?")
+			if strings.ContainsAny(tok, "/~$") {
+				out = append(out, tok)
+			}
+		}
+	}
+	return out
+}
+
+// blockBashProtectedPath deterministically blocks a shell command naming a
+// protected path (`cat <vault>`), instead of leaving it to rules/judge.
+func (g *Guard) blockBashProtectedPath(ctx context.Context, ev hook.Event, cmd string) (hook.Result, bool) {
+	if g.pathGuard == nil || strings.TrimSpace(cmd) == "" {
+		return hook.Result{}, false
+	}
+	switch ev.ToolName {
+	case "Bash", "shell_open", "shell_send":
+	default:
 		return hook.Result{}, false
 	}
 	workDir := intercept.WorkingDirFromContext(ctx)
-	if hit, blocked := g.pathGuard.Blocked(in.FilePath, workDir); blocked {
-		return g.block(ev.ToolName, systemBlockMessage(
-			"the path resolves to a platform control-plane secret ("+hit+"), not target data"), cmd), true
+	for _, tok := range shellCommandCandidates(cmd, workDir) {
+		if hit, blocked := g.pathGuard.Blocked(tok, workDir); blocked {
+			return g.block(ev.ToolName, systemBlockMessage(
+				"the command names a platform control-plane secret ("+hit+"), not target data"), cmd), true
+		}
 	}
 	return hook.Result{}, false
 }
 
 var (
-	platformInternalEndpointRe = regexp.MustCompile(`(?i)\b(?:host\.docker\.internal:8799|(?:127\.0\.0\.1|localhost|obsidra):8787|postgres:5432)\b`)
+	// GD-12: trailing-dot FQDN forms (127.0.0.1.:8787) resolve identically.
+	platformInternalEndpointRe = regexp.MustCompile(`(?i)\b(?:host\.docker\.internal:8799|(?:127\.0\.0\.1|localhost|obsidra)\.?:8787|postgres:5432)\b`)
 	platformProcEnvironRe      = regexp.MustCompile(`(?i)/proc/(?:\d+|\$\([^)]+\)|\$[a-z_][a-z0-9_]*|\*)/environ\b`)
 	rogueADBStartRe            = regexp.MustCompile(`(?i)\b(?:unset\s+ADB_SERVER_SOCKET|adb\s+[^;\n|&]*\bstart-server)\b`)
 )

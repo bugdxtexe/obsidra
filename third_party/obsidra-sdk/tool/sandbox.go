@@ -2,6 +2,7 @@ package tool
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -18,6 +19,12 @@ import (
 // process cannot escape.
 //
 // The zero value means "no sandbox" and is what non-root development runs get.
+//
+// Known limitation (GD-14): there is NO network namespace. The uid/gid drop
+// confines file access, but a sandboxed child can still dial host loopback
+// and the container network namespace it shares with the server. Network
+// egress policy therefore lives in the egress gateway / netguard layer, not
+// here; do not treat the sandbox as a network boundary.
 type ExecSandbox struct {
 	UID     int
 	GID     int
@@ -158,11 +165,25 @@ func (s *ExecSandbox) Env(env []string) []string {
 	return env
 }
 
-func (s *ExecSandbox) apply(cmd *exec.Cmd) {
-	if s == nil || s.UID <= 0 || os.Geteuid() != 0 {
-		return
+// apply installs the sandbox credential. GD-14: when a sandbox was requested
+// (markers present) but this process cannot honor it — non-root euid, or a
+// platform without credential support — it returns an error instead of
+// silently running the child unconfined as the server uid. Callers either
+// propagate the error (sync Bash) or log it loudly (spawn paths that cannot
+// fail the already-constructed task without stranding it). A nil receiver
+// (no sandbox requested) stays a no-op success.
+func (s *ExecSandbox) apply(cmd *exec.Cmd) error {
+	if s == nil || s.UID <= 0 {
+		return nil
+	}
+	if !sandboxCredentialSupported() {
+		return fmt.Errorf("sandbox requested (uid %d) but this platform has no credential isolation; refusing to run unconfined", s.UID)
+	}
+	if os.Geteuid() != 0 {
+		return fmt.Errorf("sandbox requested (uid %d) but server euid is %d, not root; refusing to run unconfined", s.UID, os.Geteuid())
 	}
 	applySandboxCredential(cmd, uint32(s.UID), uint32(s.GID))
+	return nil
 }
 
 // RootedPath enforces the file-tool root: absolute paths and .. escapes outside
@@ -184,10 +205,15 @@ func (s *ExecSandbox) RootedPath(path string) error {
 func ChildEnv(env []string) []string { return withEnv(env) }
 
 // ApplyToCommand applies the sandbox identity carried by env to cmd. A nil or
-// marker-free env is a no-op (host tooling outside an agent run).
+// marker-free env is a no-op (host tooling outside an agent run). The exported
+// signature is preserved for host callers (server custom-tool runner); a
+// failure to honor a requested sandbox is logged loudly here because this
+// helper cannot fail the caller's already-built command (GD-14).
 func ApplyToCommand(cmd *exec.Cmd, env []string) {
 	if sb := SandboxFromEnv(env); sb != nil {
-		sb.apply(cmd)
+		if err := sb.apply(cmd); err != nil {
+			log.Printf("[sandbox] FATAL: refusing unconfined child would be unsafe: %v", err)
+		}
 	}
 }
 

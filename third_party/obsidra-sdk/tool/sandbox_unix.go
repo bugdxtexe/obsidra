@@ -10,6 +10,8 @@ import (
 	"syscall"
 )
 
+func sandboxCredentialSupported() bool { return true }
+
 func applySandboxCredential(cmd *exec.Cmd, uid, gid uint32) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}

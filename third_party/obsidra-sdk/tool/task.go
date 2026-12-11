@@ -424,7 +424,11 @@ func (m *Manager) Spawn(spec SpawnSpec) (*Task, error) {
 	cmd.Stderr = f
 	setDetached(cmd)
 	if sb := SandboxFromEnv(spec.Env); sb != nil {
-		sb.apply(cmd)
+		if err := sb.apply(cmd); err != nil {
+			_ = f.Close()
+			_ = os.Remove(outPath)
+			return nil, err // GD-14: fail closed, never spawn unconfined
+		}
 	}
 
 	if err := cmd.Start(); err != nil {

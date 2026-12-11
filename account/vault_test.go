@@ -317,17 +317,18 @@ func TestVaultSaveProtectsActiveLease(t *testing.T) {
 		t.Fatalf("owner Save not applied: %+v", got)
 	}
 
-	// An explicit clear (empty lease owner) is allowed and drops the lease.
+	// GD-21: an empty-owner Save must NOT clobber the live lease — it
+	// inherits the lease fields. Clearing goes through Release.
 	clear := sampleAccount()
 	if err := v.Save(clear); err != nil {
-		t.Fatalf("explicit-clear Save: %v", err)
+		t.Fatalf("empty-owner Save: %v", err)
 	}
 	got, err = v.Reveal("acct-1")
 	if err != nil {
 		t.Fatalf("Reveal: %v", err)
 	}
-	if got.LeaseOwner != "" || !got.LeaseExpiresAt.IsZero() {
-		t.Fatalf("lease not cleared: %+v", got)
+	if got.LeaseOwner != "owner-a" {
+		t.Fatalf("empty-owner Save clobbered the lease: %+v", got)
 	}
 
 	// An expired lease is no protection: any lease state may be written.

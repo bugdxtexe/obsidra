@@ -69,8 +69,12 @@ func TestRenderEvidenceHTMLMatchesCaidoDecorationsAndEscapesXSS(t *testing.T) {
 	if !strings.Contains(doc, `class="cm-gutter">1</div>`) {
 		t.Fatalf("expected CodeMirror line-number gutter")
 	}
-	if !strings.Contains(doc, `class="sm-red-blur">topsecret_token_9911</span>`) {
-		t.Fatalf("expected Caido blur redaction around Bearer token, got:\n%s", doc)
+	// GD-16: blur spans must not embed the plaintext token in the HTML.
+	if strings.Contains(doc, "topsecret_token_9911") {
+		t.Fatalf("blur redaction leaked token plaintext into HTML, got:\n%s", doc)
+	}
+	if !strings.Contains(doc, `class="sm-red-blur">`) {
+		t.Fatalf("expected blur redaction span around Bearer token, got:\n%s", doc)
 	}
 	if !strings.Contains(doc, `class="sm-hl"`) || !strings.Contains(doc, `class="sm-hl-rect"`) {
 		t.Fatalf("expected both highlight and rectangle Caido decorations")

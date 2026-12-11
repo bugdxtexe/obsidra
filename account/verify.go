@@ -162,15 +162,11 @@ func safeLinkCandidate(msg Message, surfaces htmlSurfaces, allow *regexp.Regexp)
 	if len(ordered) == 1 {
 		return ordered[0], nil
 	}
-	var actionLinks []string
-	for _, u := range ordered {
-		if IsVerificationActionURL(u) {
-			actionLinks = append(actionLinks, u)
-		}
-	}
-	if len(actionLinks) == 1 {
-		return actionLinks[0], nil
-	}
+	// GD-20: more than one distinct matched link is ALWAYS ambiguous. The
+	// former static-vs-action heuristic guessed which link was the
+	// verification one — exactly the guess an attacker-injected candidate
+	// exploits. IsVerificationActionURL remains exported for callers that
+	// classify a single already-selected link; extraction never guesses.
 	return "", ErrAmbiguousVerification
 }
 
@@ -312,21 +308,60 @@ func htmlLinkSurfaces(htmlBody string) (hrefs []string, text string) {
 	return hrefs, strings.Join(nodes, "\n")
 }
 
+// otpKeywordRE marks prose that makes a nearby digit run a one-time code
+// (GD-20): a bare number with no such keyword nearby (reference/order ids,
+// phone fragments) is not a candidate.
+var otpKeywordRE = regexp.MustCompile(`(?i)\b(?:code|codes|otp|passcode|verification|verify|confirm|one[- ]time|login|pin)\b`)
+
+const otpKeywordWindow = 64
+
+// otpNearKeyword reports whether a keyword occurs within ±otpKeywordWindow
+// bytes of the match at [start,end) in text.
+func otpNearKeyword(text string, start, end int) bool {
+	lo := start - otpKeywordWindow
+	if lo < 0 {
+		lo = 0
+	}
+	hi := end + otpKeywordWindow
+	if hi > len(text) {
+		hi = len(text)
+	}
+	return otpKeywordRE.MatchString(text[lo:hi])
+}
+
 // safeOTPCandidate returns the single distinct OTP-like digit run in the
 // message, "" when there is none, and ErrAmbiguousVerification when two or
 // more distinct values exist. URLs are stripped from the scanned surfaces
 // first: a numeric token inside a link is part of the link, never a code.
+// GD-20: a candidate must sit near OTP keyword prose (the subject counts as
+// context for body surfaces, so "Your verification code" + bare digits in
+// the body still extracts, while a footer reference number alone does not).
 func safeOTPCandidate(msg Message, parsed htmlSurfaces, allow *regexp.Regexp) (string, error) {
 	surfaces := []string{msg.Subject, msg.Text}
 	if msg.HTML != "" {
 		surfaces = append(surfaces, parsed.text)
 	}
+	subjectStripped := copyrightYearFinder.ReplaceAllString(candidateURLFinder.ReplaceAllString(msg.Subject, " "), " ")
+	subjectHasKeyword := otpKeywordRE.MatchString(subjectStripped)
 	var found string
 	distinct := map[string]struct{}{}
 	for _, surface := range surfaces {
-		stripped := candidateURLFinder.ReplaceAllString(surface, " ")
-		stripped = copyrightYearFinder.ReplaceAllString(stripped, " ")
-		for _, m := range otpFinder.FindAllString(stripped, -1) {
+		stripped := copyrightYearFinder.ReplaceAllString(candidateURLFinder.ReplaceAllString(surface, " "), " ")
+		// Context window may look into the subject line for body matches.
+		contextText := stripped
+		offset := 0
+		if surface != msg.Subject {
+			contextText = subjectStripped + "\n" + stripped
+			offset = len(subjectStripped) + 1
+		}
+		for _, loc := range otpFinder.FindAllStringIndex(stripped, -1) {
+			m := stripped[loc[0]:loc[1]]
+			// A keyword anywhere in the subject declares the mail a
+			// verification-code mail for body surfaces; the subject surface
+			// itself still needs local proximity.
+			if !otpNearKeyword(contextText, loc[0]+offset, loc[1]+offset) && !(surface != msg.Subject && subjectHasKeyword) {
+				continue
+			}
 			if allow != nil && !allow.MatchString(m) {
 				continue
 			}

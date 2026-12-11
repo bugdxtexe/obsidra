@@ -1,8 +1,10 @@
 package tool
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Ripgrep integration: the Grep tool prefers the ripgrep binary when available
@@ -25,6 +28,10 @@ import (
 // Env controls:
 //   - NORMA_DISABLE_RIPGREP=1     force the pure-Go implementation (also used by tests)
 //   - NORMA_RIPGREP_NO_INSTALL=1  use an existing rg but never auto-install
+//   - NORMA_RIPGREP_ALLOW_INSTALL=1  explicitly opt in to the runtime npm
+//     install. Production never sets this: installing packages as the server
+//     uid at Grep time is not an acceptable supply-chain/privilege surface
+//     (GD-5), so the default is PATH-only resolution with Go fallback.
 
 var (
 	rgOnce     sync.Once
@@ -51,8 +58,8 @@ func resolveRipgrep() string {
 	if p, err := exec.LookPath("rg"); err == nil {
 		return p
 	}
-	if os.Getenv("NORMA_RIPGREP_NO_INSTALL") != "" {
-		return ""
+	if os.Getenv("NORMA_RIPGREP_NO_INSTALL") != "" || os.Getenv("NORMA_RIPGREP_ALLOW_INSTALL") == "" {
+		return "" // GD-5: no runtime npm install in the production path
 	}
 	return installRipgrepViaNpm()
 }
@@ -61,7 +68,10 @@ func installRipgrepViaNpm() string {
 	if _, err := exec.LookPath("npm"); err != nil {
 		return "" // no npm → Go fallback
 	}
-	cmd := exec.Command("npm", "install", "-g", "@vscode/ripgrep")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "npm", "install", "-g", "@vscode/ripgrep")
+	cmd.Env = withEnv(nil)
 	if err := cmd.Run(); err != nil {
 		return ""
 	}
@@ -74,7 +84,11 @@ func installRipgrepViaNpm() string {
 // npmGlobalRipgrep locates the rg binary vendored by @vscode/ripgrep in the npm
 // global root (it exposes no `rg` command, so we resolve the path directly).
 func npmGlobalRipgrep() string {
-	out, err := exec.Command("npm", "root", "-g").Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "npm", "root", "-g")
+	cmd.Env = withEnv(nil)
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
@@ -102,7 +116,7 @@ type ripgrepReq struct {
 // runWithRipgrep runs the query through the rg binary and formats the result.
 // Returns ok=false when rg failed for a real reason (not "no matches"), so the
 // caller falls back to the Go implementation.
-func runWithRipgrep(rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
+func runWithRipgrep(ctx context.Context, rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
 	args := []string{"--color", "never"}
 	if r.ignoreCase {
 		args = append(args, "-i")
@@ -145,8 +159,24 @@ func runWithRipgrep(rg string, r ripgrepReq, tc *ToolContext) (Result, bool) {
 	// `-e pattern --` keeps a pattern/path starting with '-' from being read as a flag.
 	args = append(args, "-e", r.pattern, "--", target)
 
-	cmd := exec.Command(rg, args...)
+	// GD-5: same treatment as every other spawn — scrubbed allowlisted env,
+	// sandbox credential when the run carries one, and a hard timeout so a
+	// hostile tree cannot hang the Grep call forever.
+	rctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(rctx, rg, args...)
 	cmd.Dir = dir
+	var env []string
+	if tc != nil {
+		env = tc.Env
+	}
+	cmd.Env = withEnv(env)
+	if sb := SandboxFromEnv(env); sb != nil {
+		if err := sb.apply(cmd); err != nil {
+			log.Printf("[sandbox] ripgrep: %v", err)
+			return Result{}, false
+		}
+	}
 	out, err := cmd.Output()
 	if err != nil {
 		var ee *exec.ExitError

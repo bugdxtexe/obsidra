@@ -44,6 +44,9 @@ var mandatoryToolNames = []string{
 	"Bash", "WebFetch", "web_search",
 	"shell_open", "shell_send",
 	"Write", "Edit", "MultiEdit",
+	// GD-8 (pass 2): host read tools joined the mandatory floor so operator
+	// deny rules targeting them are never silently inert.
+	"Read", "Grep", "LS", "Glob",
 }
 
 func saveEnabledTools(t *testing.T, pg *db.DB, raw string) {
@@ -66,8 +69,8 @@ func TestMandatoryToolsStayInterceptedWhenTheSettingNarrowsTheList(t *testing.T)
 		}
 	}
 	// A tool nobody made mandatory still follows the setting.
-	if i.IsToolEnabled("Read") {
-		t.Error("IsToolEnabled(\"Read\") = true, want false: only the saved list governs other tools")
+	if i.IsToolEnabled("traffic_search") {
+		t.Error("IsToolEnabled(\"traffic_search\") = true, want false: only the saved list governs other tools")
 	}
 }
 

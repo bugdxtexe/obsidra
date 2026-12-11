@@ -321,7 +321,7 @@ func TestExtractVerificationOTPDigitsInsideURLsIgnored(t *testing.T) {
 }
 
 func TestExtractVerificationMultipleDistinctOTPsAmbiguous(t *testing.T) {
-	msg := verificationMessage("enter 110011 or 220022 to continue", "")
+	msg := verificationMessage("enter your verification code 110011 or 220022 to continue", "")
 	v, err := ExtractVerification(msg, "")
 	if !errors.Is(err, ErrAmbiguousVerification) {
 		t.Fatalf("err = %v, want ErrAmbiguousVerification", err)
@@ -670,6 +670,8 @@ func TestExtractVerificationOTPIgnoresCopyrightFooterYear(t *testing.T) {
 }
 
 func TestExtractVerificationDisambiguatesVerificationLinkFromStaticHostLinks(t *testing.T) {
+	// GD-20: multiple distinct matched links are ALWAYS ambiguous — the
+	// extractor no longer guesses the action link over static nav links.
 	htmlBody := `<html><body>
 		<a href="https://secure.example.com/">Home</a>
 		<p>Click below to verify your email:</p>
@@ -677,9 +679,7 @@ func TestExtractVerificationDisambiguatesVerificationLinkFromStaticHostLinks(t *
 		<footer><a href="https://secure.example.com/privacy">Privacy Policy</a> | <a href="https://secure.example.com/terms">Terms</a></footer>
 	</body></html>`
 	msg := verificationMessage("", htmlBody)
-	v, err := ExtractVerification(msg, `https://secure\.example\.com(?:/[^\s"'<>]*)?`)
-	if err != nil {
-		t.Fatalf("ExtractVerification failed to disambiguate verification link from static links: %v", err)
+	if _, err := ExtractVerification(msg, `https://secure\.example\.com(?:/[^\s"'<>]*)?`); !errors.Is(err, ErrAmbiguousVerification) {
+		t.Fatalf("err = %v, want ErrAmbiguousVerification (no link guessing, GD-20)", err)
 	}
-	assertExtractedLink(t, v, msg.ID, verifyLinkOK)
 }

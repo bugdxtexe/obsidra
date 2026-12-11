@@ -67,6 +67,25 @@ type publisherKey struct{}
 type captureKey struct{}
 type attemptKey struct{}
 
+// MessageRedactor scrubs a snapshot's messages before publish (GD-26 seam).
+type MessageRedactor func([]llm.Message) []llm.Message
+
+type messageRedactorKey struct{}
+
+// WithMessageRedactor installs the snapshot redactor. The server wires
+// agent.RedactAccountMessages here: sidequestion cannot import agent (agent
+// imports sidequestion), so the redactor arrives as a callback like the
+// Publisher. When unset, snapshots publish exactly as captured — hosts that
+// publish snapshots anywhere durable MUST set this.
+func WithMessageRedactor(ctx context.Context, r MessageRedactor) context.Context {
+	return context.WithValue(ctx, messageRedactorKey{}, r)
+}
+
+func messageRedactorFromContext(ctx context.Context) MessageRedactor {
+	r, _ := ctx.Value(messageRedactorKey{}).(MessageRedactor)
+	return r
+}
+
 func WithPublisher(ctx context.Context, publish Publisher) context.Context {
 	return context.WithValue(ctx, publisherKey{}, publish)
 }
@@ -77,6 +96,7 @@ type Capture struct {
 	runID   int64
 	version int64
 	publish Publisher
+	redact  MessageRedactor
 	last    *Snapshot
 }
 
@@ -87,7 +107,7 @@ func Attach(ctx context.Context, parent Parent, deps harness.QueryDeps, provider
 	if publish == nil {
 		return ctx, deps
 	}
-	c := &Capture{parent: parent, runID: time.Now().UnixNano(), publish: publish}
+	c := &Capture{parent: parent, runID: time.Now().UnixNano(), publish: publish, redact: messageRedactorFromContext(ctx)}
 	stream, complete := deps.CallModel, deps.CallModelSync
 	if stream == nil {
 		stream = provider.Stream
@@ -109,6 +129,11 @@ func (c *Capture) save(req llm.CompletionRequest, model Model) {
 	if err != nil {
 		return
 	} // Observability must not break the main run.
+	if c.redact != nil {
+		// GD-26: snapshots are published/persisted by hosts; scrub revealed
+		// credentials from the copy before it leaves this package.
+		copy.Messages = c.redact(copy.Messages)
+	}
 	c.mu.Lock()
 	c.version++
 	s := Snapshot{Parent: c.parent, RunID: c.runID, Version: c.version, CapturedAt: time.Now().UTC(), Model: model, Request: copy}

@@ -256,6 +256,7 @@ func (s *Store) Binding(ctx context.Context, findingID, bindingID int64) (db.Fin
 }
 
 // OpenBody may be called without holding the evidence lock; see Binding.
+// GD-22: exactly one open — the returned fd is the verified one.
 func (s *Store) OpenBody(snapshot db.TrafficEvidenceSnapshot, side string) (*os.File, int64, error) {
 	hash, length := snapshot.ReqHash, snapshot.ReqLen
 	if side == "response" {
@@ -267,11 +268,27 @@ func (s *Store) OpenBody(snapshot db.TrafficEvidenceSnapshot, side string) (*os.
 	if err != nil {
 		return nil, 0, err
 	}
-	if err = verifyFile(path, hash, length); err != nil {
+	// GD-22 open-once: hash-stream through the single opened fd and return
+	// that fd rewound — no verify-then-reopen window for a swapped blob.
+	f, err := os.Open(path)
+	if err != nil {
 		return nil, 0, err
 	}
-	f, err := os.Open(path)
-	return f, length, err
+	h := sha256.New()
+	n, err := io.Copy(h, f)
+	if err != nil {
+		f.Close()
+		return nil, 0, err
+	}
+	if n != length || hex.EncodeToString(h.Sum(nil)) != hash {
+		f.Close()
+		return nil, 0, fmt.Errorf("evidence body checksum failed: %s", hash)
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		f.Close()
+		return nil, 0, err
+	}
+	return f, length, nil
 }
 
 // CopySnapshots is used by both report downloads and portable task archives.

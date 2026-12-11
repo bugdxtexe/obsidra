@@ -243,9 +243,9 @@ func TestProxyLikelyErr(t *testing.T) {
 	}
 }
 
-// TestWebFetchProxyFallback proves a proxied fetch that fails for a proxy-caused
-// reason (here: the proxy port is dead → connection refused) retries once directly
-// (no proxy) and reaches the target. A successful fetch is not annotated.
+// TestWebFetchProxyFallback is now TestWebFetchProxyFailureSurfacesError:
+// GD-17 removed the direct retry — a dead proxy surfaces its error and the
+// target is never dialed direct.
 func TestWebFetchProxyFallback(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("content-type", "text/html")
@@ -258,8 +258,11 @@ func TestWebFetchProxyFallback(t *testing.T) {
 		t.Fatalf("webfetch: %v", err)
 	}
 	out := res.Flatten()
-	if !strings.Contains(out, "Direct OK") {
-		t.Fatalf("direct fallback should have fetched the page: %q", out)
+	if !res.IsError {
+		t.Fatalf("dead proxy must surface an error (no direct retry), got: %q", out)
+	}
+	if strings.Contains(out, "Direct OK") {
+		t.Fatalf("direct retry fetched the page unfettered: %q", out)
 	}
 }
 

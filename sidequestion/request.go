@@ -96,6 +96,10 @@ func BuildRequest(s Snapshot, history []Exchange, question string) (llm.Completi
 	if err != nil {
 		return req, err
 	}
+	// GD-26: the side-question model cannot execute tools (instruction says
+	// so, but the snapshot's tool schemas were still declared). Never offer
+	// tools it cannot call.
+	req.Tools = nil
 	base := llm.MessagesForAPI(req.Messages)
 	req.MaxTokens = outputBudget(req, 0)
 	var success []Exchange

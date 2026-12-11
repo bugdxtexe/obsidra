@@ -160,6 +160,7 @@ func TestS3ReadbackRetriesInterruptedRange(t *testing.T) {
 		defer mu.Unlock()
 		w.Header().Set("ETag", `"test-etag"`)
 		if r.Method == "HEAD" {
+			w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
 			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 			return
 		}
@@ -212,6 +213,7 @@ func TestS3ReadbackRejectsInvalidRangesAndExhaustedRetries(t *testing.T) {
 				defer mu.Unlock()
 				w.Header().Set("ETag", `"test-etag"`)
 				if r.Method == "HEAD" {
+					w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
 					w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 					return
 				}
@@ -269,6 +271,7 @@ func TestS3ReadbackPropagatesOutputFailure(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", `"test-etag"`)
 		if r.Method == "HEAD" {
+			w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
 			w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 			return
 		}
@@ -293,6 +296,7 @@ func TestS3ReadbackStopsOnCancellation(t *testing.T) {
 		w.Header().Set("ETag", `"test-etag"`)
 		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 		if r.Method == "HEAD" {
+			w.Header().Set("X-Amz-Server-Side-Encryption", "AES256")
 			return
 		}
 		gets <- struct{}{}

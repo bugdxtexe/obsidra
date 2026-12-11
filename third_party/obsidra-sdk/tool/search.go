@@ -63,6 +63,9 @@ func runGlob(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 		if err != nil {
 			return nil
 		}
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil // never follow symlinks out of the search root (GD-4)
+		}
 		if d.IsDir() {
 			if skipDirs[d.Name()] {
 				return filepath.SkipDir
@@ -170,7 +173,7 @@ func NewGrep() CoreTool {
 	})
 }
 
-func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
+func runGrep(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
 	var in struct {
 		Pattern    string `json:"pattern"`
 		Path       string `json:"path"`
@@ -231,7 +234,7 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 
 	// Prefer the ripgrep binary when available; fall back to the Go walk below.
 	if rg := RipgrepPath(); rg != "" {
-		if res, ok := runWithRipgrep(rg, ripgrepReq{
+		if res, ok := runWithRipgrep(ctx, rg, ripgrepReq{
 			pattern: in.Pattern, glob: in.Glob, typ: in.Type, mode: mode,
 			ignoreCase: in.IgnoreCase, multiline: in.Multiline, showLines: showLines,
 			before: before, after: after, root: root, headLimit: in.HeadLimit, offset: in.Offset,
@@ -257,10 +260,21 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 			if err != nil {
 				return nil
 			}
+			if d.Type()&fs.ModeSymlink != 0 {
+				// GD-4: the Go fallback runs in-process as the server uid, so a
+				// planted link -> vault must never be followed or descended.
+				if d.IsDir() {
+					return filepath.SkipDir
+				}
+				return nil
+			}
 			if d.IsDir() {
 				if skipDirs[d.Name()] {
 					return filepath.SkipDir
 				}
+				return nil
+			}
+			if sb := SandboxFromEnv(tc.Env); sb != nil && sb.RootDir != "" && !pathWithin(sb.RootDir, p) {
 				return nil
 			}
 			base := filepath.Base(p)
@@ -276,6 +290,9 @@ func runGrep(_ context.Context, input json.RawMessage, tc *ToolContext) (Result,
 			return nil
 		})
 	} else {
+		if li, lerr := os.Lstat(root); lerr == nil && li.Mode()&fs.ModeSymlink != 0 {
+			return Text("No matches found"), nil // GD-4: never scan through a symlink root
+		}
 		scan(root, filepath.Dir(root))
 	}
 	if len(results) == 0 {
@@ -388,7 +405,10 @@ type grepHit struct {
 }
 
 func scanFile(path, base string, re *regexp.Regexp, mode string, showLines, multiline bool, before, after int) *grepHit {
-	data, err := os.ReadFile(path)
+	if li, err := os.Lstat(path); err != nil || li.Mode()&fs.ModeSymlink != 0 {
+		return nil // GD-4: symlink entries are never read by the Go fallback
+	}
+	data, err := openRead(path)
 	if err != nil || isBinary(data) {
 		return nil
 	}

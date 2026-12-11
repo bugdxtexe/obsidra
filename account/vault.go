@@ -75,7 +75,16 @@ func (l legacyStoredAccount) toAccount() Account {
 // behaves exactly like a process restart.
 type Vault struct {
 	path string
+	// revealHook, when set, fires with the account ID on every successful
+	// Reveal (GD-21 audit seam). It receives no secret material and runs
+	// after the vault lock is released, so a hook may itself log to disk/DB.
+	revealHook func(id string)
 }
+
+// SetRevealHook installs the Reveal audit callback (nil clears it). Hosts
+// wire this to their audit log; Reveal previously returned credentials with
+// no record anyone could attribute.
+func (v *Vault) SetRevealHook(fn func(id string)) { v.revealHook = fn }
 
 // NewVault returns a Vault backed by the file at path. The file is created on
 // the first mutating operation.
@@ -119,16 +128,23 @@ func (v *Vault) Reveal(id string) (Account, error) {
 	if err != nil {
 		return Account{}, err
 	}
-	defer unlock()
-
 	accounts, err := v.load()
 	if err != nil {
+		unlock()
 		return Account{}, err
 	}
-	if i := indexOf(accounts, id); i >= 0 {
-		return accounts[i], nil
+	i := indexOf(accounts, id)
+	if i < 0 {
+		unlock()
+		return Account{}, fmt.Errorf("%w: %s", ErrNotFound, id)
 	}
-	return Account{}, fmt.Errorf("%w: %s", ErrNotFound, id)
+	acc := accounts[i]
+	hook := v.revealHook
+	unlock()
+	if hook != nil {
+		hook(id) // GD-21: audited reveal (id only, never the secrets)
+	}
+	return acc, nil
 }
 
 // Save inserts or replaces an account by ID. CreatedAt is preserved across
@@ -136,10 +152,11 @@ func (v *Vault) Reveal(id string) (Account, error) {
 // "manual"; an unknown one is rejected.
 //
 // A Save must not silently clobber an active lease: while another owner's
-// lease is live, a record carrying different lease fields is rejected with
-// ErrLeaseHeld. The lease owner may re-save freely, and an empty LeaseOwner
-// is an explicit clear. Lease state changes should normally go through
-// Acquire, Renew and Release.
+// lease is live, a record carrying a different LeaseOwner is rejected with
+// ErrLeaseHeld, and an empty LeaseOwner inherits (preserves) the live lease
+// instead of clearing it (GD-21) — a full-record resave from a caller that
+// never populated lease fields must not revoke someone else's lease.
+// Clearing a lease goes through Release, by the owner.
 func (v *Vault) Save(account Account) error {
 	if account.ID == "" {
 		return errors.New("account: account ID is required")
@@ -166,7 +183,12 @@ func (v *Vault) Save(account Account) error {
 		existing := accounts[i]
 		if existing.LeaseOwner != "" && now.Before(existing.LeaseExpiresAt) &&
 			account.LeaseOwner != "" && account.LeaseOwner != existing.LeaseOwner {
-			return fmt.Errorf("%w: %s (save would overwrite the active lease; use Acquire/Renew/Release, or clear the lease with an empty owner)", ErrLeaseHeld, account.ID)
+			return fmt.Errorf("%w: %s (save would overwrite the active lease; use Acquire/Renew/Release)", ErrLeaseHeld, account.ID)
+		}
+		if existing.LeaseOwner != "" && now.Before(existing.LeaseExpiresAt) && account.LeaseOwner == "" {
+			// GD-21: empty-owner resave preserves the live lease fields.
+			account.LeaseOwner = existing.LeaseOwner
+			account.LeaseExpiresAt = existing.LeaseExpiresAt
 		}
 		account.CreatedAt = existing.CreatedAt
 		account.UpdatedAt = now

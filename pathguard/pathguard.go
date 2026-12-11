@@ -67,6 +67,11 @@ func Default(extra ...string) *Guard {
 	if accounts, mail, err := account.DefaultPaths(); err == nil {
 		paths = append(paths, accounts, mail)
 	}
+	// GD-13: the egress gateway's credential files (~/.obsidra/egress/
+	// upstreams.txt) are platform secrets on the same footing as the vault.
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		paths = append(paths, filepath.Join(home, ".obsidra", "egress"))
+	}
 	paths = append(paths, extra...)
 	return New(paths...)
 }
@@ -94,6 +99,36 @@ func (g *Guard) Blocked(path, workDir string) (string, bool) {
 	real := realPath(p)
 	for _, protected := range g.protected {
 		if real == protected || strings.HasPrefix(real, protected+string(os.PathSeparator)) {
+			return protected, true
+		}
+	}
+	return "", false
+}
+
+// Contains reports whether path (resolved like Blocked) is a directory that
+// contains a protected entry — for search tools (Grep/Glob/LS) pointing at a
+// parent tree of a secret is as much an escape as naming the file (GD-13).
+func (g *Guard) Contains(path, workDir string) (string, bool) {
+	if g == nil || len(g.protected) == 0 {
+		return "", false
+	}
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(p) {
+		if workDir == "" {
+			wd, err := os.Getwd()
+			if err != nil {
+				return "", false
+			}
+			workDir = wd
+		}
+		p = filepath.Join(workDir, p)
+	}
+	real := realPath(p)
+	for _, protected := range g.protected {
+		if strings.HasPrefix(protected, real+string(os.PathSeparator)) {
 			return protected, true
 		}
 	}

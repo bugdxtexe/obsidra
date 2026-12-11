@@ -13,6 +13,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"strings"
 	"sync"
@@ -121,8 +122,12 @@ func (e *Engine) signatures() []Signature {
 	sigs := parseSignatures(embeddedSignatures)
 	if e.path != "" {
 		if data, err := os.ReadFile(e.path); err == nil {
-			if parsed := parseSignatures(data); parsed != nil {
+			if parsed := parseSignatures(data); len(parsed) > 0 {
 				sigs = parsed
+			} else {
+				// GD-25: an empty/unparseable override must not disable
+				// detection — fall back to embedded and say so.
+				log.Printf("[honeydetect] signature override %s is empty or invalid; falling back to embedded library", e.path)
 			}
 		}
 	}
@@ -140,6 +145,17 @@ func parseSignatures(data []byte) []Signature {
 	if json.Unmarshal(data, &file) != nil {
 		return nil
 	}
+	// GD-25: clamp confidence into [0,1] at load — a signature file claiming
+	// 7.5 must not produce an out-of-contract score.
+	for i := range file.Signatures {
+		c := file.Signatures[i].Confidence
+		switch {
+		case !(c >= 0): // also catches NaN
+			file.Signatures[i].Confidence = 0
+		case c > 1:
+			file.Signatures[i].Confidence = 1
+		}
+	}
 	return file.Signatures
 }
 
@@ -154,6 +170,9 @@ func (e *Engine) Evaluate(v ServiceView) (score float64, evidence []string) {
 		if s.Confidence > score {
 			score = s.Confidence
 		}
+	}
+	if score > 1 {
+		score = 1 // GD-25 belt-and-braces; parseSignatures already clamps
 	}
 	return score, evidence
 }

@@ -110,6 +110,10 @@ func NewIMAP(cfg Config, client *http.Client) Mailbox {
 		if tr, ok := client.Transport.(*http.Transport); ok && tr != nil {
 			if tr.TLSClientConfig != nil {
 				m.tlsCfg = tr.TLSClientConfig.Clone()
+				// GD-21: never inherit InsecureSkipVerify from a caller HTTP
+				// transport (test fixtures set it for httptest CAs) — IMAP
+				// credentials must always verify the server certificate.
+				m.tlsCfg.InsecureSkipVerify = false
 				if m.tlsCfg.ServerName == "" {
 					m.tlsCfg.ServerName = cfg.IMAPHost
 				}

@@ -316,7 +316,9 @@ func (m *Manager) openSession(command, workDir string, env []string, rows, cols 
 	cmd.Dir = workDir
 	cmd.Env = withEnv(env)
 	if sb := SandboxFromEnv(env); sb != nil {
-		sb.apply(cmd)
+		if err := sb.apply(cmd); err != nil {
+			return nil, err // GD-14: fail closed, never spawn unconfined
+		}
 	}
 	ptmx, err := startPTY(cmd, rows, cols)
 	if err != nil {

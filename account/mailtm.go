@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"obsidra/requestpolicy"
@@ -106,6 +107,11 @@ func NewMailTM(cfg Config, client *http.Client) Mailbox {
 	if err == nil && (u.Scheme != "http" && u.Scheme != "https" || u.Host == "") {
 		err = fmt.Errorf("account: mail.tm base URL %q is not an absolute http(s) URL", base)
 	}
+	// GD-21: https only in production — the base carries the inbox bearer
+	// token, so plaintext http is allowed solely for loopback test servers.
+	if err == nil && u.Scheme == "http" && !isLoopbackHost(u.Hostname()) {
+		err = fmt.Errorf("account: mail.tm base URL %q must use https (http allowed only on loopback)", base)
+	}
 	c := http.DefaultClient
 	if client != nil {
 		c = client
@@ -115,6 +121,19 @@ func NewMailTM(cfg Config, client *http.Client) Mailbox {
 		return http.ErrUseLastResponse
 	}
 	return &mailTM{base: strings.TrimRight(base, "/"), baseErr: err, client: &inner, domain: cfg.MailTMDomain}
+}
+
+// isLoopbackHost reports whether host is localhost or a loopback IP
+// (trailing-dot FQDN forms normalized).
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
 }
 
 // CreateInbox provisions a mail.tm account. A caller-supplied Email or

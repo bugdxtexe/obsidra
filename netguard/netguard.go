@@ -6,10 +6,12 @@
 package netguard
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/url"
 	"strings"
+	"time"
 )
 
 // BlockedIP reports whether ip must not be reached, with a short reason.
@@ -50,6 +52,7 @@ func BlockedIP(ip net.IP) (string, bool) {
 // BlockedHost checks a literal host/IP or the special name localhost.
 func BlockedHost(host string) (string, bool) {
 	host = strings.TrimSpace(strings.ToLower(host))
+	host = strings.TrimSuffix(host, ".") // GD-12: 127.0.0.1. / localhost. resolve identically
 	host = strings.TrimSuffix(strings.TrimPrefix(host, "["), "]")
 	if host == "" {
 		return "", false
@@ -183,6 +186,57 @@ func CheckURL(raw string) error {
 // Policy is CheckURL in the shape the SDK's web tools take.
 func Policy(rawURL string) error { return CheckURL(rawURL) }
 
+// ValidatingDialContext returns a DialContext that closes the check-time /
+// dial-time DNS gap (GD-11): it resolves the host itself, refuses the dial
+// when ANY resolved address is BlockedIP (or the literal host is a blocked
+// name/IP alias), fails closed on resolution error or an empty result, and
+// dials a validated IP. A nil dialer uses a 30s-timeout net.Dialer. Wire it
+// as http.Transport.DialContext for direct fetches; for proxied fetches the
+// dial reaches the proxy, so target validation stays with Policy/redirect
+// checks and the proxy must enforce its own egress policy.
+func ValidatingDialContext(d *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if d == nil {
+		d = &net.Dialer{Timeout: 30 * time.Second}
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, fmt.Errorf("validating dial: bad address %q: %w", addr, err)
+		}
+		if reason, blocked := BlockedHost(host); blocked {
+			return nil, fmt.Errorf("refusing to dial %s: %s", host, reason)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			return d.DialContext(ctx, network, addr)
+		}
+		addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, fmt.Errorf("validating dial: resolve %s: %w", host, err)
+		}
+		if len(addrs) == 0 {
+			return nil, fmt.Errorf("validating dial: resolve %s: no addresses", host)
+		}
+		for _, a := range addrs {
+			if reason, blocked := BlockedIP(a.IP); blocked {
+				return nil, fmt.Errorf("refusing to dial %s: it resolves to %s (%s)", host, a.IP, reason)
+			}
+		}
+		var lastErr error
+		for _, a := range addrs {
+			target := net.JoinHostPort(a.IP.String(), port)
+			if a.Zone != "" {
+				target = net.JoinHostPort(a.IP.String()+"%"+a.Zone, port)
+			}
+			conn, derr := d.DialContext(ctx, network, target)
+			if derr == nil {
+				return conn, nil
+			}
+			lastErr = derr
+		}
+		return nil, lastErr
+	}
+}
+
 // CheckURLScoped is CheckURL with an explicit task-scope allowance. The hard blocks
 // (loopback, link-local, multicast, unspecified, carrier-grade NAT and metadata) stay
 // unconditional: an authorized lab target is private-network, but it is never the
@@ -198,7 +252,7 @@ func CheckURLScoped(raw string, allowHost func(string) bool, allowNets []*net.IP
 		return fmt.Errorf("unsupported scheme %q: only http and https are allowed", u.Scheme)
 	}
 	host := u.Hostname()
-	if host == "localhost" || strings.HasSuffix(strings.ToLower(host), ".localhost") {
+	if h := strings.TrimSuffix(strings.ToLower(host), "."); h == "localhost" || strings.HasSuffix(h, ".localhost") {
 		return fmt.Errorf("refusing to reach %s: localhost", host)
 	}
 	allowedIP := func(ip net.IP) bool {
