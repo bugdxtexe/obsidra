@@ -5,6 +5,21 @@ export function cn(...inputs: ClassValue[]) {
   return twMerge(clsx(inputs));
 }
 
+// Only http(s) URLs are safe to render as a link href. Target-influenced
+// values (asset URLs, …) must be shown as plain text when this returns null
+// instead of becoming a clickable javascript:/data: URL.
+export function safeHttpUrl(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  try {
+    const { protocol } = new URL(trimmed);
+    return protocol === "http:" || protocol === "https:" ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
 // Helper for Sheet/Dialog onInteractOutside close decisions.
 //
 // Background: Radix overlays inside a sheet (Select dropdown, DropdownMenu, Popover, etc.) portal outside

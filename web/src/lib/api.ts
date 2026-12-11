@@ -148,11 +148,22 @@ function getToken(): string | null {
   return localStorage.getItem("obsidra_token");
 }
 
+// Single-flight: a burst of concurrent 401s (pollers + in-flight requests)
+// must clear the token and redirect once, not race repeated navigations.
+// Reset on any successful response — that includes the login response,
+// which flows through http() below before the caller stores the token.
+let unauthorizedRedirecting = false;
+
+function resetUnauthorizedRedirect(): void {
+  unauthorizedRedirecting = false;
+}
+
 function handleUnauthorized(): never {
-  if (typeof window !== "undefined") {
+  if (typeof window !== "undefined" && !unauthorizedRedirecting) {
+    unauthorizedRedirecting = true;
     localStorage.removeItem("obsidra_token");
     document.cookie = "obsidra_token=; path=/; max-age=0";
-    window.location.href = "/login";
+    window.location.replace("/login");
   }
   throw new Error("Unauthorized");
 }
@@ -194,6 +205,7 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
     const fallback = `${init?.method ?? "GET"} ${path}: ${r.status}`;
     throw new Error(await extractErrorMessage(r, fallback));
   }
+  resetUnauthorizedRedirect();
   if (r.status === 204) return undefined as T;
   return r.json();
 }

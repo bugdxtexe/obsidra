@@ -51,6 +51,63 @@ describe("parseEvidence", () => {
     assert.ok(model.endpoints.every((endpoint) => !endpoint.url.includes("undefined")));
   });
 
+  it("renders only the ids, times and statuses present in a variant incident", () => {
+    const variant = queueEvidence
+      .replaceAll("68655..68660", "99055..99060")
+      .replaceAll("68660", "99060")
+      .replaceAll("68661", "99061")
+      .replaceAll("68655", "99055")
+      .replaceAll("06:31:09Z", "11:12:13Z")
+      .replaceAll("06:31:40Z", "11:12:44Z")
+      .replaceAll("06:33:25Z", "11:14:29Z")
+      .replaceAll('"stream_id":6733', '"stream_id":8844')
+      .replaceAll('"client_code":200', '"client_code":201')
+      .replaceAll("(anonymous) -> 200", "(anonymous) -> 403");
+    const model = parseEvidence(variant);
+
+    assert.equal(model.retryQueueId, "99061");
+    assert.deepEqual(model.queueIds, ["99055", "99056", "99057", "99058", "99059", "99060"]);
+    assert.equal(model.steps[0].time, "11:12:13Z");
+    assert.ok(model.steps[0].response.includes("user 99060"), model.steps[0].response);
+    assert.equal(model.steps[2].time, "11:12:44Z");
+    assert.ok(model.steps[2].response.includes("stream 8844"), model.steps[2].response);
+    assert.ok(model.steps[2].response.includes("client 201"), model.steps[2].response);
+    assert.equal(model.steps[3].time, "11:14:29Z");
+    assert.ok(model.steps[3].request.includes("99061"), model.steps[3].request);
+    assert.equal(model.steps[4].response, "HTTP 403 · TURN credentials exposed");
+
+    const rendered = JSON.stringify(model.steps.map(({ raw: _raw, ...step }) => step));
+    for (const hardcoded of ["06:31:09Z", "06:31:40Z", "06:33:25Z", "68660", "68661", "6733"]) {
+      assert.ok(!rendered.includes(hardcoded), `steps must not contain hardcoded ${hardcoded}`);
+    }
+  });
+
+  it("omits fields the raw evidence does not contain instead of inventing them", () => {
+    const sparse = queueEvidence
+      .replaceAll('"user_id":68660,', "")
+      .replaceAll('"user_id":68661,', "")
+      .replace('"stream_id":6733,', "")
+      .replace('"client_code":200', "")
+      .replace('"wait_listed_user_id":68661', '"wait_listed_user_id_x":68661')
+      .replaceAll("06:31:09Z", "")
+      .replaceAll("06:31:40Z", "")
+      .replaceAll("06:33:21Z", "")
+      .replaceAll("06:33:25Z", "")
+      .replace("(anonymous) -> 200", "(anonymous) ->");
+    const model = parseEvidence(sparse);
+
+    assert.equal(model.retryQueueId, undefined);
+    assert.equal(model.anonymousStatus, undefined);
+    assert.equal(model.steps[0].time, undefined);
+    assert.ok(!model.steps[0].response.includes("user "), model.steps[0].response);
+    assert.equal(model.steps[2].time, undefined);
+    assert.ok(!model.steps[2].response.includes("stream"), model.steps[2].response);
+    assert.ok(!model.steps[2].response.includes("client"), model.steps[2].response);
+    assert.equal(model.steps[3].time, undefined);
+    assert.equal(model.steps[3].request, undefined);
+    assert.ok(!model.steps[4].response.includes("200"), model.steps[4].response);
+  });
+
   it("falls back to a readable generic model for other evidence", () => {
     const model = parseEvidence("First observation.\n\nSecond observation without a request or response.");
 

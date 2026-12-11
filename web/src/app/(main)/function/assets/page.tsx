@@ -63,7 +63,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { api } from "@/lib/api";
 import { parseCompanyScopeText } from "@/lib/company-scope";
 import type { Asset, Company, CompanyScopeRule } from "@/lib/types";
-import { cn } from "@/lib/utils";
+import { cn, safeHttpUrl } from "@/lib/utils";
 
 const METHOD_COLOR: Record<string, string> = {
   GET: "border-emerald-400/40 bg-emerald-500/12 text-emerald-700 shadow-[0_0_10px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
@@ -684,15 +684,20 @@ export default function AssetsPage() {
               const svc = a.service_name || (isHttp ? "http" : "") || a.service_type || "";
               let domainCell: React.ReactNode = "n/a";
               if (isHttp && a.url) {
-                domainCell = (
+                // a.url is target-influenced: only http(s) becomes a link,
+                // anything else renders as plain text.
+                const safeUrl = safeHttpUrl(a.url);
+                domainCell = safeUrl ? (
                   <a
-                    href={a.url}
+                    href={safeUrl}
                     target="_blank"
                     rel="noreferrer"
                     className="text-blue-600 hover:underline dark:text-blue-400"
                   >
                     {a.domain || a.url}
                   </a>
+                ) : (
+                  a.domain || a.url
                 );
               } else if (a.domain) {
                 domainCell = a.domain;

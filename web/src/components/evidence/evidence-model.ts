@@ -149,8 +149,34 @@ function parseQueueEvidence(raw: string): EvidenceModel {
     : [];
   const primaryMachine = raw.match(/"uid"\s*:\s*"([0-9a-f-]{20,})"/i)?.[1];
   const connectionLink = raw.match(/"connection_link"\s*:\s*"([^"]+)"/i)?.[1];
-  const socket = raw.match(/wss:\/\/[^\s]+/i)?.[0] ?? "";
+  const socket = raw.match(/wss:\/\/[^\s]+/i)?.[0].replace(/["',]+$/, "");
   const impactEndpoint = raw.match(/Impact:\s*GET\s+(https?:\/\/[^\s]+)/i)?.[1];
+
+  // Step details come only from the raw text above: a field that is not
+  // present stays undefined (the viewer omits it) instead of falling back
+  // to a previous incident's value.
+  const queuedAt =
+    raw.match(/\((\d{2}:\d{2}:\d{2}Z)[^)]*total_capacity/i)?.[1] ?? raw.match(/(\d{2}:\d{2}:\d{2}Z)/)?.[1];
+  const queuedStatus = raw.match(/HTTP\s+(\d{3})/i)?.[1];
+  const queuedUserId = raw.match(/"user_id"\s*:\s*(\d+)/)?.[1];
+  const queuedParts = [
+    queuedStatus ? `HTTP ${queuedStatus}` : undefined,
+    /"action"\s*:\s*"wait_listed"/i.test(raw) ? "wait_listed" : undefined,
+    queuedUserId ? `user ${queuedUserId}` : undefined,
+  ].filter((part): part is string => part !== undefined);
+  const promotionTimes = [...raw.matchAll(/(\d{2}:\d{2}:\d{2}Z)[^\n]*connect_stream_data/gi)].map((m) => m[1]);
+  const machineStatus = raw.match(/"status"\s*:\s*"([^"]+)"/i)?.[1];
+  const friendlyStatus = raw.match(/"friendly_status"\s*:\s*"([^"]+)"/i)?.[1];
+  const streamId = raw.match(/"stream_id"\s*:\s*(\d+)/i)?.[1];
+  const clientCode = raw.match(/"client_code"\s*:\s*(\d+)/i)?.[1];
+  const promotionParts = [
+    machineStatus && friendlyStatus ? `${machineStatus} / ${friendlyStatus}` : (machineStatus ?? friendlyStatus),
+    streamId ? `stream ${streamId}` : undefined,
+    clientCode ? `client ${clientCode}` : undefined,
+  ].filter((part): part is string => part !== undefined);
+  let impactResponse: string | undefined;
+  if (anonymousStatus) impactResponse = `HTTP ${anonymousStatus} · TURN credentials exposed`;
+  else if (impactEndpoint) impactResponse = "TURN credentials exposed";
 
   const steps: EvidenceStep[] = [
     {
@@ -158,9 +184,9 @@ function parseQueueEvidence(raw: string): EvidenceModel {
       actor: "Victim",
       title: "Victim is placed in the queue",
       summary: "The stream is at capacity. The victim receives a sequential waitlist ID.",
-      request: "POST /api/v1/streams/connect",
-      response: "HTTP 400 · wait_listed · user 68660",
-      time: "06:31:09Z",
+      request: raw.match(/\bPOST\s+\/[^\s{]+/i)?.[0],
+      response: queuedParts.length > 0 ? queuedParts.join(" · ") : undefined,
+      time: queuedAt,
       raw: lines.slice(0, 1),
     },
     {
@@ -168,7 +194,7 @@ function parseQueueEvidence(raw: string): EvidenceModel {
       actor: "Attacker",
       title: "Cookie-less attacker subscribes to the victim’s queue ID",
       summary: "Only the guessed integer and an Origin header are required. No account or connect request is used.",
-      request: `WSS ${socket}`,
+      request: socket ? `WSS ${socket}` : undefined,
       response: "Subscription accepted · waiting frames received",
       raw: lines.slice(1, 3),
     },
@@ -177,8 +203,8 @@ function parseQueueEvidence(raw: string): EvidenceModel {
       actor: "System",
       title: "The victim’s machine assignment is sent to the attacker",
       summary: "Queue promotion discloses the connection link, machine UID, stream metadata, and ready state.",
-      response: "running / ready · stream 6733 · client 200",
-      time: "06:31:40Z",
+      response: promotionParts.length > 0 ? promotionParts.join(" · ") : undefined,
+      time: promotionTimes[0],
       machineUid: primaryMachine,
       connectionLink,
       raw: lines.slice(3, 4),
@@ -188,9 +214,9 @@ function parseQueueEvidence(raw: string): EvidenceModel {
       actor: "Victim + attacker",
       title: "A victim retry exposes a second, different machine",
       summary: "The attacker pre-subscribed to the next guessed ID before the victim process retried.",
-      request: `connect · wait_listed_user_id ${retryQueueId ?? "68661"}`,
+      request: retryQueueId ? `connect · wait_listed_user_id ${retryQueueId}` : undefined,
       response: "Second machine assigned · running / ready",
-      time: "06:33:25Z",
+      time: promotionTimes[1],
       raw: lines.slice(4, 7),
     },
     {
@@ -199,7 +225,7 @@ function parseQueueEvidence(raw: string): EvidenceModel {
       title: "The machine UID yields live TURN credentials anonymously",
       summary: "The guessed queue ID leads to a live victim-assigned machine and its media-plane credentials.",
       request: impactEndpoint ? `GET ${impactEndpoint}` : undefined,
-      response: `HTTP ${anonymousStatus ?? 200} · TURN credentials exposed`,
+      response: impactResponse,
       raw: lines.slice(8, 9),
     },
   ];

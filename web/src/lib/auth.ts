@@ -1,6 +1,13 @@
 const TOKEN_KEY = "obsidra_token";
 const COOKIE_MAX_AGE = 7 * 24 * 60 * 60; // 7 days (seconds)
 
+// JWT segments are base64url without padding; atob requires padded base64
+// (a segment length mod 4 of 1 stays invalid and atob throws, as it should).
+export function decodeBase64Url(segment: string): string {
+  const base64 = segment.replace(/-/g, "+").replace(/_/g, "/");
+  return atob(base64 + "=".repeat((4 - (base64.length % 4)) % 4));
+}
+
 export interface CurrentUser {
   id: string;
   name: string;
@@ -35,8 +42,7 @@ export const auth = {
     try {
       const parts = token.split(".");
       if (parts.length !== 3) return null;
-      // base64url → base64
-      const payload = JSON.parse(atob(parts[1].replace(/-/g, "+").replace(/_/g, "/")));
+      const payload = JSON.parse(decodeBase64Url(parts[1]));
       const username: string = payload.sub ?? "Obsidra";
       return { id: "1", name: username, username, email: "", avatar: "", role: "operator" };
     } catch {
