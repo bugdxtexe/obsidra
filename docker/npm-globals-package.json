@@ -1,0 +1,12 @@
+{
+  "name": "obsidra-npm-globals",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Lockfile-closure manifest for the four pinned npm globals in Dockerfile (IN-23 pass-5). Direct deps are exact registry tarball URLs; transitive closure is frozen in package-lock.json.",
+  "dependencies": {
+    "@playwright/mcp": "https://registry.npmjs.org/@playwright/mcp/-/mcp-0.0.83.tgz",
+    "@playwright/cli": "https://registry.npmjs.org/@playwright/cli/-/cli-0.1.24.tgz",
+    "playwright": "https://registry.npmjs.org/playwright/-/playwright-1.64.0-alpha-1790635538000.tgz",
+    "@mobilenext/mobile-mcp": "https://registry.npmjs.org/@mobilenext/mobile-mcp/-/mobile-mcp-1.0.20.tgz"
+  }
+}

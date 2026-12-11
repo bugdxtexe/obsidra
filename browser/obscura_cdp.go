@@ -70,7 +70,7 @@ func (b *ObscuraCDPBackend) Start(ctx context.Context, cfg SessionConfig) (Sessi
 	if err := validateSessionConfig(cfg, sessionConfigRequirements{cdpBearer: true}); err != nil {
 		return nil, err
 	}
-	version, err := b.fetchVersion(ctx, b.endpointFor(cfg), cfg.BearerCDP, cfg.HostOverride)
+	version, err := b.fetchVersionWithRetry(ctx, b.endpointFor(cfg), cfg.BearerCDP, cfg.HostOverride)
 	if err != nil {
 		return nil, err
 	}
@@ -153,6 +153,39 @@ func rewriteDialAddress(wsURL string, dialed *url.URL) (string, error) {
 	}
 	parsed.Host = dialed.Host
 	return parsed.String(), nil
+}
+
+// fetchVersionWithRetry retries transient discovery failures for up to ~15s.
+// The published-port launch path has no launcher readiness wait (only the
+// shared-network path polls waitReady), so the engine can still be starting
+// — socket accepting/EOF/503 — when the first probe lands; a single-shot
+// probe raced that window and failed otherwise healthy launches. Auth
+// failures are never retried.
+func (b *ObscuraCDPBackend) fetchVersionWithRetry(ctx context.Context, base *url.URL, bearer, hostOverride string) (cdpVersionInfo, error) {
+	deadline := time.Now().Add(15 * time.Second)
+	backoff := 200 * time.Millisecond
+	var lastErr error
+	for {
+		info, err := b.fetchVersion(ctx, base, bearer, hostOverride)
+		if err == nil {
+			return info, nil
+		}
+		if errors.Is(err, ErrCDPUnauthorized) {
+			return cdpVersionInfo{}, err
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			return cdpVersionInfo{}, lastErr
+		}
+		select {
+		case <-ctx.Done():
+			return cdpVersionInfo{}, ctx.Err()
+		case <-time.After(backoff):
+		}
+		if backoff < time.Second {
+			backoff *= 2
+		}
+	}
 }
 
 // fetchVersion performs the bearer-authenticated /json/version discovery.

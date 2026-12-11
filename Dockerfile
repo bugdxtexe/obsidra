@@ -57,7 +57,7 @@ ARG TARGETARCH
 # key is fetched to a file, its fingerprint is verified against the pinned
 # value (enforced at build time), dearmored into a keyring, and nodejs comes
 # from the signed-by apt repo like any other package.
-ARG NODESOURCE_KEY_FINGERPRINT=6F71F525282841EEDAF851B42F59B5F9B1BE0B4
+ARG NODESOURCE_KEY_FINGERPRINT=6F71F525282841EEDAF851B42F59B5F99B1BE0B4
 RUN apt-get update && apt-get install -y --no-install-recommends \
       ca-certificates curl gnupg ripgrep wget vim git jq unzip \
       dnsutils iputils-ping netcat-openbsd inetutils-telnet whois nmap \
@@ -69,34 +69,36 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && echo "deb [signed-by=/usr/share/keyrings/nodesource.gpg] https://deb.nodesource.com/node_20.x nodistro main" > /etc/apt/sources.list.d/nodesource.list \
     && apt-get update && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*
-# Preinstall Playwright MCP and CLI (globally) so runtime no longer downloads them via npx.
-# All three packages are pinned to exact versions so the browser runtime is reproducible across builds.
-# @playwright/mcp: the browser MCP is just `npx @playwright/mcp` (already installed globally, no npx download needed).
-# @playwright/cli: provides playwright-cli; --help is run afterwards to verify it is executable.
-# Then install playwright (browser management); --with-deps provisions chromium and its system dependencies,
-# so the container's MCP/CLI works on first start without downloading a browser.
-# IN-23 pass-4: tarballs are downloaded from registry.npmjs.org and sha256-verified
-# (`sha256sum -c`) before `npm install -g <tarball>`, mirroring the Docker CLI /
-# jadx pins below. Each *_SHA256 was computed 2026-12-12 from the downloaded
-# tarball after its sha512 (dist.integrity) and sha1 (dist.shasum) were verified
-# against https://registry.npmjs.org/<pkg>/<version> metadata; recompute both
-# when bumping a version. (npm has no `--integrity` install flag — verified
-# absent from npm 11's help — hence the tarball+checksum pattern.) Transitive
-# dependencies are still resolved by npm from the registry at build time.
-ARG PLAYWRIGHT_MCP_VERSION=0.0.83
-ARG PLAYWRIGHT_MCP_SHA256=f0014a13361b1ee2d8607a4e187868ab9a6e8ac637dbcd66e4af43f738d0c8cb
-ARG PLAYWRIGHT_CLI_VERSION=0.1.24
-ARG PLAYWRIGHT_CLI_SHA256=3423d619cb25c9666f835ef5e9c9d3aad5a1969594f554e563460ff3d65d43ff
-ARG PLAYWRIGHT_VERSION=1.64.0-alpha-1790635538000
-ARG PLAYWRIGHT_SHA256=436022a21e7a7c34436970fe04ab3fccae87a5045d3ed5af3f66c6e3ba377ee8
-RUN curl -fsSL "https://registry.npmjs.org/@playwright/mcp/-/mcp-${PLAYWRIGHT_MCP_VERSION}.tgz" -o /tmp/mcp.tgz \
-    && printf '%s  %s\n' "${PLAYWRIGHT_MCP_SHA256}" /tmp/mcp.tgz | sha256sum -c - \
-    && curl -fsSL "https://registry.npmjs.org/@playwright/cli/-/cli-${PLAYWRIGHT_CLI_VERSION}.tgz" -o /tmp/cli.tgz \
-    && printf '%s  %s\n' "${PLAYWRIGHT_CLI_SHA256}" /tmp/cli.tgz | sha256sum -c - \
-    && curl -fsSL "https://registry.npmjs.org/playwright/-/playwright-${PLAYWRIGHT_VERSION}.tgz" -o /tmp/playwright.tgz \
-    && printf '%s  %s\n' "${PLAYWRIGHT_SHA256}" /tmp/playwright.tgz | sha256sum -c - \
-    && npm install -g /tmp/mcp.tgz /tmp/cli.tgz /tmp/playwright.tgz \
-    && rm -f /tmp/mcp.tgz /tmp/cli.tgz /tmp/playwright.tgz \
+# Preinstall Playwright MCP/CLI, playwright and mobile-mcp (globally) so
+# runtime no longer downloads them via npx; --with-deps provisions chromium
+# and its system dependencies, so the container's MCP/CLI works on first
+# start without downloading a browser.
+# IN-23 pass-5: the four globals and their FULL transitive closure are frozen
+# in docker/npm-globals-package.json + docker/npm-globals-lock.json
+# (lockfileVersion 3, 142 entries, generated 2026-12-12 with
+# `npm install --package-lock-only --ignore-scripts` from the exact tarball
+# URLs in the manifest, node v24.21.0/npm 11.19.0; every entry carries a
+# registry sha512 integrity that `npm ci` verifies). `npm ci -g` does not
+# exist (ECIGLOBAL) and `npm ci --prefix <dir>` reads manifests from the
+# prefix and fails its sync check unless the directory basename matches the
+# package name, so the install stages the lock in /opt/npm-globals, copies
+# the tree into the real global root ($(npm root -g)) and links the four
+# bins into $(npm prefix -g)/bin — the same layout `npm install -g`
+# produced, including /usr/lib/node_modules/playwright, which server JS
+# require()s by absolute path. Bump versions by regenerating both files
+# together (never edit the lock by hand); direct deps stay exact tarball
+# URLs in the manifest. The staged manifests stay in the image as provenance.
+COPY docker/npm-globals-package.json /opt/npm-globals/package.json
+COPY docker/npm-globals-lock.json /opt/npm-globals/package-lock.json
+RUN cd /opt/npm-globals \
+    && npm ci --no-audit --no-fund \
+    && GLOBAL_ROOT="$(npm root -g)" && GLOBAL_BIN="$(npm prefix -g)/bin" \
+    && mkdir -p "$GLOBAL_ROOT" "$GLOBAL_BIN" \
+    && cp -a node_modules/. "$GLOBAL_ROOT/" \
+    && rm -rf node_modules \
+    && for b in playwright playwright-cli playwright-mcp mcp-server-mobile; do \
+         test -e "$GLOBAL_ROOT/.bin/$b" || { echo "missing bin $b after npm ci" >&2; exit 1; }; \
+         ln -sfn "$GLOBAL_ROOT/.bin/$b" "$GLOBAL_BIN/$b"; done \
     && playwright-cli --help \
     && playwright install --with-deps chromium \
     && rm -rf /var/lib/apt/lists/*
@@ -167,17 +169,12 @@ RUN mkdir -p /usr/local/share && mv /usr/local/bin/obsidra-tools.txt /usr/local/
 # devices); apksigner/zipalign complete the APK repack path; frida-tools/objection
 # provide runtime hooks and TLS-unpinning for authorized test builds; mobile-mcp is
 # the device-automation MCP server the android-pentesting skill unlocks on demand.
-# IN-23 pass-4: same tarball+sha256sum pattern as the Playwright globals above
-# (registry dist.integrity sha512 + dist.shasum verified 2026-12-12).
-ARG MOBILE_MCP_VERSION=1.0.20
-ARG MOBILE_MCP_SHA256=1b94d93981638a7a1d453b745f9b08cef9cfa52568209ba64670cbe1af65bb51
+# IN-23 pass-5: mobile-mcp itself is installed with the Playwright globals
+# from the pinned lockfile above; this layer only adds the android host
+# tools and verifies the linked binary runs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
       adb apksigner zipalign \
     && rm -rf /var/lib/apt/lists/* \
-    && curl -fsSL "https://registry.npmjs.org/@mobilenext/mobile-mcp/-/mobile-mcp-${MOBILE_MCP_VERSION}.tgz" -o /tmp/mobile-mcp.tgz \
-    && printf '%s  %s\n' "${MOBILE_MCP_SHA256}" /tmp/mobile-mcp.tgz | sha256sum -c - \
-    && npm install -g /tmp/mobile-mcp.tgz \
-    && rm -f /tmp/mobile-mcp.tgz \
     && adb version | head -1 \
     && mcp-server-mobile --version
 
