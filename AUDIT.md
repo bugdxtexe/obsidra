@@ -115,13 +115,35 @@ and the intermittent full-suite `panic: assignment to entry in nil map` at `Plan
 recon, server (**full suite green**, 194s; insight board tests skip on the shared dev DB by design);
 misc batch PASS (llmpool…account clean-env); node 299/299 + `tsc --noEmit` clean; python
 device-agent 34 + interactsh 4 OK. Red→green spot-checked fresh (TR-11, SV-1).
-**Still deferred (explicit):** SV-4 dedup-key/outbox (at-least-once documented), SV-5 residual bare
-`Goal` readers, AG-1 server re-drive DONE (exported wrapper + triage call), AG-4 proof-role URL
-seam, AG-10 paged Edges API, DB-11 Result-variant wiring at server/agent call sites, DB-3 remaining
-ownerless `SetNodeState(goal)` (intentional), TR-8 flock no-op off-unix, TR-13 main-recorder policy
-cleanup on task end, GD-15 write-side TOCTOU, FE-6 remaining ~40 poll sites (pattern documented),
-FE-3 intent-mapping regex fallback (warned), IN-4 proxy digest/live-smoke, IN-23 pip-hash closure
-+ tarball checksums, XC-12 (CI warning only).
+**Pass 3 (better-brief: reproduce-first + external verification):** SV-4 scheduler outbox shipped
+(schema v49 `scheduler_events` + enqueue/fire/mark/replay wiring; crash between enqueue and fire no
+longer loses events), SV-5 residual `Goal` readers routed via snapshot accessors (mcp_server's
+db.Task row read documented intentional), AG-4 proof-role fingerprint resolver seam + server wiring
+(`SetTrafficURLResolver` via traffic store), AG-10 `EdgesPage` cursor API + paged cold-graph load,
+DB-11 wired at traffic_discovery/mobile_tools/tools_surface with aggregated drop reasons, TR-8 real
+Windows flock (`LockFileEx`, `GOOS=windows` build/vet/test-compile ✓; runtime needs a Windows host),
+TR-13 per-task host-policy provenance (per-host entry lists merged on read) + teardown cleanup wired
+(StopTask + DeleteTask), GD-15 write-side TOCTOU closed (`O_NOFOLLOW` writes incl. MultiEdit;
+parent-dir swaps + windows fallback race documented), XC-12 material sites fixed in db (44) + server
+(8; scopes/tool-masking/conversation/screenshot/js-deep-re now log), FE-6 all fetch-driven polls
+migrated (31 raw sites → 7 intentional local ticks, guard test), FE-3 backend emit (audit-JSONB
+`intent_id`/`session_key` → pending/approval rows, no migration; client structured-first),
+IN-4 socket-proxy digest-pinned (`0.2.0@sha256:083bd0ed…`) + live smoke through the proxy
+(create/start/logs fast; `docker run` attach slow via 0.2.0 — launcher path unaffected, EXEC correctly
+403), IN-23 pip `--require-hashes` full closure (65 artifacts verified both arches in containers) +
+tarball sha256 pins (docker CLI from published `.tgz.sha256`; jadx/apktool locally computed — upstream
+publishes none). Verification (fresh): build/vet/GOOS=windows build exit 0; PG suites PASS — db
+(v49 migration), server (full suite), agent, guard, intercept, traffic batch, misc batch; node
+303/303 + `tsc --noEmit` clean; python 34 + 4 OK. Red→green spot-checked (TR-11, SV-1, purge, expOnly,
+todoFor).
+**Still deferred (explicit, pass-3 residuals):** SV-4 fired-row retention/GC + fire→mark duplicate
+window (at-least-once documented), AG-10 src-granular cursor caveat (>5000 edges from one src can
+skip a remainder; page size mitigates), DB-11 wholly-internal callers beyond the three wired sites,
+TR-8 runtime verification on a Windows host + plan9-class GOOS (sqlite dep blocks anyway),
+GD-15 parent-dir component swaps (needs openat2-style resolution), XC-12 remaining ~46 discards
+(31 db json-decodes need a deliberate policy; server json-decodes likewise), FE-6 program-feed store
+internals (adapter shipped), IN-4 docker-run attach latency via proxy 0.2.0, IN-23 npm globals
+version-only + no full image build in this environment (hashes verified at download/container level).
 
 ---
 
