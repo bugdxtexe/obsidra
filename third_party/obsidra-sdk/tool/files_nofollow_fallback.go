@@ -8,13 +8,13 @@ import (
 )
 
 // openFileRooted is the non-unix fallback (windows has no O_NOFOLLOW open
-// flag and no openat2): the root argument is accepted for signature parity
-// with the linux implementation but cannot anchor the open here. When
-// noFollowFinal is set, an Lstat check refuses a pre-planted final-component
-// symlink. Documented residual: a symlink swapped in between the Lstat and
-// the open is still followed on this platform — the check-to-open window
-// that O_NOFOLLOW closes on unix remains open here, as does the
-// parent-directory swap window (see files_nofollow_unix.go).
+// flag, no openat2, and no fd-walk parity with the linux/darwin rooted
+// opens — the root argument is accepted only for signature parity and
+// cannot anchor the open here). When noFollowFinal is set, an Lstat check
+// refuses a pre-planted final-component symlink. Documented residual: a
+// symlink swapped in between the Lstat and the open is still followed on
+// this platform — the check-to-open window that O_NOFOLLOW closes on unix
+// remains open here, as does the parent-directory swap window.
 func openFileRooted(path string, flag int, perm os.FileMode, _ string, noFollowFinal bool) (*os.File, error) {
 	if noFollowFinal {
 		if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {

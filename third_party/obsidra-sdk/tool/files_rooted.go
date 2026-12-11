@@ -26,10 +26,11 @@ func sandboxRoot(tc *ToolContext) string {
 // uses), so a root spelled through a symlinked prefix (e.g. /tmp) still
 // matches targets spelled through the real prefix, and a target whose
 // existing prefix resolves outside the root is refused here — before any
-// syscall. The linux openat2 layer re-checks confinement in-kernel
-// (RESOLVE_BENEATH) against a swap landing between this computation and the
-// open; this function also guarantees the returned rel never starts with
-// "..", which the kernel-side check is not relied on for.
+// syscall. The platform rooted-open layers re-check confinement against a
+// swap landing between this computation and the open (linux: openat2
+// RESOLVE_BENEATH in-kernel; darwin: fd-walk from the root fd with
+// per-component O_NOFOLLOW); this function also guarantees the returned rel
+// never starts with "..", which those checks are not relied on for.
 func relBeneathRoot(root, target string) (string, error) {
 	return relFromRealRoot(root, target, realPathLite(target))
 }

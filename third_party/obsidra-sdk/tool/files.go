@@ -20,9 +20,11 @@ import (
 //
 // Honest limit: a parent swap that lands BEFORE the open and persists
 // through this check passes SameFile, because Stat follows the same swapped
-// path the open did. On linux the rooted open (openReadRooted → openat2
-// RESOLVE_BENEATH) closes that pre-open window in-kernel; on other platforms
-// and unrooted calls it remains the documented residual.
+// path the open did. The rooted open closes that pre-open window on linux
+// (openat2 RESOLVE_BENEATH, in-kernel) and on darwin (fd-walk from the root
+// fd, per-component O_NOFOLLOW + containment-checked symlink resolution);
+// on windows (Lstat fallback, no fd-walk parity) and unrooted calls it
+// remains the documented residual.
 func verifyOpenedMatchesPath(f *os.File, path string) error {
 	opened, err := f.Stat()
 	if err != nil {
@@ -47,11 +49,12 @@ func openRead(path string) ([]byte, error) {
 }
 
 // openReadRooted is openRead anchored at the sandbox root when one is known:
-// on linux the open is openat2(RESOLVE_BENEATH) relative to the root fd, so
-// a parent symlink swapped in after resolvePathE cannot redirect the read
-// outside the root. A final-component symlink is followed only while it
-// resolves beneath the root (reads keep their historical semantics there);
-// on non-linux platforms it degrades to the plain open.
+// on linux the open is openat2(RESOLVE_BENEATH) relative to the root fd, and
+// on darwin an fd-walk from the root fd, so a parent symlink swapped in
+// after resolvePathE cannot redirect the read outside the root. A
+// final-component symlink is followed only while it resolves beneath the
+// root (reads keep their historical semantics there); on windows it
+// degrades to the plain open (no fd-walk parity).
 func openReadRooted(path, root string) ([]byte, error) {
 	f, err := openFileRooted(path, os.O_RDONLY, 0o644, root, false)
 	if err != nil {
@@ -73,10 +76,11 @@ func openFileNoFollow(path string, flag int, perm os.FileMode) (*os.File, error)
 
 // openFileNoFollowRooted is openFileNoFollow anchored at the sandbox root
 // when one is known: on linux the open is openat2(RESOLVE_BENEATH) relative
-// to the root fd with O_NOFOLLOW, so neither a final-component symlink nor a
+// to the root fd with O_NOFOLLOW, and on darwin an fd-walk from the root fd
+// with O_NOFOLLOW per component, so neither a final-component symlink nor a
 // parent-directory symlink swapped in after resolvePathE can redirect the
-// open outside the root. On non-linux platforms the root cannot anchor the
-// open and this degrades to the final-component-only protection.
+// open outside the root. On windows the root cannot anchor the open and
+// this degrades to the Lstat final-component check.
 func openFileNoFollowRooted(path string, flag int, perm os.FileMode, root string) (*os.File, error) {
 	return openFileRooted(path, flag, perm, root, true)
 }
@@ -93,10 +97,11 @@ func writeFileNoFollow(path string, data []byte, perm os.FileMode) error {
 
 // writeFileNoFollowRooted is writeFileNoFollow anchored at the sandbox root
 // when one is known (linux: openat2 RESOLVE_BENEATH + O_NOFOLLOW — parent
-// swaps escaping the root are refused in the same syscall as the open).
-// Residual on non-linux platforms and pre-openat2 kernels: parent-dir
-// component swaps after resolvePathE remain possible; a pre-planted
-// escaping parent symlink is still refused earlier by resolvePathE.
+// swaps escaping the root are refused in the same syscall as the open;
+// darwin: fd-walk from the root fd, escaping symlink components refused).
+// Residual on windows and pre-openat2 kernels: parent-dir component swaps
+// after resolvePathE remain possible; a pre-planted escaping parent symlink
+// is still refused earlier by resolvePathE.
 func writeFileNoFollowRooted(path string, data []byte, perm os.FileMode, root string) error {
 	f, err := openFileNoFollowRooted(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm, root)
 	if err != nil {
@@ -292,8 +297,8 @@ func runWrite(_ context.Context, input json.RawMessage, tc *ToolContext) (Result
 	if dir := filepath.Dir(path); dir != "" {
 		// Residual: MkdirAll is path-based — a parent swapped to an escaping
 		// symlink between resolvePathE and here could create directories
-		// outside the root. The file open below is root-anchored on linux
-		// and refuses the escape, so no file content lands outside; only
+		// outside the root. The file open below is root-anchored on
+		// linux/darwin and refuses the escape, so no file content lands outside; only
 		// empty 0700 directories could be created (pre-planted escaping
 		// parents are refused by resolvePathE before this point).
 		if err := os.MkdirAll(dir, 0o700); err != nil {
