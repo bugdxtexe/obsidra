@@ -749,7 +749,11 @@ func TestObsidraTestAccountDenialIsCachedAgainstRetryLoops(t *testing.T) {
 		approvals++
 		return acperm.Denied("engagement authorization was not granted")
 	}
-	raw := `{"action":"get","id":"denial-cache-probe","reveal":true}`
+	// Unique ids per run: the denial cache is process-global with a 3-minute
+	// TTL, so a fixed id leaks iteration 1's denial into iteration 2 under
+	// `go test -count=N` (approvals would stay 0 on the first call).
+	probeID := fmt.Sprintf("denial-cache-probe-%d", time.Now().UnixNano())
+	raw := fmt.Sprintf(`{"action":"get","id":%q,"reveal":true}`, probeID)
 	first := callAccountTool(t, coreTool, raw)
 	if !first.IsError || approvals != 1 {
 		t.Fatalf("first denied call: approvals=%d result=%+v", approvals, first)
@@ -765,7 +769,7 @@ func TestObsidraTestAccountDenialIsCachedAgainstRetryLoops(t *testing.T) {
 		t.Fatalf("cached denial missing do-not-retry guidance: %q", second.Flatten())
 	}
 	// A different account id is a different call and must still ask.
-	third := callAccountTool(t, coreTool, `{"action":"get","id":"denial-cache-other","reveal":true}`)
+	third := callAccountTool(t, coreTool, fmt.Sprintf(`{"action":"get","id":%q,"reveal":true}`, probeID+"-other"))
 	if !third.IsError || approvals != 2 {
 		t.Fatalf("different id should reach the authorizer again: approvals=%d result=%+v", approvals, third)
 	}

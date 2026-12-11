@@ -219,6 +219,16 @@ func accountDenialStore(ctx context.Context, in accountToolInput, reason string)
 	accountDenialCache.Lock()
 	defer accountDenialCache.Unlock()
 	accountDenialCache.denied[accountDenialKey(ctx, in)] = accountDenial{at: time.Now(), reason: reason}
+	// Opportunistic purge: entries are only expiry-checked on read, so the
+	// process-wide map would otherwise grow without bound over long runs.
+	if len(accountDenialCache.denied) > 1024 {
+		now := time.Now()
+		for k, d := range accountDenialCache.denied {
+			if now.Sub(d.at) > accountDenialTTL {
+				delete(accountDenialCache.denied, k)
+			}
+		}
+	}
 }
 
 type accountToolInput struct {
