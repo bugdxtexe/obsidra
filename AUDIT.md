@@ -151,13 +151,34 @@ FE-3 client structured session matcher for all roles, IN-4 proxy upgraded 0.2.0�
 IN-23 npm globals tarball+sha256 pinned (registry integrity cross-verified, temp-prefix install OK).
 Verification (fresh): build/vet/`GOOS=windows` build exit 0; PG suites PASS — db, server (full),
 agent, guard, intercept, traffic batch, misc batch; node 303/303 + tsc clean; python 34 + 4 OK.
-**Still deferred (explicit, pass-4 residuals):** SV-4 exact-once is impossible without consumer-side
-idempotency (duplicate window is now milliseconds, documented), TR-8 Windows/plan9 runtime proof
-(CI job pending first run; sqlite dep blocks plan9 regardless), GD-15 parent swaps on darwin/windows
-+ pre-5.6 kernels (final-component only), XC-12 remaining classified discards (server validated
-tool-input decodes fail-closed deliberately; cosmetic/DTO decodes), IN-4 full-stack lease launch
-through new proxy at next deploy (smoke used temp projects), IN-23 npm transitive closure unpinned +
-no full image build in this environment (hashes verified at download/container level).
+**Pass 5 (better-brief: crash-window claims, runtime proofs):** SV-4 claim leases (schema v50
+`claimed_at` + atomic `ClaimSchedulerEvent`; pending hides fresh claims, stale claims reclaim after
+60s) + delete-on-fire with mark fallback + in-memory recent-fired dedup (cross-restart duplicate
+window documented in code), AG-10 tuple cursor consumed by agentcompaction (single-src fan-out
+regression test), DB-11 zero wrapper callers remain (guard test), TR-8 LockFileEx reviewed correct
+against MS docs + `traffic-windows` CI job (runtime proof pending first push-triggered run; no wine
+here), TR-13 per-task policy provenance entry lists + teardown cleanup wired (StopTask/DeleteTask),
+GD-15 darwin fd-walk rooted opens (parent-swap reproduced then refused; linux openat2 unchanged;
+windows fallback documented), XC-12 db decodes 31→0 + server material sites converted (remaining
+classified: validated tool-inputs fail-closed, cosmetic/DTO decodes), FE-6 program-feed store on
+shared poller (backoff/visibility/supersede/drop-page semantics, 54/54 feed tests), FE-3 backend
+emit shipped (audit-JSONB `intent_id`/`session_key` → pending/approval rows, no migration),
+IN-4 proxy upgraded 0.2.0→3.4 (`sha256:ce560482…`, A/B smoke: attach 0.58s vs >90s timeout, EXEC
+still 403) + full-stack lease smoke through proxy PASS (live Obscura e2e ×2, launcher-shape
+create/inspect/rm), IN-23 full `docker build` PASS (761s; NodeSource fingerprint pin corrected
+39→40 chars from the published key) + npm globals lockfile-driven install (142-entry integrity
+closure, staged `npm ci` + copy into global root preserving
+`/usr/lib/node_modules/playwright` require path), browser `/json/version` startup-flake retry
+(bounded 15s, auth fails fast; e2e first-attempt EOF race closed), `TestBrowserSeedDockerfilePinsPlaywright`
+updated to the manifest/lock pins. Verification (fresh): build/vet/windows-build exit 0; PG suites
+PASS — db (v49→50 migration), server (full), agent, guard, intercept, traffic batch, misc batch;
+node 303/303 + tsc clean; python 34 + 4 OK. Red→green spot-checked fresh (TR-11, SV-1, purge, expOnly, todoFor).
+**Still deferred (explicit, pass-5 residuals):** SV-4 cross-restart duplicate window (fire→delete
+crash; in-memory dedup cannot survive restart — exactly-once needs consumer idempotency keys in
+StartTriggeredRun itself), TR-8 Windows runtime proof (needs push-triggered CI run), GD-15 parent
+swaps on windows + pre-5.6 kernels (darwin/linux closed), XC-12 remaining classified decodes,
+IN-23 full image build not re-run after final npm-lock change beyond build3 in-lane verification
+(build3 was the lockfile install — image `obsidra:pass5-verify` kept 4.65GB, remove if unwanted).
 
 ---
 
