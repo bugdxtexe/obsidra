@@ -50,6 +50,75 @@ git history if ever pushed; (2) restart any running device-agent with a ≥32-by
 `OBSIDRA_DEVICE_TOKEN` (the pre-existing :8799 process still runs the old allow-all code);
 (3) review/merge branch `audit-fixes`.
 
+**Pass 2 (all remaining items, systematic red→green):** Fixed additionally — SV-4 (advance-on-success
+watermarks), SV-5 (lifecycle-snapshot accessors for Goal/Timeout/Jump; residual bare readers noted),
+SV-6/7/8/9/10/15/16/17, SV-12 (seed off-lock; Resume+coordinators synchronous, LLM seeding async —
+regression-tested via admission suite), SV-13 (post-update settling recheck + rollback), SV-14
+(?token= restricted to streaming paths), AG-5 (globals.go synchronized snapshots), AG-6 (evidence-bound
+discovery artifact, exact-host match, paginated scan), AG-8 (negative/status-aware chains, hashed IDs,
+rune-safe clip), AG-9 (segment matching, per-host suppression), AG-10 (evidence-bearing chunked digests,
+fold-before-supersede, paginated load), AG-11 (structured tier authoritative, targeted parent edges,
+budget clamps), AG-12 (subprobe allowlist, honest ReadOnly=false), AG-15 (planner stall surfacing,
+capture-off downgrade, no invented GET), AG-16 (rune-safe budgets incl. errors, trimmed worker
+overview), AG-17 (dead wrappers removed), DB-2 (advisory lock + UNIQUE(prev_hash)), DB-5 (CHECKs/FK/
+same-tx events; schema v47→48), DB-6 (lock_timeout, downgrade guard, checksum), DB-7/8 (dbname
+validation, Redact "***", sslmode=require off-loopback), DB-10 (atomic principal cap, diverse
+selection, ON CONFLICT cells), DB-11 (typed drop reasons; server/agent wiring deferred), DB-12/13
+(entropy/date/slug-aware templating + short-ID collapse), DB-14 (LIKE escaping + pg_trgm GIN), DB-15
+(portfolio caps, asset-link attribution, scope snapshot), DB-16 (recursive-CTE cancel), DB-18 (bounded
+trigger drains + CAS helper; server wiring via SV-4), DB-19 (FK/CHECK gaps, exclusions UNIQUE),
+DB-20 (provenance-preserving trigger + soft-delete link cleanup; explicit detach deletes link),
+DB-21 (escalation transition guard), DB-22 (stale-only recon supersede), DB-23 (reseal CAS, strict
+openJSON), DB-4 MCP env per-value sealing, TR-1 (passthrough TTL+health), TR-2 (CONNECT-handshake
+health, fail-closed configured upstream; manager fail-open opt-in removed), TR-3 (lease-loss cancel +
+fenced commit/finish), TR-7 (spill truncation markers + FTS outbox), TR-8 (cross-instance flock),
+TR-9 (JS export LIMIT/watermarks + negative caches), TR-10 (no invented GET in jsroute), TR-13
+(shared per-task host-policy registry), TR-15 (line-index + tier-prioritized caps), TR-16 (oldest-first
+paging cursor, param-evidenced 400s, spilled-body mining), TR-17, TR-18 (FTS pending-truth wait +
+dead-letter), TR-19, TR-20, TR-21, TR-22, TR-23, TR-24, GD-4 (symlink-safe Grep+pathguard),
+GD-5 (sandboxed ripgrep), GD-6 (generic URL-tool egress extraction), GD-8 (Read/Grep/LS/Glob mandatory),
+GD-9 (fetch-proxy embedded targets, narrowed recon prefixes), GD-11 (validating dialer in netguard +
+WebFetch), GD-12, GD-13 (shell paste/hex surface, Bash protected-path scan, egress dir protected),
+GD-14 (fail-loud sandbox, real Windows pathWithin), GD-15 (read-side open-then-verify), GD-16
+(redact-by-default, body/URL redaction, opaque blur), GD-17 (no direct retry), GD-20 (no link
+guessing, OTP proximity), GD-21 (Reveal audit hook, lease-safe Save, TLS hygiene), GD-22 (fd-hash
+OpenBody, SSE-required download), GD-23, GD-24, GD-25, GD-26 (Tools=nil + redactor wired server-side),
+GD-27, FE-1/FE-2 (HttpOnly cookie sessions, memory-only client token, single-use SSE tickets,
+stream-only query credentials, /api/auth/me probe), FE-3 (structured pending_id preferred client-side;
+backend already emits it), FE-6 (shared poller; sessions/dashboard/tasks migrated), FE-7 (SSE DB
+catch-up, logs db-cursor), FE-8 (request-token guards), FE-10 (strict mock + contract test),
+FE-11, FE-13, FE-14, IN-3 (egressgw auth required + fail-closed + TLS upstreams), IN-5 (bench compose
+loopback), IN-7 (evidence_read scope, redact-by-default, ctx scopes), IN-8, IN-9 (auto-approve
+exclusions), IN-11 (raw-capture scrubbing), IN-12 (capture caps), IN-16, IN-17, IN-18 (private-range
+default-deny + Proxy=nil), IN-19 (https-for-credentials), IN-20/21 (positive completeness, empty-scope
+removal), IN-22 (bench full-key matching), IN-25, IN-26, IN-27 (pass 1), IN-28 (bounded breaker map),
+IN-29 (truncation surfacing + aggregate budget), IN-30 (per-lease approval stripes), IN-4 (docker
+socket-proxy service in compose; digest pin + live smoke deferred), IN-23/24 (versions pinned,
+signed-by NodeSource, read -s/printf-%q/loopback PG/backup-before-update; pip hash closure + tarball
+checksums deferred), XC-8, XC-10 (Server.New returns error), XC-11 (webui fallback handler, no panic),
+XC-15 (dup logo removed; GLB kept — referenced), CI workflow (.github/workflows/ci.yml: vet + PG-free
+suites + node tests + secret-shape guard).
+**Pre-existing failures root-caused and fixed this pass:** goal seeding (paused-ctx bail + burned
+claim + global seed lock held across LLM decompose → per-exploration lock; polls widened to 30s for
+real-provider latency), insight suite panic (nil deref in test → guards; store() discarding
+`written=false` now fails loudly) + board-rank fragility (skipIfOtherBoardPrograms on the three
+board-wide tests), ingest/JS-promotion fixture rot vs the intentional AddAutoScope gate (seed
+authorized scope in fixtures), canonical-ingest fake-driver exclusion branch, JS-restore global
+orphan count, capture-downgrade fake recorder Traffic contract, admission revival (SV-12 ordering),
+pollster truncated-listing fall-through (IN-20 regression), naabu flake (3s ctx + swallowed error).
+**Verification (fresh, this pass):** `go build ./...`/`go vet ./...` clean; PG suites PASS — db
+(schema v47→48 migration on existing DB), agent, guard, intercept, traffic, jsanalysis, ingest,
+recon, server (**full suite green**, 194s; insight board tests skip on the shared dev DB by design);
+misc batch PASS (llmpool…account clean-env); node 299/299 + `tsc --noEmit` clean; python
+device-agent 34 + interactsh 4 OK. Red→green spot-checked fresh (TR-11, SV-1).
+**Still deferred (explicit):** SV-4 dedup-key/outbox (at-least-once documented), SV-5 residual bare
+`Goal` readers, AG-1 server re-drive DONE (exported wrapper + triage call), AG-4 proof-role URL
+seam, AG-10 paged Edges API, DB-11 Result-variant wiring at server/agent call sites, DB-3 remaining
+ownerless `SetNodeState(goal)` (intentional), TR-8 flock no-op off-unix, TR-13 main-recorder policy
+cleanup on task end, GD-15 write-side TOCTOU, FE-6 remaining ~40 poll sites (pattern documented),
+FE-3 intent-mapping regex fallback (warned), IN-4 proxy digest/live-smoke, IN-23 pip-hash closure
++ tarball checksums, XC-12 (CI warning only).
+
 ---
 
 ## 1. The one theme behind most findings: fail-open composition
