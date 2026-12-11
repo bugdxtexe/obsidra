@@ -1,6 +1,7 @@
 package server
 
 import (
+	"log"
 	"net/http"
 	"os"
 	"runtime"
@@ -223,9 +224,18 @@ func (s *Server) collectSystemMetrics() systemMetrics {
 
 	m.App.Version = BuildVersion
 	if s.m != nil && s.m.pg != nil {
-		_ = s.m.pg.QueryRow(`SELECT pg_database_size(current_database())`).Scan(&m.App.DBSizeBytes)
-		_ = s.m.pg.QueryRow(`SELECT count(*) FROM tasks`).Scan(&m.App.TaskCount)
-		_ = s.m.pg.QueryRow(`SELECT count(*) FROM findings`).Scan(&m.App.FindingCount)
+		// XC-12: cosmetic display metrics only — a failed scan deliberately
+		// degrades the field to zero instead of failing the endpoint (the
+		// module doc above), but the failure is logged, not swallowed.
+		if err := s.m.pg.QueryRow(`SELECT pg_database_size(current_database())`).Scan(&m.App.DBSizeBytes); err != nil {
+			log.Printf("[system-metrics] db size: %v", err)
+		}
+		if err := s.m.pg.QueryRow(`SELECT count(*) FROM tasks`).Scan(&m.App.TaskCount); err != nil {
+			log.Printf("[system-metrics] task count: %v", err)
+		}
+		if err := s.m.pg.QueryRow(`SELECT count(*) FROM findings`).Scan(&m.App.FindingCount); err != nil {
+			log.Printf("[system-metrics] finding count: %v", err)
+		}
 	}
 	return m
 }

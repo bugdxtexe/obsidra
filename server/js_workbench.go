@@ -2,9 +2,12 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -431,7 +434,9 @@ func (s *Server) toolJSDeepAnalyze() actool.CoreTool {
 				return actool.Errorf(fmt.Sprintf("JavaScript file %d is not registered for this task", args.FileID)), nil
 			}
 			var recordID int64
-			_ = s.m.PG().QueryRowContext(ctx, `SELECT id FROM js_analysis_records WHERE file_id=$1 ORDER BY updated_at DESC, id DESC LIMIT 1`, file.ID).Scan(&recordID)
+			if err := s.m.PG().QueryRowContext(ctx, `SELECT id FROM js_analysis_records WHERE file_id=$1 ORDER BY updated_at DESC, id DESC LIMIT 1`, file.ID).Scan(&recordID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				log.Printf("[js-workbench] latest analysis record for file %d failed: %v", file.ID, err)
+			}
 
 			dossier, err := s.deepAnalyzeJSFile(ctx, runInfo.TaskID, runInfo.ExplorationID, file, recordID, args.Force)
 			if err != nil {
@@ -589,7 +594,9 @@ WHERE f.task_id = $1 AND r.metadata ? 'dependency_confusion'`, runInfo.TaskID)
 				}
 				dedup := "jsdepconf|" + strings.Join(names, ",")
 				var existing int
-				_ = s.m.PG().QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, runInfo.ExplorationID, dedup).Scan(&existing)
+				if err := s.m.PG().QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, runInfo.ExplorationID, dedup).Scan(&existing); err != nil {
+					log.Printf("[js-depconf] dedup count exp %d failed: %v", runInfo.ExplorationID, err)
+				}
 				if existing == 0 {
 					_, _ = s.m.PG().Exploration(runInfo.ExplorationID).AddNode("hint", map[string]any{
 						"text":      fmt.Sprintf("Passive npm registry check found %d unclaimed internal-looking package name(s) (HTTP 404 on registry.npmjs.org): %s", unclaimed, strings.Join(names, ", ")),

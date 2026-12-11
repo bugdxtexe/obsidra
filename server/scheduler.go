@@ -39,6 +39,12 @@ type Scheduler struct {
 	replayedKeys map[string]bool
 	// replayFails counts consecutive failed replay fires per outbox key.
 	replayFails map[string]int
+	// recentFired (SV-4 pass-5) records outbox keys this process successfully
+	// fired, for the bounded in-process dedup in replay (see
+	// scheduler_outbox.go). Guarded by recentFiredMu; entries older than
+	// schedulerRecentFiredTTL are pruned opportunistically on replay.
+	recentFiredMu sync.Mutex
+	recentFired   map[string]time.Time
 	// firedGCDone bounds the fired-row GC sweep to once per tick; step()
 	// resets it at tick start.
 	firedGCDone bool

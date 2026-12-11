@@ -16,16 +16,26 @@ import (
 // SV-4 pass-4: a successful replay fire DELETES its row (mark only as fallback
 // when the delete fails), and fired rows left behind by that fallback are GC'd
 // by a bounded once-per-tick sweep (DeleteFiredSchedulerEvents, now-24h).
-// Crash windows:
+// SV-4 pass-5: replay first claims each row under a 60s lease (db schema v50
+// claimed_at) so two live replicas cannot fire the same pending row
+// concurrently — a failed claim skips the row, and PendingSchedulerEvents
+// re-surfaces it once the claim goes stale. Replay also keeps an in-process
+// recent-fired map (key → fire time, 5-min TTL): a row this process already
+// fired successfully within the TTL is deleted without re-firing, which
+// covers the delete+mark-both-failed retire failure without a duplicate.
+// Crash windows (tightened, NOT eliminated):
 //   - between enqueue and fire: replay fires it — NOT lost (this is the fix);
-//   - between fire-return and delete: replay may fire it once more — the
-//     remaining at-least-once residual, a milliseconds-wide window (fires are
-//     idempotent-ish agent runs; duplicate suppression lives in the trigger
-//     queue merge modes).
+//   - between fire-return and delete/mark completing, IF the process crashes
+//     in that window: the row stays pending (claimed), the claim ages out
+//     after the lease, and a restarted process (empty recent-fired map) may
+//     fire it once more — the remaining cross-restart at-least-once residual;
+//   - a fire slower than the 60s lease: another replica can reclaim the
+//     still-in-flight row and fire it too. Fires are idempotent-ish agent
+//     runs; duplicate suppression also lives in the trigger queue merge modes.
 //
-// The db lane owns the store (schema v49: EnqueueSchedulerEvent /
-// PendingSchedulerEvents / MarkSchedulerEventFired / DeleteSchedulerEvent /
-// DeleteFiredSchedulerEvents on *db.DB, type
+// The db lane owns the store (schema v50: EnqueueSchedulerEvent /
+// PendingSchedulerEvents / ClaimSchedulerEvent / MarkSchedulerEventFired /
+// DeleteSchedulerEvent / DeleteFiredSchedulerEvents on *db.DB, type
 // db.SchedulerEvent{Key,Kind,Payload,CreatedAt}; mark stamps fired_at in
 // place). The scheduler consumes it through schedulerOutboxIface so tests run
 // against a fake store without PG. A nil pg (or a Scheduler built without one,
@@ -41,6 +51,7 @@ type schedulerEventRow struct {
 type schedulerOutboxIface interface {
 	EnqueueSchedulerEvent(key, kind, payload string) (bool, error)
 	PendingSchedulerEvents(limit int) ([]schedulerEventRow, error)
+	ClaimSchedulerEvent(key string, lease time.Duration) (bool, error)
 	MarkSchedulerEventFired(key string) error
 	DeleteSchedulerEvent(key string) error
 	DeleteFiredSchedulerEvents(before time.Time) (int64, error)
@@ -78,6 +89,15 @@ const (
 	// marked fired (the delete-failure fallback) more than this long ago are
 	// deleted. 24h keeps a day of audit history while capping table growth.
 	schedulerFiredGCMaxAge = 24 * time.Hour
+	// schedulerClaimLease is the SV-4 pass-5 per-row claim lease: replay claims
+	// a pending row for this long before firing; a second replica's claim
+	// fails (and the row is skipped) until the lease lapses. Matches the
+	// db stale-claim window in PendingSchedulerEvents (60s).
+	schedulerClaimLease = 60 * time.Second
+	// schedulerRecentFiredTTL bounds the in-process recent-fired dedup map:
+	// a key fired successfully within this window is deleted without
+	// re-firing if its row is seen again; older entries are pruned.
+	schedulerRecentFiredTTL = 5 * time.Minute
 )
 
 func encodeSchedulerFirePayload(p schedulerFirePayload) (string, error) {
@@ -89,7 +109,7 @@ func encodeSchedulerFirePayload(p schedulerFirePayload) (string, error) {
 }
 
 // schedulerOutboxFor returns the persistent outbox over pg (db lane, schema
-// v49). Successful fires delete their row (pass-4); the mark fallback stamps
+// v50). Successful fires delete their row (pass-4); the mark fallback stamps
 // fired_at in place. Either way an enqueue of an already-handled key dedups
 // to (false, nil) while pending/fired — dispatch treats that as ensured,
 // which is exactly the crash-retry semantics SV-4 needs.
@@ -116,6 +136,10 @@ func (o dbSchedulerOutbox) PendingSchedulerEvents(limit int) ([]schedulerEventRo
 		out = append(out, schedulerEventRow{Key: r.Key, Kind: r.Kind, Payload: r.Payload})
 	}
 	return out, nil
+}
+
+func (o dbSchedulerOutbox) ClaimSchedulerEvent(key string, lease time.Duration) (bool, error) {
+	return o.pg.ClaimSchedulerEvent(key, lease)
 }
 
 func (o dbSchedulerOutbox) MarkSchedulerEventFired(key string) error {
@@ -210,6 +234,34 @@ func (sc *Scheduler) gcFiredSchedulerEvents(now time.Time) int64 {
 	return n
 }
 
+// recentlyFired reports whether key was fired successfully by this process
+// within schedulerRecentFiredTTL. It opportunistically prunes expired
+// entries on every call so the map cannot grow without bound.
+func (sc *Scheduler) recentlyFired(key string, now time.Time) bool {
+	sc.recentFiredMu.Lock()
+	defer sc.recentFiredMu.Unlock()
+	if sc.recentFired == nil {
+		return false
+	}
+	for k, at := range sc.recentFired {
+		if now.Sub(at) >= schedulerRecentFiredTTL {
+			delete(sc.recentFired, k)
+		}
+	}
+	at, ok := sc.recentFired[key]
+	return ok && now.Sub(at) < schedulerRecentFiredTTL
+}
+
+// recordRecentlyFired stamps key's successful fire time in this process.
+func (sc *Scheduler) recordRecentlyFired(key string, now time.Time) {
+	sc.recentFiredMu.Lock()
+	defer sc.recentFiredMu.Unlock()
+	if sc.recentFired == nil {
+		sc.recentFired = map[string]time.Time{}
+	}
+	sc.recentFired[key] = now
+}
+
 // replayPendingSchedulerEvents fires pending outbox rows and deletes each
 // fired row (mark is only the fallback when the delete fails).
 // Interval fires also touch last_fire here (their scan-side touch would race
@@ -234,6 +286,27 @@ func (sc *Scheduler) replayPendingSchedulerEvents(limit int) int {
 	}
 	fired := 0
 	for _, ev := range pending {
+		// SV-4 pass-5 in-process dedup (checked first, before claiming): this
+		// process already fired this key successfully within the TTL, so the
+		// row's retire must have failed or raced — delete it without firing
+		// again instead of duplicating the agent run.
+		if sc.recentlyFired(ev.Key, time.Now()) {
+			log.Printf("[scheduler] outbox event %s already fired by this process within %s; deleting without re-firing", ev.Key, schedulerRecentFiredTTL)
+			_ = sc.outbox.DeleteSchedulerEvent(ev.Key)
+			continue
+		}
+		// SV-4 pass-5 claim lease: only the claim holder fires. A failed
+		// claim means another live replica owns the row (skip silently —
+		// expected contention, would spam every tick) or the row vanished;
+		// PendingSchedulerEvents re-surfaces it once the claim goes stale.
+		claimed, err := sc.outbox.ClaimSchedulerEvent(ev.Key, schedulerClaimLease)
+		if err != nil {
+			log.Printf("[scheduler] claim outbox event %s: %v; skipping this pass", ev.Key, err)
+			continue
+		}
+		if !claimed {
+			continue
+		}
 		var p schedulerFirePayload
 		if err := json.Unmarshal([]byte(ev.Payload), &p); err != nil {
 			log.Printf("[scheduler] discard undecodable outbox event %s (kind %s): %v", ev.Key, ev.Kind, err)
@@ -254,6 +327,10 @@ func (sc *Scheduler) replayPendingSchedulerEvents(limit int) int {
 			}
 			continue
 		}
+		// Record the successful fire BEFORE retiring the row: if both the
+		// delete and the mark fallback fail, the next replay's recent-fired
+		// check deletes the row without a duplicate fire (pass-5).
+		sc.recordRecentlyFired(ev.Key, time.Now())
 		if p.Kind == "interval" && p.TriggerID > 0 && sc.pg != nil {
 			if err := sc.pg.TouchTriggerFire(p.TriggerID); err != nil {
 				// At-least-once residual: the row is still retired below, so the
@@ -264,16 +341,20 @@ func (sc *Scheduler) replayPendingSchedulerEvents(limit int) int {
 		// Pass-4 SV-4: delete the row on successful fire (no lingering fired
 		// row). Remaining at-least-once window: a crash between the fire
 		// above returning true and this delete completing — milliseconds —
-		// leaves the row pending, so replay fires it once more. If the
+		// leaves the row pending; after the claim lease lapses a restarted
+		// process (empty recent-fired map) may fire it once more. If the
 		// delete itself fails (store hiccup), fall back to marking it fired
 		// so it still leaves the pending set; the tick GC sweeps the marked
 		// row once it ages past schedulerFiredGCMaxAge.
 		if err := sc.outbox.DeleteSchedulerEvent(ev.Key); err != nil {
 			log.Printf("[scheduler] delete fired outbox event %s: %v; falling back to mark", ev.Key, err)
 			if merr := sc.outbox.MarkSchedulerEventFired(ev.Key); merr != nil {
-				// Crash-window residual (delete+mark both failed): fired but
-				// unretired → replay fires once more.
-				log.Printf("[scheduler] mark outbox event %s fired: %v (may re-fire once)", ev.Key, merr)
+				// Delete+mark both failed: fired but unretired. In this
+				// process the recent-fired record above makes the next
+				// replay delete the row without re-firing; only a process
+				// crash before either retire lands leaves the cross-restart
+				// duplicate window documented at the top of this file.
+				log.Printf("[scheduler] mark outbox event %s fired: %v (recent-fired dedup will retire it next pass)", ev.Key, merr)
 				continue
 			}
 		}

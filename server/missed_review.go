@@ -205,8 +205,12 @@ func (s *Server) buildMissedReviewPack(t *Task, taskID int64) missedReviewPack {
 	}
 	anchored := 0
 	if s.m.pg != nil {
-		_ = s.m.pg.QueryRow(`SELECT count(DISTINCT ea.asset_id) FROM exploration_anchors ea
-JOIN exploration_nodes n ON n.id = ea.node_id WHERE n.exploration_id = $1`, t.ExpID).Scan(&anchored)
+		// XC-12: anchored_ever is pack display text only (no branch reads it);
+		// a failed scan degrades it to 0 — logged, not swallowed.
+		if err := s.m.pg.QueryRow(`SELECT count(DISTINCT ea.asset_id) FROM exploration_anchors ea
+JOIN exploration_nodes n ON n.id = ea.node_id WHERE n.exploration_id = $1`, t.ExpID).Scan(&anchored); err != nil {
+			log.Printf("[missed-review] task %d: anchored asset count: %v", taskID, err)
+		}
 	}
 	if scoped > 0 {
 		b.WriteString(fmt.Sprintf("assets: scoped=%d anchored_ever=%d\n", scoped, anchored))

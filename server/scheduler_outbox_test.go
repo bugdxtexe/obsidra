@@ -12,14 +12,20 @@ import (
 // is only the fallback when the delete fails. Mark moves the row to firedRows
 // (stamped now) so the GC sweep has aged history to delete; Delete removes it
 // outright. Call logs let tests pin the delete-first ordering.
+// Pass-5 SV-4: ClaimSchedulerEvent mirrors the db lease (schema v50) in
+// miniature — a fresh claim blocks a second claim until the lease ages out;
+// claimedAt is cleared when the row leaves pending (delete/mark).
 type fakeSchedulerOutbox struct {
 	rows        map[string]schedulerEventRow
 	order       []string
 	failKeys    map[string]bool
 	failDelete  map[string]bool
 	failMark    map[string]bool
+	failClaim   map[string]bool
 	deleteCalls []string
 	markCalls   []string
+	claimCalls  []string
+	claimedAt   map[string]time.Time
 	firedRows   map[string]time.Time
 	gcCutoffs   []time.Time
 	gcErr       error
@@ -32,7 +38,33 @@ func newFakeSchedulerOutbox() *fakeSchedulerOutbox {
 		failKeys:   map[string]bool{},
 		failDelete: map[string]bool{},
 		failMark:   map[string]bool{},
+		failClaim:  map[string]bool{},
+		claimedAt:  map[string]time.Time{},
 		firedRows:  map[string]time.Time{},
+	}
+}
+
+func (f *fakeSchedulerOutbox) ClaimSchedulerEvent(key string, lease time.Duration) (bool, error) {
+	f.claimCalls = append(f.claimCalls, key)
+	if f.failClaim[key] {
+		return false, errors.New("claim unavailable")
+	}
+	if _, ok := f.rows[key]; !ok {
+		return false, nil // missing/fired row: UPDATE affects 0 rows
+	}
+	if at, ok := f.claimedAt[key]; ok && time.Since(at) < lease {
+		return false, nil // fresh claim held by another replica
+	}
+	f.claimedAt[key] = time.Now()
+	return true, nil
+}
+
+// expireClaims ages every claim past any lease (test helper: simulates the
+// 60s lease lapsing between replay attempts without sleeping).
+func (f *fakeSchedulerOutbox) expireClaims() {
+	past := time.Now().Add(-time.Hour)
+	for k := range f.claimedAt {
+		f.claimedAt[k] = past
 	}
 }
 
@@ -68,6 +100,7 @@ func (f *fakeSchedulerOutbox) MarkSchedulerEventFired(key string) error {
 		return errors.New("mark unavailable")
 	}
 	delete(f.rows, key)
+	delete(f.claimedAt, key)
 	f.firedRows[key] = time.Now()
 	return nil
 }
@@ -78,6 +111,7 @@ func (f *fakeSchedulerOutbox) DeleteSchedulerEvent(key string) error {
 		return errors.New("delete unavailable")
 	}
 	delete(f.rows, key)
+	delete(f.claimedAt, key)
 	return nil
 }
 
@@ -257,11 +291,14 @@ func TestSchedulerReplayDeleteFailureFallsBackToMark(t *testing.T) {
 	}
 }
 
-// SV-4 pass-4 (a) residual window: if BOTH delete and mark fail after a
-// successful fire, the row stays pending and the next replay fires it once
-// more — the documented milliseconds-wide at-least-once window (crash between
-// fire-return and delete). Once the store recovers it drains exactly once.
-func TestSchedulerReplayDeleteAndMarkFailureRefiresOnce(t *testing.T) {
+// SV-4 pass-5: if BOTH delete and mark fail after a successful fire, the row
+// stays pending — but this process recorded the fire in its recent-fired
+// map, so the next replay deletes the row WITHOUT re-firing. (Pass-4
+// expected a duplicate fire here; the claim lease + recent-fired dedup
+// close the in-process half of that window. The cross-restart half —
+// crash between fire-return and retire, losing the in-memory map —
+// remains documented in scheduler_outbox.go.)
+func TestSchedulerReplayDeleteAndMarkFailureDedupedByRecentFired(t *testing.T) {
 	ob := newFakeSchedulerOutbox()
 	ob.failDelete["3:finding:42"] = true
 	ob.failMark["3:finding:42"] = true
@@ -275,21 +312,24 @@ func TestSchedulerReplayDeleteAndMarkFailureRefiresOnce(t *testing.T) {
 		return true
 	}}
 	if n := sc.replayPendingSchedulerEvents(100); n != 0 {
-		t.Fatalf("replay with failing delete+mark fired %d, want 0", n)
+		t.Fatalf("replay with failing delete+mark fired %d, want 0 (unretired)", n)
+	}
+	if calls != 1 {
+		t.Fatalf("startRun calls = %d, want 1 (fire happened, retire failed)", calls)
 	}
 	if ob.pending() != 1 {
 		t.Fatalf("pending = %d, want 1 (row survives failed delete+mark)", ob.pending())
 	}
 	delete(ob.failDelete, "3:finding:42")
 	delete(ob.failMark, "3:finding:42")
-	if n := sc.replayPendingSchedulerEvents(100); n != 1 {
-		t.Fatalf("recovery replay fired %d, want 1", n)
+	if n := sc.replayPendingSchedulerEvents(100); n != 0 {
+		t.Fatalf("recovery replay fired %d, want 0 (recent-fired dedup)", n)
 	}
-	if calls != 2 {
-		t.Fatalf("startRun calls = %d, want 2 (at-least-once duplicate in the crash window)", calls)
+	if calls != 1 {
+		t.Fatalf("startRun calls = %d, want 1 (dedup deletes without refiring)", calls)
 	}
 	if ob.pending() != 0 {
-		t.Fatalf("pending after recovery = %d, want 0", ob.pending())
+		t.Fatalf("pending after dedup delete = %d, want 0", ob.pending())
 	}
 }
 
@@ -336,9 +376,124 @@ func TestSchedulerReplayPoisonEventDeletedAfterCap(t *testing.T) {
 		return false
 	}}
 	for i := 0; i < schedulerReplayMaxFails+2; i++ {
+		// Each failed attempt claims the row (60s lease, pass-5); expire the
+		// claim so the next attempt is a fresh claim, as after lease lapse.
+		ob.expireClaims()
 		sc.replayPendingSchedulerEvents(10)
 	}
 	if ob.pending() != 0 {
 		t.Fatalf("poison event still pending after cap; pending=%d", ob.pending())
+	}
+}
+
+// SV-4 pass-5 claim lease: a row freshly claimed by another replica must be
+// skipped (no fire) by this replay; once the lease lapses it is reclaimed
+// and fired exactly once.
+func TestSchedulerReplaySkipsFreshClaimOtherReplica(t *testing.T) {
+	ob := newFakeSchedulerOutbox()
+	body, _ := encodeSchedulerFirePayload(testFirePayload(3))
+	if _, err := ob.EnqueueSchedulerEvent("3:finding:42", "finding", body); err != nil {
+		t.Fatalf("seed enqueue: %v", err)
+	}
+	// Another replica claims the row first (lease live).
+	claimed, err := ob.ClaimSchedulerEvent("3:finding:42", time.Minute)
+	if err != nil || !claimed {
+		t.Fatalf("seed claim = %v, %v; want true, nil", claimed, err)
+	}
+	var calls int
+	sc := &Scheduler{outbox: ob, startRunFn: func(string, string, string, int64, bool, string, string) bool {
+		calls++
+		return true
+	}}
+	if n := sc.replayPendingSchedulerEvents(100); n != 0 {
+		t.Fatalf("replay fired %d under a fresh foreign claim, want 0", n)
+	}
+	if calls != 0 {
+		t.Fatalf("startRun calls = %d, want 0 (claim contention must skip)", calls)
+	}
+	if ob.pending() != 1 {
+		t.Fatalf("pending = %d, want 1 (row untouched for the claim owner)", ob.pending())
+	}
+	// Lease lapses (claimer crashed without firing): reclaim and fire once.
+	ob.expireClaims()
+	if n := sc.replayPendingSchedulerEvents(100); n != 1 {
+		t.Fatalf("stale-claim reclaim fired %d, want 1", n)
+	}
+	if calls != 1 {
+		t.Fatalf("startRun calls = %d, want 1 (fired exactly once across replicas)", calls)
+	}
+	if ob.pending() != 0 {
+		t.Fatalf("pending after reclaim fire = %d, want 0", ob.pending())
+	}
+	if len(ob.claimCalls) == 0 {
+		t.Fatal("replay never claimed the row (claimCalls empty)")
+	}
+}
+
+// SV-4 pass-5: a claim error must not fire the row unclaimed — skip and let
+// the next tick retry.
+func TestSchedulerReplayClaimErrorSkipsFire(t *testing.T) {
+	ob := newFakeSchedulerOutbox()
+	ob.failClaim["3:finding:42"] = true
+	body, _ := encodeSchedulerFirePayload(testFirePayload(3))
+	if _, err := ob.EnqueueSchedulerEvent("3:finding:42", "finding", body); err != nil {
+		t.Fatalf("seed enqueue: %v", err)
+	}
+	var calls int
+	sc := &Scheduler{outbox: ob, startRunFn: func(string, string, string, int64, bool, string, string) bool {
+		calls++
+		return true
+	}}
+	if n := sc.replayPendingSchedulerEvents(100); n != 0 {
+		t.Fatalf("replay fired %d on claim error, want 0", n)
+	}
+	if calls != 0 || ob.pending() != 1 {
+		t.Fatalf("calls=%d pending=%d, want 0/1 (skipped, row kept)", calls, ob.pending())
+	}
+}
+
+// SV-4 pass-5 recent-fired dedup: a row reappearing in this process within
+// the TTL after a successful fire (retire lost the race) is deleted without
+// a second fire; an entry older than the TTL no longer dedups.
+func TestSchedulerReplayRecentFiredDedupAndExpiry(t *testing.T) {
+	ob := newFakeSchedulerOutbox()
+	body, _ := encodeSchedulerFirePayload(testFirePayload(3))
+	if _, err := ob.EnqueueSchedulerEvent("3:finding:42", "finding", body); err != nil {
+		t.Fatalf("seed enqueue: %v", err)
+	}
+	var calls int
+	sc := &Scheduler{outbox: ob, startRunFn: func(string, string, string, int64, bool, string, string) bool {
+		calls++
+		return true
+	}}
+	if n := sc.replayPendingSchedulerEvents(100); n != 1 {
+		t.Fatalf("first replay fired %d, want 1", n)
+	}
+	// Row reappears (e.g. retire raced a re-enqueue/restore): deduped.
+	if _, err := ob.EnqueueSchedulerEvent("3:finding:42", "finding", body); err != nil {
+		t.Fatalf("re-enqueue: %v", err)
+	}
+	if n := sc.replayPendingSchedulerEvents(100); n != 0 {
+		t.Fatalf("dedup replay fired %d, want 0", n)
+	}
+	if calls != 1 {
+		t.Fatalf("startRun calls = %d, want 1 (recent-fired dedup)", calls)
+	}
+	if ob.pending() != 0 {
+		t.Fatalf("pending after dedup = %d, want 0 (row deleted)", ob.pending())
+	}
+	// Entry ages past the TTL: the same key fires again (dedup is a bounded
+	// in-process guard, not a permanent suppression).
+	sc.recentFiredMu.Lock()
+	sc.recentFired["3:finding:42"] = time.Now().Add(-schedulerRecentFiredTTL - time.Minute)
+	sc.recentFiredMu.Unlock()
+	if _, err := ob.EnqueueSchedulerEvent("3:finding:42", "finding", body); err != nil {
+		t.Fatalf("re-enqueue after TTL: %v", err)
+	}
+	if n := sc.replayPendingSchedulerEvents(100); n != 1 {
+		t.Fatalf("post-TTL replay fired %d, want 1", n)
+	}
+	if calls != 2 {
+		t.Fatalf("startRun calls = %d, want 2 (TTL expiry re-allows the fire)", calls)
 	}
 }
