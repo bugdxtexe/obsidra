@@ -5,12 +5,12 @@
 # everything else (exec, volumes, networks, swarm, system prune) is refused
 # by the proxy. The proxy publishes NO ports and sits only on the internal
 # docker-control network, which browser engine containers (joined to the
-# default network only) cannot reach. Image digest pinning is deferred:
-# before production, resolve tecnativa/docker-socket-proxy:0.2.0 to a
-# sha256 digest (docker buildx imagetools inspect) and pin image: ...@sha256:.
+# default network only) cannot reach. Image pinned by digest (IN-4 pass-3):
+# 0.2.0 index digest resolved 2026-12-12 via `docker buildx imagetools
+# inspect tecnativa/docker-socket-proxy:0.2.0`; bump deliberately.
 services:
   docker-socket-proxy:
-    image: tecnativa/docker-socket-proxy:0.2.0
+    image: tecnativa/docker-socket-proxy:0.2.0@sha256:083bd0ed8783e366d745f332f0e4489816dd35d984bef8f16e6d89484a22c082
     environment:
       CONTAINERS: "1"
       IMAGES: "1"

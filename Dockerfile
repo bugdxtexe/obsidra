@@ -88,13 +88,20 @@ RUN mkdir -p /opt/google/chrome \
 # Docker CLI for Obscura's per-lease browser containers. The daemon socket is
 # mounted by docker-compose; only the client binary lives in this image.
 ARG DOCKER_CLI_VERSION=29.10.0
+# Per-arch sha256 of docker-${DOCKER_CLI_VERSION}.tgz (IN-23 pass-3), taken
+# from Docker's published checksum files
+# (https://download.docker.com/linux/static/stable/<arch>/docker-29.10.0.tgz.sha256)
+# and cross-verified 2026-12-12 against the downloaded artifacts.
+ARG DOCKER_CLI_SHA256_X86_64=7c1ebadc65c716cdc6d35fc78759ed0e4317debf43c21dd12f066f2006999def
+ARG DOCKER_CLI_SHA256_AARCH64=6e5159e8b5615e0c0c2954a2a1a2a12bc65f5d9b603595dba24a10cb367408cd
 RUN set -eux; \
     case "${TARGETARCH:-arm64}" in \
-      amd64) docker_arch=x86_64 ;; \
-      arm64) docker_arch=aarch64 ;; \
+      amd64) docker_arch=x86_64; docker_sha256="${DOCKER_CLI_SHA256_X86_64}" ;; \
+      arm64) docker_arch=aarch64; docker_sha256="${DOCKER_CLI_SHA256_AARCH64}" ;; \
       *) echo "unsupported TARGETARCH ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     curl -fsSL "https://download.docker.com/linux/static/stable/${docker_arch}/docker-${DOCKER_CLI_VERSION}.tgz" -o /tmp/docker.tgz; \
+    printf '%s  %s\n' "${docker_sha256}" /tmp/docker.tgz | sha256sum -c -; \
     tar -xzf /tmp/docker.tgz -C /tmp; \
     install -m 0755 /tmp/docker/docker /usr/local/bin/docker; \
     rm -rf /tmp/docker /tmp/docker.tgz; \
@@ -103,15 +110,18 @@ RUN set -eux; \
 # Mobile app analysis for APK/IPA recon: Debian ships apktool/aapt/JRE; jadx is
 # pinned from its release because bookworm does not package it. androguard is
 # installed with the Python tooling below.
-# DEFERRED (IN-23): jadx/apktool/docker-CLI tarballs are version-pinned but not
-# checksum-verified. To close: fetch each asset's sha256 from its GitHub/Docker
-# release metadata, pin via ARG (e.g. JADX_SHA256=...), and `sha256sum -c`
-# before unpacking in these RUN steps. Exact asset URLs are in the RUN lines.
+# IN-23 pass-3: sha256-verified before unpacking (`sha256sum -c` in each RUN).
+# jadx and apktool publish no checksum assets in their GitHub releases, so
+# JADX_SHA256 / APKTOOL_SHA256 below were computed from the official release
+# artifacts at audit time (2026-12-12); the Docker CLI hashes above come from
+# Docker's published .tgz.sha256 files. Recompute when bumping a version.
 ARG JADX_VERSION=1.5.5
+ARG JADX_SHA256=38a5766d3c8170c41566b4b13ea0ede2430e3008421af4927235c2880234d51a
 RUN apt-get update && apt-get install -y --no-install-recommends \
       default-jre-headless apktool aapt binutils \
     && rm -rf /var/lib/apt/lists/* \
     && curl -fsSL "https://github.com/skylot/jadx/releases/download/v${JADX_VERSION}/jadx-${JADX_VERSION}.zip" -o /tmp/jadx.zip \
+    && printf '%s  %s\n' "${JADX_SHA256}" /tmp/jadx.zip | sha256sum -c - \
     && unzip -q /tmp/jadx.zip -d /opt/jadx \
     && rm /tmp/jadx.zip \
     && chmod +x /opt/jadx/bin/jadx \
@@ -120,13 +130,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && jadx --version
 
 # The recon/attack toolchain built in the toolbuild stage, with its manifest.
-# Pip packages are version-pinned (IN-23; resolved from PyPI 2026-12-11).
-# Hash pinning (--require-hashes) is deferred: it needs the full transitive
-# closure hashes — generate a constraints file with hashes from PyPI JSON
-# digests and switch these installs to `--require-hashes -r constraints.txt`.
+# Pip packages are version- AND hash-pinned (IN-23 pass-3): the six pass-2 pins
+# (arjun, androguard, frida-tools, objection, PySocks, capstone) plus their full
+# transitive closure live in docker/pip-requirements.txt with sha256 hashes from
+# PyPI JSON digests, installed once here with --require-hashes. The later RUN
+# steps deliberately do NOT pip-install (they only apt/npm), so nothing bypasses
+# the hash check.
 COPY --from=toolbuild /out/ /usr/local/bin/
+COPY docker/pip-requirements.txt /usr/local/share/pip-requirements.txt
 RUN mkdir -p /usr/local/share && mv /usr/local/bin/obsidra-tools.txt /usr/local/share/ \
-    && pip3 install --no-cache-dir --break-system-packages arjun==2.2.7 androguard==4.1.4
+    && pip3 install --no-cache-dir --break-system-packages --require-hashes -r /usr/local/share/pip-requirements.txt
 
 # Mobile reversing + pentesting. adb drives the host's adb server through
 # ADB_SERVER_SOCKET (docker-compose sets it container-wide for emulators and USB
@@ -136,7 +149,6 @@ RUN mkdir -p /usr/local/share && mv /usr/local/bin/obsidra-tools.txt /usr/local/
 RUN apt-get update && apt-get install -y --no-install-recommends \
       adb apksigner zipalign \
     && rm -rf /var/lib/apt/lists/* \
-    && pip3 install --no-cache-dir --break-system-packages frida-tools==14.13.2 objection==1.12.5 \
     && npm install -g @mobilenext/mobile-mcp@1.0.20 \
     && adb version | head -1 \
     && mcp-server-mobile --version
@@ -144,8 +156,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # apktool 3 (aapt2-era resource decoding). Debian bookworm ships 2.7, which fails on
 # Android 14+ resource tables; 3.0.2 decodes current APKs in aapt2-less mode.
 ARG APKTOOL_VERSION=3.0.2
+ARG APKTOOL_SHA256=eee4669a704a14e0623407e6701b0b91887e61e1e4049cb7a82833e14ae8b5fd
 RUN mkdir -p /opt/apktool \
     && curl -fsSL "https://github.com/iBotPeaches/Apktool/releases/download/v${APKTOOL_VERSION}/apktool_${APKTOOL_VERSION}.jar" -o /opt/apktool/apktool.jar \
+    && printf '%s  %s\n' "${APKTOOL_SHA256}" /opt/apktool/apktool.jar | sha256sum -c - \
     && printf '#!/bin/sh\nexec java -jar /opt/apktool/apktool.jar "$@"\n' > /usr/local/bin/apktool \
     && chmod +x /usr/local/bin/apktool \
     && apktool --version
@@ -165,9 +179,9 @@ RUN chmod +x /usr/local/bin/curl /usr/local/bin/wget \
     && printf '\n# Assessment traffic defaults to a common browser identity (docker/ua/curl).\nuser_agent = Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36\n' >> /etc/wgetrc
 
 # Lightweight runtime utilities used by mobile/web workers (placed BEFORE COPY dist/obsidra so binary deploys stay cached).
+# PySocks/capstone pip packages are installed hash-pinned with the rest above.
 RUN apt-get update && apt-get install -y --no-install-recommends file procps \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip3 install --no-cache-dir --break-system-packages PySocks==1.7.1 capstone==5.0.9
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 # Prebuilt binary for the matching architecture (dist/amd64/obsidra or dist/arm64/obsidra)
