@@ -539,8 +539,12 @@ func (e *Engine) releaseWorkControl(intentID int64, run *workExecution, action s
 	e.workMu.Unlock()
 }
 
-func transitionIntentState(store *db.ExplorationStore, intentID int64, expected, state string) error {
-	changed, err := store.CompareAndSetIntentState(intentID, expected, state)
+func transitionIntentState(store *db.ExplorationStore, intentID int64, expected, state, owner string) error {
+	// DB-3: settlement must be fenced by the claim owner so a stale worker whose
+	// lease was reclaimed cannot clobber the new owner's intent. runIntent's
+	// `name` is exactly the ClaimIntent owner (pool worker name, or "chat" on
+	// the detached path whose SQL claim sets owner='chat').
+	changed, err := store.CompareAndSetIntentStateOwned(intentID, owner, expected, state)
 	if err != nil {
 		return err
 	}
@@ -568,8 +572,8 @@ func intentInputIDOf(payload json.RawMessage) int64 {
 // only then records its reason. SetIntentBlockedReason changes the state to
 // blocked as a side effect; calling it first made every exhausted/blocked
 // settlement fail its running→state CAS ("intent state changed concurrently").
-func settleIntentTerminal(store *db.ExplorationStore, intentID int64, state, reason string) error {
-	if err := transitionIntentState(store, intentID, "running", state); err != nil {
+func settleIntentTerminal(store *db.ExplorationStore, intentID int64, state, reason, owner string) error {
+	if err := transitionIntentState(store, intentID, "running", state, owner); err != nil {
 		return err
 	}
 	// Coverage ledger: mark tested_classes ONLY on completed ("done") intents so
@@ -1282,7 +1286,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	emit := func(r db.Activity) { e.emitActivity(t, r) }
 	ectx := e.clockCtx(e.execContextFor(ctx, t.ID), t, false) // cancellable by Pause; carries the task deadline
 	if ectx.Err() != nil || e.IsDeleting(t.ID) {
-		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
+		if err := transitionIntentState(t.Store, intent.ID, "running", "open", name); err != nil {
 			log.Printf("[worker %s] task %s intent #%d failed to roll back the claim: %v", name, t.ID, intent.ID, err)
 		}
 		return true
@@ -1366,7 +1370,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	var controlErr error
 	defer func() { completeWork(controlErr) }()
 	if action == "pause" {
-		controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused")
+		controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused", name)
 		if controlErr != nil {
 			log.Printf("[worker %s] task %s intent #%d failed to persist the paused state: %v", name, t.ID, intent.ID, controlErr)
 			return true
@@ -1379,7 +1383,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		// Park the stopped run in paused before handing cleanup to the API. If the
 		// request disconnects after cancellation, the intent remains recoverable and
 		// a later cancel can finish cleanup instead of leaving a phantom running row.
-		controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused")
+		controlErr = transitionIntentState(t.Store, intent.ID, "running", "paused", name)
 		if controlErr != nil {
 			log.Printf("[worker %s] task %s intent #%d failed to persist the cancel fence: %v", name, t.ID, intent.ID, controlErr)
 			return true
@@ -1392,7 +1396,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// so it is re-claimed on resume — the worker will resume the prior LLM
 	// conversation from its transcript instead of restarting from scratch.
 	if ectx.Err() != nil && taskExecutionPaused(context.Cause(ectx)) {
-		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
+		if err := transitionIntentState(t.Store, intent.ID, "running", "open", name); err != nil {
 			log.Printf("[worker %s] task %s intent #%d failed to roll back on task pause: %v", name, t.ID, intent.ID, err)
 		}
 		return true
@@ -1400,7 +1404,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// The task timeout settlement's hard-backstop cancel (neither pause nor kill) cancelled this run → record it as exhausted (already settled),
 	// do not mislabel it blocked. At that point the worker has usually already written its result back during settlement.
 	if ectx.Err() != nil && e.isSettling(t.ID) {
-		if err := transitionIntentState(t.Store, intent.ID, "running", "exhausted"); err != nil {
+		if err := transitionIntentState(t.Store, intent.ID, "running", "exhausted", name); err != nil {
 			log.Printf("[worker %s] task %s intent #%d failed to persist the timeout-settled state: %v", name, t.ID, intent.ID, err)
 		}
 		log.Printf("[worker %s] task %s intent #%d ended because the task timed out (exhausted), wrote back %s", name, t.ID, intent.ID, wrote)
@@ -1410,7 +1414,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// Task judged complete (done via the normal path) → cancelExec above cancelled this run. The intent result no longer matters,
 	// so mark it stopped (not blocked) and do not pollute a completed task's intent states.
 	if ectx.Err() != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
-		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped"); err != nil {
+		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped", name); err != nil {
 			log.Printf("[worker %s] task %s intent #%d failed to persist the stopped state: %v", name, t.ID, intent.ID, err)
 		}
 		log.Printf("[worker %s] task %s intent #%d cancelled because the task completed (stopped)", name, t.ID, intent.ID)
@@ -1419,7 +1423,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	}
 	// killed by the planner: mark stopped (don't write back results, don't auto-reclaim).
 	if killed {
-		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped"); err != nil {
+		if err := transitionIntentState(t.Store, intent.ID, "running", "stopped", name); err != nil {
 			log.Printf("[worker %s] task %s intent #%d failed to persist the planner stop: %v", name, t.ID, intent.ID, err)
 		}
 		log.Printf("[worker %s] task %s intent #%d terminated (stopped)", name, t.ID, intent.ID)
@@ -1432,7 +1436,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// the frontier: marking it blocked made the planner spend a round diagnosing a
 	// "dead end" that was only our own restart.
 	if ectx.Err() != nil && !e.IsDeleting(t.ID) {
-		if err := transitionIntentState(t.Store, intent.ID, "running", "open"); err != nil {
+		if err := transitionIntentState(t.Store, intent.ID, "running", "open", name); err != nil {
 			log.Printf("[worker %s] task %s intent #%d failed to requeue on shutdown: %v", name, t.ID, intent.ID, err)
 		}
 		log.Printf("[worker %s] task %s intent #%d requeued on backend shutdown", name, t.ID, intent.ID)
@@ -1446,7 +1450,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 	// "tried and dead" to the planner, which is what lost the whole outage hour in
 	// task 496. Return it to the frontier once instead (the marker prevents a spin).
 	if n, gerr := t.Store.GetNode(intent.ID); gerr == nil && shouldRequeueModelError(reason, err, n) {
-		if rerr := transitionIntentState(t.Store, intent.ID, "running", "open"); rerr == nil {
+		if rerr := transitionIntentState(t.Store, intent.ID, "running", "open", name); rerr == nil {
 			_ = t.Store.SetIntentTerminalReason(intent.ID, modelErrorRequeueMarker)
 			log.Printf("[worker %s] task %s intent #%d settled as model_error; requeued instead of blocked", name, t.ID, intent.ID)
 			e.touch(t.ID)
@@ -1483,7 +1487,7 @@ func (e *Engine) runIntent(ctx context.Context, t *Task, name string, worker *ag
 		// The LLM chain is exhausted: that path revokes the intent by assigning the
 		// blocked state directly (no compare-and-set expected of a running intent).
 		_ = t.Store.SetIntentBlockedReason(intent.ID, db.IntentBlockedLLMQuota)
-	} else if stateErr := settleIntentTerminal(t.Store, intent.ID, state, terminalReason); stateErr != nil {
+	} else if stateErr := settleIntentTerminal(t.Store, intent.ID, state, terminalReason, name); stateErr != nil {
 		log.Printf("[worker %s] task %s intent #%d failed to persist terminal state %s: %v", name, t.ID, intent.ID, state, stateErr)
 	}
 	e.rememberIntentOutcome(t, intent, state, wrote)

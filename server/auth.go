@@ -36,6 +36,14 @@ const (
 	// "password encryption failed".
 	minPasswordRunes = 12
 	maxPasswordBytes = 72
+
+	// maxAuthRequestBytes caps the unauthenticated auth endpoints (init, login,
+	// change-password). Their legitimate bodies are a username plus a password
+	// of at most 72 bytes, so 16KiB is generous headroom while keeping memory
+	// abuse on internet-reachable routes trivially bounded (SV-2). Tighter
+	// than the generic decode cap on purpose: these routes have no file or
+	// payload fields at all.
+	maxAuthRequestBytes = 16 << 10
 )
 
 // errDataSourceUnavailable is the uniform reply when a password-related read fails. These handlers must never
@@ -153,6 +161,26 @@ func jwtIssuedAt(tokenStr string, key []byte) (int64, bool) {
 	return iat.Unix(), true
 }
 
+// epochRevoked decides whether stored session-epoch state revokes a token
+// issued at iat. It fails closed (SV-18): an epoch row that is present but
+// malformed or ≤0 revokes every token. The old parse in sessionRevoked
+// returned not-revoked for garbage, so a corrupted epoch silently un-revoked
+// every session — the opposite of the fail-closed contract. Only a genuinely
+// absent epoch (no password rotation ever recorded) does not revoke.
+func epochRevoked(raw string, present bool, iat int64) bool {
+	if !present {
+		return false
+	}
+	epoch, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || epoch <= 0 {
+		return true
+	}
+	// Tokens are second-granular and iat is truncated to seconds, so a token
+	// issued in the same second as the rotation cannot be told apart from one
+	// issued before it: revoke both.
+	return iat <= epoch
+}
+
 // sessionRevoked reports whether a token issued at iat predates the last password
 // rotation. A read failure is treated as revoked: the endpoint is the security
 // boundary, so it fails closed.
@@ -164,17 +192,7 @@ func (s *Server) sessionRevoked(iat int64) (revoked bool, err error) {
 	if err != nil {
 		return true, err
 	}
-	if !ok {
-		return false, nil
-	}
-	epoch, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
-	if err != nil || epoch <= 0 {
-		return false, nil
-	}
-	// Tokens are second-granular and iat is truncated to seconds, so a token
-	// issued in the same second as the rotation cannot be told apart from one
-	// issued before it: revoke both.
-	return iat <= epoch, nil
+	return epochRevoked(raw, ok, iat), nil
 }
 
 // extractToken reads the JWT from Authorization: Bearer header,
@@ -269,7 +287,11 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Password string `json:"password"`
 	}
-	if err := decode(r, &req); err != nil || req.Password == "" {
+	if err := decodeLimit(r, &req, maxAuthRequestBytes); err != nil {
+		writeDecodeError(w, err, "password cannot be empty")
+		return
+	}
+	if req.Password == "" {
 		writeErr(w, 400, "password cannot be empty")
 		return
 	}
@@ -302,6 +324,32 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"token": tok})
 }
 
+// settingStore is the slice of the settings store that password rotation
+// needs. The db layer exposes only per-key GetSetting/SetSetting — there is no
+// multi-key transaction helper — so rotation is two writes (SV-3).
+type settingStore interface {
+	GetSetting(key string) (string, bool, error)
+	SetSetting(key, value string) error
+}
+
+// rotatePasswordHash stores the new password hash and bumps the session epoch
+// so every token issued under the old password dies with the rotation. The two
+// writes cannot be atomic without a db-layer transaction, so the contract is
+// strict: EITHER write failing returns an error, and the caller must then not
+// answer 200. (If the epoch write fails after the hash landed, the password
+// has changed but old tokens remain valid until a retry succeeds — which is
+// exactly why the caller answers 503: the user must know the rotation did not
+// complete, instead of believing old sessions were revoked.)
+func rotatePasswordHash(store settingStore, newHash string, now time.Time) error {
+	if err := store.SetSetting(authPassKey, newHash); err != nil {
+		return err
+	}
+	if err := store.SetSetting(authSessionEpochKey, strconv.FormatInt(now.Unix(), 10)); err != nil {
+		return err
+	}
+	return nil
+}
+
 // POST /api/auth/change-password — changes the admin password. Requires a valid
 // token (this route is under /api/auth/* which requireAuth exempts, so the token
 // is validated here) AND the current password.
@@ -326,8 +374,8 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "malformed request")
+	if err := decodeLimit(r, &req, maxAuthRequestBytes); err != nil {
+		writeDecodeError(w, err, "malformed request")
 		return
 	}
 	if req.NewPassword == "" {
@@ -356,13 +404,14 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "password encryption failed")
 		return
 	}
-	if err := pg.SetSetting(authPassKey, string(newHash)); err != nil {
-		writeErr(w, 500, "save failed: "+err.Error())
-		return
-	}
 	// Revoke every session issued under the old password, including this one.
-	if err := pg.SetSetting(authSessionEpochKey, strconv.FormatInt(time.Now().Unix(), 10)); err != nil {
-		log.Printf("[auth] password changed but session epoch write failed: %v", err)
+	// Never answer 200 unless the epoch bump landed (SV-3): the old code
+	// logged an epoch-write failure and still returned 200, leaving stolen
+	// JWTs valid after the rotation that was meant to kill them.
+	if err := rotatePasswordHash(pg, string(newHash), time.Now()); err != nil {
+		log.Printf("[auth] password rotation failed: %v", err)
+		writeErr(w, 503, errDataSourceUnavailable)
+		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
@@ -455,8 +504,8 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, "malformed request")
+	if err := decodeLimit(r, &req, maxAuthRequestBytes); err != nil {
+		writeDecodeError(w, err, "malformed request")
 		return
 	}
 	ip := loginIP(r)

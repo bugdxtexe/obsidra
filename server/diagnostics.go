@@ -104,8 +104,11 @@ func (s *Server) diagSecretEncryption(pg *db.DB) diagItem {
 	if err != nil {
 		return diagWarn("secret_encryption", "stored secrets could not be counted: "+err.Error())
 	}
-	if pg.HasMasterKey() {
+	if pg.HasMasterKey() && plain == 0 {
 		return diagOK("secret_encryption", "stored secrets are encrypted at rest")
+	}
+	if pg.HasMasterKey() {
+		return diagWarn("secret_encryption", strconv.Itoa(plain)+" stored secret(s) are still in plaintext despite a master key being configured (reseal pending or uncovered storage)")
 	}
 	if plain > 0 {
 		return diagWarn("secret_encryption", strconv.Itoa(plain)+" stored secret(s) are in plaintext; set "+config.MasterKeyFileEnv+" to encrypt them at rest")

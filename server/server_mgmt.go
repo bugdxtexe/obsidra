@@ -79,7 +79,66 @@ func pathInt(r *http.Request, name string) (int64, bool) {
 	return n, err == nil
 }
 
-func decode(r *http.Request, v any) error { return json.NewDecoder(r.Body).Decode(v) }
+// maxDecodeBytes caps JSON request bodies decoded through decode(). SV-2: the
+// bare json.Decoder had no cap anywhere, including on the unauthenticated auth
+// routes. The default is sized to the largest legitimate decode() payloads
+// already in the tree — the 2MiB browser-import envelope (whose handler
+// installs its own 2MiB MaxBytesReader before calling decode, so that cap
+// still trips first) and ~2MiB workspace files — so no existing handler
+// breaks. Handlers with tighter or looser legitimate bounds pass an explicit
+// limit to decodeLimit (auth routes: 16KiB; skill-file writes: 20MiB).
+const maxDecodeBytes = 2 << 20
+
+func decode(r *http.Request, v any) error { return decodeLimit(r, v, maxDecodeBytes) }
+
+// decodeLimit decodes one JSON value from a body capped at limit bytes.
+// Exceeding the cap fails with *http.MaxBytesError so callers can answer 413
+// (see writeDecodeError) instead of a generic 400.
+func decodeLimit(r *http.Request, v any, limit int64) error {
+	return json.NewDecoder(&cappedBodyReader{r: r.Body, limit: limit}).Decode(v)
+}
+
+// cappedBodyReader fails with *http.MaxBytesError once more than limit bytes
+// have been read. It mirrors http.MaxBytesReader, which decode cannot use
+// directly because it needs the ResponseWriter decode() doesn't have.
+// Handlers that already wrapped r.Body with http.MaxBytesReader keep their
+// cap, since that reader errors first whenever it is tighter.
+type cappedBodyReader struct {
+	r     io.Reader
+	limit int64
+	seen  int64
+}
+
+func (c *cappedBodyReader) Read(p []byte) (int, error) {
+	if c.seen > c.limit {
+		return 0, &http.MaxBytesError{Limit: c.limit}
+	}
+	// Read at most one byte past the limit so an over-cap body is detected
+	// rather than silently truncated to a valid-looking prefix.
+	if max := c.limit - c.seen + 1; int64(len(p)) > max {
+		p = p[:max]
+	}
+	n, err := c.r.Read(p)
+	c.seen += int64(n)
+	if c.seen > c.limit {
+		return 0, &http.MaxBytesError{Limit: c.limit}
+	}
+	return n, err
+}
+
+// writeDecodeError answers a failed decode: 413 when the body exceeded its
+// cap, otherwise 400 with msg (err.Error() when msg is empty).
+func writeDecodeError(w http.ResponseWriter, err error, msg string) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeErr(w, http.StatusRequestEntityTooLarge, "request body too large")
+		return
+	}
+	if msg == "" {
+		msg = err.Error()
+	}
+	writeErr(w, 400, msg)
+}
 
 // ---------- tasks (delete) ----------
 
@@ -139,7 +198,7 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 	}
 	var opts DeleteTaskOptions
 	if err := decode(r, &opts); err != nil && err != io.EOF {
-		writeErr(w, 400, "invalid JSON: "+err.Error())
+		writeDecodeError(w, err, "invalid JSON: "+err.Error())
 		return
 	}
 	if !s.beginTaskDelete(id) {
@@ -251,7 +310,7 @@ func (s *Server) pgCreateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct{ Key, Name, Description string }
 	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	req.Key, req.Name = strings.TrimSpace(req.Key), strings.TrimSpace(req.Name)
@@ -291,7 +350,7 @@ func (s *Server) pgUpdateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct{ Name, Description string }
 	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	req.Name = strings.TrimSpace(req.Name)
@@ -374,8 +433,8 @@ func (s *Server) pgSaveAgentConfig(w http.ResponseWriter, r *http.Request) {
 		TriggerMergeMode   *string `json:"trigger_merge_mode"`
 		TriggerMaxParallel *int    `json:"trigger_max_parallel"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decode(r, &req); err != nil {
+		writeDecodeError(w, err, "")
 		return
 	}
 	profileChanged := false
@@ -522,7 +581,7 @@ func (s *Server) pgSavePrompt(w http.ResponseWriter, r *http.Request) {
 	}
 	var body struct{ Template, Note string }
 	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	vars, _ := pg.PromptVars(a.ID)
@@ -571,7 +630,7 @@ func (s *Server) pgSaveWrapup(w http.ResponseWriter, r *http.Request) {
 		MaxTurns *int   `json:"max_turns"`
 	}
 	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	if err := pg.SetAgentWrapupPrompt(a.Key, body.Prompt); err != nil {
@@ -625,7 +684,7 @@ func (s *Server) pgSaveTaskTimeoutWrapup(w http.ResponseWriter, r *http.Request)
 		MaxTurns *int   `json:"max_turns"`
 	}
 	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	turns := a.TaskTimeoutWrapupMaxTurns // keep the stored value when not provided
@@ -730,7 +789,7 @@ func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 		Skill []string `json:"skill"`
 	}
 	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	if err := pg.SetAgentVisibilityKind(a.ID, "mcp", body.MCP); err != nil {
@@ -798,7 +857,7 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 		Enabled     bool            `json:"enabled"`
 	}
 	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	agents, _ := json.Marshal(body.Agents)
@@ -873,7 +932,7 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 	}
 	var m db.MCPServer
 	if err := decode(r, &m); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	isNew := m.ID == 0
@@ -1088,7 +1147,7 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 		Instructions  string   `json:"instructions"`  // optional; scaffolded if empty
 	}
 	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	if !validSkillName(body.Name) {
@@ -1161,7 +1220,7 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 		Compatibility *string   `json:"compatibility"`
 	}
 	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	skillMD := filepath.Join(s.skillDir, name, "SKILL.md")
@@ -1643,6 +1702,13 @@ func (s *Server) fsReadFile(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"content": string(data), "file": file})
 }
 
+// maxSkillWriteBodyBytes caps JSON skill-file writes. fsReadFile refuses to
+// inline files over 10MiB (maxSkillFileReadBytes) and zip extraction caps a
+// file at 20MiB (maxSkillFileBytes); the editor write path gets the same 20MiB
+// ceiling instead of the generic decode cap, which would reject legitimate
+// files the read path happily serves.
+const maxSkillWriteBodyBytes = 20 << 20
+
 func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
 	if !validSkillName(name) {
@@ -1657,8 +1723,8 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Content string `json:"content"`
 	}
-	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+	if err := decodeLimit(r, &body, maxSkillWriteBodyBytes); err != nil {
+		writeDecodeError(w, err, "")
 		return
 	}
 	skillPath := filepath.Join(s.skillDir, name)
@@ -1693,7 +1759,7 @@ func (s *Server) fsCreateDir(w http.ResponseWriter, r *http.Request) {
 		Path string `json:"path"`
 	}
 	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	dir, errMsg := skillRelPath(body.Path)
@@ -1772,7 +1838,7 @@ func (s *Server) pgToggleSkillVisibility(w http.ResponseWriter, r *http.Request)
 		Visible   bool   `json:"visible"`
 	}
 	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	if err := pg.ToggleSkillVisibility(body.AgentID, body.SkillName, body.Visible); err != nil {
@@ -1810,7 +1876,7 @@ func (s *Server) pgToggleVisibility(w http.ResponseWriter, r *http.Request) {
 		Visible    bool   `json:"visible"`
 	}
 	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	if err := pg.ToggleVisibility(body.AgentID, body.Kind, body.ResourceID, body.Visible); err != nil {
@@ -1851,7 +1917,7 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		Streaming *bool  `json:"streaming"`
 	}
 	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	p := body.LLMProfile
@@ -1902,7 +1968,7 @@ func (s *Server) pgSaveLLMRetryPolicy(w http.ResponseWriter, r *http.Request) {
 	}
 	var pol db.LLMRetryPolicy
 	if err := decode(r, &pol); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	if err := pg.SetLLMRetryPolicy(pol); err != nil {
@@ -1974,7 +2040,7 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 		ID int64 `json:"id"`
 	}
 	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	if err := pg.SetActiveProfile(body.ID); err != nil {
@@ -2007,7 +2073,7 @@ func (s *Server) pgLLMPoolReset(w http.ResponseWriter, r *http.Request) {
 		ID int64 `json:"id"` // 0 / omitted = all
 	}
 	if err := decode(r, &body); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	if body.ID > 0 {
@@ -2033,7 +2099,7 @@ func (s *Server) pgListModels(w http.ResponseWriter, r *http.Request) {
 		ProfileID *int64 `json:"profile_id"` // fallback: use stored key from this profile
 	}
 	if err := decode(r, &req); err != nil {
-		writeErr(w, 400, err.Error())
+		writeDecodeError(w, err, "")
 		return
 	}
 	// Resolve API key: form input > profile stored key.

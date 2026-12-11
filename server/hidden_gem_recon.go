@@ -368,7 +368,7 @@ ORDER BY bytes DESC LIMIT 40`, taskID)
 				if u, uerr := url.Parse(mapURL); uerr == nil && u.Hostname() != "" {
 					allowed := true
 					if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
-						if ok, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, u.Hostname()); aerr == nil && !ok {
+						if ok, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, u.Hostname()); aerr != nil || !ok {
 							allowed = false
 						}
 					}
@@ -602,7 +602,7 @@ LIMIT 400`, taskID)
 	for h := range candSet {
 		// Enforce task scope authorization before resolving.
 		if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
-			if ok, err := s.m.Assets().TaskAllowsHostAuthorized(taskID, h); err == nil && !ok {
+			if ok, err := s.m.Assets().TaskAllowsHostAuthorized(taskID, h); err != nil || !ok {
 				continue
 			}
 		}
@@ -726,7 +726,7 @@ func (s *Server) reconActionPortsAndTLS(ctx context.Context, taskID int64, hosts
 			continue
 		}
 		if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
-			if ok, err := s.m.Assets().TaskAllowsHostAuthorized(taskID, h); err == nil && !ok {
+			if ok, err := s.m.Assets().TaskAllowsHostAuthorized(taskID, h); err != nil || !ok {
 				skipped = append(skipped, h)
 				continue
 			}
@@ -1119,7 +1119,7 @@ JOIN assets a ON a.id = l.asset_id WHERE l.task_id = $1 AND a.domain <> ''`, tas
 	var novelInScope, existingInScope, passiveOther []string
 	for _, h := range allHosts {
 		if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
-			if ok, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, h); aerr == nil && !ok {
+			if ok, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, h); aerr != nil || !ok {
 				if len(passiveOther) < 100 {
 					passiveOther = append(passiveOther, h)
 				}
@@ -1280,7 +1280,7 @@ func (s *Server) reconActionTHCLookup(ctx context.Context, taskID int64, target 
 			}
 			seen[h] = true
 			if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
-				if ok, err := s.m.Assets().TaskAllowsHostAuthorized(taskID, h); err == nil && !ok {
+				if ok, err := s.m.Assets().TaskAllowsHostAuthorized(taskID, h); err != nil || !ok {
 					passiveOther = append(passiveOther, h)
 					continue
 				}
@@ -1605,7 +1605,7 @@ func (s *Server) reconActionVhostAndCNAME(ctx context.Context, taskID int64, tar
 		}
 		candHost := pref + "." + rootDomain
 		if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
-			if ok, err := s.m.Assets().TaskAllowsHostAuthorized(taskID, candHost); err == nil && !ok {
+			if ok, err := s.m.Assets().TaskAllowsHostAuthorized(taskID, candHost); err != nil || !ok {
 				continue
 			}
 		}
@@ -1658,7 +1658,7 @@ func (s *Server) reconActionSpecsAndHistory(ctx context.Context, taskID int64, b
 		return nil, fmt.Errorf("blocked by SSRF/network guard: %w", err)
 	}
 	if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
-		if ok, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, u.Hostname()); aerr == nil && !ok {
+		if ok, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, u.Hostname()); aerr != nil || !ok {
 			return nil, fmt.Errorf("host %q is outside authorized task scope", u.Hostname())
 		}
 	}

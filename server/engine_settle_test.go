@@ -34,11 +34,11 @@ func TestSettleIntentTerminalPersistsExhaustedStateAndReason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ok, err := st.CompareAndSetIntentState(intentID, "open", "running"); err != nil || !ok {
+	if ok, err := st.ClaimIntent(intentID, "test-worker"); err != nil || !ok {
 		t.Fatalf("claim intent: ok=%v err=%v", ok, err)
 	}
 
-	if err := settleIntentTerminal(st, intentID, "exhausted", db.IntentBlockedTimeBudget); err != nil {
+	if err := settleIntentTerminal(st, intentID, "exhausted", db.IntentBlockedTimeBudget, "test-worker"); err != nil {
 		t.Fatalf("settleIntentTerminal: %v", err)
 	}
 	node, err := st.GetNode(intentID)

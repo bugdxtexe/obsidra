@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -350,5 +351,86 @@ func TestExtractTokenPrefersExplicitQueryTokenOverStaleCookie(t *testing.T) {
 	reqCookie.AddCookie(&http.Cookie{Name: "obsidra_token", Value: "cookie-only-jwt"})
 	if got := extractToken(reqCookie); got != "cookie-only-jwt" {
 		t.Fatalf("extractToken cookie-only = %q, want cookie-only-jwt", got)
+	}
+}
+
+// fakeSettingStore is the seam for SV-3: the db layer only exposes per-key
+// GetSetting/SetSetting (no multi-key transaction), so password rotation is
+// two writes. rotatePasswordHash must surface an epoch-write failure as an
+// error (handler answers 503) instead of logging it and returning 200 — a
+// 200 there leaves stolen JWTs valid after the password rotation that was
+// supposed to kill them.
+type fakeSettingStore struct {
+	values         map[string]string
+	failEpochWrite bool
+}
+
+func (f *fakeSettingStore) GetSetting(key string) (string, bool, error) {
+	v, ok := f.values[key]
+	return v, ok, nil
+}
+
+func (f *fakeSettingStore) SetSetting(key, value string) error {
+	if f.failEpochWrite && key == authSessionEpochKey {
+		return errors.New("epoch write failed")
+	}
+	if f.values == nil {
+		f.values = map[string]string{}
+	}
+	f.values[key] = value
+	return nil
+}
+
+// TestRotatePasswordHashEpochFailureIsError: epoch-write failure must be
+// returned, never swallowed (SV-3).
+func TestRotatePasswordHashEpochFailureIsError(t *testing.T) {
+	store := &fakeSettingStore{failEpochWrite: true}
+	err := rotatePasswordHash(store, "new-hash", time.Unix(1_700_000_100, 0))
+	if err == nil {
+		t.Fatal("rotatePasswordHash swallowed the epoch-write failure; the handler would answer 200 with old sessions still valid (SV-3), want an error")
+	}
+}
+
+// TestRotatePasswordHashSuccess: the happy path writes both keys, epoch = now.
+func TestRotatePasswordHashSuccess(t *testing.T) {
+	store := &fakeSettingStore{}
+	now := time.Unix(1_700_000_100, 0)
+	if err := rotatePasswordHash(store, "new-hash", now); err != nil {
+		t.Fatalf("rotatePasswordHash = %v, want nil", err)
+	}
+	if got := store.values[authPassKey]; got != "new-hash" {
+		t.Fatalf("password hash stored = %q, want new-hash", got)
+	}
+	if got := store.values[authSessionEpochKey]; got != "1700000100" {
+		t.Fatalf("session epoch stored = %q, want 1700000100", got)
+	}
+}
+
+// TestEpochRevokedFailsClosedOnGarbage (SV-18): a stored epoch that is present
+// but malformed or ≤0 must revoke (fail closed), contradicting the old parse
+// path that returned not-revoked. Only a genuinely absent epoch (no rotation
+// ever happened) is not revoked.
+func TestEpochRevokedFailsClosedOnGarbage(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		raw     string
+		present bool
+		iat     int64
+		want    bool
+	}{
+		{"absent epoch, no rotation ever", "", false, 100, false},
+		{"garbage epoch fails closed", "not-a-number", true, 100, true},
+		{"empty stored epoch fails closed", "", true, 100, true},
+		{"zero epoch fails closed", "0", true, 100, true},
+		{"negative epoch fails closed", "-7", true, 100, true},
+		{"token issued before rotation revoked", "200", true, 100, true},
+		{"token issued after rotation valid", "50", true, 100, false},
+		{"token issued in rotation second revoked", "100", true, 100, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := epochRevoked(tc.raw, tc.present, tc.iat); got != tc.want {
+				t.Fatalf("epochRevoked(%q, present=%v, iat=%d) = %v, want %v", tc.raw, tc.present, tc.iat, got, tc.want)
+			}
+		})
 	}
 }

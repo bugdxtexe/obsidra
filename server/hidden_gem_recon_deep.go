@@ -937,7 +937,7 @@ func (s *Server) reconActionOriginCheck(ctx context.Context, taskID int64, domai
 		return nil, errors.New("root_domain and hosts (candidate_ips) are required for action=origin_check")
 	}
 	if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
-		if ok, err := s.m.Assets().TaskAllowsHostAuthorized(taskID, domain); err == nil && !ok {
+		if ok, err := s.m.Assets().TaskAllowsHostAuthorized(taskID, domain); err != nil || !ok {
 			return nil, fmt.Errorf("domain %q is outside authorized task scope", domain)
 		}
 	}
@@ -1226,7 +1226,7 @@ ORDER BY a.id DESC LIMIT 40`, taskID)
 		}
 		host := strings.ToLower(u.Hostname())
 		if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
-			if ok, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, host); aerr == nil && !ok {
+			if ok, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, host); aerr != nil || !ok {
 				continue
 			}
 		}
@@ -1884,7 +1884,7 @@ JOIN assets a ON a.id = l.asset_id WHERE l.task_id = $1 AND a.domain <> ''`, tas
 	var novelInScope, existingInScope, passiveOther []string
 	for _, h := range inScope {
 		if taskID > 0 && s != nil && s.m != nil && s.m.Assets() != nil {
-			if ok, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, h); aerr == nil && !ok {
+			if ok, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, h); aerr != nil || !ok {
 				if len(passiveOther) < 100 {
 					passiveOther = append(passiveOther, h)
 				}

@@ -166,6 +166,15 @@ func run() int {
 		Addr:              *addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
+		// IdleTimeout bounds how long a keep-alive connection may sit idle
+		// waiting for the next request. It does not apply while a handler is
+		// running, so long-lived SSE streams (/api/logs/stream, task event
+		// streams) are unaffected. ReadTimeout is deliberately not set: it
+		// deadlines reading the entire request including the body, which is
+		// unsafe for long-lived streaming handlers. Slow header reads are
+		// already bounded by ReadHeaderTimeout, and request bodies are capped
+		// per handler in server.decode (SV-2).
+		IdleTimeout: 120 * time.Second,
 	}
 
 	go func() {

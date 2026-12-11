@@ -136,9 +136,17 @@ func (s *logSinkT) add(l LogLine) {
 		s.ring = s.ring[len(s.ring)-s.cap:]
 	}
 	ch := s.dbCh
-	subs := make([]chan LogLine, 0, len(s.subs))
+	// Fan out while still holding mu, exactly like Broadcaster.Publish: the
+	// sends are non-blocking (select/default), so the lock is held only
+	// briefly, and holding it serializes sends against subscribe's
+	// delete-then-close. Snapshotting the subscribers, unlocking, and then
+	// sending raced that close and panicked with "send on closed channel"
+	// whenever a log line landed while a /api/logs/stream client disconnected.
 	for sub := range s.subs {
-		subs = append(subs, sub)
+		select {
+		case sub <- l:
+		default:
+		}
 	}
 	s.mu.Unlock()
 
@@ -146,13 +154,6 @@ func (s *logSinkT) add(l LogLine) {
 	if ch != nil {
 		select {
 		case ch <- dbWriteReq{seq: l.Seq, ll: l}:
-		default:
-		}
-	}
-
-	for _, sub := range subs {
-		select {
-		case sub <- l:
 		default:
 		}
 	}
@@ -185,6 +186,9 @@ func (s *logSinkT) subscribe() (<-chan LogLine, func()) {
 	var once sync.Once
 	return ch, func() {
 		once.Do(func() {
+			// Delete under mu first; add() only sends under mu, so once the
+			// channel is out of the map no sender can still hold it, and the
+			// close below cannot race a send.
 			s.mu.Lock()
 			delete(s.subs, ch)
 			s.mu.Unlock()
