@@ -143,6 +143,33 @@ FROM llm_usage WHERE profile_name=$1`, profile).Scan(&count, &input, &output, &w
 // message list of every call, so a credential an account tool revealed is stored again
 // on each later turn, and exported with the task archive, long after the reveal was
 // authorised. The recorder applies the process scrubber to the stored copy only.
+// IN-10: Anthropic echoes the input side on both message_start and
+// message_delta (verified in obsidra-sdk/llm: parseAnthropicFrame puts the
+// input counts on the delta too, and Accumulator folds with MergeEcho).
+// Folding with Add double-counted input/cache. The recorder must fold with
+// MergeEcho semantics (max-per-field) in both branches.
+// Shape mirrors the SDK parser output for a real-Anthropic stream whose delta
+// is a partial echo (input repeated, cache fields omitted).
+func TestStreamUsageFoldMergeEchoNoDoubleCount(t *testing.T) {
+	var usage llm.Usage
+	foldStreamUsage(&usage, llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{
+		InputTokens: 740, CacheReadTokens: 200, CacheWriteTokens: 40, OutputTokens: 0,
+	}})
+	foldStreamUsage(&usage, llm.StreamEvent{Type: llm.SEMessageDelta, Usage: llm.Usage{
+		InputTokens: 500, OutputTokens: 77,
+	}})
+	if usage.InputTokens != 740 || usage.CacheReadTokens != 200 || usage.CacheWriteTokens != 40 || usage.OutputTokens != 77 {
+		t.Fatalf("folded usage = %+v, want input=740 cacheRead=200 cacheWrite=40 output=77 (echo counted once)", usage)
+	}
+	// Full echo: delta repeats everything — still counted once, output added once.
+	var full llm.Usage
+	foldStreamUsage(&full, llm.StreamEvent{Type: llm.SEMessageStart, Usage: llm.Usage{InputTokens: 120, CacheReadTokens: 80}})
+	foldStreamUsage(&full, llm.StreamEvent{Type: llm.SEMessageDelta, Usage: llm.Usage{InputTokens: 120, CacheReadTokens: 80, OutputTokens: 34}})
+	if full.InputTokens != 120 || full.CacheReadTokens != 80 || full.OutputTokens != 34 {
+		t.Fatalf("full-echo folded usage = %+v, want 120/80/34", full)
+	}
+}
+
 func TestSerializedRequestAppliesTheMessageRedactor(t *testing.T) {
 	const secret = "unit-test-password-7d557f70"
 	SetMessageRedactor(func(messages []llm.Message) []llm.Message {

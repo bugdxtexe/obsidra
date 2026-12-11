@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"obsidra-sdk/llm"
 )
@@ -155,6 +156,12 @@ func IsFastModel(model string) bool {
 func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
 	order := p.orderForContext(ctx, req)
 	return func(yield func(llm.StreamEvent, error) bool) {
+		if len(order) == 0 {
+			err := p.exhaustedNoEligibleError()
+			log.Printf("[llmpool] rotation chain exhausted (%d profiles, none eligible): %s", len(p.members), trimErr(err))
+			yield(llm.StreamEvent{}, err)
+			return
+		}
 		var lastErr error
 		for i, m := range order {
 			emitted := false
@@ -202,6 +209,11 @@ func (p *Pool) Stream(ctx context.Context, req llm.CompletionRequest) iter.Seq2[
 // chain-exhaustion behavior.
 func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	order := p.orderForContext(ctx, req)
+	if len(order) == 0 {
+		err := p.exhaustedNoEligibleError()
+		log.Printf("[llmpool] rotation chain exhausted (%d profiles, none eligible): %s", len(p.members), trimErr(err))
+		return llm.Message{}, "", llm.Usage{}, err
+	}
 	var lastErr error
 	for i, m := range order {
 		msg, sr, usage, err := m.Prov.Complete(ctx, req)
@@ -234,9 +246,14 @@ func (p *Pool) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Mes
 
 // order picks the members to try, in order: skip those in a cooling-off window
 // and those whose context window can't hold this request, then rotate within each
-// equal-priority group so same-priority profiles share the load. Never returns an
-// empty slice — if everything is filtered out, the head of the chain is tried
-// anyway, since stalling the engine is worse than one more failed request.
+// equal-priority group so same-priority profiles share the load.
+//
+// IN-14: when everything is filtered out this returns empty and the caller
+// surfaces ErrExhausted WITHOUT probing the head. The old fallback probed a
+// known-dead (cooling) or known-too-small head anyway: a cooling profile's
+// probe re-trips it onto the next ladder rung (self-perpetuating outage), and
+// a too-small member is a guaranteed wasted round-trip. Failing fast with the
+// earliest cooling expiry is strictly more honest than either.
 func (p *Pool) order(req llm.CompletionRequest) []*Member {
 	est := estimateTokens(req)
 	var open []*Member
@@ -250,9 +267,30 @@ func (p *Pool) order(req llm.CompletionRequest) []*Member {
 		open = append(open, m)
 	}
 	if len(open) == 0 {
-		return p.members[:1] // last resort: probe the head rather than stall
+		return nil
 	}
 	return rotateGroups(open, p.rr.Add(1)-1)
+}
+
+// earliestCoolingExpiry returns the soonest OpenUntil among cooling members.
+func (p *Pool) earliestCoolingExpiry() (time.Time, bool) {
+	var earliest time.Time
+	found := false
+	for _, m := range p.members {
+		if st := p.health.Get(m.ID); st.Open() && (!found || st.OpenUntil.Before(earliest)) {
+			earliest, found = st.OpenUntil, true
+		}
+	}
+	return earliest, found
+}
+
+// exhaustedNoEligibleError builds the typed error for the nothing-eligible
+// case, naming the earliest cooling expiry when one is computable (IN-14).
+func (p *Pool) exhaustedNoEligibleError() error {
+	if t, ok := p.earliestCoolingExpiry(); ok {
+		return fmt.Errorf("%w: no eligible profile (all cooling or too small for request); earliest cooling expiry %s", ErrExhausted, t.Format(time.RFC3339))
+	}
+	return fmt.Errorf("%w: no eligible profile (all cooling or too small for request)", ErrExhausted)
 }
 
 func (p *Pool) orderForContext(ctx context.Context, req llm.CompletionRequest) []*Member {
@@ -317,8 +355,10 @@ func rotateGroups(in []*Member, n uint64) []*Member {
 
 // statusRe pulls the HTTP status out of the SDK's error text, which is formatted
 // as "<prefix>: status <code>: <body>" (obsidra-sdk/llm/retry.go). The SDK exposes no
-// typed error, so the string is what we have.
-var statusRe = regexp.MustCompile(`status (\d{3})`)
+// typed error, so the string is what we have. The trailing colon anchors the
+// match to that shape (IN-13): a bare "status 429" mentioned inside a provider
+// body or prose must not be read as the HTTP status of this call.
+var statusRe = regexp.MustCompile(`status (\d{3}):`)
 
 // statusOf returns the HTTP status carried by err, or 0 if it isn't one.
 func statusOf(err error) int {
@@ -345,7 +385,14 @@ func shouldFailover(ctx context.Context, err error) bool {
 	}
 	switch code := statusOf(err); {
 	case code == 0:
-		return true // no status → transport-level failure (reset / DNS / timeout)
+		// IN-13 conservative unknown: statusOf==0 covers BOTH pure transport
+		// failures (dial/reset/EOF — no status text at all) and errors whose
+		// status wording drifted from the SDK shape (likely a 4xx in new
+		// clothes). Fail over only for the former; burning a backup key on a
+		// probable client error is the worse failure. Tradeoff documented:
+		// a drifted 402 wording loses failover until the regex is updated,
+		// which is preferable to failing over on every drifted 400.
+		return isPureTransportError(err)
 	case code == 400:
 		return false // bad or over-long request: identical everywhere
 	case code == 401, code == 402, code == 403, code == 404, code == 408, code == 429:
@@ -354,6 +401,29 @@ func shouldFailover(ctx context.Context, err error) bool {
 		return true
 	}
 	return false
+}
+
+// clientErrorMarkers are request-shaped substrings that mark an unparsed
+// error as probably a client fault even when it carries no status text.
+var clientErrorMarkers = []string{
+	"invalid_request", "invalid request", "bad request", "unprocessable", "malformed",
+}
+
+// isPureTransportError reports whether err looks like a transport failure with
+// no status text at all (IN-13): no "status" mention in any wording and no
+// client-error marker. Dial/reset/DNS/EOF/timeout errors qualify; drifted
+// status wording and request-validation prose do not.
+func isPureTransportError(err error) bool {
+	text := strings.ToLower(err.Error())
+	if strings.Contains(text, "status") {
+		return false
+	}
+	for _, m := range clientErrorMarkers {
+		if strings.Contains(text, m) {
+			return false
+		}
+	}
+	return true
 }
 
 // isHardFailure reports whether the failure is deterministic (the profile will

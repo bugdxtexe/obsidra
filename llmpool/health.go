@@ -114,8 +114,13 @@ func (r *Registry) Get(id int64) State {
 // IsOpen reports whether a profile is in its cooling-off window.
 func (r *Registry) IsOpen(id int64) bool { return r.Get(id).Open() }
 
-// Pass records a successful call: clears the failure counters so a profile that
-// recovers is fully trusted again (and drops the persisted row).
+// Pass records a successful call: clears the consecutive-failure counter and
+// any cooling window, and DECAYS the trip count by half instead of wiping it
+// (IN-15). Wiping reset the backoff ladder on every success, so a flapping
+// profile cooled for 1 minute forever and was never left alone. Halving keeps
+// ladder memory (a profile that trips 3× then passes once still climbs from
+// rung 2 next time) while letting a genuinely recovered profile decay to
+// clean — at which point the persisted row is forgotten as before.
 func (r *Registry) Pass(id int64) {
 	r.mu.Lock()
 	st := r.m[id]
@@ -123,11 +128,23 @@ func (r *Registry) Pass(id int64) {
 		r.mu.Unlock()
 		return // already clean — nothing to write
 	}
-	delete(r.m, id)
-	forget := r.forget
+	st.Fails = 0
+	st.OpenUntil = time.Time{}
+	st.Trips /= 2
+	if st.Trips == 0 {
+		delete(r.m, id)
+		forget := r.forget
+		r.mu.Unlock()
+		if forget != nil {
+			forget(id)
+		}
+		return
+	}
+	snap := *st
+	persist := r.persist
 	r.mu.Unlock()
-	if forget != nil {
-		forget(id)
+	if persist != nil {
+		persist(id, snap)
 	}
 }
 

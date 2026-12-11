@@ -20,6 +20,7 @@ and handles:
 import argparse
 import atexit
 import datetime
+import hmac
 import json
 import os
 import re
@@ -50,6 +51,18 @@ _VSPHONE_API_BASE = "https://api.vsphone.com/vsphone/api"
 # for PAD_ADB_COOLDOWN_SECONDS; a successful connect clears the strikes.
 PAD_ADB_FAILURE_THRESHOLD = 3
 PAD_ADB_COOLDOWN_SECONDS = 600
+# IN-1: the agent installs APKs and mints VSPhone/rtc tokens, so it must never
+# start unauthenticated. A token shorter than this is refused at startup.
+MIN_TOKEN_LEN = 32
+
+
+def _token_allowed(provided, expected):
+    """Constant-time token check; fail closed when no token is configured."""
+    if not expected:
+        return False
+    return hmac.compare_digest(provided or "", expected)
+
+
 _PAD_ADB_FAILURE_MARKERS = ("padadb", "vs api adb")
 
 
@@ -1221,9 +1234,17 @@ class Provisioner:
 
         with self.lock:
             prev = self.cloud_devices.get(dev_id) or {}
-            if not ssh_key and prev.get("ssh_key"):
+            # IN-2: a stored SSH password is scoped to the host/port it was
+            # registered for. Re-registering to a different ssh_host/ssh_port
+            # without resubmitting the key must DROP it, never replay the old
+            # password to the new host. Same host/port keeps the stored key.
+            endpoint_changed = bool(prev) and (
+                prev.get("ssh_host") != parsed["ssh_host"]
+                or prev.get("ssh_port") != parsed["ssh_port"]
+            )
+            if not ssh_key and prev.get("ssh_key") and not endpoint_changed:
                 ssh_key = prev["ssh_key"]
-            if prev and (prev.get("ssh_host") != parsed["ssh_host"] or prev.get("local_port") != parsed["local_port"] or prev.get("ssh_key") != ssh_key):
+            if prev and (prev.get("ssh_host") != parsed["ssh_host"] or prev.get("ssh_port") != parsed["ssh_port"] or prev.get("local_port") != parsed["local_port"] or prev.get("ssh_key") != ssh_key):
                 old_serial = self._cloud_serial(prev)
                 self._stop_tunnel_locked(dev_id)
                 if old_serial:
@@ -1363,6 +1384,19 @@ class Provisioner:
         self.log("starting emulator: %s" % " ".join(cmd))
         proc = subprocess.Popen(cmd, stdout=logf, stderr=subprocess.STDOUT, start_new_session=True)
         return proc
+
+    def _resolve_apk_path(self, apk_rel):
+        """Resolve a caller-supplied APK path inside the data root (IN-26c).
+
+        The resolved (symlink-free) path must stay under the resolved data
+        root; traversal (``../``) and absolute escapes are refused even when
+        the target file exists.
+        """
+        root = os.path.realpath(self.data_root)
+        resolved = os.path.realpath(os.path.join(root, apk_rel))
+        if os.path.commonpath([resolved, root]) != root:
+            raise RuntimeError("APK path escapes data root: %s" % apk_rel)
+        return resolved
 
     def _install_artifact(self, serial, artifact_path):
         low = artifact_path.lower()
@@ -1626,7 +1660,7 @@ class Provisioner:
 
         # 6. Install APK / verify package (with 1-retry tunnel heal for cloud devices)
         if apk_rel:
-            apk = os.path.abspath(os.path.join(self.data_root, apk_rel))
+            apk = self._resolve_apk_path(apk_rel)
             if not os.path.isfile(apk):
                 raise RuntimeError("APK/XAPK not found under data root: %s" % apk)
             if device_type == "cloud_real" and chosen_dev_id:
@@ -1860,12 +1894,15 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _allowed(self):
-        if not TOKEN:
-            return True
-        return self.headers.get("X-Obsidra-Device-Token", "") == TOKEN
+        # IN-1: fail closed. main() refuses to start without a >=32B token;
+        # this guard stays closed even if TOKEN is somehow unset.
+        return _token_allowed(self.headers.get("X-Obsidra-Device-Token", ""), TOKEN)
 
     def do_GET(self):
         if self.path == "/health":
+            if not self._allowed():
+                # Unauthenticated liveness only: no device/cloud inventory.
+                return self._send(200, {"ok": True, "service": "obsidra-device-agent"})
             return self._send(200, PROVISIONER.health())
         if self.path == "/cloud/devices":
             if not self._allowed():
@@ -1912,16 +1949,30 @@ class Handler(BaseHTTPRequestHandler):
 PROVISIONER = None
 
 
-def main():
-    global TOKEN, PROVISIONER
+def _build_arg_parser():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="0.0.0.0")
+    # IN-1: loopback by default — the server reaches the agent via the host
+    # gateway explicitly when it needs to (:8799 published/host-networked);
+    # binding 0.0.0.0 silently exposed every POST to the LAN.
+    ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8799)
     ap.add_argument("--data-root", required=True, help="shared Obsidra data dir (host path); APK paths are relative to it")
     ap.add_argument("--avd", default="mobile-mcp-pixel")
     ap.add_argument("--boot-timeout", type=int, default=300)
     ap.add_argument("--token", default=os.environ.get("OBSIDRA_DEVICE_TOKEN", ""))
+    return ap
+
+
+def main():
+    global TOKEN, PROVISIONER
+    ap = _build_arg_parser()
     args = ap.parse_args()
+    # IN-1: refuse to start without a real token. With an empty token every
+    # POST (/ensure APK install, /cloud/register overwriting the VSPhone
+    # token, /cloud/rtc-token minting tokens) was allowed to anyone who
+    # could reach the port. ap.error exits nonzero with this message.
+    if len((args.token or "").encode()) < MIN_TOKEN_LEN:
+        ap.error("a --token (or OBSIDRA_DEVICE_TOKEN) of at least %d bytes is required; refusing to start unauthenticated" % MIN_TOKEN_LEN)
     TOKEN = args.token or None
     os.makedirs(os.path.join(os.path.abspath(args.data_root), "mobile"), exist_ok=True)
     PROVISIONER = Provisioner(args.data_root, args.avd, args.boot_timeout,

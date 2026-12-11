@@ -226,6 +226,41 @@ func (b *mgrFakeBackend) sessionAt(i int) *mgrFakeSession {
 // checkpointing explicitly.
 var mgrExplicitOpts = ManagerOptions{CheckpointEveryNavigations: 100}
 
+// IN-27 retention: checkpoints were written after every navigation and never
+// pruned, so a long session filled the shared data volume. With a retention
+// cap of N, 200 navigations must leave at most N checkpoint files (the newest).
+func TestManagerCheckpointRetentionPrunesOldest(t *testing.T) {
+	lease := supTestLease(t, 79, "fake-engine")
+	backend := mgrNewBackend("fake-engine", "sleep 300", true)
+	h := mgrNewHarness(t, lease, map[string]Backend{"fake-engine": backend}, SuperviseOptions{},
+		ManagerOptions{CheckpointEveryNavigations: 1, CheckpointRetention: 10})
+	ctx := context.Background()
+
+	sess, err := h.mgr.OpenSession(ctx, lease.ID, lease.Owner)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	for i := 0; i < 200; i++ {
+		if err := sess.Navigate(ctx, "https://scope.test/retention"); err != nil {
+			t.Fatalf("navigate %d: %v", i+1, err)
+		}
+	}
+	seqs := mgrCheckpointSeqs(t, lease.ArtifactRoot)
+	if len(seqs) > 10 {
+		t.Fatalf("checkpoints on disk = %d (seqs %v), want <= retention 10 after 200 navigations", len(seqs), seqs)
+	}
+	if len(seqs) == 0 || seqs[len(seqs)-1] != 200 {
+		t.Fatalf("newest checkpoint missing after retention: seqs=%v, want last=200", seqs)
+	}
+	// The newest retained checkpoint must still be readable/resumable.
+	if got := string(mgrReadCheckpoint(t, lease.ArtifactRoot, 200).StorageState); got == "" {
+		t.Fatal("retained newest checkpoint is unreadable")
+	}
+	if err := sess.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+}
+
 // timerInterval is the periodic-checkpoint cadence the timer tests configure. The
 // stop-with-the-session test waits a multiple of it rather than a magic millisecond
 // count, so the wait tracks the cadence instead of drifting from it.

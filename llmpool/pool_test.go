@@ -286,20 +286,22 @@ func TestSkipsMembersTooSmallForRequest(t *testing.T) {
 	}
 }
 
-// Everything tripped: probing the head beats stalling the engine outright.
-func TestAllTrippedStillProbesHead(t *testing.T) {
+// Everything tripped (IN-14): the known-dead head must NOT be probed — that
+// re-trip climbs its ladder and burns a round-trip on a profile already known
+// to be cooling. The pool returns ErrExhausted with zero provider calls.
+func TestAllTrippedReturnsExhaustedWithoutProbing(t *testing.T) {
 	a, b := okProv("a", "a"), okProv("b", "b")
 	reg := NewRegistry(nil, nil)
 	reg.Trip(1, "402", true)
 	reg.Trip(2, "402", true)
 	p := New([]*Member{member(1, "a", 10, a), member(2, "b", 5, b)}, reg)
 
-	got, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	_, err := drain(p.Stream(context.Background(), llm.CompletionRequest{}))
+	if !errors.Is(err, ErrExhausted) {
+		t.Fatalf("err = %v, want ErrExhausted", err)
 	}
-	if got != "a" || a.calls != 1 {
-		t.Fatalf("text=%q a.calls=%d — want the head probed as a last resort", got, a.calls)
+	if a.calls != 0 || b.calls != 0 {
+		t.Fatalf("probed known-dead head: a=%d b=%d, want 0/0", a.calls, b.calls)
 	}
 }
 

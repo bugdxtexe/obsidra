@@ -3,8 +3,10 @@ package mcphttp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -214,6 +216,67 @@ func TestSensitiveCallFilterArgumentsArePassedToTheFilter(t *testing.T) {
 	}
 	if calls := backend.backendCalls(); len(calls) != 0 {
 		t.Fatalf("backend calls = %v, want none", calls)
+	}
+}
+
+// IN-6: the exported Client.Call path bypassed the wrap path's sensitive-call
+// filter entirely, so any in-process caller could invoke browser_evaluate
+// unfiltered. Call must enforce the same filter, with a typed denial and zero
+// wire frames on deny.
+func TestSensitiveCallFilterEnforcedInClientCall(t *testing.T) {
+	prior := CurrentSensitiveCallFilter()
+	t.Cleanup(func() { SetSensitiveCallFilter(prior) })
+
+	backend2 := newSensitiveFakeMCPServer(t)
+	client, err := New(t.Context(), "browser", backend2.srv.URL, nil, false)
+	if err != nil {
+		t.Fatalf("mcphttp.New: %v", err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+
+	var gotArgs json.RawMessage
+	SetSensitiveCallFilter(func(_ context.Context, _, tool string, arguments json.RawMessage) SensitiveCallVerdict {
+		gotArgs = append(json.RawMessage(nil), arguments...)
+		if tool != "browser_evaluate" {
+			return SensitiveCallVerdict{}
+		}
+		return SensitiveCallVerdict{Sensitive: true, Allowed: false, Reason: "browser tool browser_evaluate was not authorized"}
+	})
+
+	_, err = client.Call(t.Context(), "browser_evaluate", map[string]any{"function": "1+1"})
+	if err == nil {
+		t.Fatal("Call(browser_evaluate) succeeded under a denying filter, want typed denial")
+	}
+	if !errors.Is(err, ErrSensitiveCallDenied) {
+		t.Fatalf("Call denial err = %v, want it to wrap ErrSensitiveCallDenied", err)
+	}
+	if !strings.Contains(err.Error(), "not authorized") {
+		t.Fatalf("Call denial err = %v, want the filter reason surfaced", err)
+	}
+	if string(gotArgs) != `{"function":"1+1"}` {
+		t.Fatalf("filter arguments in Call = %s, want the marshaled args", gotArgs)
+	}
+	if calls := backend2.backendCalls(); len(calls) != 0 {
+		t.Fatalf("denied Call reached the MCP backend: %v, want zero wire frames", calls)
+	}
+
+	// An ordinary tool under the same filter, and an authorized sensitive
+	// call, still go through Call.
+	if _, err := client.Call(t.Context(), "browser_navigate", map[string]any{"url": "https://example.test/"}); err != nil {
+		t.Fatalf("ordinary Call under filter: %v", err)
+	}
+	SetSensitiveCallFilter(func(_ context.Context, _, tool string, _ json.RawMessage) SensitiveCallVerdict {
+		if tool != "browser_evaluate" {
+			return SensitiveCallVerdict{}
+		}
+		return SensitiveCallVerdict{Sensitive: true, Allowed: true}
+	})
+	text, err := client.Call(t.Context(), "browser_evaluate", map[string]any{"function": "1+1"})
+	if err != nil || text != "called browser_evaluate" {
+		t.Fatalf("authorized Call = (%q, %v), want the backend reply", text, err)
+	}
+	if calls := backend2.backendCalls(); len(calls) != 2 {
+		t.Fatalf("backend calls = %v, want navigate + authorized evaluate", calls)
 	}
 }
 

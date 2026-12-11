@@ -57,6 +57,11 @@ type SensitiveCallVerdict struct {
 	Reason string
 }
 
+// ErrSensitiveCallDenied marks a Call denied by the sensitive-call filter.
+// It is returned before any wire frame is sent, so callers can distinguish a
+// local policy denial from a backend/tool failure via errors.Is.
+var ErrSensitiveCallDenied = errors.New("mcp sensitive call denied")
+
 // SensitiveCallFilter decides one MCP tool call before it is sent. It is
 // applied inside the wrap's run path — below the permission pipeline — so
 // enforcement holds in every permission mode (including bypass) and for
@@ -530,6 +535,21 @@ func (c *Client) wrap(rt remoteTool) actool.CoreTool {
 // from Tools(), this bypasses the agent permission (AskUser) layer — it is meant
 // for backend batch jobs (e.g. asset sync) that call MCP tools programmatically.
 func (c *Client) Call(ctx context.Context, tool string, args any) (string, error) {
+	// IN-6: enforce the same sensitive-call filter the wrap path applies,
+	// below permissions. Marshal the arguments exactly as the filter in the
+	// wrap path receives them (the raw tool input), and deny before any
+	// wire frame is sent.
+	arguments, err := json.Marshal(args)
+	if err != nil {
+		return "", fmt.Errorf("mcp sensitive-call check: marshal arguments: %w", err)
+	}
+	if verdict := enforceSensitiveCall(ctx, c.server, tool, arguments); verdict.Sensitive && !verdict.Allowed {
+		reason := verdict.Reason
+		if reason == "" {
+			reason = "this browser action needs explicit authorization"
+		}
+		return "", fmt.Errorf("%w: %s", ErrSensitiveCallDenied, reason)
+	}
 	raw, err := c.call(ctx, "tools/call", map[string]any{"name": tool, "arguments": args})
 	if err != nil {
 		return "", err

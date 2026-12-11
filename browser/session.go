@@ -59,7 +59,16 @@ type ManagerOptions struct {
 	// CheckpointEveryNavigations is the navigation batch size: one
 	// checkpoint after that many successful navigations.
 	CheckpointEveryNavigations int
+	// CheckpointRetention is how many newest checkpoint files to keep per
+	// lease (IN-27). Zero or less selects defaultCheckpointRetention. Older
+	// checkpoints are pruned on every write, so a long session cannot fill
+	// the shared data volume one file per navigation.
+	CheckpointRetention int
 }
+
+// defaultCheckpointRetention bounds checkpoint files per lease when
+// ManagerOptions.CheckpointRetention is unset.
+const defaultCheckpointRetention = 10
 
 // DefaultManagerOptions is the safe default: a checkpoint after every
 // navigation and no timer (the server wiring sets the cadence it wants).
@@ -148,6 +157,9 @@ func NewManager(store LeaseStore, sup *Supervisor) *Manager {
 func NewManagerWithOptions(store LeaseStore, sup *Supervisor, opts ManagerOptions) *Manager {
 	if opts.CheckpointEveryNavigations <= 0 {
 		opts.CheckpointEveryNavigations = 1
+	}
+	if opts.CheckpointRetention <= 0 {
+		opts.CheckpointRetention = defaultCheckpointRetention
 	}
 	return &Manager{
 		store:   store,
@@ -453,6 +465,14 @@ func (m *Manager) takeCheckpoint(ctx context.Context, entry *managedSession) (in
 	if err := writeCheckpointFile(entry.lease.ArtifactRoot, envelope); err != nil {
 		return 0, err
 	}
+	// IN-27: prune oldest checkpoints beyond retention on every write, so
+	// per-navigation checkpointing cannot grow the artifact root unbounded.
+	// A prune failure surfaces as this checkpoint's error (the file just
+	// written is valid and still sequences the next write); the next
+	// checkpoint retries the prune.
+	if err := pruneCheckpoints(entry.lease.ArtifactRoot, entry.opts.CheckpointRetention); err != nil {
+		return seq, err
+	}
 	entry.mu.Lock()
 	entry.latestSeq = seq
 	entry.mu.Unlock()
@@ -663,6 +683,27 @@ func checkpointSequences(root string) ([]int, error) {
 	}
 	sort.Ints(seqs)
 	return seqs, nil
+}
+
+// pruneCheckpoints deletes the oldest checkpoint files beyond the newest
+// keep (IN-27). A keep of zero or less means the default retention, never
+// "delete everything" — the just-written newest checkpoint always survives.
+func pruneCheckpoints(root string, keep int) error {
+	if keep <= 0 {
+		keep = defaultCheckpointRetention
+	}
+	seqs, err := checkpointSequences(root)
+	if err != nil {
+		return err
+	}
+	for len(seqs) > keep {
+		path := filepath.Join(checkpointDirPath(root), strconv.Itoa(seqs[0])+".json")
+		if err := os.Remove(path); err != nil {
+			return fmt.Errorf("%w: prune checkpoint %d: %v", ErrManagerCheckpoint, seqs[0], err)
+		}
+		seqs = seqs[1:]
+	}
+	return nil
 }
 
 // nextCheckpointSeq derives the next sequence from what is on disk, so it is

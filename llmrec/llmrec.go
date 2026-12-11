@@ -225,11 +225,6 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 				return
 			}
 			// Always track usage (cheap); accumulate text/thinking only for bodies.
-			// Anthropic (and the other providers) split token usage across events:
-			// message_start carries ONLY the input side (input + cache), message_delta
-			// ONLY the output. They must be FOLDED with Add — overwriting on delta
-			// would zero out the input already counted at start (mirrors the SDK's own
-			// llm.Accumulator; see obsidra-sdk/llm/accumulate.go).
 			switch ev.Type {
 			case llm.SETextDelta:
 				if recordBodies {
@@ -240,12 +235,12 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 					thinkingBuf.WriteString(ev.Text)
 				}
 			case llm.SEMessageStart:
-				usage.Add(ev.Usage)
+				foldStreamUsage(&usage, ev)
 			case llm.SEMessageDelta:
 				if ev.StopReason != "" {
 					stopReason = ev.StopReason
 				}
-				usage.Add(ev.Usage)
+				foldStreamUsage(&usage, ev)
 			}
 			// The consumer stopped (typically once it has the tool call it wanted).
 			// Keep draining instead of returning: the provider reports token usage and
@@ -269,6 +264,20 @@ func (r *Recorder) Stream(ctx context.Context, req llm.CompletionRequest) iter.S
 			streamErr = errConsumerStopped
 		}
 		finish(streamErr)
+	}
+}
+
+// foldStreamUsage folds one usage-carrying stream event into the running
+// total. IN-10: providers ECHO the input side — Anthropic reports input/cache
+// on both message_start and message_delta (see obsidra-sdk/llm anthropic.go
+// parser + accumulate.go, whose Accumulator folds both events with
+// MergeEcho). Folding with Add double-counted input and cache tokens on every
+// streaming call. MergeEcho takes the max per echoed field and adds only the
+// output side, which is exact for both the echo and the partition shapes.
+func foldStreamUsage(usage *llm.Usage, ev llm.StreamEvent) {
+	switch ev.Type {
+	case llm.SEMessageStart, llm.SEMessageDelta:
+		usage.MergeEcho(ev.Usage)
 	}
 }
 
