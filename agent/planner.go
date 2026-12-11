@@ -228,6 +228,12 @@ func (p *Planner) wantConstraints() bool {
 func (p *Planner) todoFor(expID int64, ts ...*db.ExplorationStore) *actool.TodoStore {
 	p.todoMu.Lock()
 	defer p.todoMu.Unlock()
+	if p.todos == nil {
+		// Zero-value Planner (struct-literal factories): assignment to a nil
+		// map panics process-wide from a planner goroutine. Lazy-init like
+		// nextRound/blindspot already do.
+		p.todos = map[int64]*actool.TodoStore{}
+	}
 	s := p.todos[expID]
 	if s == nil {
 		s = actool.NewTodoStore()
