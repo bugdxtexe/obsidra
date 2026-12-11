@@ -747,6 +747,7 @@ ORDER BY id DESC LIMIT $2`, taskID, maxPortfolioFindings)
 			text     string
 		}
 		var findings []findingText
+		dec := decodeDiscarder{op: "wideScopeTriage confirmed findings asset_ids"}
 		for fRows.Next() {
 			var aidsJSON, txt string
 			if fRows.Scan(&aidsJSON, &txt) != nil {
@@ -754,9 +755,10 @@ ORDER BY id DESC LIMIT $2`, taskID, maxPortfolioFindings)
 			}
 			var ft findingText
 			ft.text = txt
-			_ = json.Unmarshal([]byte(aidsJSON), &ft.assetIDs)
+			dec.note(json.Unmarshal([]byte(aidsJSON), &ft.assetIDs))
 			findings = append(findings, ft)
 		}
+		dec.flush()
 		fRows.Close()
 		for _, ft := range findings {
 			attributed := map[string]bool{}

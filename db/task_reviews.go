@@ -264,7 +264,7 @@ func (d *DB) GetTaskReview(ctx context.Context, taskID int64) (TaskReview, error
 qualifying_findings, false_positives, COALESCE(factory_metrics, '{}'::jsonb), reviewed_at FROM task_reviews WHERE task_id=$1`, taskID).
 		Scan(&r.Status, &r.OpenGoals, &r.MetGoals, &r.ConfirmedFacts, &r.QualifyingFindings, &r.FalsePositives, &metricsRaw, &r.ReviewedAt)
 	if err == nil && len(metricsRaw) > 0 {
-		_ = json.Unmarshal(metricsRaw, &r.FactoryMetrics)
+		logDiscarded(fmt.Sprintf("GetTaskReview factory_metrics task_id=%d", taskID), json.Unmarshal(metricsRaw, &r.FactoryMetrics))
 	}
 	return r, err
 }

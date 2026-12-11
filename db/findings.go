@@ -191,6 +191,7 @@ func scanFindings(rows interface {
 	Err() error
 }) ([]*DBFinding, error) {
 	var out []*DBFinding
+	dec := decodeDiscarder{op: "scanFindings asset_ids/missing_evidence"}
 	for rows.Next() {
 		f := &DBFinding{}
 		var aidsJSON, missingJSON string
@@ -201,10 +202,11 @@ func scanFindings(rows interface {
 			&f.DuplicateOf, &f.Verification, &f.VerificationNote); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
-		_ = json.Unmarshal([]byte(missingJSON), &f.MissingEvidence)
+		dec.note(json.Unmarshal([]byte(aidsJSON), &f.AssetIDs))
+		dec.note(json.Unmarshal([]byte(missingJSON), &f.MissingEvidence))
 		out = append(out, f)
 	}
+	dec.flush()
 	return out, rows.Err()
 }
 
@@ -633,6 +635,7 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 	defer rows.Close()
 
 	var out []*DBFinding
+	dec := decodeDiscarder{op: "ListFindingsForExport asset_ids/missing_evidence"}
 	for rows.Next() {
 		f := &DBFinding{}
 		var aidsJSON, missingJSON string
@@ -644,10 +647,11 @@ func (d *DB) ListFindingsForExport(f FindingFilter, ids []int64) ([]*DBFinding, 
 			&f.DuplicateOf, &f.Verification, &f.VerificationNote, &f.Report); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
-		_ = json.Unmarshal([]byte(missingJSON), &f.MissingEvidence)
+		dec.note(json.Unmarshal([]byte(aidsJSON), &f.AssetIDs))
+		dec.note(json.Unmarshal([]byte(missingJSON), &f.MissingEvidence))
 		out = append(out, f)
 	}
+	dec.flush()
 	return out, rows.Err()
 }
 
@@ -781,8 +785,8 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	if err != nil {
 		return nil, err
 	}
-	_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
-	_ = json.Unmarshal([]byte(missingJSON), &f.MissingEvidence)
+	logDiscarded(fmt.Sprintf("GetFinding asset_ids finding_id=%d", id), json.Unmarshal([]byte(aidsJSON), &f.AssetIDs))
+	logDiscarded(fmt.Sprintf("GetFinding missing_evidence finding_id=%d", id), json.Unmarshal([]byte(missingJSON), &f.MissingEvidence))
 	return f, nil
 }
 
@@ -937,6 +941,7 @@ func (d *DB) FindFindingCandidates(vulnClass string, excludeID int64, limit int)
 	}
 	defer rows.Close()
 	out := make([]*DBFinding, 0)
+	dec := decodeDiscarder{op: "FindFindingCandidates asset_ids/missing_evidence"}
 	for rows.Next() {
 		f := &DBFinding{}
 		var aidsJSON, missingJSON string
@@ -948,10 +953,11 @@ func (d *DB) FindFindingCandidates(vulnClass string, excludeID int64, limit int)
 			&f.DuplicateOf, &f.Verification, &f.VerificationNote, &f.Report); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &f.AssetIDs)
-		_ = json.Unmarshal([]byte(missingJSON), &f.MissingEvidence)
+		dec.note(json.Unmarshal([]byte(aidsJSON), &f.AssetIDs))
+		dec.note(json.Unmarshal([]byte(missingJSON), &f.MissingEvidence))
 		out = append(out, f)
 	}
+	dec.flush()
 	return out, rows.Err()
 }
 
@@ -1094,7 +1100,7 @@ func (d *DB) emitFindingTriageStatusNotification(id int64, fromStatus, toStatus 
 		return
 	}
 	var assets []int64
-	_ = json.Unmarshal(rawAssets, &assets)
+	logDiscarded(fmt.Sprintf("emitFindingTriageStatusNotification asset_ids finding_id=%d", id), json.Unmarshal(rawAssets, &assets))
 	if snap, ok := buildFindingStatusChangeSnapshot(id, taskID.Int64, vulnClass, name, severity, summary, assets, fromStatus, toStatus); ok {
 		if _, err := d.AddNotificationEvent(context.Background(), notify.EventFindingStatusChanged, id, snap); err != nil {
 			logDiscarded(fmt.Sprintf("finding status-change notification finding_id=%d", id), err)
@@ -1309,6 +1315,7 @@ WHERE f.task_id=$1 AND f.node_id IS NOT NULL`, taskID)
 		return out, err
 	}
 	defer rows.Close()
+	dec := decodeDiscarder{op: "FindingMetaByNodeID asset_ids"}
 	for rows.Next() {
 		var nid int64
 		var m FindingMeta
@@ -1317,9 +1324,10 @@ WHERE f.task_id=$1 AND f.node_id IS NOT NULL`, taskID)
 			&m.AcceptanceReason, &m.Verification, &m.VerificationNote, &m.DuplicateOf, &m.DuplicateName); err != nil {
 			return out, err
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &m.AssetIDs)
+		dec.note(json.Unmarshal([]byte(aidsJSON), &m.AssetIDs))
 		out[nid] = m
 	}
+	dec.flush()
 	return out, rows.Err()
 }
 

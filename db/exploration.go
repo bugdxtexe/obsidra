@@ -1233,6 +1233,89 @@ func (s *ExplorationStore) EdgesPage(afterSrcID int64, limit int) ([]Edge, error
 	return out, rows.Err()
 }
 
+// EdgeCursor is the AG-10 tuple cursor for EdgesPageAfter: the full
+// (src_id, rel, dst_id) key of the last edge of the previous page. The
+// zero cursor EdgeCursor{} means "from the start" (first page): real
+// edge src_ids are >= 1 (they reference exploration_nodes ids), so
+// comparing tuples against the zero tuple admits every edge — no
+// special-casing of the zero cursor is needed.
+type EdgeCursor struct {
+	SrcID int64
+	Rel   string
+	DstID int64
+}
+
+// edgesPageAfterQuery is the AG-10 tuple-cursor page: edges strictly
+// after the (src_id, rel, dst_id) cursor tuple, in tuple order, capped
+// at limit. The exploration_edges PK (exploration_id, src_id, rel,
+// dst_id) supports it directly: with exploration_id pinned by equality
+// the remaining PK columns give both the row-comparison filter and the
+// ORDER BY in index order.
+const edgesPageAfterQuery = `SELECT src_id, rel, dst_id FROM exploration_edges
+WHERE exploration_id=$1 AND (src_id, rel, dst_id) > ($2, $3, $4)
+ORDER BY src_id, rel, dst_id LIMIT $5`
+
+// edgeAfterTupleCursor mirrors the edgesPageAfterQuery predicate in Go
+// (lexicographic tuple comparison), applied defensively while scanning
+// — the SQL already filters — and pins the cursor semantics for
+// tests/callers reasoning about page boundaries.
+func edgeAfterTupleCursor(e Edge, c EdgeCursor) bool {
+	if e.From != c.SrcID {
+		return e.From > c.SrcID
+	}
+	if e.Rel != c.Rel {
+		return e.Rel > c.Rel
+	}
+	return e.To > c.DstID
+}
+
+// nextEdgeCursor is the cursor to continue from after page: the last
+// edge's tuple, or the input cursor unchanged when the page is empty
+// (past the end), so a caller loop terminates on an empty page with its
+// cursor intact.
+func nextEdgeCursor(after EdgeCursor, page []Edge) EdgeCursor {
+	if len(page) == 0 {
+		return after
+	}
+	last := page[len(page)-1]
+	return EdgeCursor{SrcID: last.From, Rel: last.Rel, DstID: last.To}
+}
+
+// EdgesPageAfter returns one tuple-cursor page of exploration edges
+// (AG-10), ordered by (src_id, rel, dst_id), plus the cursor for the
+// next page. unlike EdgesPage's src-granular cursor, a page may end in
+// the middle of one src_id group: the next page resumes exactly after
+// the last returned edge's tuple, so no edge is skipped or repeated at
+// any limit. Pass EdgeCursor{} for the first page; then pass the
+// returned cursor until a page comes back empty (its cursor is then
+// the input cursor, unchanged). limit <= 0 means the same 5000 default
+// as Edges. EdgesPage and Edges are unchanged for compat.
+func (s *ExplorationStore) EdgesPageAfter(after EdgeCursor, limit int) ([]Edge, EdgeCursor, error) {
+	if limit <= 0 {
+		limit = 5000
+	}
+	rows, err := s.db.Query(edgesPageAfterQuery, s.expID, after.SrcID, after.Rel, after.DstID, limit)
+	if err != nil {
+		return nil, after, err
+	}
+	defer rows.Close()
+	var out []Edge
+	for rows.Next() {
+		var e Edge
+		if err := rows.Scan(&e.From, &e.Rel, &e.To); err != nil {
+			return nil, after, err
+		}
+		if !edgeAfterTupleCursor(e, after) {
+			continue
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, after, err
+	}
+	return out, nextEdgeCursor(after, out), nil
+}
+
 // Edges lists exploration edges (for graph viz).
 func (s *ExplorationStore) Edges(limit int) ([]Edge, error) {
 	if limit <= 0 {
@@ -2396,6 +2479,7 @@ ORDER BY en.id DESC`, assetID, s.expID)
 	}
 	defer rows.Close()
 	out := []AssetRef{}
+	dec := decodeDiscarder{op: "AssetRefs payload"}
 	for rows.Next() {
 		var r AssetRef
 		var payload []byte
@@ -2403,7 +2487,9 @@ ORDER BY en.id DESC`, assetID, s.expID)
 			return nil, err
 		}
 		var p map[string]any
-		_ = json.Unmarshal(payload, &p)
+		if len(payload) > 0 {
+			dec.note(json.Unmarshal(payload, &p))
+		}
 		for _, k := range []string{"summary", "text"} {
 			if v, ok := p[k].(string); ok && strings.TrimSpace(v) != "" {
 				r.Summary = v
@@ -2412,6 +2498,7 @@ ORDER BY en.id DESC`, assetID, s.expID)
 		}
 		out = append(out, r)
 	}
+	dec.flush()
 	return out, rows.Err()
 }
 

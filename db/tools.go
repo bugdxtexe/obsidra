@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 )
 
 // Tool is one row of the built-in tool catalog. key + handler live in code; this
@@ -111,7 +112,7 @@ func scanTool(rows interface{ Scan(...any) error }) (*Tool, error) {
 		return nil, err
 	}
 	if len(agents) > 0 {
-		_ = json.Unmarshal(agents, &t.Agents)
+		logDiscarded(fmt.Sprintf("scanTool agents tool_key=%s", t.Key), json.Unmarshal(agents, &t.Agents))
 	}
 	if t.Agents == nil {
 		t.Agents = []string{}

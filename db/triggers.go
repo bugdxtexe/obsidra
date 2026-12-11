@@ -3,6 +3,7 @@ package db
 import (
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"time"
 )
 
@@ -56,7 +57,7 @@ func scanTrigger(sc interface{ Scan(...any) error }) (*AgentTrigger, error) {
 	}
 	t.ToolNames = []string{}
 	if toolNames != "" {
-		_ = json.Unmarshal([]byte(toolNames), &t.ToolNames)
+		logDiscarded(fmt.Sprintf("scanTrigger tool_names trigger_id=%d agent_key=%s", t.ID, t.AgentKey), json.Unmarshal([]byte(toolNames), &t.ToolNames))
 	}
 	if lf.Valid {
 		t.LastFire = &lf.Time
@@ -206,6 +207,7 @@ ORDER BY n.id LIMIT $2`, lastID, schedEventBatchLimit)
 	}
 	defer rows.Close()
 	out := []TaskEvent{}
+	dec := decodeDiscarder{op: "NewFindingsSince payload"}
 	for rows.Next() {
 		var e TaskEvent
 		var payload []byte
@@ -213,10 +215,13 @@ ORDER BY n.id LIMIT $2`, lastID, schedEventBatchLimit)
 			return nil, err
 		}
 		var p struct{ Summary, Vulnclass, Severity string }
-		_ = json.Unmarshal(payload, &p)
+		if len(payload) > 0 {
+			dec.note(json.Unmarshal(payload, &p))
+		}
 		e.Summary, e.VulnClass, e.Severity = p.Summary, p.Vulnclass, p.Severity
 		out = append(out, e)
 	}
+	dec.flush()
 	return out, rows.Err()
 }
 
@@ -311,6 +316,7 @@ ORDER BY n.id`)
 	}
 	defer rows.Close()
 	out := []TaskEvent{}
+	dec := decodeDiscarder{op: "MetGoals payload"}
 	for rows.Next() {
 		var e TaskEvent
 		var payload []byte
@@ -318,7 +324,9 @@ ORDER BY n.id`)
 			return nil, err
 		}
 		var p struct{ Text, Summary string }
-		_ = json.Unmarshal(payload, &p)
+		if len(payload) > 0 {
+			dec.note(json.Unmarshal(payload, &p))
+		}
 		if p.Text != "" {
 			e.Summary = p.Text
 		} else {
@@ -326,5 +334,6 @@ ORDER BY n.id`)
 		}
 		out = append(out, e)
 	}
+	dec.flush()
 	return out, rows.Err()
 }

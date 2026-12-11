@@ -315,6 +315,7 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 		events      []NotificationEvent
 		parsedSnaps []notify.Snapshot
 	)
+	dec := decodeDiscarder{op: "FanOutPendingEvents snapshot"}
 	for rows.Next() {
 		var ev NotificationEvent
 		if err := rows.Scan(&ev.ID, &ev.Kind, &ev.FindingID, &ev.Snapshot); err != nil {
@@ -325,13 +326,14 @@ WHERE NOT fanned_out ORDER BY id FOR UPDATE SKIP LOCKED LIMIT $1`, limit)
 		// The snapshot is ours, so in theory it must parse; a parse failure does not stop the delivery
 		// flow, but this event then has every field empty and is skipped by all channels with filters —
 		// better to push one fewer than to let one bad row jam the whole queue.
-		_ = json.Unmarshal(ev.Snapshot, &snap)
+		dec.note(json.Unmarshal(ev.Snapshot, &snap))
 		// kind comes from the row: the copy in the snapshot is for rendering and may have been written
 		// by an older version.
 		snap.Kind = ev.Kind
 		events = append(events, ev)
 		parsedSnaps = append(parsedSnaps, snap)
 	}
+	dec.flush()
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return 0, 0, err
@@ -550,7 +552,7 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).
 		return from, true, false, false, fmt.Errorf("finding status audit event: %w", err)
 	}
 	var assets []int64
-	_ = json.Unmarshal(assetIDs, &assets)
+	logDiscarded(fmt.Sprintf("SetFindingStatusTx asset_ids finding_id=%d", id), json.Unmarshal(assetIDs, &assets))
 	notified = RecordNotificationEventTx(ctx, tx, notify.EventFindingStatusChanged, id, notify.Snapshot{
 		Kind:       notify.EventFindingStatusChanged,
 		FindingID:  id,

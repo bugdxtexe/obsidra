@@ -410,6 +410,7 @@ func scanScopeLog(rows interface {
 	Err() error
 }) ([]ScopeLogEntry, error) {
 	out := make([]ScopeLogEntry, 0)
+	dec := decodeDiscarder{op: "scanScopeLog fields"}
 	for rows.Next() {
 		var e ScopeLogEntry
 		var platformAt sql.NullTime
@@ -434,10 +435,11 @@ func scanScopeLog(rows interface {
 			}
 		}
 		if len(fields) > 0 {
-			_ = json.Unmarshal(fields, &e.Fields)
+			dec.note(json.Unmarshal(fields, &e.Fields))
 		}
 		out = append(out, e)
 	}
+	dec.flush()
 	return out, rows.Err()
 }
 

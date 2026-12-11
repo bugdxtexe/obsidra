@@ -39,10 +39,10 @@ func TestTemplatePathPass2(t *testing.T) {
 // DB-14: ILIKE pattern escaping helper.
 func TestEscapeLikePattern(t *testing.T) {
 	cases := map[string]string{
-		"plain":    "plain",
-		"100%":     `100\%`,
-		"a_b":      `a\_b`,
-		`a\b`:      `a\\b`,
+		"plain":     "plain",
+		"100%":      `100\%`,
+		"a_b":       `a\_b`,
+		`a\b`:       `a\\b`,
 		"50%_off\\": `50\%\_off\\`,
 	}
 	for in, want := range cases {

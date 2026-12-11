@@ -1495,6 +1495,7 @@ func scanTypeCounts(rows *sql.Rows) (map[string]int, error) {
 // scanAssets scans the wide SELECT that covers all type columns.
 func scanAssets(rows *sql.Rows) ([]*Asset, error) {
 	var out []*Asset
+	dec := decodeDiscarder{op: "scanAssets"}
 	for rows.Next() {
 		a := &Asset{}
 		var taskIDsRaw, boundDomainsRaw, openPortsRaw, recordValueRaw, techsRaw, authRaw, paramsRaw, extraRaw []byte
@@ -1530,32 +1531,34 @@ func scanAssets(rows *sql.Rows) ([]*Asset, error) {
 			cl := contentLength.Int64
 			a.ContentLength = &cl
 		}
-		// parse arrays
+		// parse arrays (XC-12: failures aggregated by dec, logged once
+		// after the loop instead of silently zeroing the field per row)
 		if len(taskIDsRaw) > 0 {
-			_ = json.Unmarshal(taskIDsRaw, &a.TaskIDs)
+			dec.note(json.Unmarshal(taskIDsRaw, &a.TaskIDs))
 		}
 		if len(boundDomainsRaw) > 0 {
-			_ = json.Unmarshal(boundDomainsRaw, &a.BoundDomains)
+			dec.note(json.Unmarshal(boundDomainsRaw, &a.BoundDomains))
 		}
 		if len(openPortsRaw) > 0 {
-			_ = json.Unmarshal(openPortsRaw, &a.OpenPorts)
+			dec.note(json.Unmarshal(openPortsRaw, &a.OpenPorts))
 		}
 		if len(recordValueRaw) > 0 {
-			_ = json.Unmarshal(recordValueRaw, &a.RecordValue)
+			dec.note(json.Unmarshal(recordValueRaw, &a.RecordValue))
 		}
 		if len(techsRaw) > 0 {
-			_ = json.Unmarshal(techsRaw, &a.Technologies)
+			dec.note(json.Unmarshal(techsRaw, &a.Technologies))
 		}
 		if len(authRaw) > 0 {
-			_ = json.Unmarshal(authRaw, &a.Auth)
+			dec.note(json.Unmarshal(authRaw, &a.Auth))
 		}
 		if len(paramsRaw) > 0 {
-			_ = json.Unmarshal(paramsRaw, &a.Params)
+			dec.note(json.Unmarshal(paramsRaw, &a.Params))
 		}
 		if len(extraRaw) > 0 {
-			_ = json.Unmarshal(extraRaw, &a.Extra)
+			dec.note(json.Unmarshal(extraRaw, &a.Extra))
 		}
 		out = append(out, a)
 	}
+	dec.flush()
 	return out, rows.Err()
 }

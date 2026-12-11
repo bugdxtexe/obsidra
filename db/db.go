@@ -59,6 +59,36 @@ func logDiscarded(op string, err error) {
 	log.Printf("[db] discarded error (%s): %v", op, err)
 }
 
+// decodeDiscarder aggregates json.Unmarshal failures encountered while
+// scanning rows (XC-12): a scan loop that logged every corrupt payload
+// would spam one line per row, so failures are counted and reported once
+// by flush — corrupt rows still yield their zero value and the scan
+// continues, exactly as the old discarding decode behaved, but the
+// corruption is visible in the log with its scan op, count, and first
+// error. Usage: declare before the loop, note(err) per decode, flush()
+// once before returning the scanned rows.
+type decodeDiscarder struct {
+	op    string
+	n     int
+	first error
+}
+
+func (d *decodeDiscarder) note(err error) {
+	if err == nil {
+		return
+	}
+	d.n++
+	if d.first == nil {
+		d.first = err
+	}
+}
+
+func (d *decodeDiscarder) flush() {
+	if d.n > 0 {
+		log.Printf("[db] discarded %d JSON decode error(s) (%s): first: %v", d.n, d.op, d.first)
+	}
+}
+
 func isPostgresDeadlock(err error) bool {
 	var pgErr *pgconn.PgError
 	return errors.As(err, &pgErr) && pgErr.Code == "40P01"

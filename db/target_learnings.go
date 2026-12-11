@@ -208,6 +208,7 @@ WHERE task_id = $1 AND status = 'active'`
 	}
 	defer rows.Close()
 	var out []TargetLearning
+	dec := decodeDiscarder{op: "ListActiveTargetLearnings death_condition"}
 	for rows.Next() {
 		var l TargetLearning
 		var dcRaw []byte
@@ -216,9 +217,12 @@ WHERE task_id = $1 AND status = 'active'`
 			&l.CreatedAt, &l.ExpiredAt); err != nil {
 			return nil, err
 		}
-		_ = json.Unmarshal(dcRaw, &l.DeathCondition)
+		if len(dcRaw) > 0 {
+			dec.note(json.Unmarshal(dcRaw, &l.DeathCondition))
+		}
 		out = append(out, l)
 	}
+	dec.flush()
 	return out, rows.Err()
 }
 

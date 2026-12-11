@@ -152,6 +152,7 @@ FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where, args...)
 		return nil, err
 	}
 	hits := []findingAssetHit{}
+	dec := decodeDiscarder{op: "buildFindingAssetTree asset_ids"}
 	assetIDs := map[int64]bool{}
 	for rows.Next() {
 		var h findingAssetHit
@@ -160,7 +161,7 @@ FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where, args...)
 			rows.Close()
 			return nil, err
 		}
-		_ = json.Unmarshal([]byte(aidsJSON), &h.assetIDs)
+		dec.note(json.Unmarshal([]byte(aidsJSON), &h.assetIDs))
 		for _, id := range h.assetIDs {
 			if id > 0 {
 				assetIDs[id] = true
@@ -168,6 +169,7 @@ FROM findings f LEFT JOIN tasks t ON f.task_id = t.id`+where, args...)
 		}
 		hits = append(hits, h)
 	}
+	dec.flush()
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		return nil, err

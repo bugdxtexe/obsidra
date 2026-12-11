@@ -134,6 +134,7 @@ ORDER BY id DESC LIMIT $4`, taskID, token, afterID, limit)
 	}
 	defer rows.Close()
 	out := []OOBHit{}
+	dec := decodeDiscarder{op: "ListOOBHits headers"}
 	for rows.Next() {
 		var h OOBHit
 		var headers []byte
@@ -142,9 +143,10 @@ ORDER BY id DESC LIMIT $4`, taskID, token, afterID, limit)
 			return nil, err
 		}
 		if len(headers) > 0 {
-			_ = json.Unmarshal(headers, &h.Headers)
+			dec.note(json.Unmarshal(headers, &h.Headers))
 		}
 		out = append(out, h)
 	}
+	dec.flush()
 	return out, rows.Err()
 }

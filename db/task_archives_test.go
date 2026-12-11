@@ -473,12 +473,12 @@ func assertArchiveGlobalStats(t *testing.T, d *DB, profileName, skillName, toolN
 }
 
 type fakeArchiveDriver struct {
-	mu           sync.Mutex
-	queries      []string
-	execQueries  []string
-	execArgs     [][]driver.NamedValue
-	findingOK    bool
-	convOK       bool
+	mu          sync.Mutex
+	queries     []string
+	execQueries []string
+	execArgs    [][]driver.NamedValue
+	findingOK   bool
+	convOK      bool
 }
 
 func (d *fakeArchiveDriver) Open(string) (driver.Conn, error) { return &fakeArchiveConn{drv: d}, nil }

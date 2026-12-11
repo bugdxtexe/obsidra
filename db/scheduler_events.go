@@ -101,3 +101,22 @@ func (d *DB) DeleteSchedulerEvent(key string) error {
 	}
 	return nil
 }
+
+// deleteFiredSchedulerEventsQuery is the SV-4 GC sweep: fired rows only,
+// strictly older than the cutoff.
+const deleteFiredSchedulerEventsQuery = `DELETE FROM scheduler_events
+WHERE fired_at IS NOT NULL AND fired_at < $1`
+
+// DeleteFiredSchedulerEvents garbage-collects the outbox (SV-4): it
+// deletes every fired event whose fired_at is strictly before before
+// and returns how many rows were removed. Pending events (fired_at IS
+// NULL) and recently fired events are kept, so a consumer can sweep
+// aged-out history without disturbing rows still in flight. A repeat
+// call at the same cutoff deletes nothing.
+func (d *DB) DeleteFiredSchedulerEvents(before time.Time) (int64, error) {
+	res, err := d.Exec(deleteFiredSchedulerEventsQuery, before)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
