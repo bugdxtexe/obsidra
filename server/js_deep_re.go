@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"obsidra-sdk/llm"
+	"obsidra-sdk/transcript"
 	"obsidra/agent"
 	pgdb "obsidra/db"
 	"obsidra/jsanalysis"
@@ -216,7 +217,7 @@ func (s *Server) deepAnalyzeJSFile(ctx context.Context, taskID, expID int64, fil
 		}
 		// Attribute this background lane to its task so the spend is visible per
 		// engagement instead of landing in the unattributed llm_usage bucket.
-		callCtx, cancel := context.WithTimeout(analysisLLMContext(ctx, taskID, "js_deep_re"), jsDeepRECallTimeout)
+		callCtx, cancel := context.WithTimeout(jsDeepRECallContext(ctx, taskID, file.ID), jsDeepRECallTimeout)
 		userPrompt := fmt.Sprintf("Target JS URL: %s\nSlice %d/%d (%s):\n\n%s",
 			file.URL, idx+1, len(slices), sl.label, sl.code)
 		msg, _, _, callErr := prov.Complete(callCtx, llm.CompletionRequest{
@@ -502,3 +503,14 @@ func dedupDeepREDossier(d *JSDeepREDossier) {
 
 // Keep agent package referenced cleanly for future task-context helpers.
 var _ = agent.RunInfo{}
+
+// jsDeepRECallContext builds the context for one file's analysis. Besides spend
+// attribution it attaches a session id, because the header a gateway may route by
+// (profile session_header_key, e.g. opencode zen's x-opencode-session) is only sent
+// when the context carries one — see agent/provider.go quotaAwareTransport. Without
+// it every call is rejected with 400 MissingSessionID. The id is stable per file so
+// a file's slices share one identity.
+func jsDeepRECallContext(ctx context.Context, taskID, fileID int64) context.Context {
+	ctx = analysisLLMContext(ctx, taskID, "js_deep_re")
+	return transcript.WithSessionID(ctx, fmt.Sprintf("js-deep-re-%d-%d", taskID, fileID))
+}
