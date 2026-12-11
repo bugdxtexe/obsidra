@@ -2,7 +2,9 @@ package server
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"obsidra/db"
@@ -76,6 +78,48 @@ func TestUpsertCandidateRecordsCanonicalDrops(t *testing.T) {
 	}
 	if drops[db.IngestDropNoisePath] != 2 {
 		t.Fatalf("drops = %v, want noise_path=2 (one per task)", drops)
+	}
+}
+
+// DB-11 leftovers (pass-4): no non-test server/ caller may use the
+// IngestCanonicalEndpointWithAuth / IngestCanonicalEndpoint wrappers, which
+// hide typed drop reasons behind (0, nil). Server callers use
+// IngestCanonicalEndpointWithAuthResult and aggregate the reason (see
+// mobile_tools.go ingestDropCounts; traffic_discovery.go is the traffic
+// lane's, already on the Result variant). Intentionally left: NONE in
+// server/. The wrappers themselves live in db/ (db lane owns rewiring
+// IngestCanonicalEndpoint's internal delegation).
+func TestPass4ServerNoWrapperIngestCallers(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hits []string
+	resultCallers := 0
+	for _, e := range entries {
+		name := e.Name()
+		if e.IsDir() || !strings.HasSuffix(name, ".go") || strings.HasSuffix(name, "_test.go") {
+			continue
+		}
+		b, err := os.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.Split(string(b), "\n") {
+			if strings.Contains(line, "IngestCanonicalEndpointWithAuthResult(") {
+				resultCallers++
+				continue
+			}
+			if strings.Contains(line, "IngestCanonicalEndpointWithAuth(") || strings.Contains(line, "IngestCanonicalEndpoint(") {
+				hits = append(hits, name+":"+strings.TrimSpace(line))
+			}
+		}
+	}
+	if len(hits) > 0 {
+		t.Fatalf("%d wrapper ingest callers in server/ (want 0; use IngestCanonicalEndpointWithAuthResult):\n%s", len(hits), strings.Join(hits, "\n"))
+	}
+	if resultCallers == 0 {
+		t.Fatal("scan found no IngestCanonicalEndpointWithAuthResult callers in server/ — scan is broken")
 	}
 }
 

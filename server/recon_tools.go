@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"log"
 
 	actool "obsidra-sdk/tool"
 	"obsidra/agent"
@@ -106,7 +107,9 @@ func (s *Server) seedReconTools() {
 		if err := s.m.PG().SeedTool(tool.Name(), tool.Description(), schema, agents); err != nil {
 			continue
 		}
-		_, _ = s.m.PG().Exec(`UPDATE tools SET deferred=true WHERE key=$1 AND system=true`, tool.Name())
+		if _, err := s.m.PG().Exec(`UPDATE tools SET deferred=true WHERE key=$1 AND system=true`, tool.Name()); err != nil {
+			log.Printf("[tools] %s: deferred=true update: %v", tool.Name(), err)
+		}
 	}
 	const flag = "recon_run_worker_binding_v1"
 	if v, _, _ := s.m.PG().GetSetting(flag); v != "true" {

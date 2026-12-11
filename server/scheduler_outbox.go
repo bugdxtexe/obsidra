@@ -12,20 +12,25 @@ import (
 // SV-4 (pass 3): scheduler fire paths go through a persistent outbox so a crash
 // between "decide to fire" and "fire" cannot lose the event. The scan enqueues
 // first (deduped by trigger+event key), advances its watermark only past events
-// whose fires are all enqueued, and a replay pass fires pending rows and marks
-// them fired. Crash windows:
+// whose fires are all enqueued, and a replay pass fires pending rows.
+// SV-4 pass-4: a successful replay fire DELETES its row (mark only as fallback
+// when the delete fails), and fired rows left behind by that fallback are GC'd
+// by a bounded once-per-tick sweep (DeleteFiredSchedulerEvents, now-24h).
+// Crash windows:
 //   - between enqueue and fire: replay fires it — NOT lost (this is the fix);
-//   - between fire and mark: replay may fire it once more — documented
-//     at-least-once residual (fires are idempotent-ish agent runs; duplicate
-//     suppression lives in the trigger queue merge modes).
+//   - between fire-return and delete: replay may fire it once more — the
+//     remaining at-least-once residual, a milliseconds-wide window (fires are
+//     idempotent-ish agent runs; duplicate suppression lives in the trigger
+//     queue merge modes).
 //
 // The db lane owns the store (schema v49: EnqueueSchedulerEvent /
-// PendingSchedulerEvents / MarkSchedulerEventFired / DeleteSchedulerEvent on
-// *db.DB, type db.SchedulerEvent{Key,Kind,Payload,CreatedAt}; mark stamps
-// fired_at in place). The scheduler consumes it through schedulerOutboxIface
-// so tests run against a fake store without PG. A nil pg (or a Scheduler built
-// without one, as in unit tests) falls back to the pass-2 inline path
-// (fire-then-persist, advance-on-success) — never to silent loss.
+// PendingSchedulerEvents / MarkSchedulerEventFired / DeleteSchedulerEvent /
+// DeleteFiredSchedulerEvents on *db.DB, type
+// db.SchedulerEvent{Key,Kind,Payload,CreatedAt}; mark stamps fired_at in
+// place). The scheduler consumes it through schedulerOutboxIface so tests run
+// against a fake store without PG. A nil pg (or a Scheduler built without one,
+// as in unit tests) falls back to the pass-2 inline path (fire-then-persist,
+// advance-on-success) — never to silent loss.
 
 type schedulerEventRow struct {
 	Key     string
@@ -38,6 +43,7 @@ type schedulerOutboxIface interface {
 	PendingSchedulerEvents(limit int) ([]schedulerEventRow, error)
 	MarkSchedulerEventFired(key string) error
 	DeleteSchedulerEvent(key string) error
+	DeleteFiredSchedulerEvents(before time.Time) (int64, error)
 }
 
 // schedulerFirePayload is everything a replay needs to re-issue a fire without
@@ -68,6 +74,10 @@ const (
 	// fire attempts (agent deleted, queue permanently refusing) so one poison
 	// row cannot log-and-retry forever.
 	schedulerReplayMaxFails = 12
+	// schedulerFiredGCMaxAge bounds the once-per-tick fired-row sweep: rows
+	// marked fired (the delete-failure fallback) more than this long ago are
+	// deleted. 24h keeps a day of audit history while capping table growth.
+	schedulerFiredGCMaxAge = 24 * time.Hour
 )
 
 func encodeSchedulerFirePayload(p schedulerFirePayload) (string, error) {
@@ -79,9 +89,10 @@ func encodeSchedulerFirePayload(p schedulerFirePayload) (string, error) {
 }
 
 // schedulerOutboxFor returns the persistent outbox over pg (db lane, schema
-// v49). Mark-on-fire stamps fired_at in place (rows are not deleted), so an
-// enqueue of an already-fired key dedups to (false, nil) — dispatch treats
-// that as ensured, which is exactly the crash-retry semantics SV-4 needs.
+// v49). Successful fires delete their row (pass-4); the mark fallback stamps
+// fired_at in place. Either way an enqueue of an already-handled key dedups
+// to (false, nil) while pending/fired — dispatch treats that as ensured,
+// which is exactly the crash-retry semantics SV-4 needs.
 func schedulerOutboxFor(pg *db.DB) schedulerOutboxIface {
 	if pg == nil {
 		return nil
@@ -113,6 +124,10 @@ func (o dbSchedulerOutbox) MarkSchedulerEventFired(key string) error {
 
 func (o dbSchedulerOutbox) DeleteSchedulerEvent(key string) error {
 	return o.pg.DeleteSchedulerEvent(key)
+}
+
+func (o dbSchedulerOutbox) DeleteFiredSchedulerEvents(before time.Time) (int64, error) {
+	return o.pg.DeleteFiredSchedulerEvents(before)
 }
 
 // startTriggeredRun is the scheduler's fire seam (fakeable in tests).
@@ -173,7 +188,30 @@ func scanAdvance[T any](events []T, last int64, nodeID func(T) int64, firesFor f
 	return advanced
 }
 
-// replayPendingSchedulerEvents fires pending outbox rows and marks each fired.
+// gcFiredSchedulerEvents sweeps fired outbox rows older than
+// schedulerFiredGCMaxAge (rows left by the mark fallback on the fire path).
+// Bounded to at most one sweep per tick: step() resets firedGCDone at tick
+// start and calls this once. Logs only when rows were deleted or the sweep
+// failed — the tick is 5s, so logging a zero sweep every tick would spam.
+func (sc *Scheduler) gcFiredSchedulerEvents(now time.Time) int64 {
+	if sc.outbox == nil || sc.firedGCDone {
+		return 0
+	}
+	sc.firedGCDone = true
+	cutoff := now.Add(-schedulerFiredGCMaxAge)
+	n, err := sc.outbox.DeleteFiredSchedulerEvents(cutoff)
+	if err != nil {
+		log.Printf("[scheduler] gc fired outbox events before %s: %v", cutoff.Format(time.RFC3339), err)
+		return 0
+	}
+	if n > 0 {
+		log.Printf("[scheduler] gc'd %d fired outbox events older than %s", n, schedulerFiredGCMaxAge)
+	}
+	return n
+}
+
+// replayPendingSchedulerEvents fires pending outbox rows and deletes each
+// fired row (mark is only the fallback when the delete fails).
 // Interval fires also touch last_fire here (their scan-side touch would race
 // the dedup slot). A row whose fire keeps failing is deleted after
 // schedulerReplayMaxFails attempts. Runs at the start of every tick (crash
@@ -218,15 +256,26 @@ func (sc *Scheduler) replayPendingSchedulerEvents(limit int) int {
 		}
 		if p.Kind == "interval" && p.TriggerID > 0 && sc.pg != nil {
 			if err := sc.pg.TouchTriggerFire(p.TriggerID); err != nil {
-				// At-least-once residual: the row is still marked below, so the
+				// At-least-once residual: the row is still retired below, so the
 				// interval may fire once more next slot; log loudly.
 				log.Printf("[scheduler] touch trigger %d after replayed interval fire: %v", p.TriggerID, err)
 			}
 		}
-		if err := sc.outbox.MarkSchedulerEventFired(ev.Key); err != nil {
-			// Crash-window residual: fired but unmarked → replay fires once more.
-			log.Printf("[scheduler] mark outbox event %s fired: %v (may re-fire once)", ev.Key, err)
-			continue
+		// Pass-4 SV-4: delete the row on successful fire (no lingering fired
+		// row). Remaining at-least-once window: a crash between the fire
+		// above returning true and this delete completing — milliseconds —
+		// leaves the row pending, so replay fires it once more. If the
+		// delete itself fails (store hiccup), fall back to marking it fired
+		// so it still leaves the pending set; the tick GC sweeps the marked
+		// row once it ages past schedulerFiredGCMaxAge.
+		if err := sc.outbox.DeleteSchedulerEvent(ev.Key); err != nil {
+			log.Printf("[scheduler] delete fired outbox event %s: %v; falling back to mark", ev.Key, err)
+			if merr := sc.outbox.MarkSchedulerEventFired(ev.Key); merr != nil {
+				// Crash-window residual (delete+mark both failed): fired but
+				// unretired → replay fires once more.
+				log.Printf("[scheduler] mark outbox event %s fired: %v (may re-fire once)", ev.Key, merr)
+				continue
+			}
 		}
 		sc.replayedKeys[ev.Key] = true
 		delete(sc.replayFails, ev.Key)

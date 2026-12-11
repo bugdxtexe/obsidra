@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -131,7 +132,9 @@ func (s *Server) seedWideScopeTools() {
 		if err := s.m.PG().SeedTool(tool.Name(), tool.Description(), schema, agents); err != nil {
 			continue
 		}
-		_, _ = s.m.PG().Exec(`UPDATE tools SET deferred=true WHERE key=$1 AND system=true`, tool.Name())
+		if _, err := s.m.PG().Exec(`UPDATE tools SET deferred=true WHERE key=$1 AND system=true`, tool.Name()); err != nil {
+			log.Printf("[tools] %s: deferred=true update: %v", tool.Name(), err)
+		}
 	}
 	const flag = "wide_scope_triage_binding_v1"
 	if v, _, _ := s.m.PG().GetSetting(flag); v != "true" {

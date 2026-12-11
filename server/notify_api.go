@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -298,7 +299,11 @@ func (s *Server) notifyUpdateChannel(w http.ResponseWriter, r *http.Request) {
 	var stored map[string]any
 	if kind == current.Kind {
 		if len(current.Config) > 0 {
-			_ = json.Unmarshal(current.Config, &stored)
+			// XC-12: stored config feeds credential-retention on update; a
+			// corrupt stored config must be visible, not silently empty.
+			if err := json.Unmarshal(current.Config, &stored); err != nil {
+				log.Printf("[notify] channel %d (%s): decode stored config: %v", id, kind, err)
+			}
 		}
 	}
 	if stored == nil {

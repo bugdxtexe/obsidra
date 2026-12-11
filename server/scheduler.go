@@ -39,6 +39,9 @@ type Scheduler struct {
 	replayedKeys map[string]bool
 	// replayFails counts consecutive failed replay fires per outbox key.
 	replayFails map[string]int
+	// firedGCDone bounds the fired-row GC sweep to once per tick; step()
+	// resets it at tick start.
+	firedGCDone bool
 	// triageLaneLast throttles each recovery lane (the sweep scans findings and can
 	// start expensive agent runs, so it must not run every 5s tick).
 	triageLaneLast map[string]time.Time
@@ -152,9 +155,14 @@ func (sc *Scheduler) init() {
 
 func (sc *Scheduler) step() {
 	sc.replayedKeys = map[string]bool{}
+	sc.firedGCDone = false
 	// SV-4: replay pending outbox fires FIRST — crash leftovers must fire before
 	// any scan below advances a watermark past their source events.
 	sc.replayPendingSchedulerEvents(schedulerReplayLimit)
+	// SV-4 pass-4: once-per-tick GC of fired rows older than 24h (rows left
+	// by the mark fallback). Runs before the trigger scans so an early
+	// return below cannot skip it tick after tick.
+	sc.gcFiredSchedulerEvents(time.Now())
 	// Recovery runs before the trigger checks: a finding whose triage run died with
 	// the backend restart has no trigger row to re-fire it.
 	sc.recoverTriage()

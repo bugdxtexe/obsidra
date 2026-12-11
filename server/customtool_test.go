@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"obsidra/db"
 	"obsidra/netguard"
 )
 
@@ -267,5 +270,81 @@ sys.stdout.write("A" * (4 * 1024 * 1024))
 	}
 	if !strings.Contains(out, "truncated") {
 		t.Fatalf("expected truncation marker in capped output (len=%d)", len(out))
+	}
+}
+
+// XC-12 (pass-4): a stored custom-tool spec that fails to decode feeds
+// execution logic, so the failure must be logged with context instead of
+// silently producing the misleading "empty" error alone. Behaviour (the
+// empty-spec error result) is unchanged.
+func captureServerLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+	return &buf
+}
+
+func TestRunCommandToolBadSpecLogsDecode(t *testing.T) {
+	buf := captureServerLogs(t)
+	res, err := (&Server{}).runCommandTool(context.Background(), json.RawMessage(`{bad json`), map[string]any{}, nil)
+	if err != nil {
+		t.Fatalf("runCommandTool: %v", err)
+	}
+	if !res.IsError || !strings.Contains(res.Flatten(), "command is empty") {
+		t.Fatalf("result = %q, want command-is-empty error (behaviour preserved)", res.Flatten())
+	}
+	if out := buf.String(); !strings.Contains(out, "runCommandTool") || !strings.Contains(out, "decode") {
+		t.Fatalf("log = %q, want a runCommandTool decode line", out)
+	}
+}
+
+func TestRunScriptToolBadSpecLogsDecode(t *testing.T) {
+	buf := captureServerLogs(t)
+	res, err := (&Server{}).runScriptTool(context.Background(), "my_tool", json.RawMessage(`{bad json`), map[string]any{}, nil)
+	if err != nil {
+		t.Fatalf("runScriptTool: %v", err)
+	}
+	if !res.IsError || !strings.Contains(res.Flatten(), "script code is empty") {
+		t.Fatalf("result = %q, want script-code-is-empty error (behaviour preserved)", res.Flatten())
+	}
+	if out := buf.String(); !strings.Contains(out, "my_tool") || !strings.Contains(out, "decode") {
+		t.Fatalf("log = %q, want a my_tool decode line", out)
+	}
+}
+
+func TestRunHTTPToolBadSpecLogsDecode(t *testing.T) {
+	buf := captureServerLogs(t)
+	res, err := (&Server{}).runHTTPTool(context.Background(), json.RawMessage(`{bad json`), map[string]any{}, nil)
+	if err != nil {
+		t.Fatalf("runHTTPTool: %v", err)
+	}
+	if !res.IsError || !strings.Contains(res.Flatten(), "http url is empty") {
+		t.Fatalf("result = %q, want http-url-is-empty error (behaviour preserved)", res.Flatten())
+	}
+	if out := buf.String(); !strings.Contains(out, "runHTTPTool") || !strings.Contains(out, "decode") {
+		t.Fatalf("log = %q, want a runHTTPTool decode line", out)
+	}
+}
+
+// XC-12 (pass-4): malformed tool-call arguments must be rejected loudly
+// instead of silently becoming empty params and running the tool with
+// blank substitutions.
+func TestBuildCustomToolBadParamsRejected(t *testing.T) {
+	buf := captureServerLogs(t)
+	tool := (&Server{}).buildCustomTool(&db.Tool{
+		Key: "probe_http", Kind: "http",
+		Exec: json.RawMessage(`{"method":"GET","url":"http://127.0.0.1:9/{x}"}`),
+	})
+	res, err := tool.Call(context.Background(), json.RawMessage(`{bad json`), nil)
+	if err != nil {
+		t.Fatalf("Call: %v", err)
+	}
+	if !res.IsError || !strings.Contains(res.Flatten(), "invalid tool arguments") {
+		t.Fatalf("result = %q, want invalid-tool-arguments error", res.Flatten())
+	}
+	if out := buf.String(); !strings.Contains(out, "probe_http") {
+		t.Fatalf("log = %q, want a probe_http params-decode line", out)
 	}
 }

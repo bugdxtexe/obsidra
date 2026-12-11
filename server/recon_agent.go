@@ -470,10 +470,14 @@ func (s *Server) seedReconHunterAgent() {
 				if cur, err := pg.CurrentPrompt(existing.ID); err == nil && !strings.Contains(cur, "estate_pivot") {
 					_, _ = pg.SavePrompt(existing.ID, reconHunterDefaultPrompt, "upgrade recon_hunter with dork_recon, estate_pivot (CSP/GTM/SPF/DMARC/AXFR/PTR), origin_check, and odd-one-out rank_assets (pure recon only)", "system")
 				}
-				_, _ = pg.Exec(`UPDATE agents SET web_search=true WHERE key=$1`, reconHunterAgentKey)
+				if _, err := pg.Exec(`UPDATE agents SET web_search=true WHERE key=$1`, reconHunterAgentKey); err != nil {
+					log.Printf("[recon] agent %s web_search=true update: %v", reconHunterAgentKey, err)
+				}
 			}
 			for _, dropTool := range []string{httpSessionToolName, diffResponsesToolName, "report_finding"} {
-				_, _ = pg.Exec(`UPDATE tools SET agents = (SELECT COALESCE(jsonb_agg(e), '[]'::jsonb) FROM jsonb_array_elements(agents) e WHERE e #>> '{}' <> $2) WHERE key = $1`, dropTool, reconHunterAgentKey)
+				if _, err := pg.Exec(`UPDATE tools SET agents = (SELECT COALESCE(jsonb_agg(e), '[]'::jsonb) FROM jsonb_array_elements(agents) e WHERE e #>> '{}' <> $2) WHERE key = $1`, dropTool, reconHunterAgentKey); err != nil {
+					log.Printf("[recon] unbind tool %s from agent %s: %v", dropTool, reconHunterAgentKey, err)
+				}
 			}
 			s.ensureAgentToolCallTrigger(reconHunterAgentKey, requestDeepReconToolName, reconHunterHandoffMessage, true)
 			_ = pg.SetSetting(v6Flag, "true")

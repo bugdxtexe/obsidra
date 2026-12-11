@@ -4,21 +4,36 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 )
 
 // fakeSchedulerOutbox is an in-memory schedulerOutboxIface for PG-free tests.
-// MarkSchedulerEventFired deletes the row, modelling the delete-on-mark outbox
-// semantics; the scheduler's replayedKeys guard keeps scans correct under that
-// modelling (and under mark-in-place semantics).
+// A successful fire now DELETES the row (pass-4 SV-4); MarkSchedulerEventFired
+// is only the fallback when the delete fails. Mark moves the row to firedRows
+// (stamped now) so the GC sweep has aged history to delete; Delete removes it
+// outright. Call logs let tests pin the delete-first ordering.
 type fakeSchedulerOutbox struct {
-	rows     map[string]schedulerEventRow
-	order    []string
-	failKeys map[string]bool
-	enqueues int
+	rows        map[string]schedulerEventRow
+	order       []string
+	failKeys    map[string]bool
+	failDelete  map[string]bool
+	failMark    map[string]bool
+	deleteCalls []string
+	markCalls   []string
+	firedRows   map[string]time.Time
+	gcCutoffs   []time.Time
+	gcErr       error
+	enqueues    int
 }
 
 func newFakeSchedulerOutbox() *fakeSchedulerOutbox {
-	return &fakeSchedulerOutbox{rows: map[string]schedulerEventRow{}, failKeys: map[string]bool{}}
+	return &fakeSchedulerOutbox{
+		rows:       map[string]schedulerEventRow{},
+		failKeys:   map[string]bool{},
+		failDelete: map[string]bool{},
+		failMark:   map[string]bool{},
+		firedRows:  map[string]time.Time{},
+	}
 }
 
 func (f *fakeSchedulerOutbox) EnqueueSchedulerEvent(key, kind, payload string) (bool, error) {
@@ -48,13 +63,37 @@ func (f *fakeSchedulerOutbox) PendingSchedulerEvents(limit int) ([]schedulerEven
 }
 
 func (f *fakeSchedulerOutbox) MarkSchedulerEventFired(key string) error {
+	f.markCalls = append(f.markCalls, key)
+	if f.failMark[key] {
+		return errors.New("mark unavailable")
+	}
 	delete(f.rows, key)
+	f.firedRows[key] = time.Now()
 	return nil
 }
 
 func (f *fakeSchedulerOutbox) DeleteSchedulerEvent(key string) error {
+	f.deleteCalls = append(f.deleteCalls, key)
+	if f.failDelete[key] {
+		return errors.New("delete unavailable")
+	}
 	delete(f.rows, key)
 	return nil
+}
+
+func (f *fakeSchedulerOutbox) DeleteFiredSchedulerEvents(before time.Time) (int64, error) {
+	f.gcCutoffs = append(f.gcCutoffs, before)
+	if f.gcErr != nil {
+		return 0, f.gcErr
+	}
+	var n int64
+	for k, ts := range f.firedRows {
+		if ts.Before(before) {
+			delete(f.firedRows, k)
+			n++
+		}
+	}
+	return n, nil
 }
 
 func (f *fakeSchedulerOutbox) pending() int { return len(f.rows) }
@@ -162,6 +201,125 @@ func TestSchedulerDispatchFallbackFiresInline(t *testing.T) {
 	}
 	if n := sc.replayPendingSchedulerEvents(10); n != 0 {
 		t.Fatalf("replay without outbox fired %d, want 0", n)
+	}
+}
+
+// SV-4 pass-4 (a): a successful replay fire must DELETE the outbox row (not
+// mark it), so no fired row lingers for a later duplicate window. Mark is
+// only a fallback when the delete fails.
+func TestSchedulerReplayDeletesOnSuccessfulFire(t *testing.T) {
+	ob := newFakeSchedulerOutbox()
+	body, _ := encodeSchedulerFirePayload(testFirePayload(3))
+	if _, err := ob.EnqueueSchedulerEvent("3:finding:42", "finding", body); err != nil {
+		t.Fatalf("seed enqueue: %v", err)
+	}
+	sc := &Scheduler{outbox: ob, startRunFn: func(string, string, string, int64, bool, string, string) bool {
+		return true
+	}}
+	if n := sc.replayPendingSchedulerEvents(100); n != 1 {
+		t.Fatalf("replay fired %d, want 1", n)
+	}
+	if len(ob.deleteCalls) != 1 || ob.deleteCalls[0] != "3:finding:42" {
+		t.Fatalf("deleteCalls = %v, want [3:finding:42] (delete on successful fire)", ob.deleteCalls)
+	}
+	if len(ob.markCalls) != 0 {
+		t.Fatalf("markCalls = %v, want none when delete succeeds", ob.markCalls)
+	}
+	if ob.pending() != 0 {
+		t.Fatalf("pending after replay = %d, want 0", ob.pending())
+	}
+}
+
+// SV-4 pass-4 (a): when the delete fails, replay falls back to marking the
+// event fired so it still leaves the pending set instead of re-firing every
+// tick.
+func TestSchedulerReplayDeleteFailureFallsBackToMark(t *testing.T) {
+	ob := newFakeSchedulerOutbox()
+	ob.failDelete["3:finding:42"] = true
+	body, _ := encodeSchedulerFirePayload(testFirePayload(3))
+	if _, err := ob.EnqueueSchedulerEvent("3:finding:42", "finding", body); err != nil {
+		t.Fatalf("seed enqueue: %v", err)
+	}
+	sc := &Scheduler{outbox: ob, startRunFn: func(string, string, string, int64, bool, string, string) bool {
+		return true
+	}}
+	if n := sc.replayPendingSchedulerEvents(100); n != 1 {
+		t.Fatalf("replay fired %d, want 1 (mark fallback counts as fired)", n)
+	}
+	if len(ob.deleteCalls) != 1 {
+		t.Fatalf("deleteCalls = %v, want one delete attempt", ob.deleteCalls)
+	}
+	if len(ob.markCalls) != 1 || ob.markCalls[0] != "3:finding:42" {
+		t.Fatalf("markCalls = %v, want [3:finding:42] fallback", ob.markCalls)
+	}
+	if ob.pending() != 0 {
+		t.Fatalf("pending after mark fallback = %d, want 0", ob.pending())
+	}
+}
+
+// SV-4 pass-4 (a) residual window: if BOTH delete and mark fail after a
+// successful fire, the row stays pending and the next replay fires it once
+// more — the documented milliseconds-wide at-least-once window (crash between
+// fire-return and delete). Once the store recovers it drains exactly once.
+func TestSchedulerReplayDeleteAndMarkFailureRefiresOnce(t *testing.T) {
+	ob := newFakeSchedulerOutbox()
+	ob.failDelete["3:finding:42"] = true
+	ob.failMark["3:finding:42"] = true
+	body, _ := encodeSchedulerFirePayload(testFirePayload(3))
+	if _, err := ob.EnqueueSchedulerEvent("3:finding:42", "finding", body); err != nil {
+		t.Fatalf("seed enqueue: %v", err)
+	}
+	var calls int
+	sc := &Scheduler{outbox: ob, startRunFn: func(string, string, string, int64, bool, string, string) bool {
+		calls++
+		return true
+	}}
+	if n := sc.replayPendingSchedulerEvents(100); n != 0 {
+		t.Fatalf("replay with failing delete+mark fired %d, want 0", n)
+	}
+	if ob.pending() != 1 {
+		t.Fatalf("pending = %d, want 1 (row survives failed delete+mark)", ob.pending())
+	}
+	delete(ob.failDelete, "3:finding:42")
+	delete(ob.failMark, "3:finding:42")
+	if n := sc.replayPendingSchedulerEvents(100); n != 1 {
+		t.Fatalf("recovery replay fired %d, want 1", n)
+	}
+	if calls != 2 {
+		t.Fatalf("startRun calls = %d, want 2 (at-least-once duplicate in the crash window)", calls)
+	}
+	if ob.pending() != 0 {
+		t.Fatalf("pending after recovery = %d, want 0", ob.pending())
+	}
+}
+
+// SV-4 pass-4 (b): the tick sweep GCs fired rows older than 24h via
+// DeleteFiredSchedulerEvents, at most once per tick (step resets the guard);
+// pending and recently-fired rows survive.
+func TestSchedulerGCFiredEventsOncePerTick(t *testing.T) {
+	ob := newFakeSchedulerOutbox()
+	now := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+	ob.firedRows["old"] = now.Add(-48 * time.Hour)
+	ob.firedRows["recent"] = now.Add(-time.Hour)
+	sc := &Scheduler{outbox: ob}
+
+	if n := sc.gcFiredSchedulerEvents(now); n != 1 {
+		t.Fatalf("GC deleted %d, want 1 (old fired row only)", n)
+	}
+	if len(ob.gcCutoffs) != 1 || !ob.gcCutoffs[0].Equal(now.Add(-24*time.Hour)) {
+		t.Fatalf("gcCutoffs = %v, want exactly [now-24h]", ob.gcCutoffs)
+	}
+	if _, ok := ob.firedRows["recent"]; !ok {
+		t.Fatal("recently-fired row was GC'd, want kept")
+	}
+	// Same tick: a second call must not sweep again.
+	if n := sc.gcFiredSchedulerEvents(now); n != 0 || len(ob.gcCutoffs) != 1 {
+		t.Fatalf("second GC in same tick = %d deleted, cutoffs=%v, want 0/1 calls", n, ob.gcCutoffs)
+	}
+	// Next tick (step() resets firedGCDone): sweeps once more, deletes nothing.
+	sc.firedGCDone = false
+	if n := sc.gcFiredSchedulerEvents(now); n != 0 || len(ob.gcCutoffs) != 2 {
+		t.Fatalf("next-tick GC = %d deleted, cutoffs=%d calls, want 0/2", n, len(ob.gcCutoffs))
 	}
 }
 

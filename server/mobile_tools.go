@@ -104,7 +104,11 @@ func (s *Server) toolMobilePipeline() actool.CoreTool {
 				}
 			}
 			if taskID > 0 && expID <= 0 && s.m.pg != nil {
-				_ = s.m.pg.QueryRowContext(ctx, `SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, taskID).Scan(&expID)
+				// XC-12: a failed scan leaves expID=0 and silently skips the
+				// exploration-hint step below — log with the task id.
+				if err := s.m.pg.QueryRowContext(ctx, `SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil {
+					log.Printf("[mobile] task %d: lookup exploration_id: %v", taskID, err)
+				}
 			}
 
 			// 1. Auto-declare first-party backend hosts extracted from the authorized APK
@@ -211,7 +215,11 @@ func (s *Server) toolMobilePipeline() actool.CoreTool {
 			if expID > 0 && s.m.pg != nil {
 				dedup := fmt.Sprintf("mobile_pipeline|%s", rep.ArchiveSHA256[:16])
 				var existing int
-				_ = s.m.pg.QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing)
+				// XC-12: a failed dedup scan reads as "not existing" and can
+				// duplicate the hint — log with exploration + dedup key.
+				if err := s.m.pg.QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing); err != nil {
+					log.Printf("[mobile] exploration %d: hint dedup check (%s): %v", expID, dedup, err)
+				}
 				if existing == 0 {
 					text := fmt.Sprintf(
 						"Mobile static pipeline (%s, %s/%s, pkg=%s v%s): %d static findings, %d secret fingerprints, %d exported components, %d deep links, %d API endpoints (%d promoted to canonical_routes, %d outside current scope), %d hybrid JS bundles handed to jsanalysis. Custom headers: [%s].",
@@ -437,7 +445,9 @@ func (s *Server) seedMobileAnalysisTools() {
 		if err := pg.SeedTool(tool.Name(), tool.Description(), schema, agents); err != nil {
 			continue
 		}
-		_, _ = pg.Exec(`UPDATE tools SET deferred=false WHERE key=$1 AND system=true`, tool.Name())
+		if _, err := pg.Exec(`UPDATE tools SET deferred=false WHERE key=$1 AND system=true`, tool.Name()); err != nil {
+			log.Printf("[mobile] tool %s deferred=false update: %v", tool.Name(), err)
+		}
 	}
 	const flag = "mobile_pipeline_tools_v2"
 	if v, _, _ := pg.GetSetting(flag); v == "true" {

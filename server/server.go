@@ -2150,7 +2150,12 @@ func (s *Server) seed(t *Task, text string) {
 			// 'auto' to 'manual' so later AddTaskDependencyScope calls cannot
 			// accidentally de-authorize the task's own primary target.
 			if s.m.pg != nil && host != "" {
-				_, _ = s.m.pg.Exec(`UPDATE task_scope SET source='manual' WHERE task_id=$1 AND lower(domain)=lower($2) AND source='auto'`, taskID, host)
+				// XC-12: if this promotion fails the primary target stays
+				// 'auto' and a later dependency-scope write can de-authorize
+				// it — log loudly instead of swallowing the Exec error.
+				if _, err := s.m.pg.Exec(`UPDATE task_scope SET source='manual' WHERE task_id=$1 AND lower(domain)=lower($2) AND source='auto'`, taskID, host); err != nil {
+					log.Printf("[server] task_scope manual promotion (task %d host %s): %v", taskID, host, err)
+				}
 			}
 		}
 	}
@@ -4293,7 +4298,14 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			// Capture is the evidence plane: disabling it mid-hunt silently makes every
 			// subsequent finding unverifiable. Make that an explicit operator decision.
 			running := 0
-			_ = s.m.pg.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE kind='intent' AND state='running'`).Scan(&running)
+			// XC-12: this count gates disabling the evidence plane. A failed
+			// scan must fail closed (unknown running count), not read as 0
+			// and silently allow the disable.
+			if err := s.m.pg.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE kind='intent' AND state='running'`).Scan(&running); err != nil {
+				log.Printf("[settings] count running intents before disabling traffic capture: %v", err)
+				writeErr(w, 500, "could not verify running intents before disabling traffic capture")
+				return
+			}
 			if running > 0 && r.URL.Query().Get("force") != "1" {
 				writeErr(w, 409, fmt.Sprintf("traffic capture is the evidence plane and %d intent(s) are running; pause the tasks or POST with ?force=1 to disable it deliberately (new findings will then be unverifiable)", running))
 				return

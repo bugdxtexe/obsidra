@@ -1778,7 +1778,11 @@ func (e *Engine) rememberIntentOutcome(t *Task, intent *db.Node, state string, w
 		AssetIDs  []int64 `json:"asset_ids"`
 	}
 	if len(intent.Payload) > 0 {
-		_ = json.Unmarshal(intent.Payload, &payload)
+		// XC-12: asset_ids/summary here decide the hunt-memory hosts; a
+		// corrupt payload must not silently record nothing.
+		if err := json.Unmarshal(intent.Payload, &payload); err != nil {
+			log.Printf("[engine] intent %d: decode outcome payload: %v", intent.ID, err)
+		}
 	}
 	// The planner stores the target assets on the intent payload; that is the scope this
 	// direction was actually about.

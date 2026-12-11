@@ -352,7 +352,12 @@ func (s *Server) buildCustomTool(t *db.Tool) actool.CoreTool {
 	run := func(ctx context.Context, in json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
 		var params map[string]any
 		if len(in) > 0 {
-			_ = json.Unmarshal(in, &params)
+			// XC-12: malformed arguments feed template rendering — reject
+			// loudly instead of silently running with empty params.
+			if err := json.Unmarshal(in, &params); err != nil {
+				log.Printf("[customtool] %s: decode tool arguments: %v", key, err)
+				return actool.Errorf("invalid tool arguments: " + err.Error()), nil
+			}
 		}
 		if params == nil {
 			params = map[string]any{}
@@ -414,7 +419,10 @@ func ensureSchema(raw json.RawMessage) map[string]any {
 
 func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
 	var spec commandExec
-	_ = json.Unmarshal(execRaw, &spec)
+	// XC-12: a corrupt stored spec must not surface only as "command is empty".
+	if err := json.Unmarshal(execRaw, &spec); err != nil {
+		log.Printf("[customtool] runCommandTool: decode stored tool spec: %v", err)
+	}
 	if strings.TrimSpace(spec.Command) == "" {
 		return actool.Errorf("command is empty"), nil
 	}
@@ -434,7 +442,9 @@ func (s *Server) runCommandTool(ctx context.Context, execRaw json.RawMessage, pa
 
 func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
 	var spec scriptExec
-	_ = json.Unmarshal(execRaw, &spec)
+	if err := json.Unmarshal(execRaw, &spec); err != nil {
+		log.Printf("[customtool] %s (runScriptTool): decode stored tool spec: %v", key, err)
+	}
 	if strings.TrimSpace(spec.Code) == "" {
 		return actool.Errorf("script code is empty"), nil
 	}
@@ -517,7 +527,9 @@ func execPython(ctx context.Context, interp, key, code string, params map[string
 
 func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, params map[string]any, tc *actool.ToolContext) (actool.Result, error) {
 	var spec httpExec
-	_ = json.Unmarshal(execRaw, &spec)
+	if err := json.Unmarshal(execRaw, &spec); err != nil {
+		log.Printf("[customtool] runHTTPTool: decode stored tool spec: %v", err)
+	}
 	method := strings.ToUpper(strings.TrimSpace(spec.Method))
 	if method == "" {
 		method = "GET"

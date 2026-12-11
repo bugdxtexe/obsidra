@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -353,7 +354,11 @@ func (s *Server) notifyTaskNeedsEvidence(ctx context.Context, f *db.DBFinding, r
 	}
 	dedup := fmt.Sprintf("triage_needs_evidence|f%d|ev%d", f.ID, f.EvidenceVersion)
 	var existing int
-	_ = s.m.pg.QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing)
+	// XC-12: a failed dedup scan reads as "not existing" and can duplicate
+	// the hint — log with exploration + dedup key.
+	if err := s.m.pg.QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing); err != nil {
+		log.Printf("[triage] exploration %d: hint dedup check (%s): %v", expID, dedup, err)
+	}
 	if existing > 0 {
 		return
 	}
