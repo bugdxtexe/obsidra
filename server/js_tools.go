@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -427,10 +428,12 @@ func (s *Server) autoRunTaskJSPipeline(ctx context.Context, taskID, expID int64,
 		}
 		// Skip bundles already analyzed for this task (SHA-256 deduplication).
 		var doneCount int
-		_ = s.m.PG().QueryRowContext(ctx, `
+		if err := s.m.PG().QueryRowContext(ctx, `
 SELECT COUNT(*) FROM js_files f
 JOIN js_analysis_records r ON r.file_id = f.id
-WHERE f.task_id = $1 AND f.sha256 = $2`, taskID, rec.SHA256).Scan(&doneCount)
+WHERE f.task_id = $1 AND f.sha256 = $2`, taskID, rec.SHA256).Scan(&doneCount); err != nil {
+			log.Printf("[js-pipeline] already-analyzed count task %d failed: %v", taskID, err)
+		}
 		if doneCount > 0 {
 			continue
 		}
@@ -598,7 +601,9 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 	if expID > 0 && len(highlights) > 0 {
 		dedup := fmt.Sprintf("jsmine|%s", file.SHA256)
 		var existing int
-		_ = s.m.PG().QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing)
+		if err := s.m.PG().QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing); err != nil {
+			log.Printf("[js-mine] dedup count exp %d failed: %v", expID, err)
+		}
 		if existing == 0 {
 			text := fmt.Sprintf("JS mining leads from %s (file_id=%d, %d endpoints promoted — inspect with js_read/js_deep_analyze/js_depconf_check): %s",
 				file.URL, file.ID, len(entry.Promoted), strings.Join(highlights, " | "))
@@ -637,7 +642,9 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 			continue
 		}
 		var seen int
-		_ = s.m.PG().QueryRowContext(ctx, `SELECT COUNT(*) FROM js_files WHERE task_id=$1 AND url=$2`, taskID, rawURL).Scan(&seen)
+		if err := s.m.PG().QueryRowContext(ctx, `SELECT COUNT(*) FROM js_files WHERE task_id=$1 AND url=$2`, taskID, rawURL).Scan(&seen); err != nil {
+			log.Printf("[js-mine] lazy-fetch seen count task %d failed: %v", taskID, err)
+		}
 		if seen > 0 {
 			continue
 		}
@@ -1038,7 +1045,9 @@ func (s *Server) seedJSTools() {
 		// so workers actually use them instead of writing manual python3 Bash greps over
 		// minified JS. Keep js_pipeline, js_deep_analyze, js_depconf_check deferred.
 		deferred := tool.Name() != jsInventoryToolName && tool.Name() != jsReadToolName && tool.Name() != jsSearchToolName
-		_, _ = s.m.PG().Exec(`UPDATE tools SET deferred=$2 WHERE key=$1 AND system=true`, tool.Name(), deferred)
+		if _, err := s.m.PG().Exec(`UPDATE tools SET deferred=$2 WHERE key=$1 AND system=true`, tool.Name(), deferred); err != nil {
+			log.Printf("[js-tools] seed deferred flag for %s failed: %v", tool.Name(), err)
+		}
 	}
 	const flag = "js_pipeline_worker_binding_v1"
 	if v, _, _ := s.m.PG().GetSetting(flag); v != "true" {

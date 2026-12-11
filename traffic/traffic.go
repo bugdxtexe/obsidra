@@ -543,7 +543,9 @@ func (t *Traffic) initIndex() error {
 			var name, typ string
 			var notnull, pk int
 			var dflt any
-			if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil && name == "req_ua" {
+			if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+				log.Printf("[traffic] schema probe scan of exchanges failed: %v", err)
+			} else if name == "req_ua" {
 				hasUA = true
 			}
 		}
@@ -590,7 +592,9 @@ func ensureFTSPendingColumns(ctx context.Context, conn *sql.Conn) error {
 			var name, typ string
 			var notnull, pk int
 			var dflt any
-			if rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk) == nil {
+			if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+				log.Printf("[traffic] schema probe scan of ex_fts_pending failed: %v", err)
+			} else {
 				have[name] = true
 			}
 		}
