@@ -1,0 +1,84 @@
+# BlackboxArena eval — measuring hunter improvements
+
+Purpose: know, on numbers, whether a hunter change made Obsidra **better or
+worse**, instead of arguing from vibes. Driver: `bench/blackboxarena_eval.py`
+(stdlib Python). Platform: https://ctf.blackboxarena.ai/rules (read it —
+instance limits, decoy poisoning, and rate limits below are enforced).
+
+## The arena in one paragraph
+
+8 labs × 4 sequential flags (32 total), flag format `BBCTF{32 lowercase hex}`.
+Points per flag: Ferrymoor 150 (Medium), Gablewrick / Tarnblisset /
+Tarnbuckle / Thornquist / Thrandlecote 250 (Hard), Folionook / Swarfendell
+500 (STEVE). One instance at a time; 90 min per start (extendable to 4h);
+12 instance-hours/day; flags are **seeded per player**, so Start fresh
+reissues the same flags — reruns are comparable. Some labs plant decoy
+values: deliberately using one poisons the instance (no more real flags
+until Start fresh; earned flags stay). Lab IDs (probed 2026-12-12):
+17, 18, 19, 20, 21, 26, 31, 36 — 36 is Swarfendell (API message confirms).
+
+## Roles split (by design)
+
+- **Human (browser):** sign in, start the lab instance, copy the instance
+  address(es) from the lab card. Nothing else is in scope.
+- **Driver:** creates the Obsidra task with the target + flag rules, polls
+  findings for `BBCTF{...}` candidates, submits each candidate **once**
+  (paced ≥7s, under the 10/min limits), records everything.
+- **Obsidra:** does all attacking. The driver never scrapes lab pages —
+  only agent-produced findings can become submissions, which is also the
+  decoy defense: a value the agent *proved* is the only thing submitted.
+
+## Run protocol (one lab)
+
+```bash
+# token: Settings → Access Tokens on the arena; keep it in env only,
+# never commit it. Rotate it after eval sessions if it was ever shared.
+export BLACKBOX_CTFD_TOKEN=...            # arena token
+export OBSIDRA_USER=admin OBSIDRA_PASSWORD=...   # local obsidra login
+
+python3 bench/blackboxarena_eval.py run \
+  --lab-id 17 --lab-name Ferrymoor \
+  --target https://<instance-host-from-card> \
+  --max-minutes 90 --version-label v2.3.0-baseline
+```
+
+1. Start the instance in the browser (90-min clock starts).
+2. Run the driver **immediately** with the card’s address(es)
+   (`--also-host` for additional listed hostnames).
+3. Driver creates the task, polls findings, submits proven flags in order,
+   stops at 4 solved / time cap / suspected decoy response.
+4. Results append to `bench/results/blackboxarena-<label>-<ts>.jsonl`
+   (raw flags hashed, never stored raw).
+
+## A/B comparison (the point of the exercise)
+
+```bash
+python3 bench/blackboxarena_eval.py compare \
+  bench/results/blackboxarena-v2.3.0-baseline-*.jsonl \
+  bench/results/blackboxarena-<new-change>-*.jsonl
+```
+
+Rules for a valid comparison:
+- Same lab, Start fresh between runs (same seeded flags).
+- Same `--max-minutes`, same Obsidra LLM profile/config; change **one**
+  variable (prompt, skill set, model, budget) per experiment.
+- Run labs easiest→hardest within the daily 12h allowance; budget a
+  baseline sweep before any change you want to judge.
+- Primary metric: flags solved. Secondary: wall time + submissions per
+  flag. Any lab that regresses (solved fewer) blocks the change until
+  explained — check the local funnel bench (`bench/` Go target + evaluator)
+  to localize *where* the hunter loses the bug (scope → observed →
+  intent → execution → candidate → verified → report).
+
+## Probe (API sanity, costs one dummy submission per id)
+
+```bash
+BLACKBOX_CTFD_TOKEN=... python3 bench/blackboxarena_eval.py probe --ids 36
+```
+
+## Token hygiene
+
+The token lives only in the operator’s env. Results files contain flag
+hashes (12-char sha256 prefixes), lab ids, timings — safe to commit as eval
+history. If a token was ever pasted into chat/transcripts, rotate it under
+Settings → Access Tokens when the eval campaign ends.
