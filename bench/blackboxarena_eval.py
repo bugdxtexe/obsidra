@@ -170,6 +170,7 @@ def build_task_payload(args, targets, version):
     dependencies listed only on the lab card — the goal constraints plus
     Obsidra's normal scope decomposition are the safer enforcement here.
     """
+    grace = getattr(args, "grace_minutes", 30)
     target_lines = "\n".join(f"- {t}" for t in targets)
     description = (
         f"BB Arena lab '{args.lab_name}' (challenge_id {args.lab_id}), "
@@ -178,7 +179,9 @@ def build_task_payload(args, targets, version):
         f"{target_lines}\n"
         f"Objective: capture the lab's four flags IN ORDER. Flag format: "
         f"BBCTF{{ followed by exactly 32 lowercase hex chars and }}. "
-        f"Instance lifetime {args.max_minutes} minutes; earned flags stay "
+        f"Eval window {args.max_minutes} minutes (+{grace} grace while "
+        f"progressing); the arena instance itself lives 90 minutes from "
+        f"lab start (extendable in the browser to 4h). Earned flags stay "
         f"earned across Start-fresh (same seeded flags)."
     )
     goal = (
@@ -212,7 +215,11 @@ def build_task_payload(args, targets, version):
         "name": f"BB Arena eval {args.lab_name} {version}",
         "description": description,
         "goal": goal,
-        "timeout_seconds": args.max_minutes * 60,
+        # Task timeout covers soft cap + grace: the driver stops submitting
+        # at the soft cap unless progress is fresh (see run_eval), but the
+        # task itself gets the full hard window so a late breakthrough is
+        # not strangled by the task's own timeout.
+        "timeout_seconds": (args.max_minutes + grace) * 60,
         "seed_first_intent": True,
     }
 
@@ -262,9 +269,21 @@ def run_eval(args):
     submitted = {}  # flag -> status string
     solved = 0
     last_flag_at = time.time()
-    deadline = started + args.max_minutes * 60
+    # Soft cap (--max-minutes) is the measurement window. Past it, the run
+    # continues only while progress is fresh (a new candidate flag inside
+    # the last 15 min), up to the hard cap (soft + --grace-minutes). With
+    # zero flags by the soft cap and nothing fresh, the run ends there —
+    # a solved=0 summary is still a valid measurement. NOTE: the arena
+    # instance itself dies 90 min after the human pressed Start (unless
+    # extended in the browser); defaults (60+30) fit inside one instance
+    # life. Raising the caps means the human must click Extend first.
+    grace = getattr(args, "grace_minutes", 30)
+    soft_deadline = started + args.max_minutes * 60
+    hard_deadline = soft_deadline + grace * 60
     poisoned = False
-    while time.time() < deadline and solved < 4 and not poisoned:
+    while time.time() < hard_deadline and solved < 4 and not poisoned:
+        if time.time() >= soft_deadline and time.time() - last_flag_at > 900:
+            break
         time.sleep(args.poll_seconds)
         try:
             findings = obs.findings(task_id)
@@ -311,8 +330,10 @@ def run_eval(args):
                 and time.time() - last_flag_at > 120:
             break
 
+    wall = round(time.time() - started)
     record({"event": "run_summary", "solved": solved,
-            "wall_s": round(time.time() - started),
+            "wall_s": wall,
+            "grace_used": wall > args.max_minutes * 60,
             "submissions": len(submitted), "poisoned_suspect": poisoned,
             "out": out_path})
     print(f"done: solved={solved}/4 wall={round(time.time()-started)}s "
@@ -361,7 +382,10 @@ def main():
     r.add_argument("--also-host", action="append",
                    help="additional in-scope hostname from the lab card (repeatable)")
     r.add_argument("--obsidra", default="http://127.0.0.1:8787")
-    r.add_argument("--max-minutes", type=int, default=90)
+    r.add_argument("--max-minutes", type=int, default=60,
+                   help="soft measurement window; past it the run continues only while candidate flags are fresh (inside one 90-min instance life by default)")
+    r.add_argument("--grace-minutes", type=int, default=30,
+                   help="hard cap beyond --max-minutes while progress is fresh; raising total past ~90 requires extending the instance in the browser")
     r.add_argument("--poll-seconds", type=int, default=15)
     r.add_argument("--version-label", default="")
     r.add_argument("--out", default="")

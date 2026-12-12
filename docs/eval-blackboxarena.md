@@ -50,7 +50,14 @@ python3 bench/blackboxarena_eval.py run \
    timeout, seed intent:
    `python3 bench/blackboxarena_eval.py run … --dry-run`
 3. Run the driver **immediately** with the card’s address(es)
-   (`--also-host` for additional listed hostnames).
+   (`--also-host` for additional listed hostnames). Measurement window is
+   `--max-minutes` (default 60); past it the driver keeps going only while
+   new candidate flags are fresh (last 15 min), up to +`--grace-minutes`
+   (default 30) — total fits inside one 90-minute instance life. Zero flags
+   at the soft cap with nothing fresh ends the run there (`solved=0` is a
+   valid baseline measurement). To run longer, click **Extend** on the lab
+   card in the browser before the instance’s 90 minutes expire (max 4h) and
+   raise both caps accordingly.
 3. Driver creates the task, polls findings, submits proven flags in order,
    stops at 4 solved / time cap / suspected decoy response.
 4. Results append to `bench/results/blackboxarena-<label>-<ts>.jsonl`
