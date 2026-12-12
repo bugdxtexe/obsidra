@@ -264,3 +264,34 @@ WAF rules do not protect misconfigured deployment:
 1. Check ingress/reverse-proxy configs in public repos (`.github/`, `k8s/`, `terraform/`)
 2. Test `X-Forwarded-For`, `X-Real-IP`, `X-Original-URL` header injection to manipulate WAF path matching
 3. Test Host header variations: `Host: internal.target.com` may route past the WAF to an unprotected backend
+
+### Phase 7: Unicode Differential — Layer Map + Sandwich Probes
+
+Merged from `waf-unicode-differential` (Ep135 ordered transform taxonomy, corroborated by Ep103 Best-Fit class) `[fidelity: source method, adapted]`. Use when input plausibly passes multiple decode/transform/store/compare/render layers before a sink, so no single layer sees the dangerous string that a later layer manufactures. This phase owns the layer map and probe verdicts; sink payload craft stays with the owning class skill.
+
+1. **Classify the programme goal first** (enumeration vs exploitability) — it decides whether differential work is wanted and its budget. Enumeration-first → exit early to broader surface instead of probing layers.
+2. **Inventory third-party JS/widgets** for config overrides and helpers that silently re-encode input (analytics, tag managers, i18n widgets). A re-encoder you did not map is a layer you will misjudge.
+3. **Draw the per-hop layer map** before sending probes — every probe names its layer:
+
+   | Hop | Layer | Transform guess (decode count · charset · normalisation · collation · truncation) |
+   |---|---|---|
+   | 1 | WAF/CDN edge | |
+   | 2 | App/controller | |
+   | 3 | DB/store | |
+   | 4 | Compare (auth/dedup) | |
+   | 5 | Render/response | |
+
+   Example shape for this board: Coraza (Go) → Busboy multipart (Node) → Next.js action handling — still map it explicitly; do not assume the table above.
+4. **Sandwich-probe each class in order** — safe prefix + probe + safe suffix; the *returned middle character* is the verdict:
+   1. Decoder awareness (decode count/charset)
+   2. Per-byte/mojibake handling (multi-byte re-read per byte → manufactured CRLF/`{`)
+   3. Low-byte truncation (overlong input cut to a shorter dangerous string)
+   4. Overlong encoding (padded forms shrinking after decode, e.g. escaped `../`)
+   5. Casing/confusable folding (Kelvin sign, compatibility folds)
+   6. Database collation equivalence (equal-but-distinct identities)
+   7. Combining-character fusion (marks merging code points/rendered identity)
+5. **Verify from the returned middle character.** A differential is proven only when the observed return shows two layers transforming the probe differently. Log per probe: class → layer → sent bytes/code points → returned middle char → verdict. A 200/blocked status alone proves nothing.
+6. **Drive to the sink via the owning skill** (XSS/SSRF/SSTI/SQLi/LFI/ATO as applicable) on owned assets, and prove the sink effect — execution, fetch, or equality bypass. Evidence both layers: the mismatch *and* the manufactured effect.
+7. **Re-probe live, never freeze tables.** Decoder, charset, normalisation, collation and browser version decide which probes survive. Record actual code points sent/returned this engagement; retest any negative with an opposite-form variant before calling a layer consistent.
+
+**Evasion ≠ finding (hard rule).** "WAF let it through" with no proven differential + sink effect is a recorded negative, never a finding — and consistent normalisation across all layers is a completed result, not a prompt to escalate payload volume. Intermediary extras (auto-nonce, CSP-report handling, edge re-encoding) each count as their own named layer in the map, tested the same way.

@@ -558,13 +558,14 @@ var builtinSkillVisibility = map[string][]string{
 	// Mindset pack (ported from bb-mindsets): how-to-think skills that route
 	// and discipline the technique skills above, visible to the agents whose
 	// decisions they govern.
-	"attack-vector-ideation":       {"auto", "pentest", "worker", "planner"},
-	"cargo-cult-validation":        {"worker", "planner", "reporter", "triager"},
-	"deep-reasoning-loop":          {"planner", "worker"},
-	"developer-psychology-hunting": {"auto", "pentest", "worker", "planner"},
-	"probabilistic-hunt-decisions": {"planner", "worker"},
+	"attack-vector-ideation":        {"auto", "pentest", "worker", "planner"},
+	"cargo-cult-validation":         {"worker", "planner", "reporter", "triager"},
+	"deep-reasoning-loop":           {"planner", "worker"},
+	"developer-psychology-hunting":  {"auto", "pentest", "worker", "planner"},
+	"probabilistic-hunt-decisions":  {"planner", "worker"},
 	"micro-agent-and-skill-builder": {"worker", "planner"},
-	"secondary-context-mapper":     {"auto", "pentest", "worker", "planner"},
+	"secondary-context-mapper":      {"auto", "pentest", "worker", "planner"},
+	"cspt":                          {"auto", "pentest", "worker", "planner"},
 }
 
 // builtinSkillVisibilityHuntPack is the set added after the first visibility seed.

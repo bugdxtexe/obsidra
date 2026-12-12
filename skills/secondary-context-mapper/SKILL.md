@@ -283,6 +283,63 @@ Row verdicts: enforced (checked = used, boundary holds — negative
 logged) / split (used wins — candidate, needs Step 6 + impact) /
 not-applicable (stack does not parse this way — say how you know).
 
+### Module: flawed-regex allowlist audit (bbv037)
+
+Merged from bbv037 (Sadeghipour/Langley workshop) `[fidelity: shapes
+only — slide patterns not spoken; re-derive every pattern in the
+target's regex engine]`. This module is catalogue row 1/5 made
+mechanical: when the *checker* is a regex over a substring and the
+*consumer* uses the whole value, a substring pass is a full bypass.
+
+Inventory first: every regex that gates trust (postMessage `origin`
+listeners, CORS origin checks, redirect/URL allowlists, SSRF URL
+validators, email/domain validators, front-end JS validators) from
+JS bundles, lawfully-held source, or observed behaviour — transcribe
+each pattern **verbatim**, pin the engine (JS, Python, PHP/PCRE, Go
+RE2 differ in anchoring/features), then audit slip-by-slip:
+
+| # | Slip | Effect | Fix shape |
+|---|---|---|---|
+| 1 | Missing `^` | Trusted string may sit anywhere in the value (mid-URL, query string); the real host lives elsewhere | Anchor start |
+| 2 | Missing `$` | Trusted prefix passes with attacker suffix glued on (`trusted.com.evil.com`; `…/path` glue when no `/` after host is required) | Anchor end; require `/`+path after host |
+| 3 | Unescaped `.` | Any single character stands where a dot should — buy the one-char-substituted lookalike domain | Escape literal dots (`\.`) |
+| 4 | Unbounded class/quantifier | `.*.` subdomain / `{16,}`-style counts admit QA/dev subdomains and shapes the author never meant | Name allowed subdomains/values explicitly; bound quantifiers |
+
+Substring-pass = full-bypass pattern: the checker sees a regex pass;
+the consumer uses the whole attacker value — origin header reflected
+credentialed (CORS), URL fetched (SSRF) or redirected to, message
+data sunk at the postMessage handler. Price what runs/reads/
+redirects/fetches with the full value before claiming impact:
+script executing in the trusted origin, `/api/me`-class theft,
+SSRF to localhost via DNS or an on-site redirect hop. One minimal
+controlled candidate per slip (suffix-glued host, one-char-substituted
+dot host, embedded-in-query value, lookalike subdomain); register
+only domains you control for browser proofs. Downstream proof depth
+hands off: CORS credentialed read → `cors-misconfiguration`;
+SSRF fetch craft → `ssrf`; redirect mechanics → `open-redirect`;
+postMessage sink execution → `xs-leaks-client-side` / `xss`.
+A substring pass the consumer never exploits is a negative, not a
+finding — log it per pattern and move on.
+
+Recon legs (passive, provenance recorded per artefact — URL/commit
+or dump source; shaped secrets stay leads, liveness only inside the
+issuing programme):
+
+- **GitHub keyword-anchored search** (`<api|dev|…>.<domain>`): finds
+  hosts behind wildcard certs enum tools cannot see, and returns
+  leaking code as context (routes, username recipes, internal
+  instance URLs).
+- **GitHub domain-anchored content search** (`<domain>` + `/api`,
+  version segments, GraphQL term, stack term): surfaces API routes
+  and paths no OpenAPI/brute-force reaches.
+- **Dump/code shape extraction**: regex by *value shape* over
+  lawfully-held dumps (`=`-terminated params, `==` Base64 tails,
+  `eyJ…` JWT prefix, AWS-key shapes, cookie/bearer values) — not
+  keyword grep (`password` drowns); in code, sink-by-shape greps
+  (`echo` + superglobal, `system` + user input) plus an inventory
+  of **every regex in the codebase**, each then audited with the
+  four slips above.
+
 ### Encoding ladder (Step 7 log format)
 
 | Rung | Tried at seam (route + session) | Responses (verdict per shape) |
