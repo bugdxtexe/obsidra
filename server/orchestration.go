@@ -812,7 +812,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // stay in history and are recoverable from version records if the user customized them. Guarded by a settings flag -> one-shot. Fresh DBs need nothing
 // (SeedPromptIfEmpty already seeded the latest default). Structurally identical to reseedGoalsPrompt.
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_3layer_gist_v2" // v2: bb-mindsets stuck-session paragraph (nos inventory, differentials, impact gate); supersedes planner_prompt_3layer_gist_v1
+	const flag = "planner_prompt_3layer_gist_v3" // v3: hunter-behaviour pointers (attack-vector-ideation on stall, scoring + prospective kill, cohort repeats); supersedes planner_prompt_3layer_gist_v2
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -833,7 +833,7 @@ func (s *Server) reseedPlannerPrompt() {
 		log.Printf("[prompts] failed to reseed planner prompt to the new default: %v", err)
 		return
 	}
-	log.Printf("[prompts] appended a new default version of the planner prompt (3-layer gist contract + bb-mindsets stuck-session paragraph, one-shot)")
+	log.Printf("[prompts] appended a new default version of the planner prompt (3-layer gist contract + hunter behaviours: ideation pointer, scoring/kill, cohort repeats, one-shot)")
 }
 
 // reseedWorkerPrompt refreshes the worker prompt to the [current code default] -- in the default body the record_fact section dropped the whole sentence
@@ -843,7 +843,7 @@ func (s *Server) reseedPlannerPrompt() {
 // SeedPromptIfEmpty is first-insert only, so an existing version in an old DB never gets it; version management [appends a new version] and switches to it; older versions stay recoverable in history.
 // Guarded by a settings flag -> one-shot. Fresh DBs need nothing. Structurally identical to reseedGoalsPrompt.
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_3layer_gist_v2" // v2: bb-mindsets evidence-discipline paragraph (baseline→one-variable, controls, anomaly grading); supersedes worker_prompt_3layer_gist_v1
+	const flag = "worker_prompt_3layer_gist_v3" // v3: hunter behaviours (human pass first, cue sweep, cargo-cult-validation pointer); supersedes worker_prompt_3layer_gist_v2
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -864,7 +864,7 @@ func (s *Server) reseedWorkerPrompt() {
 		log.Printf("[prompts] failed to reseed worker prompt to the new default: %v", err)
 		return
 	}
-	log.Printf("[prompts] appended a new default version of the worker prompt (3-layer gist contract + bb-mindsets evidence-discipline paragraph, one-shot)")
+	log.Printf("[prompts] appended a new default version of the worker prompt (3-layer gist contract + hunter behaviours: human pass, cue sweep, cargo-cult pointer, one-shot)")
 }
 
 // reporterToolCallMessage must unconditionally require reading get_finding_traffic once before writing the report.
@@ -1134,6 +1134,16 @@ func (s *Server) seedTriagerAgent() {
 			}
 		}
 		_ = s.m.pg.SetSetting(escalationFoldFlag, "true")
+	}
+	// Validator-stance upgrade: existing triager prompts predate the
+	// cargo-cult-validation pointer paragraph; append the new default once
+	// when the marker is absent (same content-check pattern as above).
+	if a != nil {
+		if current, err := s.m.pg.CurrentPrompt(a.ID); err == nil && !strings.Contains(current, "cargo-cult-validation") {
+			if _, err := s.m.pg.SavePrompt(a.ID, agent.TriagerDefaultPrompt, "validator stance + cargo-cult-validation pointer", "system"); err != nil {
+				log.Printf("[triager] failed to upgrade prompt with validator stance: %v", err)
+			}
+		}
 	}
 	const escalationTriggerFlag = "triager_escalation_trigger_v1"
 	if v, _, _ := s.m.pg.GetSetting(escalationTriggerFlag); v != "true" {
