@@ -242,7 +242,7 @@ func serviceIntelSettingName(provider string) string {
 	case "virustotal":
 		return settingVirusTotalAPIKeys
 	case "securitytrails":
-		return settingSecurityTrailsAPIKey
+		return settingSecTrailsKey
 	case "urlscan":
 		return settingURLScanKey
 	case "leakix":

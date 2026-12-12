@@ -313,7 +313,7 @@ func TestServiceIntelKeyRotation(t *testing.T) {
 // TestServiceIntelSecurityTrailsSubdomains covers the two-call domain flow:
 // domain info plus the subdomains listing, compacted to host names.
 func TestServiceIntelSecurityTrailsSubdomains(t *testing.T) {
-	serviceIntelTestProvider(t, "securitytrails", map[string]string{settingSecurityTrailsAPIKey: serviceIntelTestSecurityTrailKey},
+	serviceIntelTestProvider(t, "securitytrails", map[string]string{settingSecTrailsKey: serviceIntelTestSecurityTrailKey},
 		func(w http.ResponseWriter, r *http.Request) {
 			if got := r.Header.Get("APIKEY"); got != serviceIntelTestSecurityTrailKey {
 				t.Errorf("securitytrails APIKEY header was not sent")

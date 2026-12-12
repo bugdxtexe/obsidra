@@ -3923,7 +3923,7 @@ func (s *Server) settingsPayload() map[string]any {
 		// Values are write-only; the UI/API only learns whether a provider is configured.
 		"shodan_keys_set":          reconKeySet(s.m.pg, settingShodanAPIKeys),
 		"virustotal_keys_set":      reconKeySet(s.m.pg, settingVirusTotalAPIKeys),
-		"securitytrails_key_set":   reconKeySet(s.m.pg, settingSecurityTrailsAPIKey),
+		"securitytrails_key_set":   reconKeySet(s.m.pg, settingSecTrailsKey),
 		"urlscan_key_set":          reconKeySet(s.m.pg, settingURLScanKey),
 		"leakix_key_set":           reconKeySet(s.m.pg, settingLeakIXAPIKey),
 		"netlas_key_set":           reconKeySet(s.m.pg, settingNetlasAPIKey),
@@ -4350,7 +4350,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 	}{
 		{settingShodanAPIKeys, req.ShodanAPIKeys},
 		{settingVirusTotalAPIKeys, req.VirusTotalAPIKeys},
-		{settingSecurityTrailsAPIKey, req.SecurityTrailsAPIKey},
+		{settingSecTrailsKey, req.SecurityTrailsAPIKey},
 		{settingURLScanKey, req.URLScanAPIKey},
 		{settingLeakIXAPIKey, req.LeakIXAPIKey},
 		{settingNetlasAPIKey, req.NetlasAPIKey},

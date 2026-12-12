@@ -342,12 +342,12 @@ const (
 	// External recon/intel service keys the service_intel host tool reads per call.
 	// shodan_api_keys and virustotal_api_keys hold comma-separated lists so a call
 	// can rotate past a rejected or quota-limited key; fofa_api_key is "email:key".
-	settingShodanAPIKeys        = "shodan_api_keys"
-	settingVirusTotalAPIKeys    = "virustotal_api_keys"
-	settingSecurityTrailsAPIKey = "securitytrails_api_key"
-	settingLeakIXAPIKey         = "leakix_api_key"
-	settingNetlasAPIKey         = "netlas_api_key"
-	settingFOFAAPIKey           = "fofa_api_key"
+	settingShodanAPIKeys     = "shodan_api_keys"
+	settingVirusTotalAPIKeys = "virustotal_api_keys"
+	settingSecTrailsKey      = "securitytrails_api_key"
+	settingLeakIXAPIKey      = "leakix_api_key"
+	settingNetlasAPIKey      = "netlas_api_key"
+	settingFOFAAPIKey        = "fofa_api_key"
 	// settingGlobalProxy is the global egress proxy for all target traffic
 	// (http/https/socks5). Empty = direct. Distinct from web_search_proxy (which
 	// only routes the search backend) and the per-profile LLM proxy.
