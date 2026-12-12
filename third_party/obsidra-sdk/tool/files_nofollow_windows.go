@@ -145,12 +145,16 @@ func winWalkOnce(root, rootFinal, rel string, flag int, noFollowFinal bool, path
 				windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
 				windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 			if ferr != nil {
-				// A reparse loop (a→b→a) is refused by the kernel with
-				// ERROR_INVALID_NAME ("name cannot be resolved") instead of
-				// ever reaching the restart cap — surface the same capped
-				// refusal the unix walker returns for loops. Dangling links
-				// fail with FILE_NOT_FOUND and keep the raw PathError.
-				if errors.Is(ferr, windows.ERROR_INVALID_NAME) {
+				// A reparse loop (a→b→a) is refused by the kernel ("name
+				// cannot be resolved") instead of ever reaching the restart
+				// cap — surface the same capped refusal the unix walker
+				// returns for loops. Dangling links fail with
+				// ERROR_FILE_NOT_FOUND and keep the raw PathError. The loop
+				// error's exact code varies by path; distinguish by the
+				// dangling case, which is the only other expected failure
+				// on a known-reparse component.
+				var errno windows.Errno
+				if !(errors.As(ferr, &errno) && errno == windows.ERROR_FILE_NOT_FOUND) {
 					return nil, "", fmt.Errorf("refusing to open %s: too many symlinks (reparse loop)", path)
 				}
 				return nil, "", &os.PathError{Op: "open", Path: path, Err: ferr}
