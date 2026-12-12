@@ -103,6 +103,25 @@ func (s *Server) seedFindingWorkflowTools() {
 	if err := s.m.pg.AddAgentToToolBinding("reporter", []string{"bind_finding_traffic"}); err != nil {
 		return
 	}
+	// Fresh-DB sequencing: sibling default-binding seeds (http-workbench,
+	// triager, mobile) may already have appended agents to the reader tools
+	// before this migration runs, so neither UPDATE predicate above matches
+	// and the reporter binding would silently never land (flag still sets).
+	// Append idempotently inside this one-time block to reader tools still
+	// carrying the default worker audience — customized bindings without
+	// worker stay untouched, and user unbinding later is preserved because
+	// the flag gates re-entry.
+	for _, key := range []string{"traffic_search", "traffic_get", "traffic_blob"} {
+		row, err := s.m.pg.GetTool(key)
+		if err != nil || row == nil {
+			continue
+		}
+		if contains(row.Agents, "worker") && !contains(row.Agents, "reporter") {
+			if err := s.m.pg.AddAgentToToolBinding("reporter", []string{key}); err != nil {
+				return
+			}
+		}
+	}
 	_ = s.m.pg.SetSetting(flag, "true")
 }
 
