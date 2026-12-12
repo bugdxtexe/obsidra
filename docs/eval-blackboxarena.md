@@ -43,7 +43,13 @@ python3 bench/blackboxarena_eval.py run \
 ```
 
 1. Start the instance in the browser (90-min clock starts).
-2. Run the driver **immediately** with the card’s address(es)
+2. (Optional) inspect the exact task the driver will create — name,
+   description (lab context + in-scope addresses), goal with explicit
+   CONSTRAINTS block (scope lock to the card addresses, flag order/format,
+   proof-recording rule, decoy warning, rate courtesy, own-accounts-only),
+   timeout, seed intent:
+   `python3 bench/blackboxarena_eval.py run … --dry-run`
+3. Run the driver **immediately** with the card’s address(es)
    (`--also-host` for additional listed hostnames).
 3. Driver creates the task, polls findings, submits proven flags in order,
    stops at 4 solved / time cap / suspected decoy response.
