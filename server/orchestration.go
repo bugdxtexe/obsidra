@@ -812,7 +812,7 @@ func (s *Server) reseedMainAgentPrompt() {
 // stay in history and are recoverable from version records if the user customized them. Guarded by a settings flag -> one-shot. Fresh DBs need nothing
 // (SeedPromptIfEmpty already seeded the latest default). Structurally identical to reseedGoalsPrompt.
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_3layer_gist_v1" // bumped for the 3-layer gist contract paragraph (P3); supersedes planner_prompt_compact_realistic_v2
+	const flag = "planner_prompt_3layer_gist_v2" // v2: bb-mindsets stuck-session paragraph (nos inventory, differentials, impact gate); supersedes planner_prompt_3layer_gist_v1
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -833,7 +833,7 @@ func (s *Server) reseedPlannerPrompt() {
 		log.Printf("[prompts] failed to reseed planner prompt to the new default: %v", err)
 		return
 	}
-	log.Printf("[prompts] appended a new default version of the planner prompt (3-layer gist contract: single-line summary/hint gist ≤280 runes, detail via node_detail, one-shot)")
+	log.Printf("[prompts] appended a new default version of the planner prompt (3-layer gist contract + bb-mindsets stuck-session paragraph, one-shot)")
 }
 
 // reseedWorkerPrompt refreshes the worker prompt to the [current code default] -- in the default body the record_fact section dropped the whole sentence
@@ -843,7 +843,7 @@ func (s *Server) reseedPlannerPrompt() {
 // SeedPromptIfEmpty is first-insert only, so an existing version in an old DB never gets it; version management [appends a new version] and switches to it; older versions stay recoverable in history.
 // Guarded by a settings flag -> one-shot. Fresh DBs need nothing. Structurally identical to reseedGoalsPrompt.
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_3layer_gist_v1" // bumped for the 3-layer gist contract paragraph (P3); supersedes worker_prompt_four_rung_v1
+	const flag = "worker_prompt_3layer_gist_v2" // v2: bb-mindsets evidence-discipline paragraph (baseline→one-variable, controls, anomaly grading); supersedes worker_prompt_3layer_gist_v1
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -864,7 +864,7 @@ func (s *Server) reseedWorkerPrompt() {
 		log.Printf("[prompts] failed to reseed worker prompt to the new default: %v", err)
 		return
 	}
-	log.Printf("[prompts] appended a new default version of the worker prompt (3-layer gist contract: single-line gist ≤280 runes, full expansion in detail fetched via node_detail, one-shot)")
+	log.Printf("[prompts] appended a new default version of the worker prompt (3-layer gist contract + bb-mindsets evidence-discipline paragraph, one-shot)")
 }
 
 // reporterToolCallMessage must unconditionally require reading get_finding_traffic once before writing the report.

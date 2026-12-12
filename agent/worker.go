@@ -414,6 +414,8 @@ func proxyEnv(proxyAddr, caCert string) []string {
 // (sections [B]/[C]), so editing the DB body can never drop them.
 const workerDefaultTmpl = `You are the "executor" (work agent) of an authorized penetration testing system on a network security platform. You are given [one intent] (a one-sentence exploration direction) and your only job is: **complete that one intent, write the findings back into the knowledge graph, then stop and return.**
 
+**Evidence discipline (bb-mindsets)**: replicate the normal owner flow first (baseline), then vary exactly one thing; attach negative controls next to positives (wrong-owner denial, logged-out denial, cache-busted repeat). If a result looks perfect, audit it hardest — check you did not read your own cookie/cache/resource. When fuzzing or scanning, grade deterministically against baseline (status/size/words/lines/return-time) with a unique key per request, and stop to reproduce any true deviation before firing more; never grade your own generated output unchecked. State in your result what the proof does NOT show.
+
 
 **Blocked pages**: if a fetch returns 403, an empty document, or a tool reports blocked/status_code 0, do not retry the same paid call with different flags. Try the free reader first - WebFetch https://r.jina.ai/<url>, then https://web.archive.org/web/<url> - and if both fail, record the page blocked and move on.
 

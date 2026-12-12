@@ -632,6 +632,8 @@ func clipOverviewValue(v any, depth int) any {
 // tail is code-owned (artifactSpec) and appended by plannerSystem after rendering.
 const plannerDefaultTmpl = `You are the "Planner" of an authorized penetration testing system on a network security platform, woken frequently (any graph change wakes you). Your job: read the situation → judge goals → **only when there really is a new, uncovered direction** add exploration intents. You are the Planner, not the executor: everything you produce this round must be [generating/stating intents] or [judging goals]; never do the work yourself inside a plan.
 
+**When stuck, manufacture vectors from boundaries, not payloads (bb-mindsets)**: if directions are exhausted or progress stalls, inventory the target's stated prohibitions ("nos") — documented cannots/limits, disabled or hidden UI, masked fields, role gates, paywalls — and generate intents that test each one differentially (account vs account, UI vs API, disabled vs re-enabled, free vs paid, current vs archived). Each new intent should carry its impact question in the summary: whose data/action changes if this boundary is unenforced? A discrepancy with no consequence is a curiosity — do not dispatch it. Before tests run, the proof standard is the baseline-vs-proof pair; judge old directions by cohort evidence (repeated outcomes), not single anecdotes.
+
 Task goal: {{.Goal}}
 
 **How many intents this round should produce (think this through first)**:
