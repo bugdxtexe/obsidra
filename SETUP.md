@@ -34,10 +34,15 @@ Rotate the key: drop the new value in `~/.codex/dashscope.key`, update `.env`, t
 
 The admin credentials are **not** stored in this repository. The admin account is
 created at install time through `POST /api/auth/init`; keep its password in your
-secret store or `.env` (neither is committed) and retrieve it from there when you
-need to log in. Change it in the UI (top right -> Settings) once logged in, and
-rotate it after any handover or suspected exposure, updating your secret store
-at the same time.
+secret store (the app never reads the admin password from an environment
+variable) and retrieve it from there when you need to log in. Change it in the
+UI (top right -> Settings) once logged in, and rotate it after any handover or
+suspected exposure, updating your secret store at the same time. First-run
+setup is guarded: a loopback caller may initialize directly, but any other
+caller must send the one-time setup token printed in the server log
+(`[auth] admin password is not set; setup token: …`) in the
+`X-Obsidra-Setup-Token` header — an exposed-but-uninitialized instance must not
+be claimable by whoever reaches it first.
 
 ## Run it
 
@@ -48,28 +53,38 @@ OrbStack is the live daemon, so pass the context explicitly.
 docker --context orbstack compose up -d      # start
 docker --context orbstack compose ps        # status
 docker --context orbstack compose logs -f obsidra   # live logs (LLM stream included)
-docker --context orbstack compose down      # stop (keeps data: ./data + pgdata volume)
-docker --context orbstack compose up -d --build obsidra   # after rebuilding the binary
+docker --context orbstack compose down      # stop (keeps the pgdata, obsidra-data and obsidra-home named volumes)
+docker --context orbstack build -t obsidra:local . && OBSIDRA_TAG=local docker --context orbstack compose up -d obsidra   # after rebuilding the binary (compose has no build section — see Deployment hygiene)
 ```
 
-Ports `8787` / `8788` belong to these containers — nothing else should bind them.
+Ports `8787` / `8788` belong to these containers, published on `127.0.0.1`
+only — nothing else should bind them. The compose file lists `8788` before
+`8787` on purpose: OrbStack routes the bare `*.orb.local` hostname to the last
+published port, so that order makes the hostname reach the console instead of
+the capture proxy.
 
 The test-account vault and the mail provider config live in `~/.obsidra` (the vault at
-`~/.obsidra/test_accounts.json`, the provider config at `~/.obsidra/test-email.env`), which the
-compose file bind-mounts into the container as `/root/.obsidra` — so both survive container
-recreation (`docker compose up -d --force-recreate`, `down`/`up`). Provider config can also come
-purely from the `OBSIDRA_TEST_EMAIL_*` / `OBSIDRA_IMAP_*` / `OBSIDRA_MAILTM_*` environment
-variables (set in `.env` or the shell) without any file on disk.
+`~/.obsidra/test_accounts.json`, the provider config at `~/.obsidra/test-email.env`) on the
+host. Under Docker they are served from the `obsidra-home` **named volume**
+mounted at `/root/.obsidra` — the host directory is not bind-mounted, so copy
+the files into the volume once (e.g. `docker compose cp`) and both survive
+container recreation (`docker compose up -d --force-recreate`, `down`/`up`).
+Provider config can also come from the `OBSIDRA_TEST_EMAIL_*` /
+`OBSIDRA_IMAP_*` / `OBSIDRA_MAILTM_*` environment variables of the server
+process, or from the DB settings the UI writes (which outrank both). Note the
+compose file only passes `OBSIDRA_TEST_EMAIL_PROVIDER` and `OBSIDRA_MAILTM_BASE`
+into the container today; IMAP/domain variables set in `.env` need a compose
+passthrough added (or the UI settings) to take effect under Docker.
 
 ## Layout
 
 | Path | What |
 |---|---|
 | `dist/arm64/obsidra` | Linux arm64 binary embedded with the built frontend (input to the image) |
-| `data/` | container data dir (jwt.key, etc.) — bind-mounted, survives rebuilds |
-| `skills/` | agent skills, bind-mounted so edits apply without a rebuild |
+| `obsidra-data` volume (`/app/data`) | container data dir (`.keys/jwt.key`, traffic archive, transcripts, master key, etc.) — named Docker volume, survives container recreation |
+| `skills/` | agent skills, bind-mounted at `/app/skills` so edits apply without a rebuild (the mount must stay writable — the server's own skill API writes there) |
 | `.env` | compose + LLM env |
-| `config.json` | native-run DB config (unused under Docker, kept for the native path) |
+| `config.json` | native-run DB config, generated locally by `install.sh` option 2 (gitignored, absent in a fresh checkout; unused under Docker, where `OBSIDRA_PG_DSN` carries the DB config) |
 | `run-obsidra.sh` | native runner (exported DashScope env + `start.sh`) — see build notes |
 
 ## Verified end-to-end
@@ -79,12 +94,12 @@ State of a working local install, each line re-checkable in one command:
 | Check | Command | Expected |
 |---|---|---|
 | Console up | `curl -s localhost:8787/api/health` | `{"ok":true,...}` |
-| Schema migrated | `docker exec obsidra-postgres-1 psql -U obsidra -d obsidra -tAc "select count(*) from information_schema.tables where table_schema='public'"` | 102 tables |
-| Skills visible | `... -tAc "select count(distinct skill_name) from agent_skill_visibility"` | 410 |
+| Schema migrated | `docker exec obsidra-postgres-1 psql -U obsidra -d obsidra -tAc "select count(*) from information_schema.tables where table_schema='public'"` | 106 tables (schema v50: 103 in `db/schema.sql` + `schema_migrations`, `llm_usage`, `llm_records`) |
+| Skills visible | `... -tAc "select count(distinct skill_name) from agent_skill_visibility"` | 100 on a fresh DB (the default-visible subset; all 410 skills are on disk in `skills/`) |
 | Agents seeded | `... -tAc "select count(*) from agents"` | 6 |
 | Model calls landing | `... -tAc "select count(*) from llm_usage where ts > now() - interval '5 minutes'"` | non-zero while a task runs |
 | Toolkit present | `docker exec obsidra-obsidra-1 sh -c 'command -v ffuf nuclei httpx subfinder naabu sqlmap nmap'` | all resolve |
-| Binary provenance | `go version -m dist/arm64/obsidra \| head -4` | only `obsidra` and `obsidra-sdk` modules |
+| Binary provenance | `go version -m dist/arm64/obsidra \| grep -E "^(path\|mod\|dep.*obsidra)"` | `path obsidra/cmd/obsidra`, `mod obsidra …`, and `obsidra-sdk` replaced by `./third_party/obsidra-sdk` (no upstream module path) |
 
 A first run should also show the loop working: create a task, let the planner
 dispatch, watch a worker claim an intent, and see the exploration graph gain
@@ -105,12 +120,17 @@ cd web && npm ci && NEXT_EXPORT=1 npx next build && cd ..
 rm -rf server/webui/dist && mkdir -p server/webui/dist && cp -R web/out/. server/webui/dist/
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags embedui -o dist/arm64/obsidra ./cmd/obsidra
 docker --context orbstack build -t obsidra:local .
-docker --context orbstack compose up -d
+OBSIDRA_TAG=local docker --context orbstack compose up -d
 ```
 
-**Deployment hygiene.** There is no published image, so the image is built locally and
-`.env` pins `OBSIDRA_TAG=local`. The compose file builds `obsidra:local` from this source
-tree and binds 8787/8788 to `127.0.0.1` only, so the console never listens on the network.
+**Deployment hygiene.** There is no published image, so the image is built locally.
+The compose `obsidra` service has **no `build:` section** — it runs
+`obsidra:${OBSIDRA_TAG:-latest}` — so build the Dockerfile yourself, tag it
+`obsidra:local`, and pin `OBSIDRA_TAG=local` in `.env` (the `.env.example`
+default is `latest`, which will not match a locally built `local` tag). The
+compose file binds 8787/8788 to `127.0.0.1` only (8788 listed first, for the
+OrbStack hostname routing noted above), so the console never listens on the
+network.
 The console password is bcrypt-hashed in Postgres; finish the initial setup before
 exposing anything anywhere. Never run a prebuilt third-party image for this platform:
 build it yourself from this tree and check the binary you ship.
@@ -170,7 +190,7 @@ container, so editing a skill needs no rebuild.
 |---|---|
 | Count | **410** |
 | Frontmatter | agentskills.io shape: `name`, `description`, plus optional `category`, `aliases`, `depends_on` |
-| Visibility | every skill is bound to the `worker`, `pentest` and `auto` agents; planner/goals/mainagent/reporter/retester see none |
+| Visibility | only a default-visible subset is bound on a fresh DB — 77 skills from `builtinSkillVisibility` (bound to `auto`/`pentest`/`worker`, except `obsidra-test-account`, worker-only) plus the 23 wide-scope skills (same three agents) = 100 distinct; the hunt pack's 74 are a subset of the 77. The other on-disk skills ship invisible until toggled per agent; planner/goals/mainagent/reporter/retester see none of the default set |
 | Naming | lower-case hyphenated; `depends_on` entries use the same names |
 
 Binding a skill added later:
@@ -182,9 +202,10 @@ WHERE a.key IN ('worker','pentest','auto')
 ON CONFLICT (agent_id, skill_name) DO NOTHING;
 ```
 
-Skill listing budget: the Skill tool's prompt caps at 8 000 chars, so with 410
-skills most entries degrade to name-only in the listing — by design (the model
-can still invoke any by name; descriptions are browsable in the UI's Skills page).
+Skill listing budget: the Skill tool's prompt caps at 8 000 chars, so even with
+the ~100 default-visible skills most entries degrade to name-only in the
+listing — by design (the model can still invoke any by name; descriptions are
+browsable in the UI's Skills page).
 
 ## English conversion (this checkout)
 
@@ -220,14 +241,14 @@ cd web && rm -rf .next out && NEXT_EXPORT=1 npx next build && cd ..
 rm -rf server/webui/dist && mkdir -p server/webui/dist && cp -R web/out/. server/webui/dist/
 TMPDIR=/tmp CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -tags embedui -o dist/arm64/obsidra ./cmd/obsidra
 docker --context orbstack build -t obsidra:local .
-docker --context orbstack compose up -d --force-recreate obsidra
+OBSIDRA_TAG=local docker --context orbstack compose up -d --force-recreate obsidra
 ```
 
 Seeded rows only reach a **fresh** database. An existing install keeps its old Chinese
 agent names and prompts (the seeds are `ON CONFLICT DO NOTHING`); drop the volume to reseed:
 
 ```bash
-docker --context orbstack compose down -v   # destroys pgdata
+docker --context orbstack compose down -v   # destroys ALL named volumes: pgdata, obsidra-data and obsidra-home
 docker --context orbstack compose up -d
 ```
 
@@ -238,29 +259,38 @@ scope gate, approval, evidence, checkpoint/resume — but **no engine runs until
 configure one**. Without configuration the tool answers honestly that no engine is
 registered; it does not pretend a browser exists.
 
-Two engines are supported. Set the variables in `.env` (compose passes them to the
-container) or the process environment, then recreate the container:
+Two engines are supported. Set the variables in `.env` or the process
+environment, then recreate the container. The compose file passes the engine,
+image, network, proxy and profile variables through with its own defaults (its
+default engine list is `obscura-cdp` alone, with a digest-pinned Obscura
+image); `OBSIDRA_PLAYWRIGHT_MCP` and `OBSIDRA_BROWSER_LEASE_TTL` are **not** in
+the compose environment today, so setting them in `.env` alone does not reach
+the container — rely on their defaults or add a compose passthrough:
 
 ```sh
 # Which engines exist. Both entries are optional; a deployment may name one.
+# (compose default: obscura-cdp)
 OBSIDRA_BROWSER_ENGINES=obscura-cdp,playwright-mcp
 
 # Obscura runs as a container, so its image MUST be pinned by digest.
 OBSIDRA_OBSCURA_IMAGE=ghcr.io/<org>/obscura@sha256:<64 hex>
 
 # The Playwright MCP binary the image already installs (default: playwright-mcp).
+# Not passed by compose today — see the note above.
 OBSIDRA_PLAYWRIGHT_MCP=playwright-mcp
 
 # Engine containers join this docker network, so the server dials them by name
 # and they can reach the capture proxy. Leave empty to publish an ephemeral
-# loopback port per lease instead.
+# loopback port per lease instead. (compose default: obsidra_default)
 OBSIDRA_BROWSER_NETWORK=<compose project>_default
 
 # Host directory for per-lease engine profiles (cookies, storage state).
-# Default: <data>/data/protected/browser-profiles
+# Code default: <data>/data/protected/browser-profiles; compose overrides it
+# to /app/data/browser-profiles inside the obsidra-data volume.
 OBSIDRA_BROWSER_PROFILES=
 
 # Lease lifetime; an abandoned lease expires and is reaped (default 2h).
+# Not passed by compose today — see the note above.
 OBSIDRA_BROWSER_LEASE_TTL=2h
 ```
 
@@ -310,7 +340,12 @@ error (`<provider> rejected the API key`, `<provider> rate limit/quota reached`,
 `fofa query quota exhausted for this account`) so an agent stops instead of
 retrying.
 
-At rest these keys follow the instance's secret policy: without
-`OBSIDRA_MASTER_KEY_FILE` they are stored in plaintext in the settings table, so
-configure a master key (see the hardening notes) before treating the database as
-a safe place for provider credentials.
+At rest these keys follow the instance's secret policy: without a valid master
+key they are stored in plaintext in the settings table, so configure one (see
+the hardening notes) before treating the database as a safe place for provider
+credentials. `OBSIDRA_MASTER_KEY_FILE` must point at a file holding the 32-byte
+AES-256 key in exactly one of three shapes: 32 raw bytes, 64 hex characters, or
+44-character standard base64 of 32 bytes. Anything else — including a longer
+passphrase file — is rejected at startup, never silently truncated into a key.
+(The compose environment defaults the path to `/app/data/master.key` inside the
+`obsidra-data` volume; keep the real file out of the repository regardless.)

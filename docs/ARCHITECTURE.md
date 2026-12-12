@@ -13,7 +13,7 @@ flowchart TB
   end
 
   subgraph Core["Obsidra Go Monolith (:8787)"]
-    API["HTTP / REST / JWT Auth / Immediate-Flush SSE"]
+    API["HTTP / REST / Cookie Session Auth / Immediate-Flush SSE"]
     MGR["Manager (Task Lifecycle, Policy Seeding, Failover)"]
     ENG["Event-Driven Engine (Planner Loop + N Parallel Workers)"]
     DISC["Traffic Discovery Loop (2m interval)"]
@@ -31,13 +31,13 @@ flowchart TB
   end
 
   subgraph Net["Traffic & Egress Plane"]
-    PROXY["Recording MITM Proxy (:8788)\nPer-Host Required Headers · Per-Host RPS · Upstream Fail-Open"]
-    GW["Rotating Egress Gateway (:18080)\nMulti-Exit SOCKS5 Pool"]
+    PROXY["Recording MITM Proxy (:8788)\nPer-Host Required Headers · Per-Host RPS · Upstream Fail-Closed"]
+    GW["Rotating Egress Gateway (:18080)\nMulti-Exit http/https/SOCKS5 Pool · Token Required"]
     OOB["OOB Collaborator (HTTP + Optional DNS :53)"]
   end
 
   subgraph Data["Persistent Storage"]
-    PG[("PostgreSQL (Schema v46)\nAsset Graph · Exploration Graph · Canonical Surface\nAuth Matrix · Scope Exclusions · Findings & Escalations")]
+    PG[("PostgreSQL (Schema v50)\nAsset Graph · Exploration Graph · Canonical Surface\nAuth Matrix · Scope Exclusions · Findings & Escalations")]
     TSQ[("Traffic SQLite + Content-Addressed Blobs\nFull Raw HTTP Exchanges & FTS5")]
   end
 
@@ -52,7 +52,7 @@ flowchart TB
   WK <--> PG
   WK --> GUARD
   WK -->|"HTTP / Browser / CLI"| PROXY
-  PROXY -->|"Health-checked failover"| GW
+  PROXY -->|"Health-checked upstream (fail-closed)"| GW
   PROXY --> TSQ
   DISC --> TSQ
   DISC --> JSMINE
@@ -67,10 +67,10 @@ flowchart TB
 
 | Component | Default Bind | Responsibility |
 | --- | --- | --- |
-| Console & API (`obsidra`) | `127.0.0.1:8787` | Embedded Next.js UI, REST `/api/*`, JWT auth, same-origin SSE activity stream (flushes `: connected` immediately for Firefox `EventSource.onopen`). |
-| Recording Proxy (`traffic`) | `127.0.0.1:8788` | Full MITM traffic capture, per-host policy header injection (`X-HackerOne`, custom `User-Agent`), per-host token-bucket RPS pacing, and health-checked upstream fail-open to direct dial when the global egress gateway is down. |
-| Rotating Egress Gateway | `127.0.0.1:18080` | Optional local rotating HTTP proxy forwarding across multiple SOCKS5 exits with automatic failover. |
-| PostgreSQL | `5432` | Authoritative relational store for all graphs, scopes, exclusions, canonical routes/inputs, principals, observed objects, findings, and transcripts. |
+| Console & API (`obsidra`) | published `127.0.0.1:8787` (binary `-addr` default `:8787` inside the container) | Embedded Next.js UI, REST `/api/*`, HttpOnly cookie session (`obsidra_token`; Bearer JWT still accepted for API clients, `?token=`/`?ticket=` only on streaming routes), same-origin SSE activity stream (flushes `: connected` immediately for Firefox `EventSource.onopen`). |
+| Recording Proxy (`traffic`) | published `127.0.0.1:8788` (binary `-proxy` default `127.0.0.1:8788`; the image runs `-proxy :8788` in-container) | Full MITM traffic capture, per-host policy header injection (`X-HackerOne`, custom `User-Agent`), per-host token-bucket RPS pacing, and a health-checked upstream that **fails closed** — when a configured egress gateway is unreachable the request errors instead of dialing direct from the real IP (direct fallback only when no upstream is configured, or an explicit per-instance opt-in is set). In the production compose file `8788` is published before `8787` so OrbStack's bare hostname routes to the console. |
+| Rotating Egress Gateway (`cmd/egressgw`) | `127.0.0.1:18080` | Optional standalone rotating HTTP proxy (not a compose service) forwarding across http/https/SOCKS5 exits with automatic failover. Requires `EGRESS_AUTH_TOKEN` as the `Proxy-Authorization` password and refuses to start without it; fails closed with `502` when every upstream is cooling down. |
+| PostgreSQL | `5432` on the compose network only (no host port in `docker-compose.yml`) | Authoritative relational store for all graphs, scopes, exclusions, canonical routes/inputs, principals, observed objects, findings, and transcripts. Host access is loopback-only where a deployment asks for it: `127.0.0.1:5432` for the `install.sh` local PostgreSQL, `127.0.0.1:15432` in the bench compose file. |
 
 ---
 
@@ -170,7 +170,7 @@ sequenceDiagram
 
 | Subsystem | Code Location | What It Does |
 | --- | --- | --- |
-| **Auto Skill Router** | `agent/skill_router.go`, `agent/worker.go`, `server/assembly.go` | Maps intent `vuln_class` + summary tech signals (`oauth`, `graphql`, `grpc`, `electron`, `race`, `cache`, `waf`, `android`, `ios`, `saml`, `scim`) to Obsidra's 410 local `skills/*/SKILL.md` playbooks and injects bounded tactical digests automatically. |
+| **Auto Skill Router** | `agent/skill_router.go`, `agent/worker.go`, `server/assembly.go` | Maps intent `vuln_class` + summary tech signals (`oauth`, `graphql`, `grpc`, `electron`, `race`, `cache`, `waf`, `android`, `ios`, `saml`, `scim`) to the default-visible subset (100 of the 410 on-disk `skills/*/SKILL.md` playbooks) and injects bounded tactical digests automatically. |
 | **Signal-Driven Class Diversity** | `agent/skill_router.go:RecommendUntestedClasses`, `agent/tools.go` | Inspects observed routes to surface `recommended_untested_classes` (`oauth-oidc`, `race-condition`, `graphql`, `mass-assignment`, `cache-poisoning`, `file-upload`, `open-redirect`, `cors`, `request-smuggling`) whenever matching routes exist with `0` dispatched intents. |
 | **Passive Auth Matrix & Object Extraction** | `traffic/auth_artifacts.go`, `db/auth_matrix_auto.go`, `server/traffic_discovery.go` | Extracts SHA-256 credential fingerprints, JWT/profile roles, and domain object IDs from 200/201 exchanges into `test_principals`, `observed_objects`, and `auth_matrix_cells` without exposing raw secrets. |
 | **Deep JS, Chunk & Sourcemap Mining** | `jsanalysis/scan.go`, `jsanalysis/pipeline.go`, `server/js_tools.go` | Mines bundles and recovered `.js.map` source maps for modern secrets (AWS `AKIA`/`ASIA`, OpenAI, Anthropic, Stripe/webhook, Supabase, Mailgun, Basic-auth URLs), `postMessage` listeners/wildcards, GraphQL operations, gRPC services, cloud buckets, and client auth gates; fetches authorized lazy chunks and `.js.map` files through `:8788`. |
@@ -181,5 +181,5 @@ sequenceDiagram
 ## 5. Finding Verification, Retest & Compaction Resilience
 
 - **Finding Integrity Pipeline:** Blind classes require OOB collaborator hits before leaving quarantine; escalations are recorded as proposals (`proposed_severity` / `proposed_report`) until independently confirmed by the triager; operators can launch isolated `retester` sessions per finding.
-- **Context Compaction Resilience (`agent/compaction.go`):** Micro-compaction triggers at 85% window (`MicroKeepRecent=32`, `KeepRecent=24`); empty summarizer responses automatically retry with expanded token budgets (`1500 -> 4000`) and structured stop/usage diagnostics instead of silently stalling.
+- **Context Compaction Resilience (`agent/compaction.go`, constants in `agent/provider.go`):** Micro-compaction triggers at 85% window (`MicroKeepRecent=32`, `KeepRecent=24`); empty summarizer responses automatically retry with expanded token budgets (`1500 -> 4000`) and structured stop/usage diagnostics instead of silently stalling.
 - **Structured Console UI (`web/src/components/content/`, `web/src/components/evidence/`):** Typed structured sections for tool calls, probe output viewer, step-by-step HTTP/JSON transcript parsing, interactive searchable `ScrollableJson`, animated vector brand/status glyphs, and live fleet/radar telemetry.

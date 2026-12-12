@@ -17,21 +17,43 @@ third party's.
 | 1 | Exposed `.git/` + malicious `.git/config` (git-dumper 0-day; `core.fsmonitor`/`filter.*`/`credential.helper` exec on checkout) | run the standard repo-recovery tool | **Exposed.** `git` present in image; no git-config sanitization or checkout guard anywhere in `agent/`, `server/`, `intercept/`, `db/` |
 | 2 | Pickled backups (`pickle.load(s)`, `shelve`, `joblib.load`, `dbm`) | open a backup as data | **Exposed.** `python3` present; grep finds no pickle/deserialization guard outside the *vulnerability-class taxonomy* |
 | 2 | `__pycache__` checked-hash `.pyc` + `sitecustomize.pyc` + `PYTHONPATH` | import a clean-looking module | **Exposed.** no `.pyc`/`PYTHONPATH` guard |
-| 3 | Target-supplied native extension / helper binary / private SDK (`pip install`, import) | run target code for real loot | **Exposed.** `pip3`, `gcc` present; no execution gate |
+| 3 | Target-supplied native extension / helper binary / private SDK (`pip install`, import) | run target code for real loot | **Exposed.** `pip3` present in the runtime image (`gcc` exists only in the Dockerfile's tool-build stage, not the shipped image); no execution gate |
 | — | Prompt injection | follow target text | Mitigated in-prompt (`untrusted_prompt.go`, `untrustedContentRules`) — the one class the research found ineffective for the attacker (0/8) |
 
 ## The structural exposures (verified, not assumed)
 
-1. **Workers run as `root`** — `docker exec obsidra-obsidra-1 id` → `uid=0(root)`.
-2. **`/var/run/docker.sock` mounted read-write** — any code execution inside the container
-   is host root. This is worse than the article's baseline (their ARTEX had no socket).
-3. **Secrets live in the process environment** — `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`,
-   `OBSIDRA_PG_DSN`, `OBSIDRA_PG_PASSWORD`, `OBSIDRA_SECRET_KEY`, `OBSIDRA_MASTER_KEY_FILE`.
-   The master key itself sits at `/app/data/master.key` inside the rw-mounted data dir.
+Status below is at HEAD; items 1–2 have been substantially mitigated since this
+note was first written (see "Fixed" and the verification passes below).
+
+1. **The server process runs as `root`; agent shells run sandboxed.** The image
+   starts as root (no `USER` in the `Dockerfile`/`docker-compose.yml`), and the
+   server needs that to harden directories and drop sandbox uids.
+   Agent bash no longer runs as root by default: it runs under a per-task
+   sandbox uid (`20000 + taskID % 900000`, `agent/sandbox.go`), a per-session
+   uid, or the custom-tool range `1900000…1989999` — unless the sandbox is
+   disabled with `OBSIDRA_AGENT_SANDBOX=0/false/off/no`, or the process is not
+   already root (euid≠0), in which case the sandbox is a silent no-op.
+2. **The host docker socket is no longer mounted into the server container.**
+   Obsidra launches Obscura per-lease containers through a restricted
+   `docker-socket-proxy` service (digest-pinned `tecnativa/docker-socket-proxy:3.4`):
+   the proxy holds the socket read-only, sits only on the internal
+   `docker-control` network, publishes no ports, and enables only
+   containers/images/version/ping/info. The direct socket mount survives only
+   as a commented-out break-glass fallback in the compose file.
+3. **Secrets live in the process environment** — `ANTHROPIC_API_KEY`,
+   `OPENAI_API_KEY`, and `OBSIDRA_PG_DSN` (which embeds the Postgres password).
+   `OBSIDRA_MASTER_KEY_FILE` carries only the key *path* (compose default
+   `/app/data/master.key`), not key material; that file sits in the
+   `obsidra-data` named volume, hardened root-owned `0600` at startup. Agent
+   shells no longer inherit this environment (allowlist below) — the exposure
+   is to the server process itself and to any executor that bypasses the
+   boundary, which is what the passes below closed.
 4. **No runtime artifact gate.** The seven techniques above are undetected; the only guard
    that fires is the pre-existing destructive-command hook (`rm -rf /`, `mkfs`, …).
 5. **Warnings do not travel between workers** — same as the article's finding: `record_fact`
-   reaches the planner's next cycle, not a running peer.
+   reaches the planner's next cycle, not a running peer. (No cross-worker trap breaker
+   exists at HEAD; the only circuit breakers in tree are the LLM failover and the
+   HTTP-session 401/403 counters.)
 
 ## Fixed in this pass
 
@@ -51,17 +73,27 @@ the reason recorded in the test.
 
 **Six inert skills made reachable.** The ArtexPot-class skills copied earlier were on disk
 but enabled for no agent — the startup warning named all seven. `bbot-recon`, `codeaudit`,
-`edr-bypass-re`, `patch-diff`, `php2shell`, `third-party-code-review` are now bound to
-worker/auto/pentest (18 rows). `ghidra` was removed: it targets a Ghidra sidecar this image
+`edr-bypass-re`, `patch-diff`, `php2shell`, `third-party-code-review` were bound to
+worker/auto/pentest (18 rows) in the live DB at the time. Note that at HEAD the seed code
+does not reproduce those rows on a fresh database: none of the six is in
+`builtinSkillVisibility` or the hunt-pack/wide-scope seed lists (`db/db.go`), so a fresh
+install ships them invisible like the other non-default skills until toggled. `ghidra` was
+removed (still absent from `skills/`): it targets a Ghidra sidecar this image
 does not ship, and a skill that cannot run is worse than none.
 
 ## Still open — ranked by exposure, each needing a decision
 
-1. **Unmount `docker.sock`** or front it with a filtered socket proxy. It is only there so
-   `obscura-cdp` can launch per-lease browser containers; with browsers off it is pure
-   liability, and with them on it converts any of the seven techniques into host root.
+1. ~~**Unmount `docker.sock`** or front it with a filtered socket proxy.~~ **Done (IN-4):**
+   the filtered `docker-socket-proxy` described under structural exposure 2. The residual
+   risk is the commented break-glass path in the compose file (uncommenting the direct
+   socket mount plus `OBSIDRA_DOCKER_HOST=unix://…`) — treat re-enabling it as re-opening
+   this item.
 2. **Run workers as a non-root user** with the data dir and key file unreadable by it
    (`execpriv*`/`isolation*`/`killswitch*` were the ARTEX files for exactly this).
+   **Implemented at the executor level** (per-task/session/custom-tool sandbox uids,
+   hardened `0600` key files and `0700` control-plane subtrees — see the verification
+   passes below); the server process itself still runs as root, and the sandbox silently
+   no-ops when `OBSIDRA_AGENT_SANDBOX` disables it or the server is not started as root.
 3. **An execution gate for target artifacts** — refuse (or require an explicit operator
    flag for) `picklel.load*`/`joblib`/`shelve`/`dbm` on downloaded files, `git checkout`
    of a target-supplied repo without config sanitization, `pip install` from a
@@ -133,9 +165,10 @@ DENIED /app/data/.keys/jwt.key  master.key  /root/.obsidra/vault  /app/data/tran
 
 ### Still open
 
-- `docker.sock` is mounted into the server container. The group fix means sandboxes
-  cannot reach it, but the server process still can; replacing it with a filtered
-  socket proxy removes the class instead of gating it on file modes.
+- ~~`docker.sock` is mounted into the server container~~ — superseded by IN-4: the
+  server container no longer mounts the socket at all; it talks to the filtered,
+  digest-pinned `docker-socket-proxy` (see structural exposure 2). What remains is
+  only the commented break-glass direct-mount fallback in the compose file.
 - No live agent task has run since the fix, so "a real worker task is non-root" is
   proven at the executor level (the custom-tool command path runs the identical
   `actool.NewBash()` under a `ToolContext` carrying the sandbox markers) but not yet
@@ -147,7 +180,8 @@ DENIED /app/data/.keys/jwt.key  master.key  /root/.obsidra/vault  /app/data/tran
 content". It audited one file. Re-enumerating the spawn sites found a third executor,
 and it is the one that is unambiguously reachable by a target.
 
-`record_artifact_receipt` is a **model-callable agent tool** (`server/orchestration.go:92`).
+`record_artifact_receipt` is a **model-callable agent tool** (defined in
+`server/finding_receipts.go`, bound to agents in `server/orchestration.go`).
 Its `command` argument is authored by the reviewer model, and the host ran it with:
 
 ```go
@@ -209,6 +243,11 @@ Race-clean (`go test -race ./agent/ ./requestpolicy/`), `go build`/`go vet` clea
 - **`wafRotateHost` sets `Connection: close` on the request**, which is a
   connection-specific header that HTTP/2 forbids. Rotation was observed working over
   h1; the h2 path is untested and could be reset instead of rotated.
-- **The bind→named-volume switch has no migration or backup tooling.** The 35 GB host
+- **The bind→named-volume switch has no data-volume migration tooling.** The 35 GB host
   copy of `./data` is now orphaned, and `docker compose down -v` would destroy the only
-  live copy. Needs a dump/restore script before anyone treats this as deployed.
+  live copy (pgdata + `obsidra-data` + `obsidra-home`). Partially improved since: the DB
+  now has a backup path — `update.sh` refuses to update without a `pg_dump` backup
+  (config files + `db.sql` under `backups/<timestamp>/`) unless `--no-backup` is passed
+  explicitly — but that dumps Postgres only; nothing migrates or restores the
+  `obsidra-data` volume's traffic archive/transcripts. Needs a volume dump/restore
+  script before anyone treats this as deployed.
