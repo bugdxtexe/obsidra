@@ -189,8 +189,12 @@ Integration fix: SDK harness nil-`CallModel` panic (the server-suite flake root 
 goroutine outliving a closed test DB built a session with empty deps) now returns a terminal
 configuration error; regression tests in SDK harness. Verification (fresh): build/vet/windows
 build exit 0; PG suites PASS — db, server (full, 0 panics after fix), agent, guard, intercept,
-traffic batch, misc batch; node 306/306 + tsc clean; python 34 + 4 OK. Push-triggered CI
-(windows + pg jobs) is the remaining external proof.
+traffic batch, misc batch; node 306/306 + tsc clean; python 34 + 4 OK. Push-triggered CI is the external proof and is now
+GREEN on all five jobs (web, guard, go, traffic-windows incl. real TR-8 lock runtime + SDK rooted
+opens, pg incl. db/server/agent/guard/intercept on a fresh Postgres service). Getting there surfaced
+and fixed: windows reparse-resolution (following-open + loop errno mapping), fresh-DB reporter
+binding migration predicate, OOB DNS UDP/TCP shared-port bind race (bounded retry), and a
+secret-guard false positive on a setting-key variable name.
 **Still deferred (explicit, pass-6 residuals):** SV-4 fire→mark millisecond window (exactly-once
 needs StartTriggeredRun-level idempotency keys persisted before side effects), TR-8/GD-15 windows
 runtime proof (CI jobs added; first push-triggered run pending/reported in commits), XC-12
