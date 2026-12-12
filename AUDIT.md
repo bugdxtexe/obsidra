@@ -173,12 +173,29 @@ closure, staged `npm ci` + copy into global root preserving
 updated to the manifest/lock pins. Verification (fresh): build/vet/windows-build exit 0; PG suites
 PASS — db (v49→50 migration), server (full), agent, guard, intercept, traffic batch, misc batch;
 node 303/303 + tsc clean; python 34 + 4 OK. Red→green spot-checked fresh (TR-11, SV-1, purge, expOnly, todoFor).
-**Still deferred (explicit, pass-5 residuals):** SV-4 cross-restart duplicate window (fire→delete
-crash; in-memory dedup cannot survive restart — exactly-once needs consumer idempotency keys in
-StartTriggeredRun itself), TR-8 Windows runtime proof (needs push-triggered CI run), GD-15 parent
-swaps on windows + pre-5.6 kernels (darwin/linux closed), XC-12 remaining classified decodes,
-IN-23 full image build not re-run after final npm-lock change beyond build3 in-lane verification
-(build3 was the lockfile install — image `obsidra:pass5-verify` kept 4.65GB, remove if unwanted).
+**Pass 6 (better-brief: CI-as-proof, consumer dedup):** SV-4 consumer-side dedup — retire flipped
+Delete→Mark (fired rows retained as dedup evidence until 24h GC), `GetSchedulerEvent` fired-key
+lookup; re-enqueue of a retained fired key skips firing across restarts; residual window is now
+fire→mark crash-time only, documented. AG-10 tuple cursor consumed in agent, TR-8 windows job +
+SDK rooted tests in CI, TR-13 provenance entries + teardown call sites (StopTask/DeleteTask),
+GD-15 windows rooted walk + linux ENOSYS fd-walk fallback (EPERM still fail-closed; windows runtime
+pending CI), XC-12 server validated-input decodes now logged via `decodeToolInputLogged`
+(fail-closed behavior unchanged; counts server json 41→31, remainder classified cosmetic/DTO),
+FE-6 store on shared poller, FE-3 audit-JSONB linkage, IN-4 full-stack lease smoke through proxy
+3.4 (live e2e PASS), IN-23 npm lockfile closure + full docker build PASS (image
+`obsidra:pass5-verify` kept 4.65GB — remove if unwanted). CI `pg` job added (postgres service,
+db+server+agent+guard+intercept suites; shared advisory lock serializes them by design).
+Integration fix: SDK harness nil-`CallModel` panic (the server-suite flake root cause — planner
+goroutine outliving a closed test DB built a session with empty deps) now returns a terminal
+configuration error; regression tests in SDK harness. Verification (fresh): build/vet/windows
+build exit 0; PG suites PASS — db, server (full, 0 panics after fix), agent, guard, intercept,
+traffic batch, misc batch; node 306/306 + tsc clean; python 34 + 4 OK. Push-triggered CI
+(windows + pg jobs) is the remaining external proof.
+**Still deferred (explicit, pass-6 residuals):** SV-4 fire→mark millisecond window (exactly-once
+needs StartTriggeredRun-level idempotency keys persisted before side effects), TR-8/GD-15 windows
+runtime proof (CI jobs added; first push-triggered run pending/reported in commits), XC-12
+classified cosmetic/DTO decodes in server (validated sites now logged), IN-23 periodic lockfile
+regeneration (pinned versions age; regenerate manifest+lock together).
 
 ---
 
