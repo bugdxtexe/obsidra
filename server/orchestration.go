@@ -17,6 +17,22 @@ import (
 	"obsidra/db"
 )
 
+// decodeToolInputLogged unmarshals a tool's JSON input into v, logging any
+// decode failure under the tool's name (site). XC-12 pass-6 deliberate
+// policy: at validated tool-input sites the zero value already fails closed
+// on the validation check that follows (required field empty/invalid), so
+// this helper deliberately keeps that behavior and only adds the missing
+// log line — previously the decode error was discarded outright and
+// the generic validation message was indistinguishable from an honestly
+// missing field. It returns nothing and changes no control flow: callers
+// keep their existing validation and error returns verbatim. Cosmetic/DTO
+// decodes (stored payloads, configs, hints) do NOT use this helper.
+func decodeToolInputLogged(site string, in json.RawMessage, v any) {
+	if err := json.Unmarshal(in, v); err != nil {
+		log.Printf("[tool-input] %s: undecodable input (%v); zero value fails closed on validation", site, err)
+	}
+}
+
 // jsonResult marshals v to a JSON tool result.
 func jsonResult(v any) (actool.Result, error) {
 	b, err := json.Marshal(v)
@@ -232,7 +248,7 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	var head struct {
 		TaskID string `json:"task_id"`
 	}
-	_ = json.Unmarshal(in, &head)
+	decodeToolInputLogged("delegate_to_task", in, &head)
 	if strings.TrimSpace(head.TaskID) == "" {
 		return actool.Errorf("task_id is required"), nil
 	}
@@ -349,7 +365,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				PlanHeartbeatSeconds int             `json:"plan_heartbeat_seconds"`
 				SeedFirstIntent      bool            `json:"seed_first_intent"`
 			}
-			_ = json.Unmarshal(in, &a)
+			decodeToolInputLogged("spawn_task", in, &a)
 			if strings.TrimSpace(a.Description) == "" {
 				a.Description = "Untitled task"
 			}
@@ -431,7 +447,7 @@ func (s *Server) toolPauseTask() actool.CoreTool {
 			var a struct {
 				TaskID string `json:"task_id"`
 			}
-			_ = json.Unmarshal(in, &a)
+			decodeToolInputLogged("pause_task", in, &a)
 			t, ok := s.m.Task(a.TaskID)
 			if !ok {
 				return actool.Errorf("task not found: " + a.TaskID), nil

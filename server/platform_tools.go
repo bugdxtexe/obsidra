@@ -56,7 +56,7 @@ func (s *Server) toolDeleteAssetsByHost() actool.CoreTool {
 			var a struct {
 				Host string `json:"host"`
 			}
-			_ = json.Unmarshal(in, &a)
+			decodeToolInputLogged("delete_assets_by_host", in, &a)
 			if strings.TrimSpace(a.Host) == "" {
 				return actool.Errorf("host cannot be empty"), nil
 			}
@@ -88,7 +88,7 @@ func (s *Server) toolCreateSkill() actool.CoreTool {
 		}, "name", "description"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Name, Description, Instructions string }
-			_ = json.Unmarshal(in, &a)
+			decodeToolInputLogged("create_skill", in, &a)
 			if !validSkillName(a.Name) {
 				return actool.Errorf("invalid skill name (start with a lowercase letter; only letters/digits/hyphens, <=64)"), nil
 			}
@@ -130,7 +130,7 @@ func (s *Server) toolUpdateSkillFile() actool.CoreTool {
 		}, "name", "content"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Name, File, Content string }
-			_ = json.Unmarshal(in, &a)
+			decodeToolInputLogged("update_skill_file", in, &a)
 			if !validSkillName(a.Name) {
 				return actool.Errorf("invalid skill name"), nil
 			}
@@ -199,7 +199,7 @@ func (s *Server) toolCreateCustomTool() actool.CoreTool {
 		customToolSchema("tool key (starts with a lowercase letter; letters/digits/underscores)"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a customToolToolInput
-			_ = json.Unmarshal(in, &a)
+			decodeToolInputLogged("create_custom_tool", in, &a)
 			a.Key = strings.TrimSpace(a.Key)
 			if !reToolKey.MatchString(a.Key) {
 				return actool.Errorf("key must start with a lowercase letter and contain only lowercase letters/digits/underscores"), nil
@@ -225,7 +225,7 @@ func (s *Server) toolUpdateCustomTool() actool.CoreTool {
 		customToolSchema("key of the custom tool to modify"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a customToolToolInput
-			_ = json.Unmarshal(in, &a)
+			decodeToolInputLogged("update_custom_tool", in, &a)
 			existing, _ := s.m.pg.GetTool(a.Key)
 			if existing == nil || existing.System {
 				return actool.Errorf("only custom tools can be modified: " + a.Key), nil
@@ -296,7 +296,7 @@ func (s *Server) toolCreateMCP() actool.CoreTool {
 		mcpSchema(false),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a mcpToolInput
-			_ = json.Unmarshal(in, &a)
+			decodeToolInputLogged("create_mcp", in, &a)
 			a.ID = 0
 			if strings.TrimSpace(a.Name) == "" || strings.TrimSpace(a.Transport) == "" {
 				return actool.Errorf("name / transport are required"), nil
@@ -314,7 +314,7 @@ func (s *Server) toolUpdateMCP() actool.CoreTool {
 		mcpSchema(true),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a mcpToolInput
-			_ = json.Unmarshal(in, &a)
+			decodeToolInputLogged("update_mcp", in, &a)
 			if a.ID == 0 {
 				return actool.Errorf("id is required"), nil
 			}
