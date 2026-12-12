@@ -480,8 +480,9 @@ func (s *Server) toolAddHint() actool.CoreTool {
 		"* Prefer batch: put multiple hints in the hints array in one submission (returns an ids array, same length and order as hints, id=0 for failed items); for a single hint omit hints and pass top-level text.",
 		objSchema(map[string]any{
 			"task_id":      strParam("task id"),
-			"hints":        map[string]any{"type": "array", "description": "[prefer this] array of hints; each element has the same fields as the top level (text/asset_ids/traffic_refs).", "items": objSchema(map[string]any{"text": strParam("hint content"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": agent.HintTrafficSchema()})},
-			"text":         strParam("[single] hint content"),
+			"hints":        map[string]any{"type": "array", "description": "[prefer this] array of hints; each element has the same fields as the top level (text/detail/asset_ids/traffic_refs).", "items": objSchema(map[string]any{"text": strParam("hint gist, one line, ≤280 chars"), "detail": strParam("optional full hint detail (multi-line evidence/brief); text stays the one-line gist"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": agent.HintTrafficSchema()})},
+			"text":         strParam("[single] hint gist, one line, ≤280 chars"),
+			"detail":       strParam("optional full hint detail (multi-line evidence/brief); text stays the one-line gist"),
 			"traffic_refs": agent.HintTrafficSchema(),
 			"asset_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "asset ids to anchor on (optional, 0/1/many; asset ids within this task)"},
 		}, "task_id"),
@@ -655,8 +656,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.unbindGoalMetDefault()
 	s.reseedGoalsPrompt()             // goals prompt gains the "extract operating constraints" step -> append a new default version on old DBs (one-shot)
 	s.reseedMainAgentPrompt()         // mainagent prompt gains "after goals are met, add_intent asks whether to register a goal" (one-shot)
-	s.reseedPlannerPrompt()           // planner prompt: rewrite the "0 intents" justification + add quantitative acceptance checks (one-shot)
-	s.reseedWorkerPrompt()            // worker prompt: add an evidence threshold for negative conclusions (one-shot)
+	s.reseedPlannerPrompt()           // planner prompt: 3-layer gist contract (single-line ≤280-rune summary/hint, detail via node_detail) (one-shot)
+	s.reseedWorkerPrompt()            // worker prompt: 3-layer gist contract for fact summaries/hints (one-shot)
 	s.seedReporterAgent()             // seed the "Report writer" agent + tool bindings + finding trigger (one-shot)
 	s.upgradeReporterTriggerMessage() // old-DB migration: make the reporter pass evidence_version back (one-shot)
 	s.upgradeReporterPromptYWH()      // old-DB migration: reporter prompt gains the YesWeHack default structure (untouched defaults only, one-shot)
@@ -804,13 +805,14 @@ func (s *Server) reseedMainAgentPrompt() {
 }
 
 // reseedPlannerPrompt refreshes the planner prompt to the [current code default] -- the default body was condensed and refactored, "restraint" was downgraded
-// to dedup only, "depth over coverage" was added, a hard floor "if goals are unmet and no intent is running you must produce one" was added, and negative-conclusion review got an upper bound.
-// Bump the flag below (currently v2) on every substantive default change so existing old DBs refresh once more. SeedPromptIfEmpty is first-insert only,
+// to dedup only, "depth over coverage" was added, a hard floor "if goals are unmet and no intent is running you must produce one" was added, negative-conclusion review got an upper bound,
+// and the 3-layer node contract was added (summary/hint text are single-line gists of at most 280 runes; longer detail goes in the detail field, fetched via node_detail).
+// Bump the flag below on every substantive default change so existing old DBs refresh once more. SeedPromptIfEmpty is first-insert only,
 // so an existing version in an old DB never gets it; version management [appends a new version] and switches to it (ResetPromptToDefault), and older versions
 // stay in history and are recoverable from version records if the user customized them. Guarded by a settings flag -> one-shot. Fresh DBs need nothing
 // (SeedPromptIfEmpty already seeded the latest default). Structurally identical to reseedGoalsPrompt.
 func (s *Server) reseedPlannerPrompt() {
-	const flag = "planner_prompt_compact_realistic_v2"
+	const flag = "planner_prompt_3layer_gist_v1" // bumped for the 3-layer gist contract paragraph (P3); supersedes planner_prompt_compact_realistic_v2
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -831,16 +833,17 @@ func (s *Server) reseedPlannerPrompt() {
 		log.Printf("[prompts] failed to reseed planner prompt to the new default: %v", err)
 		return
 	}
-	log.Printf("[prompts] appended a new default version of the planner prompt (condensed refactor + restraint downgraded to dedup + depth first + bounded negative review, one-shot)")
+	log.Printf("[prompts] appended a new default version of the planner prompt (3-layer gist contract: single-line summary/hint gist ≤280 runes, detail via node_detail, one-shot)")
 }
 
 // reseedWorkerPrompt refreshes the worker prompt to the [current code default] -- in the default body the record_fact section dropped the whole sentence
 // about "for negative conclusions write an observation plus a tentative reading", and decoupled confidence (observed/inferred) from "whether this intent's means are exhausted" (both misled the planner),
-// while tightening the facts array to the rare exception of "fully independent items that cannot be merged". The flag is bumped to v3 so existing old DBs refresh once more.
+// while tightening the facts array to the rare exception of "fully independent items that cannot be merged", and stating the 3-layer node contract
+// (every gist is a single line of at most 280 runes; the full expansion goes in detail and is fetched via node_detail). The flag below is bumped so existing old DBs refresh once more.
 // SeedPromptIfEmpty is first-insert only, so an existing version in an old DB never gets it; version management [appends a new version] and switches to it; older versions stay recoverable in history.
 // Guarded by a settings flag -> one-shot. Fresh DBs need nothing. Structurally identical to reseedGoalsPrompt.
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_four_rung_v1"
+	const flag = "worker_prompt_3layer_gist_v1" // bumped for the 3-layer gist contract paragraph (P3); supersedes worker_prompt_four_rung_v1
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -861,7 +864,7 @@ func (s *Server) reseedWorkerPrompt() {
 		log.Printf("[prompts] failed to reseed worker prompt to the new default: %v", err)
 		return
 	}
-	log.Printf("[prompts] appended a new default version of the worker prompt (context lookup narrowed to list_assets/list_findings, dropping list_facts/node_detail/asset_neighbors, one-shot)")
+	log.Printf("[prompts] appended a new default version of the worker prompt (3-layer gist contract: single-line gist ≤280 runes, full expansion in detail fetched via node_detail, one-shot)")
 }
 
 // reporterToolCallMessage must unconditionally require reading get_finding_traffic once before writing the report.
