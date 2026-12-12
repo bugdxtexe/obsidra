@@ -135,7 +135,6 @@ class Obsidra:
             "description": description,
             "goal": goal,
             "timeout_seconds": timeout_s,
-            "seed_first_intent": True,
         })
 
     def task(self, task_id):
@@ -220,7 +219,6 @@ def build_task_payload(args, targets, version):
         # task itself gets the full hard window so a late breakthrough is
         # not strangled by the task's own timeout.
         "timeout_seconds": (args.max_minutes + grace) * 60,
-        "seed_first_intent": True,
     }
 
 

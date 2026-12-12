@@ -47,7 +47,7 @@ python3 bench/blackboxarena_eval.py run \
    description (lab context + in-scope addresses), goal with explicit
    CONSTRAINTS block (scope lock to the card addresses, flag order/format,
    proof-recording rule, decoy warning, rate courtesy, own-accounts-only),
-   timeout, seed intent:
+   timeout (no seed intent: the planner decomposes the goal itself):
    `python3 bench/blackboxarena_eval.py run … --dry-run`
 3. Run the driver **immediately** with the card’s address(es)
    (`--also-host` for additional listed hostnames). Measurement window is
