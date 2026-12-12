@@ -332,3 +332,77 @@ myapp://command?action=exec&cmd=calc
 6. Test custom protocol handlers with fuzzed URLs — they're rarely security-tested
 7. The update mechanism is the highest-value target — compromise updates, compromise all users
 8. Electron version matters enormously — each major version changes the security defaults (Electron 5: nodeIntegration default=false; Electron 12: contextIsolation default=true; Electron 28: sandbox default=true)
+
+## Protocol-Handler Desktop Translation
+
+Sections 4 and 8 above cover the handler itself (custom-protocol path traversal,
+argument injection, `shell.openExternal()` scheme checks). This section covers the
+finding around the handler: a URI scheme is OS dispatch, and the browser's
+application-launch prompt is why programmes price web-only handler injection Low.
+That pricing belongs to the browser client, not the input. The same stored link
+often renders in a desktop, Electron, or WebView2 companion that launches without
+asking. Source skill: `hunt-protocol-handler-desktop` (bb-mindsets); registries,
+wrapper defaults, and payout norms there are per-build facts, never constants.
+
+**Gate Zero (step 0, kept from the source skill):** written scope covering the web
+surface **and each companion client** to be tested. Web-only scope fails this gate —
+stop and get the client added in writing. Plant links only in owned
+accounts/documents; run launch proofs only on an owned lab profile/machine. Never
+fire a command- or connect-class handler at a third party.
+
+### Link-input classification (before payload work)
+
+Probe every link/URL input with a benign non-web scheme and classify the result:
+
+- **Dead** — not clickable: an allowlist exists. Record it; do not payload.
+- **Stripped/downgraded** — partial allowlist: fuzz for missed schemes before
+  escalating.
+- **Fully clickable as typed** — arbitrary protocol injection: escalate to the
+  inventory and translation proof below.
+
+Clickable does not equal execution: with no demonstrated per-client launch there is
+no finding, and a calculator-pop proves launch, not compromise.
+
+### Handler inventory, tiered by consequence
+
+Inventory the handlers registered on the lab profile, tiered by consequence:
+**launch**, **file-delivery**, or **command/connect**. Tier from a realistic victim
+profile, not a stripped lab rig alone — the victim's installed set is the payload
+library, and a bare rig understates the typical tier.
+
+### Client-sync mapping
+
+Map where the stored link renders — web, desktop, chat, documents, AI output — and
+each client's launch policy: prompt versus silent, including delayed auto-open.
+Stored links that sync web-to-desktop and open silently (or after a delay) are the
+translation seam; which stored field reaches which client is the question.
+
+### Wrapper-sink audit
+
+Check whether stored links reach external-open/navigation handlers in the Electron,
+WebView2, or native wrapper. Untrusted input at those sinks is documented
+arbitrary-command territory, and wrapper teams routinely miss the framework
+guidance. This complements, and does not repeat, the `shell.openExternal()` scheme
+test in Phase 3 above.
+
+### Same-payload translation proof
+
+One payload, both clients: the browser prompt is the negative control, the desktop
+launch on your owned profile/listener is the impact. Use the least harmful handler
+that proves the tier and stop at listener evidence. Per-client pricing must be
+demonstrated this way (browser prompt beside desktop launch, same payload); without
+the companion leg, expect the web Low rating to stand.
+
+### Reporting, retest discipline, and artefacts
+
+Price clients separately in the report. Recommend a scheme allowlist plus
+wrapper-sink discipline (blocklists decay as new handlers ship), and retest the
+same input after every patch — incomplete allowlist fixes are findings themselves;
+a patch leaving sibling schemes clickable is still open. Pin client/OS versions on
+every artefact and re-derive the registry, prompt policies, and wrapper defaults
+per engagement and build. Produce `link-inputs.md`, `classification.md`,
+`handler-inventory.md`, `client-sync-map.md`, `wrapper-sinks.md`,
+`translation-proof.md` (same payload, both clients, pinned builds), and
+`report-draft.md` with per-client pricing. If every input is dead/stripped with no
+fuzzable gap, or every in-scope client prompts, record the negatives and close as a
+hardening note at most — never inflate a launch prompt into remote code execution.

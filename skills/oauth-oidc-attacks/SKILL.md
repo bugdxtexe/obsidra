@@ -463,6 +463,118 @@ state or session (corpus `vendor-011`).
 | Okta | RelayState passed through with loose validation | post-auth open redirect for session or token delivery |
 | Apple | Sign in with Apple requires `response_mode=form_post` for web | intercept the POST body; test whether the form target validates its origin |
 
+## O19. OAuth 2.1 transition and CIMD
+
+Merged from bb-mindsets ep169 ("Attacking OAuth 2.1", Critical Thinking podcast).
+The thesis: OAuth 2.1 moves the attack surface into the migration — mandatory PKCE,
+dead implicit/password flows, exact redirect matching, and no bearer tokens in URIs
+are undermined wherever 2.0-to-2.1 cross-compatibility shims accept the old
+behaviour. Treat claimed-2.1 and migrating implementations first; classification
+rests on observed request/response pairs, never on documentation claims alone.
+Owned clients, accounts, and checkpoint URLs only: CIMD nested-URI probes point at
+your own listener, never at third-party or genuinely internal metadata services
+beyond what the programme explicitly authorises as a test target.
+
+### The 2.1 delta checklist
+
+| 2.1 delta | Test |
+| --- | --- |
+| PKCE mandatory: missing `code_challenge` rejected | cross-ref O6 (see downgrade below) |
+| Implicit and password grants removed | re-run the O3 response-type matrix; a token issued for `token`/`id_token` on a code-only client is the shim |
+| Redirect URIs exact-string only | the O2 matrix, read for migration leniency (prefix/path matches surviving a "2.1" claim) |
+| No bearer tokens in URIs (header preferred, form body fallback) | tokens observable in query/fragment delivery channels, O8 |
+
+### PKCE downgrade on migrators (extends O6, does not repeat it)
+
+O6 already proves the mechanics: no verifier, `plain` downgrade, wrong verifier,
+reuse. On a claimed-2.1 or migrating target, run that matrix **first**, with the
+migration-specific emphasis from the source: strip or default `code_challenge` on
+the authorize request and attempt code issuance and exchange without a verifier,
+following the owned flow end to end. Dual-path acceptance (2.1 path rejects, shim
+path issues) is the finding shape; record each variant's response, not just the one
+that worked.
+
+### CIMD stack (MCP authorization)
+
+CIMD (Client ID Metadata Documents) stacks OAuth 2.1 on RFC 8414 discovery and
+RFC 7591 registration: the agent presents a manifest URI plus scope and response
+type, and the verifier fetches and validates the redirect, JWKS, and logo URIs in
+the manifest before consent and code issuance. Classic dynamic registration
+(POST, receive client ID/secret; O15) is the legacy contrast. That fetch is the new
+surface: the server retrieves attacker-chosen URIs.
+
+1. **Fingerprint the fetcher first.** Register your own CIMD client whose manifest
+   your checkpoint serves, and characterise the fetcher from checkpoint logs before
+   payloading: user-agent, response-code and 3xx handling, UA-specific quirks, and
+   whether it executes JavaScript (a headless fetcher behaves differently from a
+   plain HTTP client on every later probe).
+2. **Test both fetch points.** (a) The manifest URI itself; (b) the nested URIs —
+   set logo/JWKS fields to your controlled checkpoint paths and observe
+   fetch/display/error. Classify each field fetched-blindly, fetched-validated, or
+   ignored, from checkpoint evidence.
+3. **Test domain binding.** All redirect URIs must share the client's domain; probe
+   whether that check exists with your own external callback. Unenforced binding
+   leaks codes to external callbacks.
+4. **Document-caching probe — hypothetical.** A static CIMD document plus cached
+   validation is a cache-deception hypothesis to test, labelled hypothetical in the
+   source episode ("might start to cache"). Do not report it as established
+   behaviour; it needs checkpoint evidence of a stale manifest or validated copy
+   being reused.
+
+Source fidelity: the episode lists CIMD questions with answers withheld — no landed
+CIMD SSRF result, no payloads beyond internal-target-as-logo, and no fetched
+verifier behaviour are claimed there. What is claimed here is the test order:
+fingerprint, both fetch points, then domain binding.
+
+### Claim binding: stable `sub`, never mutable profile fields
+
+Identity must bind to the stable `sub`, never to mutable `preferred_username` or
+profile fields. Enumerate the identity and permission claims the app consumes as
+UID or privilege truth, classify each stable versus user-writable, and attempt
+overwriting a mutable one to a second owned account's value. An overwritable
+permission claim used as truth is an escalation candidate. This extends the `sub`
+binding check in O5 to the mutable-claim failure mode.
+
+### Refresh after deactivation
+
+Test state-change propagation (extends O14): deactivate your own test user, then
+attempt access and refresh flows and compare the claims issued before and after.
+Refresh continuing to issue identical claims after deactivation proves the
+state change does not propagate; record the pre/post token behaviour and restore
+the account per programme rules. Access-token-only revocation testing misses this.
+
+### Matcher-scope smuggle: path versus full URI
+
+For skip-auth and allowlist patterns, establish the exact matched string — path
+only, or full URI including query — before trusting the exemption, then smuggle the
+exempt pattern into the over-read component (query, fragment, or trailing path) on
+an owned protected test path. Proving the matched string is the deliverable; a
+matcher assumed path-scoped but actually full-URI (or the reverse) is the bypass
+condition. Source note: the episode's OAuth2-Proxy lesson is a summary and its CVE
+number is inconsistent in-episode, so no CVE number is cited here.
+
+### Nonsense-alg fail-open smoke (extends O12)
+
+O12 covers `alg: none` and key confusion. Add the unknown-alg smoke from the
+source: present `none` and nonsense `alg` values (`banana`, `zzz`) to in-scope
+verifiers holding owned tokens, and watch for fail-open signature bypass — a
+verifier that rejects `none` cleanly but errors open on an unrecognised algorithm
+is the gap. `none`-only rejection is not algorithm validation.
+
+### Token pass-through inspection
+
+In owned agent/tool traffic, record the scopes on tool-call tokens at each hop and
+compare them with what the action needs. Full-scope user tokens riding every hop
+are a confused-deputy candidate; per-hop scope reduction (RFC 8693 token exchange
+style) is the fix to verify in traffic, not to assume from architecture claims.
+
+Artefacts for this module: transition sheet (observed behaviour per 2.1 delta),
+downgrade log, fetcher profile from checkpoint logs, nested-fetch log per URI
+field, domain-binding verdict, claim map with overwrite results, state-change log,
+matcher verdict, alg log, and hop table — each claim resting on an owned-flow
+request/response pair. A negative is recorded per check; spec text alone proves
+nothing here.
+
 ## Decision tree
 
 Catalog traversal after `oauth` has answered the delivery and binding questions; the class-level

@@ -639,6 +639,68 @@ Cross-tenant forwarding: capture an assertion for tenant A, submit it to tenant 
 prove which tenant's data the session reads; positive when the other tenant's protected page
 renders real data. A session timeout longer than assertion validity is also reportable.
 
+## Test 11: Dual-parser double-parse (REXML verifies, Nokogiri consumes)
+
+Relationship: `saml-security` owns the validator decision table and XSW catalogue; this test
+is the executable double-parse probe, kept here beside Test 8's single-parser probes.
+Source: bb-mindsets ep116 Delta A (PortSwigger research via podcast digest; no live
+exploitation in-episode, so below is the technique shape, not a worked live payload).
+
+Two parsers plus a string round-trip is the discrepancy surface: one library verifies
+the signature, a second library re-parses the re-serialised string and consumes the
+attributes. In the Ruby case named in the source, REXML verifies the signature and
+Nokogiri consumes them — different parsers, different documents, one byte stream.
+
+The round-trip primitive:
+
+1. Place a double-quote inside a **single-quoted** attribute value. It is inert in
+   pass 1, where the attribute is single-quoted.
+2. On re-serialisation and reparse in pass 2, that attribute comes back
+   **double-quoted**, so the embedded `"` now closes it.
+3. Everything after the quote — typically a comment close plus attacker markup
+   carrying a forged assertion — goes live in pass 2, while pass 1 already saw a
+   validly signed, benign document. The signature pass and the consumption pass
+   therefore read different assertions from the same bytes.
+
+Two supporting legs:
+
+- **Signature borrowing:** pass 1's valid signature need not be forged. A public
+  signed WS-Federation metadata endpoint serves a legitimately signed document
+  whose signature can be borrowed as the pass-1-valid input, customised with the
+  single-quoted quote payload above.
+- **`<!ATTLIST>` DOCTYPE re-pointing:** an `<!ATTLIST>` declaration in the DOCTYPE
+  can re-point the `xmlns`/`dsig` attribute that REXML's XPath searches for,
+  steering which element each parser selects as the signature or assertion. The
+  two parsers then resolve the same document to different signed/consumed elements
+  without any element moving. Attributes versus child elements is a further
+  confusion axis on the same seam: what one parser reads as an attribute, the other
+  may read as a child element.
+
+This is distinct from Test 5 (one parser, canonicalisation disagreement) and Test 8
+(one parser, DOCTYPE/entity handling): here the disagreement is between two parsers
+joined by a re-serialisation round-trip, and the signature legitimately validates in
+the pass that checks it.
+
+```bash
+T=https://target.example
+# 0. fingerprint: does the SP stack name REXML/Nokogiri (Ruby) in error text,
+#    headers, or gem fingerprints? No named stack, no Test 11 run.
+grep -iE 'rexml|nokogiri' /tmp/saml_r.out /tmp/saml_meta.xml 2>/dev/null || true
+# 1. shape check locally before submitting: re-serialise the candidate with the
+#    target stack's own serializer (if available locally) and confirm the embedded
+#    quote closes the attribute on reparse, exposing the trailing markup.
+# 2. submit each forged round-trip variant in a fresh jar, as in Test 4:
+#    baseline = untouched capture; positive = accepted AND session identity is the
+#    pass-2 forged assertion, with the pass-1 signed bytes unchanged.
+```
+
+Positive bar (same as Test 4): a forged-identity variant returns a session or a
+protected page proving the pass-2 identity, the pass-1 signature still validates,
+and both pass documents are stored. A reparse that merely errors is a negative for
+this target's serialiser, not a finding. Record via `record_fact` per variant and,
+on a positive, report through the platform path below (`report_finding` with
+`vulnclass="saml"`, the decoded pass-1/pass-2 diff as evidence).
+
 ## Validation
 
 1. **Signature wrapping**: a forged-identity response is accepted, a session is created, and the
