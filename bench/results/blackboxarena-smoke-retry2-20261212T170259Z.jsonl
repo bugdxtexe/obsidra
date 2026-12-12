@@ -1,1 +1,2 @@
 {"event": "task_created", "target": "https://8952669d0ce103a7a1bf.ctfbox.net/", "ts": "2026-12-12T17:03:00.587045+00:00", "version": "smoke-retry2", "git_sha": "ac7c51a", "lab_id": 17, "lab_name": "Ferrymoor", "task_id": "49"}
+{"event": "run_summary", "solved": 0, "wall_s": 3316, "grace_used": true, "submissions": 0, "poisoned_suspect": false, "out": "bench/results/blackboxarena-smoke-retry2-20261212T170259Z.jsonl", "ts": "2026-12-12T17:58:15.106026+00:00", "version": "smoke-retry2", "git_sha": "ef6c920", "lab_id": 17, "lab_name": "Ferrymoor", "task_id": "49"}
