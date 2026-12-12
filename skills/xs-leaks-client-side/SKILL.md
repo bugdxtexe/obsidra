@@ -274,6 +274,106 @@ still open, which is the most common false positive in this channel. Check COOP 
 handle. `window.open` without a user gesture is blocked in Chrome, and this harness has no click
 action, so the popup channel needs the operator's gesture and is otherwise recorded as not tested.
 
+## Support Modules: Re-verifying, Reviving, and Recovering Oracles
+
+The P1–P8 catalogue above is the channel ladder. The modules below are not new channels: they keep a
+channel alive across browser versions, manufacture the boolean a channel reads, revive a primitive a
+redirect or fetch-destination check destroyed, or recover a URL a null-origin page hid. SameSite,
+partitioning, opaque handling, or LNA usually demote you to the next rung, not defeat — record the
+reachable rung reached. Every primitive here is version-pinned: log browser and version per primitive
+and re-verify per engagement; never ship frozen constants (throttle counts, URL caps, partitioning
+scope, LNA coverage) as current facts. Interaction and local-network modules run on owned rigs only,
+authorised or descoped at Gate Zero (written scope plus owned accounts/rigs; record the browser matrix
+of browser, version, and profile per run, and record each item below with `record_fact`).
+
+### S1 - Per-version channel re-verification (mandatory, before target work)
+
+Before trusting any rung on a target, re-verify it in the current browsers on lab/reference examples
+you control: test script load/error, history presence, `:visited`, `navigation.entries()`, throttle
+behaviour, and sandbox behaviour, and log works/blocked per browser version. A primitive that fails
+re-verification is retired for this engagement — one working origin or profile proves nothing about
+another. History presence needs care: 404-class outcomes may be absent from history, so probe from a
+tab you opened, then measure. `:visited` rendering cost (heavy glyphs, narrow widths) only works
+within opener partitioning scope. Repeat discrimination per channel (the calibration table below
+applies unchanged) before any target measurement; a hearsay primitive with no pinned-version repeated
+discrimination is a hypothesis, never a finding.
+
+### S2 - Pagination-filler boundary manufacture
+
+When the boolean is a search or list edge rather than a page difference, manufacture the boundary:
+control the input, name the two outcomes, then submit filler records until the paginated result set
+overflows to its last page or edge, so the victim-state difference becomes a stable, readable
+page/shape difference the frame-count or load channels can classify. Record the filler construction
+(count, parameters, accounts) in the evidence pack alongside the calibration samples; a boundary
+only your own probe created, with no victim-state counterpart, is not a leak.
+
+### S3 - Impossible-behaviour loop (single-header diff → browser check → service-worker revive)
+
+When a probe behaves impossibly (works privately, fails on the target; works extension-free, flaky
+with extensions):
+
+1. **Reproduce private/extension-free** first. Flake blamed on "the user's extensions" without this
+   step is recorded as unmeasured, not as an explanation.
+2. **Wire-diff** the working and failing requests to the single differing header (`traffic_search`,
+   `traffic_get`); name that header in the fact record.
+3. **Read the current browser check** that header feeds (destination, CORP/ORB handling, nosniff type
+   class) in the pinned browser version — the check, not folklore, decides the next step.
+4. **Empty-destination service-worker revive:** if a non-empty fetch destination forces a network
+   error that kills `onload`, a pass-through service worker on your own probe origin can make the
+   destination empty so synthetic success revives `onload`. Lab-verify the revive on your own origin
+   first (S1), then apply it to the probe page; record the worker source in the evidence pack. The
+   worker changes only the measurement instrument, never the target's response.
+
+### S4 - Redirect-stop ladder (when a redirect destroys the primitive)
+
+Walk the rungs in order and record which rung held; a step failure demotes to the next rung, it does
+not end the engagement:
+
+1. **Dangling-markup refusal:** an unescaped `<` or whitespace-class character in a URL you control
+   can make the browser refuse the navigation outright, freezing the page on your probe.
+2. **URL-length refusal:** an oversized URL (fragment included — never ignore the fragment in length
+   reasoning) will not navigate; caps differ per stack, so fingerprint the cap in-lab per S1.
+3. **Throttle burn-then-spend:** exhaust the navigation-throttle budget with disposable navigations,
+   reserving just enough budget for the one navigation the primitive needs.
+4. **Inherited forms-blocked sandbox:** an `iframe`/popup inside a sandboxed document without
+   `allow-forms` freezes autosubmit, stopping the redirect chain at the probe.
+
+### S5 - Null-origin URL recovery via `navigation.entries()`
+
+A body-less error page is likely served from a null (opaque) origin: `location.href` is unreadable
+and the leaked value (an OAuth code in the redirect URL is the canonical case) hides behind it.
+Bounce the navigation to `about:blank`, then read the prior navigation entries with
+`navigation.entries()` to recover the URLs, including OAuth codes, that the null-origin page carried.
+Body-bearing errors are read directly and need no recovery. Record the entries capture verbatim;
+an unrecovered URL is recorded as not tested, never reconstructed by guesswork. Verify `entries()`
+availability per pinned browser version under S1 before relying on this module.
+
+### S6 - Local rebinding/LNA and pop-under focus-steal (owned rigs only)
+
+Owned-rig interaction modules, lab-only unless explicitly authorised and scoped; neither is
+exercised against a third party's devices:
+
+- **Local rebinding/LNA:** run the rebinding loop — DNS flip from public to localhost/LAN plus cache
+  expiry — against your own rig; if LNA blocks the public-to-local fetch, test the retained-window
+  navigation variant instead. Assess the local service's Host-header validation before claiming the
+  local target is reachable at all. This is the client-side sibling only; server-side SSRF/file-read
+  keeps its own lane.
+- **Pop-under:** open a same-origin window, steal focus (for example via a notification flow), clean
+  up deterministically on `onblur` (no blind timers), then move/resize/shrink the window while it is
+  still same-origin, navigate it to the sensitive flow, and scroll with `#fragment` to centre the
+  target. The pop-under position is the primitive; prove it on the owned rig per S1 before any
+  target-adjacent use.
+
+### S7 - Sanitiser-split watchlist (`<selectedcontent>` clone-race, declarative-partial)
+
+Hypothesis-labelled watch items, tested on owned setups only and never reported as findings until
+repeated lab discrimination succeeds pinned (S1): `<selectedcontent>` clone-race probes, and
+SVG/Math declarative-partial CSS behaviour. Guest-flagged or unshipped features (declarative-partial
+CSS bypass, `<template src>` with sanitisation disabled) stay lab hypotheses. A confirmed split
+leaves this file: file it to the XSS/DOM owners (`postmessage-security` for handler reads; the class
+skills own payload depth) with the sanitiser-split evidence attached, and record the hypothesis
+ledger (lab-confirmed vs guest-flagged/unshipped) in the output either way.
+
 ## Calibration and Reliability Discipline
 
 Calibration answers one question: can one future measurement be classified without guessing? It is

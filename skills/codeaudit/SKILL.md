@@ -14,6 +14,14 @@ Never report findings in, and never trace through: test code, build and packagin
 
 **Exception**: security-relevant infrastructure configuration checked into the repository IS in scope when it affects the application's security assumptions (reverse proxy and nginx directives, trust proxy settings, header forwarding, TLS termination, CORS policy). A directive that promotes a normally trusted value to attacker-controllable is a deployed vulnerability, not an operational note.
 
+## Artefact acquisition ladder (before Phase 1)
+
+Acquire the strongest lawful artefact you can hold, in this order, and exhaust each rung before dropping the target: (1) **images** — the vendor Docker/cloud image actually deployed, not a look-alike repo checkout; (2) **artefacts/maps** — the published package plus its shipped source maps and build artefacts (check package registries, not only GitHub); (3) **reversing** — authorised decompilation of what remains. Record provenance per artefact (source, digest/commit, package and dependency versions) and pin that record at audit start; re-verify the pin per engagement, never carry frozen version constants between audits. Lawfully held code only: open source, vendor images, published packages, authorised decompilation, or your own trial instance. Unauthorised or non-public code is out of bounds, and third-party secrets found in code are log-and-report only. State the goal and entry constraint up front (for example pre-auth vs post-auth) — the goal picks the entry route, and goal-free opening is a red flag.
+
+## Run locally, debugger before audit
+
+Reading-only review is deprecated. Get the artefact running locally first (agent-churn the install until it runs; owned accounts only in your instance), attach a debugger, and verify live-variable inspection at a sink before formal auditing begins. The local run is what turns a traced value into a proven one and supplies the PoC instance the PoC section below prefers. If the artefact genuinely cannot be run, fall back to static tracing only and label every claim unproven-at-runtime; a binary-only artefact bounds the audit by decompilation legibility — say which functions were readable.
+
 ## Phase 1: input inventory and partitioning
 
 Enumerate **every** user-controllable input: HTTP routes and their parameters, headers, cookies, request bodies, REST and RPC methods, queue and event consumers, CLI arguments, configuration and environment values read at request time, file uploads, import and export endpoints, webhooks and callbacks, scheduled jobs with externally influenced inputs. For each entry point record the handler file:line.
@@ -21,6 +29,8 @@ Enumerate **every** user-controllable input: HTTP routes and their parameters, h
 Partition a large codebase by module or subgraph and hunt each partition separately, but first build the **shared defense catalog**: middleware, auth wrappers, sanitizers, ORM base classes, framework validators. Every trace agent only sees its partition; Phase 2 verification always searches the whole codebase for these shared defenses.
 
 Write the inventory to the work dir as an artifact. Every input must end the audit with an explicit disposition (traced to a sink, tested and safe, eliminated with evidence). Candidates are hypotheses, not findings; the inventory is the completeness artifact that proves nothing was silently dropped.
+
+**Map first, layer zero.** Before sink hunting, build the architecture map: services/files graph, routes, and the **reverse-proxy rules** — layer zero: what the proxy walls off is a treasure map, because the walled-off routes mark where the developers believed danger lived. Read the proxy/middleware/decorator chain as auth holism (which layer actually enforces, and where enforcement is uneven), and inventory hidden servers (WebSocket, gRPC), boring unauthenticated routes (health, import/export, webhooks — routinely skipped, routinely reachable), and the third-party filter (vendored surface at the boundary only, per Scope rules). Flag legacy and non-main code paths as suspicious: they carry older assumptions, alternate sources per sink (legacy handlers, SMS, WebSocket, mass import), and controls applied unevenly. Trusting the router over the proxy, or sink-hunting before mapping, are both red flags.
 
 ## Phase 2: forward hunt, per vulnerability class
 
@@ -37,6 +47,20 @@ For each input, trace **forward** (entry point to sink), one vuln class at a tim
    - **Transitive caller search on every candidate sink**: grep all callers of the sink, then callers of callers, until entry points or exhaustion; every additional production path is a potential additional finding.
 3. Read the actual sink source before confirming anything; search output navigates, source read judges.
 
+**Rank sinks by complexity × capability.** Not every sink deserves equal time. Trace user input further than the developer realised it travelled (through parsing and serialisation into new contexts), and spend Phase 2 effort where hand-built complexity meets a powerful sink:
+
+| Sink (high → low priority) | Why it ranks there | Depth |
+| --- | --- | --- |
+| Hand-built SQL strings, config parsers | String concatenation under a query/config grammar the developer must guess perfectly | Trace every interpolation; check-to-sink distance and post-check mutation |
+| URL grammars, outbound fetch/redirect targets | Multiple parsers disagree on scheme/host; response body feeds downstream contexts | Follow through responses; enumerate response-mapper fields |
+| Hand-built JSON/XML, templates | Serialisation seams: the security layer and the app layer parse differently | Parser differentials at the security/app seam; alternate sources per sink |
+| Dynamic eval / dynamic calls from input | Input-selected execution paths multiply traces | Exhaust every input-selected branch; pivotal-control uniformity across routes/call sites |
+| Plain ORM/parameterised calls, fixed templates | Capability present but the framework carries the invariant | Trace once, confirm the shared defense, move on |
+
+Also sniff the landing context's nuances on every trace: URL grammars, config formats, template semantics, shell behaviour, absolute-path handling. Knowing the landing context better than the developer did is the white-box advantage — a control forgotten or applied unevenly is the find.
+
+**Pattern passes (once the forward hunt is mapped).** After per-input tracing, run horizontal passes the forward trace cannot see: parser differentials at the security/app seam; check-to-sink distance plus post-check mutation (a value validated, then rewritten before the sink); alternate sources per sink (legacy handler, SMS, WebSocket, mass import reaching the same sink); dependency spot-checks (tiny or suspicious dependencies, where the programme pays for them); and pivotal-control uniformity — the same auth/predicate control read at every route and call site, because uneven application is itself the candidate.
+
 ## Gates (a candidate must pass all three)
 
 1. **Reachable** in production (route registration is not reachability; dev-only guards in the handler's own source remove reachability).
@@ -51,6 +75,10 @@ A candidate failing any gate is a hardening note, never a finding. Comment and n
 - An elimination cites the file:line of the defense, type constraint, or non-attacker origin that kills it. No citation, no elimination.
 - Do not merge candidates: different entry points, parameters, or attacker privilege levels are separate findings even in one chain.
 - A sink is only cleared when **all** its call sites are checked; a property is only server-controlled when **all** its writers are.
+
+## Gadgets and chains: the human composes
+
+During the pitfall sweep (casing, Unicode normalisation, non-global replace, bad regex, encodings, incomplete blocklists, truthy/typing variance, inconsistent auth sources, custom sanitisers — instrument or fuzz each, never glance at a replace/regex), a partial sanitiser bypass is a **gadget, not a compromise**. Log gadgets in a gadget-memory artifact in the work dir (sink, exact input shape, file:line anchors, what it does and does not give you) and let a human compose the chain from inventoried gadgets. The auditor's job is the inventory plus locally proven primitives; inventing reachability — assuming a proxy or middleware will not wall a traced sink off — is barred. Prove locally first, then hand the chain to the owning vulnerability-class guidance and the standing adversarial gate for production reproduction. Report `report_finding` only for chains that pass all three gates below as composed, each with its PoC and proof basis.
 
 ## PoC and measured impact
 

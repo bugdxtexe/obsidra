@@ -10,6 +10,14 @@ depends_on: []
 
 Browser extensions run with elevated privileges in every page the user visits. A vulnerable extension is cross-site scripting in every domain simultaneously. Extensions bridge the gap between web application vulnerabilities and native code execution with the user's OS-level permissions.
 
+## Gate Zero and MV3 Framing
+
+**Gate Zero (step 0, before any probing):** written scope naming the extension — a store listing is not authorisation, and vendor-website-only scope fails Gate Zero (stop). Work only in an owned browser profile, on owned pages and accounts; pin the extension version, manifest version, and browser version, and record descopes in writing. **Malicious-extension installation is authorised-only and default-descope:** without explicit written authorisation do not pursue it; the authorised path runs only in your own lab profile, with complexity scored honestly.
+
+**MV3-CSP pivots-only framing:** Manifest V3 CSP forbids script execution in the extension origin, so extension-origin XSS is never claimed. Payable bugs are pivots: you control one side of a trust boundary (an attacker page, a legitimate page input, a web-accessible extension page, an external sender) and prove the privileged consequence that pivot carries — a legitimate-page effect, a sensitive click, cookie/token access, or an authenticated fetch. Every claim is labelled **MV3/Chrome scope** and version-pinned at use time; MV2, Firefox, or a new Chrome version requires re-verification of the channel assumptions first, never frozen episode-era constants.
+
+> **Usage-boundary note (conflict resolved):** the bb-mindsets source for this merge quarantines isolated-world bypass techniques as lab-only, while this skill retains them in class 5 below. Resolution: the Obsidra content stays, but lab-only primitives must be labelled as such in reports and hypothesis logs — never claimed as proven against production. Withheld/untested primitives (isolated-world bypass, history-timing, shadow-handle recovery) are lab hypotheses, not reportable findings, until re-proven on the pinned MV3/Chrome target.
+
 ## Attack Surface
 
 ### Extension Architecture
@@ -226,6 +234,38 @@ If the native messaging host has vulnerabilities:
 - The extension sends attacker-controlled data to the native app
 - Native app processes it unsafely → RCE
 
+## Privilege-Pivot Techniques
+
+Extensions are privileged yet locked down: the payable pattern is a pivot through a boundary the extension itself bent — what it injects into attacker pages, trusts from page JS, exposes as web-accessible, or lets other origins say to its service worker. Map the boundary first (page ↔ injected script ↔ content script ↔ service worker; web ↔ extension page; external sender ↔ service worker), then pick the scenario that matches the channel. Manifest-only auditing misses dynamic injection, pass-through forwarding, and account-connected fetch bends.
+
+**Pass-through forwarding flag.** When tracing message flow, flag any path where the background/service worker forwards a page-supplied request onward to a backend (fetch with the account's credentials, a proxy to an internal API) without re-validating the operation. The pivot is then backend-reachable from a page context: prove the privileged consequence (authenticated fetch returns data or performs the action), not merely that forwarding exists. This is the first symptom to hunt in Phase 3 message-protocol testing.
+
+### Attacker-page scenario
+
+Classify the extension's UI exposure on the attacker page (raw DOM / shadow DOM / iframe), then:
+
+- **Direct click/read:** if the injected UI is reachable, drive it directly and record what the genuine interaction does.
+- **`isTrusted` / restyle-clickjack workaround:** extensions commonly gate actions on `event.isTrusted` or on the click landing on their own element. A synthetic event fails that check, but restyling/clickjacking the attacker page so a *genuine* user click lands on the target control satisfies it — the pivot is the sensitive click performed in the victim's real session, carried out under the extension's privilege. Prove it with that genuine click, never with a forged event claimed as equivalent.
+- **Forged messages with poisoned `detail`:** forged events/postMessages carrying an attacker-set payload are only a finding if the extension then acts on the poisoned value through a privileged API — trace the value to the sink before claiming impact.
+- **Predicate-summoning:** satisfy the dynamic-injection predicates (URL regex, DOM markers) that cause the extension to inject its script into the page in the first place. Match patterns are custom syntax, not regex — read them literally. Summoning the script you then exploit is part of the proof chain; record the predicate that fired.
+
+### Legitimate-page scenario
+
+Hunt universal inputs — the page URL/location and `postMessage` (including click-registered listeners) — flowing into content-script sinks on sites you do not control, and review the content script as included-JS surface: every page-supplied value it reads (DOM values, named elements, globals) is an input to its privileged actions. The proof is a legitimate-page effect (the extension performs a privileged action because a third-party page shaped its inputs), which is exactly the pivot the MV3 framing requires.
+
+### Extension-page scenario
+
+Build a reachability inventory of extension pages, then test:
+
+- **Redirect inheritance:** a web-accessible page that redirects (or is navigable into) a non-accessible sensitive extension page inherits more trust than intended — map the full chain from the web-accessible entry to the sensitive page and prove the sensitive page is reached with its privileges intact. Web-accessible is an entry point, not the impact.
+- **Stored HTML → CSS injection:** stored attacker HTML reaching an extension page can yield CSS injection (UI redressing, attribute-selector considerations) even where script execution is blocked by MV3 CSP. Claim the CSS effect that is proven; script execution is not required and must not be claimed.
+- **postMessage/hash handling:** only with a proven reference — a concrete handler, a concrete unprivileged sender, and a privileged consequence. Unexercised handlers are inventory, not findings.
+
+### Service-worker / external scenario
+
+- Pivot-only internal listeners: test `chrome.runtime` presence from owned, connectable origins using extension-ID addressing (`chrome.runtime.sendMessage(extId, …)`); a response proves the channel, then enumerate actions and validate sender checks as in class 1.
+- **Dead end — `runtime.Port` is not transferable to page JS.** Do not build a finding on transferring a `runtime.Port` to page context; it is an evidenced dead end. Use the message channel that actually exists and prove the consequence through it.
+
 ## Discovery and Enumeration
 
 ### Finding Extension IDs
@@ -335,6 +375,7 @@ From the web page, you can detect some extension behaviors:
 - **Data exfiltration**: Sensitive data leaked from extension storage to web page
 - **Privilege escalation**: Web page triggers extension API call outside intended scope
 - **Supply chain**: Extension update mechanism exploited
+- **Privilege pivot (MV3)**: a boundary crossing is proven end to end — predicate summoned, pass-through or redirect-inheritance chain walked, or a genuine click landed — and the pivoted legitimate-page/account effect is named. Extension-origin XSS is never the claim; lab-only primitives (see usage-boundary note) are labelled, not reported as production proofs
 
 ## Impact
 
@@ -355,3 +396,5 @@ From the web page, you can detect some extension behaviors:
 6. The extension's own options page (chrome-extension://{id}/options.html) often has the most functionality and least security attention
 7. Check for `unsafe-eval` in the extension's CSP — `eval()` in an extension context is RCE with all extension permissions
 8. Browser extension bugs are eligible for bug bounties at Google, Mozilla, Microsoft, and the extension developers themselves
+9. Under MV3, stop hunting for extension-origin XSS — hunt the pivot: pass-through forwarding, predicate-summoned injection, redirect inheritance, and genuine-click (`isTrusted`) workarounds. `runtime.Port` transfer to page JS is a dead end; do not spend the engagement on it
+10. Gate Zero first: written scope naming the extension plus an owned profile. A store listing is not authorisation, and the malicious-extension path is default-descope without explicit written authorisation
