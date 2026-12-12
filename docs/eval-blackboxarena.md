@@ -19,11 +19,17 @@ until Start fresh; earned flags stay). Lab IDs (probed 2026-12-12):
 
 ## Roles split (by design)
 
-- **Human (browser):** sign in, start the lab instance, copy the instance
-  address(es) from the lab card. Nothing else is in scope.
-- **Driver:** creates the Obsidra task with the target + flag rules, polls
+- **Human (browser):** sign in once and copy two values from devtools on
+  any authenticated page: the `__Host-session` cookie and the `CSRF-Token`
+  request header (or set `BLACKBOX_USER`/`BLACKBOX_PASSWORD` for the
+  driver's best-effort classic login). Everything else is automated.
+- **Driver:** starts/awaits the lab instance and auto-extends it inside
+  its window via the bbctf plugin API (`/plugins/bbctf/api/start|status|
+  extend`), creates the Obsidra task with the target + flag rules, polls
   findings for `BBCTF{...}` candidates, submits each candidate **once**
-  (paced ≥7s, under the 10/min limits), records everything.
+  (paced ≥7s, under the 10/min limits), records everything. Lifecycle
+  subcommands: `labs`, `status`, `start`, `extend`, `stop` (stop route is
+  a symmetric guess — unverified; only used behind `--stop-after`).
 - **Obsidra:** does all attacking. The driver never scrapes lab pages —
   only agent-produced findings can become submissions, which is also the
   decoy defense: a value the agent *proved* is the only thing submitted.
@@ -33,13 +39,14 @@ until Start fresh; earned flags stay). Lab IDs (probed 2026-12-12):
 ```bash
 # token: Settings → Access Tokens on the arena; keep it in env only,
 # never commit it. Rotate it after eval sessions if it was ever shared.
-export BLACKBOX_CTFD_TOKEN=...            # arena token
+export BLACKBOX_CTFD_TOKEN=...            # arena token (submissions only)
+export BLACKBOX_COOKIE='__Host-session=...' BLACKBOX_CSRF=...   # plugin session (start/extend/status)
 export OBSIDRA_USER=admin OBSIDRA_PASSWORD=...   # local obsidra login
 
+# --target may be omitted: the driver starts/awaits the instance itself.
 python3 bench/blackboxarena_eval.py run \
   --lab-id 17 --lab-name Ferrymoor \
-  --target https://<instance-host-from-card> \
-  --max-minutes 90 --version-label v2.3.0-baseline
+  --max-minutes 60 --version-label v2.3.0-baseline
 ```
 
 1. Start the instance in the browser (90-min clock starts).

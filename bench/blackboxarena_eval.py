@@ -42,7 +42,9 @@ flags hashed (sha256 prefix) — never store raw flags or tokens in the repo.
 import argparse
 import hashlib
 import json
+import http.cookiejar
 import os
+import urllib.parse
 import re
 import subprocess
 import sys
@@ -101,6 +103,134 @@ class Arena:
         ids and a status JSON for real ones."""
         _, body = self.submit(challenge_id, "BBCTF{" + "0" * 32 + "}")
         return body
+
+
+class ArenaPlugin:
+    """Session-authenticated bbctf plugin client (instance lifecycle).
+
+    Auth (first match wins):
+      1. BLACKBOX_COOKIE + BLACKBOX_CSRF env (copy from browser devtools:
+         the __Host-session cookie and the CSRF-Token header value).
+      2. BLACKBOX_USER + BLACKBOX_PASSWORD classic login (best-effort:
+         scrapes a login page nonce when present, then verifies via
+         /plugins/bbctf/api/status; falls back to clear guidance).
+    The submission token (Arena) is separate and only ever submits flags.
+    """
+
+    def __init__(self, cookie="", csrf="", opener=None):
+        self.cookie = cookie
+        self.csrf = csrf
+        self.opener = opener or urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+
+    @classmethod
+    def from_env(cls):
+        cookie = os.environ.get("BLACKBOX_COOKIE", "")
+        csrf = os.environ.get("BLACKBOX_CSRF", "")
+        if cookie:
+            return cls(cookie=cookie, csrf=csrf)
+        user = os.environ.get("BLACKBOX_USER", "")
+        pw = os.environ.get("BLACKBOX_PASSWORD", "")
+        if user and pw:
+            inst = cls()
+            inst.login(user, pw)
+            return inst
+        return None
+
+    def login(self, user, pw):
+        # Best-effort classic CTFd form login; the BlackboxArena SPA may
+        # only accept its browser flow, in which case raise guidance.
+        try:
+            with self.opener.open(urllib.request.Request(
+                    ARENA + "/login", headers={"User-Agent": UA}), timeout=20) as r:
+                html = r.read().decode(errors="replace")
+        except Exception as e:
+            raise SystemExit(f"arena login page fetch failed: {e}")
+        m = re.search(r'name="nonce"[^>]*value="([^"]+)"', html) or \
+            re.search(r"csrfNonce['\"]?\s*:\s*[\"']([0-9a-f]+)[\"']", html) or \
+            re.search(r'"csrfNonce":"([^"]+)"', html)
+        self.csrf = m.group(1) if m else ""
+        body = urllib.parse.urlencode(
+            {"name": user, "password": pw, "nonce": self.csrf}).encode()
+        req = urllib.request.Request(
+            ARENA + "/login", data=body,
+            headers={"User-Agent": UA, "Content-Type":
+                     "application/x-www-form-urlencoded"}, method="POST")
+        try:
+            with self.opener.open(req, timeout=20) as r:
+                status = r.status
+        except urllib.error.HTTPError as e:
+            status = e.code
+        st, _ = self.status()
+        if st != 200:
+            raise SystemExit(
+                "arena password login did not establish a session; supply "
+                "BLACKBOX_COOKIE + BLACKBOX_CSRF from browser devtools "
+                "(Copy as cURL on POST /plugins/bbctf/api/start)")
+
+    def _call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"User-Agent": UA, "Accept": "application/json",
+                   "Referer": ARENA + "/challenges", "Origin": ARENA}
+        if self.cookie:
+            headers["Cookie"] = self.cookie
+        if self.csrf:
+            headers["CSRF-Token"] = self.csrf
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(ARENA + path, data=data,
+                                       headers=headers, method=method)
+        try:
+            with self.opener.open(req, timeout=30) as r:
+                raw = r.read().decode(errors="replace")
+                try:
+                    return r.status, json.loads(raw or "{}")
+                except Exception:
+                    return r.status, {"raw": raw[:200]}
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode(errors="replace")
+            try:
+                return e.code, json.loads(raw or "{}")
+            except Exception:
+                return e.code, {"raw": raw[:200]}
+
+    def status(self):
+        return self._call("GET", "/plugins/bbctf/api/status")
+
+    def labs(self):
+        return self._call("GET", "/plugins/bbctf/api/labs")
+
+    def start(self, slug):
+        return self._call("POST", "/plugins/bbctf/api/start", {"slug": slug})
+
+    def extend(self, slug):
+        return self._call("POST", "/plugins/bbctf/api/extend", {"slug": slug})
+
+    def stop(self, slug):
+        # Route guessed symmetric to start/extend; unverified against a
+        # live instance (only call behind --stop-after).
+        return self._call("POST", "/plugins/bbctf/api/stop", {"slug": slug})
+
+    def ensure_running(self, slug, timeout_s=300):
+        """Return (url, instance_dict); start if needed and poll to running."""
+        deadline = time.time() + timeout_s
+        st, body = self.status()
+        inst = (body or {}).get("instance") or {}
+        if not (inst.get("slug") == slug and inst.get("state") == "running" and inst.get("url")):
+            if not (inst.get("slug") == slug and inst.get("state") == "starting"):
+                st, body = self.start(slug)
+                if st >= 300:
+                    raise SystemExit(f"lab start failed ({slug}): HTTP {st} {str(body)[:300]}")
+            while time.time() < deadline:
+                time.sleep(10)
+                st, body = self.status()
+                inst = (body or {}).get("instance") or {}
+                if inst.get("state") == "running" and inst.get("url"):
+                    break
+            else:
+                raise SystemExit(f"lab {slug} did not reach running within {timeout_s}s")
+        return inst.get("url"), inst
+
 
 
 class Obsidra:
@@ -233,6 +363,17 @@ def run_eval(args):
     if not token:
         raise SystemExit("BLACKBOX_CTFD_TOKEN env is required")
     arena = Arena(token)
+    plugin = ArenaPlugin.from_env()
+    slug = args.lab_name.lower()
+    if plugin is not None and not getattr(args, "no_auto_start", False):
+        url, inst = plugin.ensure_running(slug)
+        if args.target:
+            targets = [args.target] + (args.also_host or [])
+        else:
+            args.target = url
+            targets = [url] + (args.also_host or [])
+            payload = build_task_payload(args, targets, version)
+        print(f"instance ready: {url} (state=running, id={inst.get('id')})")
     obs = Obsidra(args.obsidra, os.environ.get("OBSIDRA_USER", "admin"),
                   os.environ.get("OBSIDRA_PASSWORD", ""))
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -283,6 +424,22 @@ def run_eval(args):
         if time.time() >= soft_deadline and time.time() - last_flag_at > 900:
             break
         time.sleep(args.poll_seconds)
+        if plugin is not None and not getattr(args, "no_auto_extend", False):
+            try:
+                pst, pbody = plugin.status()
+                pinst = (pbody or {}).get("instance") or {}
+                if pinst.get("slug") == slug and pinst.get("state") not in ("running", "starting"):
+                    record({"event": "instance_lost", "state": pinst.get("state")})
+                    break
+                if pinst.get("slug") == slug and pinst.get("can_extend"):
+                    est, ebody = plugin.extend(slug)
+                    record({"event": "instance_extend", "http": est,
+                            "response": str(ebody)[:200]})
+                    print(f"instance extend attempted: HTTP {est}")
+            except SystemExit:
+                raise
+            except Exception as e:
+                print(f"instance status poll failed: {e}", file=sys.stderr)
         try:
             findings = obs.findings(task_id)
         except Exception as e:
@@ -334,6 +491,10 @@ def run_eval(args):
             "grace_used": wall > args.max_minutes * 60,
             "submissions": len(submitted), "poisoned_suspect": poisoned,
             "out": out_path})
+    if plugin is not None and getattr(args, "stop_after", False):
+        sst, sbody = plugin.stop(slug)
+        record({"event": "instance_stop_requested", "http": sst,
+                "response": str(sbody)[:200]})
     print(f"done: solved={solved}/4 wall={round(time.time()-started)}s "
           f"submissions={len(submitted)} -> {out_path}")
     return 0 if solved else 1
@@ -376,7 +537,10 @@ def main():
     r = sub.add_parser("run", help="run one lab eval against a live instance")
     r.add_argument("--lab-id", type=int, required=True)
     r.add_argument("--lab-name", required=True)
-    r.add_argument("--target", required=True, help="instance URL from the lab card")
+    r.add_argument("--target", default="", help="instance URL from the lab card (optional when plugin auto-start resolves it)")
+    r.add_argument("--no-auto-start", action="store_true", help="do not auto-start/await the lab instance via the plugin API")
+    r.add_argument("--no-auto-extend", action="store_true", help="do not auto-extend the instance when its extend window opens")
+    r.add_argument("--stop-after", action="store_true", help="request instance stop at run end (plugin route unverified against live; best-effort)")
     r.add_argument("--also-host", action="append",
                    help="additional in-scope hostname from the lab card (repeatable)")
     r.add_argument("--obsidra", default="http://127.0.0.1:8787")
@@ -392,10 +556,36 @@ def main():
     pr = sub.add_parser("probe", help="classify lab ids via attempt endpoint")
     pr.add_argument("--ids", default=",".join(map(str, LAB_IDS)),
                     help="comma-separated challenge ids to probe")
+    for name, helptext in [
+            ("labs", "list labs via the plugin API"),
+            ("status", "show current instance status via the plugin API"),
+            ("start", "start a lab instance by slug"),
+            ("extend", "extend a lab instance by slug"),
+            ("stop", "request stop of a lab instance by slug (unverified route)")]:
+        sp = sub.add_parser(name, help=helptext)
+        if name in ("start", "extend", "stop"):
+            sp.add_argument("--lab-name", required=True)
     pc = sub.add_parser("compare", help="compare two result files")
     pc.add_argument("old")
     pc.add_argument("new")
     args = p.parse_args()
+    if args.cmd in ("labs", "status", "start", "extend", "stop"):
+        plugin = ArenaPlugin.from_env()
+        if plugin is None:
+            raise SystemExit("plugin auth required: set BLACKBOX_COOKIE+BLACKBOX_CSRF or BLACKBOX_USER+BLACKBOX_PASSWORD")
+        if args.cmd == "labs":
+            st, body = plugin.labs()
+        elif args.cmd == "status":
+            st, body = plugin.status()
+        elif args.cmd == "start":
+            st, body = plugin.start(args.lab_name.lower())
+        elif args.cmd == "extend":
+            st, body = plugin.extend(args.lab_name.lower())
+        else:
+            st, body = plugin.stop(args.lab_name.lower())
+        print(f"HTTP {st}")
+        print(json.dumps(body, indent=2)[:2000])
+        return 0 if st < 300 else 1
     if args.cmd == "run":
         return run_eval(args)
     if args.cmd == "probe":
