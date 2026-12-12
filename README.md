@@ -52,7 +52,7 @@ every name, host and finding in them is synthetic.
 
 ## Approval record details
 
-The global "approval records", the per-task "intercept approval" and the approval cards in chat all expand to show details. The layout follows a compact approval-detail pattern, reusing Obsidra components and theme:
+The global "approval records", the per-task "intercept approval" and the approval cards in chat all expand to show details, following a compact approval-detail pattern built from Obsidra components and theme.
 
 
 ## Asset sync
@@ -90,11 +90,11 @@ Once installed, open **http://localhost:8787** (the first visit goes to `/setup`
 git clone https://github.com/bugdotexedotcom/obsidra
 cd obsidra
 cp .env.example .env          # set POSTGRES_PASSWORD and optionally ANTHROPIC_API_KEY
-docker compose up -d          # pull the obsidra image + postgres
+docker compose up -d          # pull obsidra + postgres + docker-socket-proxy images
 # → http://localhost:8787
 ```
 
-The image already ships common tools (ripgrep/curl/vim/npm/nmap...); `./skills` and `./data` are persisted with bind mounts.
+The image already ships common tools (ripgrep/curl/vim/npm/nmap...). `./skills` is bind-mounted; runtime state (`data`, the signing keys and browser profiles) lives in the `obsidra-data` Docker named volume, not a `./data` bind mount. Postgres and the restricted Docker socket-proxy (below) are pinned by digest in `docker-compose.yml`, and the `obsidra` container reaches the Docker daemon only through that proxy — there is no direct host `docker.sock` mount by default.
 
 For remote MCP you can choose `http` (Streamable HTTP) or `sse` (legacy SSE) in system settings.
 A legacy SSE server usually uses `GET /sse` to open the event stream and then receives JSON-RPC
@@ -119,7 +119,7 @@ CGO_ENABLED=0 go build -tags embedui -o obsidra ./cmd/obsidra
 
 ```bash
 ./build.sh --release
-# output: dist/obsidra-0.3.3-*.zip
+# output: dist/obsidra-2.3.0-*.zip   (version from the git tag / OBSIDRA_BUILD_VERSION)
 ```
 
 UPX self-extracting binaries may be incompatible with some Linux kernels, virtualization environments or security policies, so UPX is off by default. Customize targets with `OBSIDRA_TARGETS`; pass `--upx` explicitly to shrink the binary further once the target runtime is known to be compatible:
@@ -133,7 +133,7 @@ OBSIDRA_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 
 ## Updating and upgrading
 
-> Upgrading only replaces the program, never the data: the Postgres data volume `pgdata`, `./data` (jwt.key / SQLite, etc.) and `./skills` are all preserved. **No manual database migration is needed** -- `obsidra` idempotently re-runs `schema.sql` on every start (with `ADD COLUMN` / `CREATE INDEX IF NOT EXISTS`), i.e. "restart is migration". Back up `./data` and the database before upgrading anyway.
+> Upgrading only replaces the program, never the data: the Postgres data volume `pgdata`, the `obsidra-data` volume (local binary: `./data` — signing keys under `.keys/`, traffic store, browser profiles) and `./skills` are all preserved. **No manual database migration is needed** -- `obsidra` idempotently re-runs `schema.sql` on every start (with `ADD COLUMN` / `CREATE INDEX IF NOT EXISTS`), i.e. "restart is migration". Back up the data volume (or `./data`) and the database before upgrading anyway.
 
 ### Option 1: one-command update script
 
@@ -151,7 +151,7 @@ The script first offers an optional `git pull` of the latest code, then lets you
 
 ```bash
 cd obsidra
-# pin a version: set OBSIDRA_TAG=v0.2.0 in .env; otherwise latest is used
+# pin a version: set OBSIDRA_TAG=v2.3.0 in .env; otherwise latest is used
 docker compose pull obsidra
 docker compose up -d obsidra     # restart on the new image -> schema migrates automatically
 docker image prune -f          # clean up old images (optional)
@@ -196,7 +196,9 @@ Optional: `OBSIDRA_LLM_PROVIDER` / `OBSIDRA_LLM_MODEL` / `OBSIDRA_LLM_BASE_URL` 
 
 **Concurrency**: the number of work agents per task is configured in "System settings" (default 3).
 
-**Common flags**: `./start.sh -addr :8787 -proxy :8788` (`-addr` frontend + API, `-proxy` traffic recording proxy). The start script passes the flags through to `obsidra` unchanged.
+**Common flags**: `./start.sh -addr :8787 -proxy 127.0.0.1:8788` (`-addr` console + API, default `:8787`; `-proxy` traffic recording proxy, default loopback `127.0.0.1:8788`, empty to disable). The start script passes the flags through to `obsidra` unchanged.
+
+**Standalone helpers (not in the default Compose stack)**: the egress gateway (`cmd/egressgw`) refuses to start without `EGRESS_AUTH_TOKEN` — clients send it as the `Proxy-Authorization` password — and fails closed when every upstream is cooling; the mobile device-agent (`tools/device-agent`, default loopback port 8799) refuses to start without a token of at least 32 bytes (`OBSIDRA_DEVICE_TOKEN`).
 
 ### Bounty program polling proxy (`OBSIDRA_PROGRAMS_PROXY`)
 
@@ -233,7 +235,7 @@ callback is recorded - a suspicion without a hit is never promoted into the repo
    **System settings → Out-of-band collaborator** or through the API:
 
    ```shell
-   TOKEN=...   # the console JWT
+   TOKEN=...   # a session JWT (Authorization: Bearer is still accepted for API clients; the web UI itself authenticates with the HttpOnly session cookie)
    curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
         -d '{"public_url":"https://collab.example.com"}' \
         http://127.0.0.1:8787/api/settings/oob
@@ -257,8 +259,9 @@ callback is recorded - a suspicion without a hit is never promoted into the repo
 
    It answers `A 127.0.0.1` for a live token and NXDOMAIN otherwise, and records the query
    (`proto=dns`) as evidence. Point the callback zone's NS record at this host, and remember
-   port 53 is commonly taken on a host by systemd-resolved: publish it explicitly (compose has
-   a commented `53:53` mapping) or leave DNS off.
+   port 53 is commonly taken on a host by systemd-resolved: publish it explicitly (in Docker
+   the `53:53` mapping is commented out and `NET_BIND_SERVICE` / the unprivileged-port sysctl
+   must be restored for the container to bind 53) or leave DNS off.
 
 The collaborator is disabled by default and stores only what a target sends (method, path,
 remote address, headers, body) against the minting task. `GET /api/settings/oob` reports
@@ -287,7 +290,7 @@ observations behind both, per class, together with how often the planner named a
 
 ### Reverse proxy deployment (HTTPS / expose only 443)
 
-The frontend and the API/SSE are both served by the same backend port (`:8787` by default), and the realtime activity stream uses a **same-origin** address by default, so **`NEXT_PUBLIC_SSE_BASE` needs no configuration**; just expose 443 publicly and keep 8787 on the internal network.
+The frontend and the API/SSE are both served by the same backend port (`:8787` by default), and the realtime activity stream uses a **same-origin** address by default, so **`NEXT_PUBLIC_SSE_BASE` needs no configuration**; just expose 443 publicly and keep 8787 on the internal network. The shipped Compose file binds 8787/8788 to loopback for exactly this reason — do not widen that binding.
 
 SSE is a long-lived connection with continuous pushes, so the reverse proxy **must disable buffering**, otherwise the browser connects but never receives events (the activity stream spins forever). Nginx example:
 
@@ -345,7 +348,7 @@ This version's history is viewed through the finding detail and the session, and
 
 ## System architecture
 
-Obsidra is an **LLM multi-agent autonomous black-box bug bounty platform**: a Go monolith backend (with an embedded Next.js console) plus PostgreSQL and a recording MITM proxy (`:8788`), where agent capabilities come from `obsidra-sdk` (`agentcore` / `tool` / `permission` / `harness` / `memory` / `transcript`). For full architectural detail, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Obsidra is an **LLM multi-agent autonomous black-box bug bounty platform**: a Go monolith backend (with an embedded Next.js console) plus PostgreSQL and a recording MITM proxy (`:8788`), where agent capabilities come from `obsidra-sdk` (`agentcore` / `tool` / `permission` / `harness` / `memory` / `transcript`). Browser-engine containers are launched through a digest-pinned, restricted Docker socket-proxy (`tecnativa/docker-socket-proxy:3.4`); the backend holds no direct host-socket mount by default. Authentication is an HttpOnly session cookie, with short-lived single-use tickets for SSE streams. For full architectural detail, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 Core capabilities built around the dual-graph engine:
 - **Deterministic policy & scope enforcement:** program out-of-scope exclusions (`task_scope_exclusion`) are always hard-blocked by `guard` even in default `ScopeModeWarn`; mandatory researcher headers (`X-HackerOne`, custom `User-Agent`) and per-host RPS rate limits are enforced directly on the wire inside `:8788`.
@@ -362,9 +365,9 @@ flowchart TB
     UI["Dashboard · Tasks · Sessions · Structured Evidence · Findings · Assets · Traffic · Approvals · Skills (410) · Settings"]
   end
   subgraph SRV["Server (Go net/http)"]
-    API["REST /api/* · JWT Auth · Immediate-Flush SSE"]
+    API["REST /api/* · HttpOnly Cookie Auth + SSE Tickets · Immediate-Flush SSE"]
     ENG["Event-Driven Engine (Planner Loop + N Workers)"]
-    MGR["Manager (Lifecycle · Policy Seeding · Proxy Failover)"]
+    MGR["Manager (Lifecycle · Policy Seeding · Proxy Upstream Policy)"]
     DISC["Traffic Discovery (2m) · Auto JS/Chunk/Sourcemap Miner"]
   end
   subgraph AG["Agents (obsidra-sdk)"]
@@ -374,13 +377,13 @@ flowchart TB
     TR["triager & retester: proof gate + re-openable escalations"]
     MA["mainagent: human-in-the-loop chat"]
   end
-  subgraph DB["PostgreSQL (Schema v46)"]
+  subgraph DB["PostgreSQL (Schema v50)"]
     AGRAPH["asset graph: companies · assets · task_scope · task_scope_exclusion"]
     CGRAPH["canonical & auth: canonical_routes · canonical_inputs · test_principals · observed_objects · auth_matrix_cells"]
     EGRAPH["exploration graph: goals · intents · facts · capabilities · findings · finding_escalations"]
   end
   subgraph SUB["Supporting Subsystems"]
-    PROXY["Recording MITM Proxy (:8788): Per-Host Headers/RPS + Upstream Fail-Open"]
+    PROXY["Recording MITM Proxy (:8788): Per-Host Headers/RPS + Fail-Closed Upstream"]
     GUARD["Guard / Intercept: OOS Exclusion Hard-Block + Approval Gate"]
     ENR["Enrich + OOB Collaborator (HTTP + optional DNS :53)"]
     EXT["MCP · 410 Local Skills · Hunt Memory · Report"]
@@ -411,11 +414,11 @@ flowchart TB
 | Layer | Responsibility |
 | --- | --- |
 | **Frontend** | Next.js static export embedded into the single binary with `go:embed`; live fleet telemetry, structured tool/probe/JSON evidence viewer, tasks/assets/coverage graph, traffic inspector, and human-in-the-loop chat |
-| **server** | `net/http` routing + JWT auth + immediate-flush SSE; `Manager` owns task lifecycle, runtime policy seeding, and 2-minute traffic discovery (endpoint/auth/JS/sourcemap automation) |
+| **server** | `net/http` routing + HttpOnly cookie auth (single-use SSE tickets for streams; `Authorization: Bearer` still accepted for API clients) + immediate-flush SSE; `Manager` owns task lifecycle, runtime policy seeding, and 2-minute traffic discovery (endpoint/auth/JS/sourcemap automation) |
 | **engine** | one `plannerLoop` plus N parallel worker goroutines per task; event-driven claiming, timeouts/pause/drain, and triager/retester lanes |
 | **agent** | goals / planner / worker / triager / retester / mainagent on `obsidra-sdk` with auto-routed skills, worker capability ledger, and deterministic `SynthesizeChainOpportunities` |
 | **db** | asset graph, canonical route/input matrix, passive auth/object matrix, scope exclusions, and exploration graph in Postgres (`pgx`); idempotently migrated on every start via `go:embed` |
-| **support** | recording MITM proxy (`:8788`) with per-host policy headers/RPS & upstream fail-open, explicit OOS hard-block guard, async enrichment, OOB collaborator, MCP/410 skills/hunt memory |
+| **support** | recording MITM proxy (`:8788`) with per-host policy headers/RPS & fail-closed configured upstream (no silent direct dial when the upstream is unreachable), explicit OOS hard-block guard, async enrichment, OOB collaborator, MCP/410 skills/hunt memory |
 
 ### Dual-graph & canonical auth-matrix architecture
 

@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.3.0 — 2026-12-12: Audit hardening (security & reliability passes 1–6)
+
+A full adversarial audit of the 2.2.x codebase, fixed over six passes. The theme: gates that used to fail **open** on missing/errors now fail **closed**. No feature removals; existing installs upgrade by restarting (schema migrates automatically, now at v50).
+
+- **Fail-closed scope, judge & proxy:**
+  - Scope-check database errors now deny instead of allowing the host through; explicit program exclusions remain hard-blocked in every mode.
+  - The intercept judge defaults to **deny** when it errors, times out, or cannot load its rules (it previously defaulted to allow).
+  - The `:8788` recording proxy fails closed when a configured upstream proxy is unreachable, instead of silently dialing targets direct from the real IP; a malformed response no longer puts a host into permanent unrecorded passthrough (TTL + health surfaced instead).
+- **Cookie auth & SSE tickets:** sessions are now an HttpOnly cookie (memory-only client token, nothing JS-readable in storage); SSE/download streams use single-use 60-second tickets, and `?token=` is accepted only on streaming routes. `Authorization: Bearer` still works for API clients. Password changes fail closed if session revocation cannot be applied.
+- **Scheduler reliability:** scheduled runs now go through a durable outbox with claim leases, so a crash between enqueue and fire no longer loses events or double-fires them.
+- **Windows support:** the traffic index lock uses a real Windows file lock (`LockFileEx`), covered by a dedicated `traffic-windows` CI job.
+- **Supply-chain pinning:** Postgres and the Docker socket-proxy are pinned by digest (`tecnativa/docker-socket-proxy:3.4`, replacing the direct host-socket mount); pip installs use `--require-hashes`, and tool tarballs/npm globals are pinned by sha256 with a signed-by NodeSource repo.
+- **Standalone helpers fail closed:** `egressgw` refuses to start without `EGRESS_AUTH_TOKEN`, and the device-agent refuses to start without a ≥32-byte `OBSIDRA_DEVICE_TOKEN` (loopback by default either way).
+- **Secrets at rest:** sealing coverage completed (MCP server env values, mobile/VSPhone credential keys, task credentials), so stored secrets are encrypted whenever a master key is configured.
+- **UI poller consolidation:** all fetch-driven polling now runs on one shared poller with backoff and hidden-tab pausing, and the SSE stream catches up from the database after a drop instead of silently gapping transcripts.
+
 ## 2026-12-03: Autonomous Bug-Bounty Engine, Deterministic Policy Enforcement & Structured UI
 
 - **Deterministic Policy, Exclusion & Rate-Limit Enforcement (`guard`, `traffic`, `server/task_policy.go`):**
