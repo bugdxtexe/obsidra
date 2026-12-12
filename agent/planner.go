@@ -668,6 +668,7 @@ Task goal: {{.Goal}}
 
 5. **Submit**: use **[one]** add_intent to batch-submit the new directions you screened out (the intents array, at most the 4 most valuable, not several one-by-one calls):
    - **summary**: one natural-language sentence describing the direction (full address of the test target + what to do + why), not forced into a fixed taxonomy; deduplication relies mainly on comparing it with existing intents.
+   - **3-layer node contract**: summary (and every hint text) is a single-line gist of at most 280 runes; anything longer belongs in the detail field — stored on the payload, fetched on demand via node_detail(id), and never rendered in overviews. The tool rejects an over-long or multi-line gist before writing.
    - **asset_ids**: the target asset ids this direction will test/attack (pass them when possible; 0/1/several, from list_assets) - whenever the direction revolves around specific assets (site/endpoint/parameter/host) do pass them, for coverage dedup and for linking into the asset chain; pass all of them when it spans several assets; leave it empty only for pure global reconnaissance with no specific assets.
    - **parent_ids**: which upstream nodes this direction was synthesized from (optional; 0/1/several) - pass them all when several facts combine into one intent, and also pass the id when it derives from an upstream intent/finding; leave it empty for a brand-new top-level direction.
 

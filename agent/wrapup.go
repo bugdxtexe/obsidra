@@ -290,8 +290,12 @@ func harvestStrandedRunDirArtifacts(ts *db.ExplorationStore, intentID int64, run
 	if len(text) > 1500 {
 		text = runeBoundaryHead(text, 1500) + "..."
 	}
+	// 3-layer contract (P3): the recovered text can exceed the gist budget,
+	// so the hint carries a ≤280-rune single-line gist in text and the full
+	// recovered text in detail (fetched via node_detail, never in overviews).
 	_, _ = ts.AddNode(db.KindHint, map[string]any{
-		"text":            text,
+		"text":            firstLine(text, gistMaxRunes-1),
+		"detail":          text,
 		"dedup_key":       fmt.Sprintf("stranded_artifact|i%d", intentID),
 		"source_intent":   intentID,
 		"recovered_files": len(arts),

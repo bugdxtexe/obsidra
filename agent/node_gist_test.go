@@ -1,0 +1,226 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"strconv"
+	"strings"
+	"testing"
+
+	"obsidra/db"
+)
+
+// P3 3-layer contract: the gist (intent summary / hint text) is required,
+// single-line, and at most 280 runes. Full detail belongs in the detail
+// field, so an over-long or multi-line gist is rejected before any write.
+func TestValidateGistTable(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      string
+		wantSub string // "" = valid
+	}{
+		{"empty", "", "cannot be empty"},
+		{"whitespace only", "   ", "cannot be empty"},
+		{"normal gist", "Probe /orders for IDOR on api.example.com", ""},
+		{"exactly 280 runes", strings.Repeat("a", 280), ""},
+		{"281 runes", strings.Repeat("a", 281), "280"},
+		{"280 multibyte runes ok (runes, not bytes)", strings.Repeat("é", 280), ""},
+		{"281 multibyte runes", strings.Repeat("é", 281), "280"},
+		{"newline rejected", "first line\nsecond line", "single line"},
+		{"CRLF rejected", "first line\r\nsecond line", "single line"},
+		{"bare CR rejected", "first\rsecond", "single line"},
+	}
+	for _, tc := range cases {
+		err := validateGist("summary", tc.in)
+		if tc.wantSub == "" {
+			if err != nil {
+				t.Errorf("%s: unexpected error: %v", tc.name, err)
+			}
+			continue
+		}
+		if err == nil {
+			t.Errorf("%s: expected error containing %q, got nil", tc.name, tc.wantSub)
+		} else if !strings.Contains(err.Error(), tc.wantSub) {
+			t.Errorf("%s: error %q must contain %q", tc.name, err, tc.wantSub)
+		}
+	}
+}
+
+// addOneIntent must fail on a bad gist before touching the store (nil store
+// proves the fail-before-write ordering: a write attempt would panic).
+func TestAddOneIntentRejectsBadGistBeforeWrite(t *testing.T) {
+	ts := &ToolSet{}
+	for name, summary := range map[string]string{
+		"empty":     "",
+		"too long":  strings.Repeat("a", 281),
+		"multiline": "line one\nline two",
+	} {
+		if _, err := ts.addOneIntent(intentItem{Summary: summary}); err == nil {
+			t.Errorf("%s: addOneIntent accepted a bad gist", name)
+		} else if !strings.Contains(err.Error(), "summary") {
+			t.Errorf("%s: error must name the field: %v", name, err)
+		}
+	}
+}
+
+// addOneHint mirrors the same gist contract on its text field (add_task_hint
+// delegates to this path, so it inherits the check).
+func TestAddOneHintRejectsBadGistBeforeWrite(t *testing.T) {
+	ts := &ToolSet{}
+	for name, text := range map[string]string{
+		"empty":     "",
+		"too long":  strings.Repeat("a", 281),
+		"multiline": "line one\nline two",
+	} {
+		if _, err := ts.addOneHint(hintItem{Text: text}); err == nil {
+			t.Errorf("%s: addOneHint accepted a bad gist", name)
+		} else if !strings.Contains(err.Error(), "text") {
+			t.Errorf("%s: error must name the field: %v", name, err)
+		}
+	}
+}
+
+// Overview contract (pure half): compact rendering shows the gist only. A
+// payload detail sentinel must never leak into compactIntents/compactNode.
+func TestCompactRenderingExcludesDetailSentinel(t *testing.T) {
+	const sentinel = "SENTINEL_DETAIL_XYZ"
+	raw, _ := json.Marshal(map[string]any{
+		"summary": "gist only summary",
+		"detail":  sentinel,
+		"text":    "hint gist text",
+	})
+	intent := &db.Node{ID: 7, Kind: db.KindIntent, State: "open", Payload: raw}
+	out, _ := json.Marshal(compactIntents([]*db.Node{intent}, nil, nil))
+	if strings.Contains(string(out), sentinel) {
+		t.Fatalf("compactIntents leaked payload detail: %s", out)
+	}
+	if !strings.Contains(string(out), "gist only summary") {
+		t.Fatalf("compactIntents must still show the gist: %s", out)
+	}
+	out2, _ := json.Marshal(compactNode(intent))
+	if strings.Contains(string(out2), sentinel) {
+		t.Fatalf("compactNode leaked payload detail: %s", out2)
+	}
+}
+
+// Prompt contract: planner and worker default prompts state the 3-layer
+// discipline (short single-line gist, detail in the detail field, full text
+// fetched via node_detail).
+func TestPromptsStateThreeLayerContract(t *testing.T) {
+	for name, tmpl := range map[string]string{
+		"planner": plannerDefaultTmpl,
+		"worker":  workerDefaultTmpl,
+	} {
+		for _, want := range []string{"280", "node_detail", "detail"} {
+			if !strings.Contains(tmpl, want) {
+				t.Errorf("%s prompt missing %q (3-layer gist contract)", name, want)
+			}
+		}
+	}
+}
+
+// PG-gated: the full overview JSON must exclude intent/hint payload detail
+// sentinels while keeping their gists, and a tool-written detail must persist
+// on the node (reachable via node_detail) without entering the overview.
+func TestGraphOverviewExcludesDetailSentinels(t *testing.T) {
+	ts, st := addIntentFixture(t)
+	const intentSentinel = "SENTINEL_INTENT_DETAIL"
+	const hintSentinel = "SENTINEL_HINT_DETAIL"
+	if _, err := st.AddNode(db.KindIntent, map[string]any{
+		"summary": "overview gist intent", "detail": intentSentinel,
+	}, 5, "open", "planner", nil); err != nil {
+		t.Fatalf("seed intent: %v", err)
+	}
+	if _, err := st.AddNode(db.KindHint, map[string]any{
+		"text": "overview gist hint", "detail": hintSentinel,
+	}, 0, "active", "human", nil); err != nil {
+		t.Fatalf("seed hint: %v", err)
+	}
+	data := ts.graphOverviewData()
+	blob, _ := json.Marshal(data)
+	for _, sentinel := range []string{intentSentinel, hintSentinel} {
+		if strings.Contains(string(blob), sentinel) {
+			t.Fatalf("overview leaked %q:\n%s", sentinel, blob)
+		}
+	}
+	for _, gist := range []string{"overview gist intent", "overview gist hint"} {
+		if !strings.Contains(string(blob), gist) {
+			t.Fatalf("overview must keep gist %q:\n%s", gist, blob)
+		}
+	}
+	// The escalation/handover sections exist (or stay empty-safe) on a live graph.
+	if section, ok := data["escalation"].(string); !ok || !strings.Contains(section, "ESCALATION") {
+		t.Fatalf("overview escalation section = %v", data["escalation"])
+	}
+	if section, ok := data["handover"].(string); !ok || !strings.Contains(section, "HANDOVER") {
+		t.Fatalf("overview handover section = %v", data["handover"])
+	}
+}
+
+// PG-gated: add_intent carries a valid detail field onto the payload; a bad
+// gist through the tool surface returns a tool error and writes nothing.
+func TestAddIntentToolDetailFieldAndGistRejection(t *testing.T) {
+	ts, st := addIntentFixture(t)
+	id := callAddIntent(t, ts, map[string]any{
+		"summary": "Probe the invoice export for broken access control",
+		"detail":  "Full detail: export endpoint accepts tenant ids without a membership check; replay steps in the linked fact.",
+	})
+	payload := intentPayload(t, st, id)
+	if got, _ := payload["detail"].(string); !strings.Contains(got, "Full detail:") {
+		t.Fatalf("detail not persisted on intent payload: %v", payload)
+	}
+
+	res, err := ts.addIntent().Call(context.Background(),
+		json.RawMessage(`{"summary":"`+strings.Repeat("a", 281)+`"}`), nil)
+	if err != nil {
+		t.Fatalf("tool call error: %v", err)
+	}
+	if !res.IsError && !strings.Contains(res.Flatten(), "280") {
+		t.Fatalf("over-long gist must be a tool error naming the cap, got: %s", res.Flatten())
+	}
+	count := 0
+	if nodes, lerr := st.ListByKind(db.KindIntent, 50); lerr == nil {
+		count = len(nodes)
+	}
+	if count != 1 {
+		t.Fatalf("rejected intent must not be written: %d intents in store, want 1", count)
+	}
+}
+
+// PG-gated: add_hint carries detail onto the payload and rejects a bad gist.
+func TestAddHintToolDetailFieldAndGistRejection(t *testing.T) {
+	ts, st := addIntentFixture(t)
+	res, err := ts.addHint().Call(context.Background(), json.RawMessage(
+		`{"text":"focus on post-auth endpoints","detail":"Longer rationale that must not enter the gist line."}`), nil)
+	if err != nil {
+		t.Fatalf("add_hint call: %v", err)
+	}
+	var created int64
+	for _, f := range strings.Fields(res.Flatten()) {
+		if n, perr := strconv.ParseInt(strings.TrimRight(f, ".,"), 10, 64); perr == nil {
+			created = n
+		}
+	}
+	if created == 0 {
+		t.Fatalf("hint not created: %s", res.Flatten())
+	}
+	node, err := st.GetNode(created)
+	if err != nil || node == nil {
+		t.Fatalf("load hint: %v", err)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(node.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := payload["detail"].(string); !strings.Contains(got, "Longer rationale") {
+		t.Fatalf("hint detail not persisted: %v", payload)
+	}
+
+	res, _ = ts.addHint().Call(context.Background(), json.RawMessage(`{"text":"line one\nline two"}`), nil)
+	if !res.IsError && !strings.Contains(res.Flatten(), "single line") {
+		t.Fatalf("multiline hint gist must be a tool error, got: %s", res.Flatten())
+	}
+	if nodes, lerr := st.ListByKind(db.KindHint, 50); lerr == nil && len(nodes) != 1 {
+		t.Fatalf("rejected hint must not be written: %d hints, want 1", len(nodes))
+	}
+}

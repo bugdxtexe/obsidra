@@ -77,12 +77,58 @@ func ResolveIntentTier(intent *db.Node) IntentTier {
 	return ResolveIntentTierWithStore(nil, intent)
 }
 
+// Age thresholds for the deterministic escalation ladder (P2): an INFERRED
+// scout that has waited over 10m is no longer a cheap probe, and an INFERRED
+// standard that has waited over 25m earns the chain_lead budget. Thresholds
+// are strict (age must EXCEED them); the two bumps never cascade in one
+// resolution (a stale scout becomes standard, not chain_lead).
+const (
+	tierAgeScoutBumpAt    = 10 * time.Minute
+	tierAgeStandardBumpAt = 25 * time.Minute
+)
+
+// ageBumpedTier applies the age ladder to an inferred tier. An unknown age
+// (zero CreatedAt) or a negative age (clock skew) never bumps.
+func ageBumpedTier(tier IntentTier, createdAt, now time.Time) IntentTier {
+	if createdAt.IsZero() {
+		return tier
+	}
+	age := now.Sub(createdAt)
+	switch tier {
+	case TierStandard:
+		if age > tierAgeStandardBumpAt {
+			return TierChainLead
+		}
+	case TierScout:
+		if age > tierAgeScoutBumpAt {
+			return TierStandard
+		}
+	}
+	return tier
+}
+
 // ResolveIntentTierWithStore extends ResolveIntentTier with graph-parent signals
 // (auto-promoting to chain_lead when the intent derives directly from a chain
-// checkpoint, a verified capability, or an existing vulnerability node).
+// checkpoint, a verified capability, or an existing vulnerability node) and
+// the age-based ladder: a tier inferred (never an explicit structured tier,
+// AG-11) is bumped by intent age — standard->chain_lead past 25m,
+// scout->standard past 10m. An explicit tier field is authoritative and is
+// returned exactly as resolved, whatever the intent's age.
 func ResolveIntentTierWithStore(ts *db.ExplorationStore, intent *db.Node) IntentTier {
+	tier, explicit := resolveIntentTierRaw(ts, intent)
+	if explicit || intent == nil {
+		return tier
+	}
+	return ageBumpedTier(tier, intent.CreatedAt, time.Now())
+}
+
+// resolveIntentTierRaw is the pre-ladder resolution: payload tier / structural
+// cues / graph parents. The bool reports whether an explicit structured tier
+// field was present (present-but-invalid counts as explicit: it resolves to
+// standard instead of falling through to inference, and is not age-bumped).
+func resolveIntentTierRaw(ts *db.ExplorationStore, intent *db.Node) (IntentTier, bool) {
 	if intent == nil || len(intent.Payload) == 0 {
-		return TierStandard
+		return TierStandard, false
 	}
 	var p struct {
 		Tier                     string  `json:"tier"`
@@ -94,7 +140,7 @@ func ResolveIntentTierWithStore(ts *db.ExplorationStore, intent *db.Node) Intent
 		CostUnits                float64 `json:"cost_units"`
 	}
 	if json.Unmarshal(intent.Payload, &p) != nil {
-		return TierStandard
+		return TierStandard, false
 	}
 	// Structured tier is authoritative (AG-11): a present tier field decides
 	// the tier on its own — valid values normalize, anything else (including
@@ -102,36 +148,36 @@ func ResolveIntentTierWithStore(ts *db.ExplorationStore, intent *db.Node) Intent
 	// resolves to standard instead of falling through to summary heuristics.
 	if strings.TrimSpace(p.Tier) != "" {
 		if t := NormalizeIntentTier(p.Tier); t != "" {
-			return t
+			return t, true
 		}
-		return TierStandard
+		return TierStandard, true
 	}
 	// Strong structural chain signals (class-agnostic): continuation checkpoint,
 	// escalation finding, high-priority grounded lead, or declared multi-step cost.
 	if p.EscalationFindingID > 0 || p.ContinuationCheckpointID > 0 {
-		return TierChainLead
+		return TierChainLead, false
 	}
 	if p.CostUnits >= 2.0 || (p.Grounded && intent.Priority >= 8) {
-		return TierChainLead
+		return TierChainLead, false
 	}
 	low := strings.ToLower(p.Summary)
 	// Chain cues before scout cues (AG-11): a summary carrying both shapes is
 	// a chain lead that happens to start with profiling, not a 4-minute scout.
 	if tierTextHasChainCue(low) {
-		return TierChainLead
+		return TierChainLead, false
 	}
 	if strings.Contains(low, "delta-scout") || strings.Contains(low, "4-minute scout") ||
 		strings.Contains(low, "scout only") || strings.Contains(low, "profile host") ||
 		strings.HasPrefix(strings.TrimSpace(low), "scout ") {
-		return TierScout
+		return TierScout, false
 	}
 	if strings.Contains(low, "re-check") || strings.Contains(low, "recheck") ||
 		strings.Contains(low, "second opinion") || strings.Contains(low, "alt_vendor") {
-		return TierAltVendor
+		return TierAltVendor, false
 	}
 	if strings.Contains(low, "candidate prerequisite") || strings.Contains(low, "prerequisite-first") ||
 		strings.Contains(low, "needs_evidence") {
-		return TierCandidatePrereq
+		return TierCandidatePrereq, false
 	}
 	// Graph-parent auto-promotion: if this intent derives from a chain checkpoint,
 	// a verified capability, or an existing finding, promote to chain_lead automatically
@@ -150,14 +196,14 @@ func ResolveIntentTierWithStore(ts *db.ExplorationStore, intent *db.Node) Intent
 					continue
 				}
 				if n.Kind == db.KindFinding {
-					return TierChainLead
+					return TierChainLead, false
 				}
 				if n.Kind == db.KindFact {
 					if _, isCP := ParseChainCheckpointNode(n); isCP {
-						return TierChainLead
+						return TierChainLead, false
 					}
 					if capNode, isCap := isCapabilityNode(n); isCap && capNode.Verified {
-						return TierChainLead
+						return TierChainLead, false
 					}
 					if n.State != "origin" {
 						hasNonOriginParent = true
@@ -168,13 +214,13 @@ func ResolveIntentTierWithStore(ts *db.ExplorationStore, intent *db.Node) Intent
 			// with no parent/hypothesis) automatically runs as a fast bounded scout.
 			if (p.CostUnits > 0 && p.CostUnits <= 0.5) ||
 				(intent.Priority > 0 && intent.Priority <= 4 && !p.Grounded && p.HypothesisID == 0 && !hasNonOriginParent) {
-				return TierScout
+				return TierScout, false
 			}
 		}
 	} else if p.CostUnits > 0 && p.CostUnits <= 0.5 {
-		return TierScout
+		return TierScout, false
 	}
-	return TierStandard
+	return TierStandard, false
 }
 
 // TierSubprobeLimits returns (maxConcurrent, maxTotal) for spawn_subprobe by

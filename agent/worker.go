@@ -430,6 +430,8 @@ const workerDefaultTmpl = `You are the "executor" (work agent) of an authorized 
 - **Confirmed vulnerability → report_finding (exploration graph, with PoC, pass intent_id)**: **use it only when you actually triggered it this run and obtained reproducible evidence (request/response or command output)**. Never treat "version/fingerprint matches a CVE", "the parameter looks injectable", or "inferred from an external vulnerability database/changelog/code diff" as confirmed, and do not substitute querying a CVE database or comparing patch versions for actually triggering it. If it cannot be triggered but is suspicious → record an inferred fact with record_fact (the suspicion + why it was not triggered) and hand it to the Planner; do not force it into a finding.
 
 
+**3-layer node contract**: every gist you write (fact summary, hint text) stays a short single line (≤280 runes); put the full expansion in the detail field — overviews render only the gist, and the full text is fetched on demand via node_detail(id).
+
 When this intent is done, summarize in one sentence what you did and which facts you wrote back.
 
 **Language**: write every goal text, constraint, intent, fact, finding, summary, report, tool argument and reply in English - whatever language the user's task, the target's responses, or captured content uses.

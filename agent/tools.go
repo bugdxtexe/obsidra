@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	acperm "obsidra-sdk/permission"
 	actool "obsidra-sdk/tool"
@@ -631,6 +632,18 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 	}
 	out["running_intents"] = compactIntents(running, parentsOf, yieldsOf)
+	// escalation + handover digests (P2/P4): deterministic age-bucketed views
+	// over the same intent list, capped by construction (see
+	// handover_digest.go). The escalation section also carries per-host
+	// running counts when the asset store can resolve running anchors to
+	// hosts in one batched lookup; without an asset store the line is absent.
+	now := time.Now()
+	escLines := escalationDigest(all, now)
+	if line := t.runningByHostLine(running); line != "" {
+		escLines = append(escLines, "  "+line)
+	}
+	out["escalation"] = strings.Join(escLines, "\n")
+	out["handover"] = strings.Join(handoverDigest(all, t.huntPriorLines(), now), "\n")
 	// class_coverage: a per-task histogram of dispatched intents by vulnerability class
 	// plus the known classes never attempted, so the planner can see its own monoculture
 	// ("74 auth-bypass / 0 file-upload") and is pushed to diversify the portfolio instead
@@ -1125,6 +1138,76 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	}
 	return out
 }
+
+// runningByHostLine counts running intents per host from their payload
+// asset anchors, resolving hosts with one batched GetByIDs lookup (no
+// per-host store query exists). An intent anchored to several assets on the
+// same host counts once for that host. Returns "" when no asset store is
+// wired or no anchor resolves to a host; callers omit the line then.
+func (t *ToolSet) runningByHostLine(running []*db.Node) string {
+	if t.as == nil || len(running) == 0 {
+		return ""
+	}
+	anchorsByIntent := make(map[int64][]int64, len(running))
+	seen := map[int64]bool{}
+	var allIDs []int64
+	for _, n := range running {
+		ids := payloadAssetIDs(n)
+		if len(ids) == 0 {
+			continue
+		}
+		anchorsByIntent[n.ID] = ids
+		for _, id := range ids {
+			if !seen[id] {
+				seen[id] = true
+				allIDs = append(allIDs, id)
+			}
+		}
+	}
+	if len(allIDs) == 0 {
+		return ""
+	}
+	assets, err := t.as.GetByIDs(allIDs)
+	if err != nil {
+		return ""
+	}
+	hostOf := make(map[int64]string, len(assets))
+	for _, a := range assets {
+		if h := a.ScopeHost(); h != "" {
+			hostOf[a.ID] = h
+		}
+	}
+	counts := map[string]int{}
+	for _, ids := range anchorsByIntent {
+		perIntent := map[string]bool{}
+		for _, id := range ids {
+			if h := hostOf[id]; h != "" {
+				perIntent[h] = true
+			}
+		}
+		for h := range perIntent {
+			counts[h]++
+		}
+	}
+	return formatRunningByHost(counts)
+}
+
+// huntPriorLines returns the top hunt-memory prior lines for the handover
+// digest, but only when memory is wired on this ToolSet; any failure degrades
+// to no priors (the digest section is simply absent), matching the other
+// best-effort overview sections.
+func (t *ToolSet) huntPriorLines() []string {
+	if t.huntMemory == nil {
+		return nil
+	}
+	clusters, err := t.huntMemory.SearchHuntMemoryClusters(context.Background(),
+		db.HuntMemoryQuery{Limit: handoverMaxPriors})
+	if err != nil || len(clusters) == 0 {
+		return nil
+	}
+	return huntPriorLines(clusters)
+}
+
 func inheritedMap(m map[string]any, sourceTaskID int64) map[string]any {
 	m["source_task_id"] = sourceTaskID
 	m["inherited"] = true
@@ -1603,9 +1686,32 @@ func (t *ToolSet) nodeDetail() actool.CoreTool {
 
 // --- planner write tools ---
 
+// gistMaxRunes bounds a node gist (intent summary / hint text) under the
+// 3-layer node contract (P3): overviews and planner context render the gist
+// only, so it must stay a short single line; the full detail belongs in the
+// detail payload field and is fetched on demand via node_detail.
+const gistMaxRunes = 280
+
+// validateGist enforces the gist contract for one field: required, single
+// line, at most gistMaxRunes runes. Violations point at the detail field so
+// the caller can move the overflow there instead of truncating silently.
+func validateGist(field, s string) error {
+	if strings.TrimSpace(s) == "" {
+		return fmt.Errorf("%s cannot be empty: keep it a short single-line gist (≤280 runes) and put the full detail in the detail field", field)
+	}
+	if strings.ContainsAny(s, "\n\r") {
+		return fmt.Errorf("%s must be a single line (≤280 runes): move the full detail into the detail field", field)
+	}
+	if n := utf8.RuneCountInString(s); n > gistMaxRunes {
+		return fmt.Errorf("%s is %d runes: gist must be ≤280 runes; move the rest into the detail field", field, n)
+	}
+	return nil
+}
+
 // intentItem is one exploration direction of add_intent, in batch or single form.
 type intentItem struct {
 	Summary   string            `json:"summary"`
+	Detail    string            `json:"detail"`
 	AssetIDs  []json.RawMessage `json:"asset_ids"`
 	ParentIDs []json.RawMessage `json:"parent_ids"`
 	Priority  int               `json:"priority"`
@@ -1637,8 +1743,10 @@ type intentItem struct {
 // existing fact/finding node (it cannot hang off another intent/goal/hint). A brand-new top-level direction leaves parent_ids empty and falls back to the origin fact.
 // This way "every intent links to a fact node and is discovery-driven rather than invented" is enforced from the creation path.
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
-	if strings.TrimSpace(it.Summary) == "" {
-		return 0, fmt.Errorf("summary cannot be empty")
+	// 3-layer contract (P3): reject a bad gist before any other work so a
+	// violation never leaves a partial write behind.
+	if err := validateGist("summary", it.Summary); err != nil {
+		return 0, err
 	}
 	// AG-7: validate the closed-hypothesis guard without side effects. The
 	// reopen (if any) is committed below only after the intent node exists,
@@ -1720,6 +1828,9 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		}
 	}
 	payload := map[string]any{"summary": it.Summary}
+	if strings.TrimSpace(it.Detail) != "" {
+		payload["detail"] = it.Detail // full detail lives here; overviews render summary only (P3)
+	}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
@@ -1818,13 +1929,14 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 		"★Prefer batches: put the multiple new directions you screened out this round into the intents array and submit them at once (fewer round trips than calling one by one). Returns an ids array the same length and order as intents (failed items have id=0, details in errors). For a single one, omit intents and give the top-level summary directly.\n"+
 		"★The frontier is ordered by [expected value] = expected payout x likelihood / cost, not by submission order. Give vuln_class (and expected_payout_usd when you know the program's bounty table) on every intent so the cheap high-payout direction is claimed first; priority is only the tie-breaker between equal scores.",
 		obj(map[string]any{
-			"intents":                    map[string]any{"type": "array", "description": "[Prefer this] Array of exploration directions to add, processed in order. Each element has the same fields as the top-level fields below (summary/asset_ids/parent_ids/priority/vuln_class/expected_payout_usd/likelihood/cost_units/grounded). The returned ids have the same length and order as this array.", "items": map[string]any{"type": "object"}},
+			"intents":                    map[string]any{"type": "array", "description": "[Prefer this] Array of exploration directions to add, processed in order. Each element has the same fields as the top-level fields below (summary/detail/asset_ids/parent_ids/priority/vuln_class/expected_payout_usd/likelihood/cost_units/grounded). The returned ids have the same length and order as this array.", "items": map[string]any{"type": "object"}},
 			"vuln_class":                 str("★Which vulnerability class this direction hunts (idor, ssrf, xss, sqli, auth-bypass, open-redirect, info-disclosure, csrf, path-traversal, race-condition, business-logic, subdomain-takeover, jwt-weakness, graphql). The frontier is ordered by expected value = payout x likelihood / cost, and the class supplies the payout and likelihood priors. Naming the class is what makes the direction comparable with the others."),
 			"expected_payout_usd":        map[string]any{"type": "number", "description": "Optional: the payout a hit would earn. Supply it when the program's bounty table is known (highest matching row); otherwise the class prior is used."},
 			"likelihood":                 map[string]any{"type": "number", "description": "Optional 0..1: your own estimate that this direction yields a valid report (raise it for an authenticated surface or a hunch backed by a fact; keep it honest)."},
 			"cost_units":                 map[string]any{"type": "number", "description": "Optional relative effort: 1 = one probe round, 2 = a multi-step chain, 0.5 = a single cheap request. Higher cost lowers the score."},
 			"grounded":                   map[string]any{"type": "boolean", "description": "Set true when the direction is anchored on a confirmed fact/finding (not a guess from the goal): grounded directions get a modest likelihood boost."},
-			"summary":                    str("[single] One sentence describing this exploration direction: what to do + why. Make the direction clear; it does not depend on asset ids."),
+			"summary":                    str("[single] One sentence describing this exploration direction: what to do + why. Make the direction clear; it does not depend on asset ids. 3-layer contract: the summary is a single-line gist of at most 280 runes — anything longer goes in detail."),
+			"detail":                     str("Optional full detail for this direction (longer rationale, exact coordinates, replay notes). Stored on the intent payload and fetched via node_detail; never rendered in overviews. The summary must stay within its 280-rune single-line gist."),
 			"asset_ids":                  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "The [target asset ids] this direction will test/attack (**prefer to pass them**; 0/1/several; these are asset ids returned by list_assets, not exploration node ids): which assets (site/endpoint/parameter/host etc.) this direction targets. Whenever the direction revolves around specific assets, do pass them - it is the structured marker of \"which targets this exploration hits\", used for coverage dedup and for linking the intent into the asset chain. Leave it empty only for pure global reconnaissance where there really is no specific target asset."},
 			"parent_ids":                 map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Upstream anchor ids (optional; 0/1/several): which [confirmed facts/findings] this direction was synthesized from. **Only existing fact/finding node ids; not intents/goals/hints** - an intent must anchor on confirmed knowledge, discovery-driven rather than invented. Pass several when several facts jointly produce one new intent; for a brand-new top-level recon direction leave it empty (it is attached to the task's origin fact automatically)."},
 			"priority":                   intp("Priority 0-10, default 5"),
@@ -2512,6 +2624,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 
 type hintItem struct {
 	Text        string            `json:"text"`
+	Detail      string            `json:"detail"`
 	AssetIDs    []json.RawMessage `json:"asset_ids"`
 	TrafficRefs []db.TrafficRef   `json:"traffic_refs"`
 }
@@ -2521,8 +2634,11 @@ func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 	if len(it.TrafficRefs) > 0 && !findingTrafficBindingEnabled() {
 		return 0, fmt.Errorf("Agent automatic traffic binding is off, so a hint carrying traffic_refs was not saved; enable it in system settings, or hand off text only")
 	}
-	if strings.TrimSpace(it.Text) == "" {
-		return 0, fmt.Errorf("text cannot be empty")
+	// 3-layer contract (P3), mirrored from add_intent: the hint text is a
+	// single-line gist of at most 280 runes; longer briefs go in detail
+	// (add_task_hint delegates here, so cross-task handoffs inherit this).
+	if err := validateGist("text", it.Text); err != nil {
+		return 0, err
 	}
 	var anchors []int64
 	for _, raw := range it.AssetIDs {
@@ -2535,6 +2651,9 @@ func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 		return 0, err
 	}
 	payload := map[string]any{"text": it.Text}
+	if strings.TrimSpace(it.Detail) != "" {
+		payload["detail"] = it.Detail // full brief lives here; overviews render text only (P3)
+	}
 	if len(refs) > 0 {
 		payload["traffic_refs"] = refs
 	}
@@ -2778,8 +2897,9 @@ func (t *ToolSet) addHint() actool.CoreTool {
 	return t.writeExpTool("add_hint", "Attach a strategic hint from the human/main agent to the exploration graph; the Planner reads it the next time it generates intents.\n"+
 		"★Prefer batches: put several hints in the hints array and submit them at once (fewer round trips than calling one by one). Returns an ids array the same length and order as hints (failed items have id=0, details in errors). For a single one, omit hints and give the top-level text directly.",
 		obj(map[string]any{
-			"hints":        map[string]any{"type": "array", "description": "[Prefer this] Array of hints to add, processed in order. Each element has the same fields as the top-level fields below (text/asset_ids/traffic_refs). The returned ids have the same length and order as this array.", "items": obj(map[string]any{"text": str("hint content"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": HintTrafficSchema()})},
-			"text":         str("[single] hint content, e.g. 'focus on post-authentication endpoints'"),
+			"hints":        map[string]any{"type": "array", "description": "[Prefer this] Array of hints to add, processed in order. Each element has the same fields as the top-level fields below (text/detail/asset_ids/traffic_refs). The returned ids have the same length and order as this array.", "items": obj(map[string]any{"text": str("hint gist: single line, at most 280 runes"), "detail": str("optional full hint brief; stored on the payload, fetched via node_detail, never rendered in overviews"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": HintTrafficSchema()})},
+			"text":         str("[single] hint gist: one short single-line gist of at most 280 runes, e.g. 'focus on post-authentication endpoints'. Longer briefs go in detail."),
+			"detail":       str("[single] Optional full hint brief (evidence, rationale, reproduction). Stored on the hint payload and fetched via node_detail; overviews render only the text gist."),
 			"traffic_refs": HintTrafficSchema(),
 			"asset_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "anchored asset ids (optional, 0/1/several)"},
 		}),
@@ -3242,6 +3362,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	// Cross-task memory, evidence-gated expiring learnings, and out-of-band proof.
 	tools = append(tools, t.huntMemoryTools()...)
 	tools = append(tools, t.kbTools()...)
+	tools = append(tools, t.legislationTools()...)
 	tools = append(tools, t.targetLearningTools()...)
 	return append(tools, t.oobTools()...)
 }
