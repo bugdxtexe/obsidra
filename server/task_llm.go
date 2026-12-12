@@ -717,10 +717,11 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	}
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
 	wk.SetVisionAnalyzer(visionAnalyze)
-	wk.SetOOB(s.oobCollaborator())          // oob_create/oob_hits: prove a blind class by the target calling back
-	wk.SetHuntMemory(s.huntMemory())        // hunt_memory: what earlier tasks learned about these hosts
-	wk.SetKB(s.kbStore())                   // kb_search/kb_show/kb_add: experiential playbooks
-	wk.SetLegislation(s.legislationStore()) // superset adapter over the same store (must follow SetKB until a dedicated field lands)
+	wk.SetOOB(s.oobCollaborator())                                                  // oob_create/oob_hits: prove a blind class by the target calling back
+	wk.SetHuntMemory(s.huntMemory())                                                // hunt_memory: what earlier tasks learned about these hosts
+	wk.SetKB(s.kbStore())                                                           // kb_search/kb_show/kb_add: experiential playbooks
+	wk.SetCaptureEnabled(func() bool { return s.m != nil && s.m.TrafficEnabled() }) // AG-15: capture-off downgrades HTTP findings
+	wk.SetLegislation(s.legislationStore())                                         // superset adapter over the same store (must follow SetKB until a dedicated field lands)
 	if s.m != nil && s.m.pg != nil {
 		wk.SetTargetLearningStore(s.m.pg, s.verifyTrafficExchange)
 	}
@@ -754,9 +755,10 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	// (agentsForTask), so the Compactor must be attached here. The task-routed planner provider (section 4: same model as the agent,
 	// resolved through the task LLM chain) generates the body in a single Complete call.
 	pl.SetCompactor(agent.NewCompactor(plannerRuntime, "task-router"))
-	pl.SetHuntMemory(s.huntMemory())        // recall what earlier tasks learned before generating directions
-	pl.SetKB(s.kbStore())                   // experiential playbook KB for planning
-	pl.SetLegislation(s.legislationStore()) // pending KB legislation proposals for review/apply
+	pl.SetHuntMemory(s.huntMemory())                                                // recall what earlier tasks learned before generating directions
+	pl.SetKB(s.kbStore())                                                           // experiential playbook KB for planning
+	pl.SetCaptureEnabled(func() bool { return s.m != nil && s.m.TrafficEnabled() }) // AG-15
+	pl.SetLegislation(s.legislationStore())                                         // pending KB legislation proposals for review/apply
 	if s.m != nil && s.m.pg != nil {
 		pl.SetTargetLearningStore(s.m.pg, s.verifyTrafficExchange)
 	}
@@ -764,7 +766,8 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	main := agent.NewMainAgent(mainRuntime, "task-router", s.m.dir, tx, mainRuntime.CompactionWindow(), s.agentMaxTurns("mainagent"))
 	main.SetVisionAnalyzer(visionAnalyze)
 	main.SetFindingRecorder(s.evidenceStore())
-	main.SetOOB(s.oobCollaborator()) // same gate applies to the human-facing agent's filings
+	main.SetCaptureEnabled(func() bool { return s.m != nil && s.m.TrafficEnabled() }) // AG-15
+	main.SetOOB(s.oobCollaborator())                                                  // same gate applies to the human-facing agent's filings
 	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
 	main.SetNonStreaming(mainRuntime.nonStreaming)
 	main.SetMaxTokens(mainRuntime.maxTokens)

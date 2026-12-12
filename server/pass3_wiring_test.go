@@ -149,3 +149,23 @@ func TestClearTaskHostPoliciesNilSafe(t *testing.T) {
 	m2 := &Manager{traffic: &traffic.Traffic{}}
 	m2.clearTaskHostPolicies(424242) // traffic present, pg nil: clears all-for-task, must not panic
 }
+
+// AG-15: the capture-off finding downgrade only fires when production agent
+// construction wires SetCaptureEnabled; the agent-side mechanism alone
+// (nil resolver = allow) silently disables it. Pin the wiring by source
+// scan so a future refactor cannot unwire it unnoticed.
+func TestCaptureEnabledWiredInAgentsForTask(t *testing.T) {
+	b, err := os.ReadFile("task_llm.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := string(b)
+	for _, marker := range []string{"wk.SetCaptureEnabled(", "pl.SetCaptureEnabled(", "main.SetCaptureEnabled("} {
+		if !strings.Contains(src, marker) {
+			t.Errorf("task_llm.go missing %s — AG-15 capture downgrade would be unwired in production", marker)
+		}
+	}
+	if !strings.Contains(src, "TrafficEnabled()") {
+		t.Error("task_llm.go capture wiring does not consult Manager.TrafficEnabled()")
+	}
+}
