@@ -1,6 +1,7 @@
 package db
 
 import (
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -32,24 +33,50 @@ WHERE key=$1 AND fired_at IS NULL AND (claimed_at IS NULL OR claimed_at < now() 
 
 // pendingSchedulerEventsQuery drains unfired, unclaimed-or-stale events
 // oldest-first: a fresh claim hides its row from other consumers until
-// the 60-second lease lapses (SV-4).
-const pendingSchedulerEventsQuery = `SELECT key, kind, payload, created_at FROM scheduler_events
+// the 60-second lease lapses (SV-4). fired_at is selected (always NULL
+// under its predicate) so the shared scan populates FiredAt uniformly.
+const pendingSchedulerEventsQuery = `SELECT key, kind, payload, created_at, fired_at FROM scheduler_events
 WHERE fired_at IS NULL AND (claimed_at IS NULL OR claimed_at < now() - interval '60 seconds')
 ORDER BY created_at, key LIMIT $1`
+
+// getSchedulerEventQuery fetches one outbox row by key, fired-retained
+// rows included, so a consumer can tell "already fired" (FiredAt set)
+// apart from "absent" (no row) within the GC retention window (SV-4).
+const getSchedulerEventQuery = `SELECT key, kind, payload, created_at, fired_at FROM scheduler_events
+WHERE key=$1`
 
 // markSchedulerEventFiredQuery stamps both fired_at (the GC and pending
 // semantics) and claimed_at (the firing consumer's claim, SV-4).
 const markSchedulerEventFiredQuery = `UPDATE scheduler_events SET fired_at=now(), claimed_at=now() WHERE key=$1`
 
-// SchedulerEvent is one pending row of the scheduler outbox
-// (scheduler_events, schema v49; claimed_at added in v50): a producer
-// enqueues it by key, a consumer drains PendingSchedulerEvents and then
-// marks it fired (or deletes it).
+// SchedulerEvent is one row of the scheduler outbox (scheduler_events,
+// schema v49; claimed_at added in v50): a producer enqueues it by key,
+// a consumer drains PendingSchedulerEvents and then marks it fired (or
+// deletes it). FiredAt is nil while the event is pending and stamped
+// once fired; a fired row retained until GC carries it via
+// GetSchedulerEvent.
 type SchedulerEvent struct {
 	Key       string
 	Kind      string
 	Payload   string
 	CreatedAt time.Time
+	FiredAt   *time.Time
+}
+
+// scanSchedulerEvent scans one scheduler_events row (key, kind, payload,
+// created_at, fired_at) shared by PendingSchedulerEvents and
+// GetSchedulerEvent: a NULL fired_at maps to a nil FiredAt.
+func scanSchedulerEvent(sc interface{ Scan(...any) error }) (*SchedulerEvent, error) {
+	var e SchedulerEvent
+	var fired sql.NullTime
+	if err := sc.Scan(&e.Key, &e.Kind, &e.Payload, &e.CreatedAt, &fired); err != nil {
+		return nil, err
+	}
+	if fired.Valid {
+		t := fired.Time
+		e.FiredAt = &t
+	}
+	return &e, nil
 }
 
 // EnqueueSchedulerEvent inserts one outbox event, deduplicated on key:
@@ -111,13 +138,28 @@ func (d *DB) PendingSchedulerEvents(limit int) ([]SchedulerEvent, error) {
 	defer rows.Close()
 	var out []SchedulerEvent
 	for rows.Next() {
-		var e SchedulerEvent
-		if err := rows.Scan(&e.Key, &e.Kind, &e.Payload, &e.CreatedAt); err != nil {
+		e, err := scanSchedulerEvent(rows)
+		if err != nil {
 			return nil, err
 		}
-		out = append(out, e)
+		out = append(out, *e)
 	}
 	return out, rows.Err()
+}
+
+// GetSchedulerEvent returns the outbox event with key, or (nil, nil)
+// when no such event exists. Unlike PendingSchedulerEvents it also
+// returns fired rows retained until GC (FiredAt set), so a consumer
+// switching its retire path from delete-on-fire to mark-on-fire can
+// distinguish "already fired" from "absent" across restarts within
+// the retention window — EnqueueSchedulerEvent dedups against the
+// retained row in the meantime.
+func (d *DB) GetSchedulerEvent(key string) (*SchedulerEvent, error) {
+	e, err := scanSchedulerEvent(d.QueryRow(getSchedulerEventQuery, key))
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return e, err
 }
 
 // MarkSchedulerEventFired stamps fired_at=now() (and claimed_at=now(), so
