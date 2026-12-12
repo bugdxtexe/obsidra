@@ -970,8 +970,17 @@ func TestIntegrationBrowserSessionEndToEnd(t *testing.T) {
 	if got := fixture.trafficExchangeCount(t, "/app.js"); got < 1 {
 		t.Fatalf("the script subresource was not captured through the proxy (count=%d)", got)
 	}
-	if got := fixture.trafficExchangeCount(t, "/cdn/widget.js"); got < 1 {
-		t.Fatalf("the cdn subresource was not observed in the traffic store (count=%d)", got)
+	// The CDN subresource loads asynchronously after navigation settles;
+	// poll briefly instead of asserting at a fixed instant (CI runners are
+	// slower than the dev host and raced this into a false failure).
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if got := fixture.trafficExchangeCount(t, "/cdn/widget.js"); got >= 1 {
+			break
+		} else if time.Now().After(deadline) {
+			t.Fatalf("the cdn subresource was not observed in the traffic store (count=%d)", got)
+		}
+		time.Sleep(100 * time.Millisecond)
 	}
 	jsRecords, err := fixture.manager.Traffic().ExportJavaScript(context.Background(), 10,
 		filepath.Join(fixture.manager.dir, "data", "protected", "tasks", strconv.FormatInt(fixture.taskID, 10), "js"))
