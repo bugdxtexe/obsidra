@@ -719,6 +719,7 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	wk.SetVisionAnalyzer(visionAnalyze)
 	wk.SetOOB(s.oobCollaborator())   // oob_create/oob_hits: prove a blind class by the target calling back
 	wk.SetHuntMemory(s.huntMemory()) // hunt_memory: what earlier tasks learned about these hosts
+	wk.SetKB(s.kbStore())            // kb_search/kb_show/kb_add: experiential playbooks
 	if s.m != nil && s.m.pg != nil {
 		wk.SetTargetLearningStore(s.m.pg, s.verifyTrafficExchange)
 	}
@@ -753,6 +754,7 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	// resolved through the task LLM chain) generates the body in a single Complete call.
 	pl.SetCompactor(agent.NewCompactor(plannerRuntime, "task-router"))
 	pl.SetHuntMemory(s.huntMemory()) // recall what earlier tasks learned before generating directions
+	pl.SetKB(s.kbStore())            // experiential playbook KB for planning
 	if s.m != nil && s.m.pg != nil {
 		pl.SetTargetLearningStore(s.m.pg, s.verifyTrafficExchange)
 	}

@@ -277,6 +277,13 @@ func seedPrompts(pg *db.DB) {
 // and default args get injected. MCP/skill/host tools have no row and pass through.
 func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, false) }
+	// Seed the experiential KB corpus (idempotent by title; agent-written
+	// entries accumulate alongside).
+	if n, err := pg.SeedKBEntries(context.Background(), db.DefaultKBEntries()); err != nil {
+		log.Printf("[kb] seed entries failed: %v", err)
+	} else if n > 0 {
+		log.Printf("[kb] seeded %d playbook entries", n)
+	}
 	// Seed the built-in domain tools (first-insert only; DO NOTHING preserves edits).
 	// No startup prune: rows we didn't seed are left alone so future user-defined
 	// custom tools (system=false, added via the UI) survive restarts.

@@ -57,7 +57,12 @@ time-boxed rungs, (iv) a record-first flag ledger with resubmission nets,
 
 ## Port plan (ranked by hunter value ÷ effort)
 
-### P1 — Agent-writable experiential KB (two-stage retrieval)
+### P1 — Agent-writable experiential KB (two-stage retrieval) — IMPLEMENTED 2026-12-12
+
+Implemented as schema v51 `kb_entries` + `kb_search`/`kb_show`/`kb_add` tools
+(`db/kb.go`, `agent/kb_tool.go`), wired into planner/worker toolsets like hunt
+memory, seeded with six generic technique entries at startup. Title-match
+bonus is explicit (sapper's title duplication is a no-op on token sets).
 Sapper's highest-leverage transferable asset: short technique playbooks
 (title ≤ ~40 chars, one-line description, ~350-char detail, optional shell
 commands, tags) written by agents the moment they learn something, retrieved
