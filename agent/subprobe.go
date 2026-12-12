@@ -50,6 +50,7 @@ var subprobeAllowedTools = map[string]bool{
 	"traffic_search": true, "traffic_get": true, "traffic_blob": true,
 	"js_inventory": true,
 	"hunt_memory":  true, "recall_learnings": true, "oob_hits": true,
+	"kb_search": true, "kb_show": true,
 }
 
 // subprobeTools filters a parent tool list down to the subprobe allowlist.

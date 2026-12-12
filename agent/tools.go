@@ -102,6 +102,8 @@ type ToolSet struct {
 	oob OOBCollaborator
 	// huntMemory is cross-task memory; nil = the hunt_memory tool is not offered.
 	huntMemory HuntMemoryStore
+	// kb is the experiential playbook KB; nil = kb tools are not offered.
+	kb KBStore
 	// learningStore is evidence-gated expiring target memory; nil = learning tools not offered.
 	learningStore    TargetLearningStore
 	exchangeVerifier ExchangeVerifier
@@ -3239,6 +3241,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 	}
 	// Cross-task memory, evidence-gated expiring learnings, and out-of-band proof.
 	tools = append(tools, t.huntMemoryTools()...)
+	tools = append(tools, t.kbTools()...)
 	tools = append(tools, t.targetLearningTools()...)
 	return append(tools, t.oobTools()...)
 }

@@ -88,6 +88,7 @@ type Worker struct {
 	oob OOBCollaborator
 	// huntMemory is cross-task memory (nil = the hunt_memory tool is not offered).
 	huntMemory       HuntMemoryStore
+	kb               KBStore // experiential playbook KB (nil = kb tools not offered)
 	learningStore    TargetLearningStore
 	exchangeVerifier ExchangeVerifier
 	lessonsBlock     string // code-owned RSI lesson block; empty = off
@@ -351,6 +352,9 @@ func (w *Worker) SetOOB(c OOBCollaborator) { w.oob = c }
 // SetHuntMemory wires cross-task memory so the worker can recall what earlier tasks
 // learned about the hosts it is about to touch. nil keeps the tool out of the list.
 func (w *Worker) SetHuntMemory(m HuntMemoryStore) { w.huntMemory = m }
+
+// SetKB wires the experiential playbook KB into the worker's toolset.
+func (w *Worker) SetKB(m KBStore) { w.kb = m }
 
 // SetTargetLearningStore wires evidence-gated expiring memory into the worker.
 func (w *Worker) SetTargetLearningStore(store TargetLearningStore, verify ExchangeVerifier) {
@@ -668,6 +672,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	tsx.SetVisionAnalyzer(w.visionAnalyze) // analyze_image, only when a vision profile is wired
 	tsx.SetOOB(w.oob)                      // oob_create/oob_hits, only when a collaborator is wired
 	tsx.SetHuntMemory(w.huntMemory)        // hunt_memory recall, only when memory is wired
+	tsx.SetKB(w.kb)                        // experiential KB tools, only when wired
 	tsx.SetTargetLearningStore(w.learningStore, w.exchangeVerifier)
 	// This intent's dedicated working directory <workDir>/tasks/<taskID>/i<intentID>, created by the engine beforehand.
 	runDir := ensureRunDir(w.workDir, taskID, intent.ID)

@@ -66,6 +66,7 @@ type Planner struct {
 	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
 	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
 	huntMemory        HuntMemoryStore                        // cross-task memory; nil = hunt_memory tool not offered
+	kb                KBStore                                // experiential playbook KB; nil = kb tools not offered
 	learningStore     TargetLearningStore                    // evidence-gated expiring memory; nil = learning tools not offered
 	exchangeVerifier  ExchangeVerifier                       // verifies traffic_id exists before admitting a learning
 	oob               OOBCollaborator                        // out-of-band collaborator; nil = oob tools not offered
@@ -116,6 +117,9 @@ func (p *Planner) SetCompactionWindowResolver(fn func() int) {
 // SetHuntMemory wires cross-task memory into the planner, so directions are generated with
 // knowledge of what already worked or was exhausted on these hosts.
 func (p *Planner) SetHuntMemory(m HuntMemoryStore) { p.huntMemory = m }
+
+// SetKB wires the experiential playbook KB into planner + delegated workers.
+func (p *Planner) SetKB(m KBStore) { p.kb = m }
 
 // SetTargetLearningStore wires evidence-gated expiring memory into the planner.
 func (p *Planner) SetTargetLearningStore(store TargetLearningStore, verify ExchangeVerifier) {
@@ -745,6 +749,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	p.compactor.OnPlannerRound(ctx, ts)
 	tsx := NewToolSet(ts, "planner")
 	tsx.SetHuntMemory(p.huntMemory)
+	tsx.SetKB(p.kb)
 	tsx.SetTargetLearningStore(p.learningStore, p.exchangeVerifier)
 	tsx.SetOOB(p.oob)
 	tsx.SetFindingRecorder(p.findingRecorder)

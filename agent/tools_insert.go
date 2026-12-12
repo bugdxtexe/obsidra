@@ -485,6 +485,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	}
 	// OOB collaboration, cross-task memory, and evidence-gated expiring learnings are appended only when wired.
 	tools = append(tools, t.huntMemoryTools()...)
+	tools = append(tools, t.kbTools()...)
 	tools = append(tools, t.targetLearningTools()...)
 	return append(tools, t.oobTools()...)
 }
