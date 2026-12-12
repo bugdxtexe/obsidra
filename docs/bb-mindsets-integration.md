@@ -14,9 +14,14 @@ external comparison; its P1 KB is the substrate the seeds below ride on).
 `developer-psychology-hunting`, `probabilistic-hunt-decisions`,
 `micro-agent-and-skill-builder`, `secondary-context-mapper`.
 
-- Frontmatter adapted to Obsidra conventions (`category: methodology`,
-  `depends_on: []`); bodies verbatim. Their internal template references
-  degrade gracefully inline ("if unavailable, create inline") — kept as-is.
+- Frontmatter adapted to Obsidra conventions (`category: methodology`).
+  Bodies were subsequently **deepened from transcript extracts to
+  execution-grade skills** (2026-12-12): each now merges its methodology +
+  workflow + templates + episode specifics into a full procedure with gate
+  zero, inline tables/artifacts, worked examples, anti-patterns, and an
+  Obsidra tool mapping (199–447 lines each, was 41–50). Deep-reasoning-loop
+  is a pure router over the other six (its `depends_on` stays empty: the
+  loader only nudges, never auto-loads).
 - Visibility (`db/db.go` `builtinSkillVisibility`): attack-vector-ideation
   and developer-psychology-hunting → auto/pentest/worker/planner;
   cargo-cult-validation → worker/planner/reporter/triager;
