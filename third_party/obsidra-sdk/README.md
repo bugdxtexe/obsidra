@@ -6,7 +6,7 @@ You point it at any model (via the **Anthropic** *or* **OpenAI** wire format), d
 
 **What you get out of the box:** dual-format streaming, a fail-closed tool system with the standard file/shell toolset, a four-stage permission pipeline, automatic context-window management, lifecycle hooks, subagents, MCP, plan mode, long-term memory, a skill system, background tasks, and multi-agent coordination — all behind one stateful `Session`.
 
-Module path: `obsidra-sdk` (vendored; upstream authorship credited in the root README) · Go 1.23+ (uses `iter`).
+Module path: `obsidra-sdk` (vendored at `third_party/obsidra-sdk` in this repo; the root `go.mod` replace points here) · Go 1.26.3 as declared in this module's `go.mod` (uses `iter`).
 
 ## Packages
 

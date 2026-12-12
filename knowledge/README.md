@@ -9,18 +9,19 @@ findings and facts:
 - **cwe**: MITRE Common Weakness Enumeration weaknesses (956 entries).
 
 Each entry carries an id, a name, a category (tactics, WSTG category or CWE
-abstraction), a short description capped by the build script, a `truncated` flag
-when the description was cut, and the canonical URL.
+abstraction), a status where the source has one (CWE), a short description
+capped when the pack was generated, a `truncated` flag when the description
+was cut, and the canonical URL.
 
 ## Sources and licenses
 
 The data files are generated from the official sources and keep their own
 licenses. They are not covered by the repository's AGPL-3.0 license.
 
-| source | license | source |
+| source | license | source (as recorded in `data/sources.json`) |
 |---|---|---|
-| attack | MITRE ATT&CK Terms of Use | https://github.com/mitre-attack/attack-stix-data |
-| wstg | CC-BY-SA-4.0 | https://github.com/OWASP/wstg |
+| attack | MITRE ATT&CK Terms of Use | https://raw.githubusercontent.com/mitre-attack/attack-stix-data/master/enterprise-attack/enterprise-attack.json |
+| wstg | CC-BY-SA-4.0 | https://raw.githubusercontent.com/OWASP/wstg/master/checklists/checklist.json |
 | cwe | MITRE CWE Terms of Use | https://cwe.mitre.org/data/csv/1000.csv |
 
 See [NOTICE](NOTICE) and [licenses/](licenses/) for the attribution and the
@@ -33,18 +34,16 @@ are unchanged.
 - `data/sources.json`: source URL, license, retrieval date, source SHA-256 and
   entry count for each file.
 - `licenses/`: the license texts.
-- `../scripts/knowledge/build.py`: the generator.
 
 ## Rebuilding
 
-```sh
-python3 scripts/knowledge/build.py
-```
-
-The script downloads the official sources, rewrites the three JSON files and
-`sources.json`, and refreshes the license files. The generated data is committed
-so the binary needs no network at runtime. Review the diff before committing:
-the result is a new pack version.
+There is no generator script in this tree — `scripts/knowledge/build.py` is
+absent — so the committed JSON files above are the pack. `data/sources.json`
+records, per source, the source URL, license, retrieval date, source SHA-256
+and entry count the committed files were generated from. The data is committed
+so the binary needs no network at runtime; regenerating a pack means producing
+new `data/*.json` files (and a matching `sources.json`) from those sources and
+reviewing the diff before committing.
 
 ## How it is used
 

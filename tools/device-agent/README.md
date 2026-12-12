@@ -1,19 +1,30 @@
 # Obsidra device agent (host)
 
-Runs on the machine that owns the Android SDK/emulators. Obsidra (in its container) asks it
-for a device when a task description names a mobile target; the agent boots an emulator,
-waits for boot, installs the APK and returns the adb serial. No per-task operator action.
+Runs on the machine that owns the Android SDK/emulators (and, when configured, the
+VSPhone cloud fleet / iOS simulators). Obsidra (in its container) asks it for a
+device; the agent connects or boots one, waits for boot, installs the APK and
+returns the adb serial. No per-task operator action.
 
 ```bash
 # once per host (add to launchd/systemd to survive reboots)
+OBSIDRA_DEVICE_TOKEN='<at-least-32-bytes>' \
 python3 tools/device-agent/device_agent.py \
   --data-root "$PWD/data" \
   --avd mobile-mcp-pixel \
-  --port 8799 \
-  --token "$OBSIDRA_DEVICE_TOKEN"
+  --port 8799
 ```
 
-Configure Obsidra with the agent URL (and token, if set):
+Defaults: `--host 127.0.0.1`, `--port 8799`, `--avd mobile-mcp-pixel`,
+`--boot-timeout 300`. `--data-root` is required. The token comes from
+`OBSIDRA_DEVICE_TOKEN` or `--token`; the agent **refuses to start** with
+a token shorter than 32 bytes. Clients authenticate with the
+`X-Obsidra-Device-Token` header (compared in constant time); unauthenticated
+POSTs get 401. `GET /health` without the token returns only
+`{"ok": true, "service": "obsidra-device-agent"}` — the full inventory
+requires the token.
+
+Configure Obsidra with the agent URL and the same token (the server sends it
+as `X-Obsidra-Device-Token`):
 
 ```bash
 docker exec obsidra-postgres-1 psql -U obsidra -d obsidra -c \
@@ -24,4 +35,6 @@ docker exec obsidra-postgres-1 psql -U obsidra -d obsidra -c \
 
 `/ensure` body: `{"apk":"mobile/<task>.apk","package":"com.example.app","avd":"..."}` (APK paths
 are relative to `--data-root`, which is the host side of Obsidra's `/app/data`). Devices are
-pooled and reused; `/release {"serial":"...","shutdown":true}` kills the emulator when needed.
+pooled and reused; `/release {"serial":"...","shutdown":true}` kills a local emulator, and for a
+cloud device closes its adb/SSH tunnel (without touching the remote VM). Without `shutdown` a
+local device is kept in the pool.

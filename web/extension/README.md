@@ -16,7 +16,9 @@ traffic, and can queue one exploration intent so a worker tests the endpoint.
 4. Open DevTools on any page, pick the "Obsidra" tab.
 5. Paste your Obsidra URL (for example `https://obsidra.example`) and an access token,
    then press "Save settings". The token is stored in this browser profile's extension
-   storage, so use a browser profile you are comfortable keeping a token in.
+   storage, so use a browser profile you are comfortable keeping a token in. The URL must
+   be `https://` — plain `http://` is refused except for a localhost instance — because
+   the access token is sent to it as a Bearer token.
 6. Press "Load" to fetch the task list, pick the task the capture belongs to, then click a
    captured request and press "Import selected request".
 
@@ -25,9 +27,15 @@ traffic, and can queue one exploration intent so a worker tests the endpoint.
 `POST /api/traffic/import` with the task id, the method, URL, headers and body of the
 request, and the response status, headers and body when the Network panel captured one.
 
-Cookie, Authorization, X-Api-Key, X-Auth-Token and Proxy-Authorization are removed by
-default. Tick "Include cookie and authorization headers" only when the evidence needs the
-authenticated form, and remember that Obsidra stores what you send.
+Cookie, Set-Cookie, Authorization, X-Api-Key, X-Auth-Token and Proxy-Authorization are
+removed by default, from both the request and the response side. Tick "Include cookie and
+authorization headers" only when the evidence needs the authenticated form, and remember
+that Obsidra stores what you send.
+
+`token` / `access_token` parameters (any case) are likewise stripped by default — from the
+URL query and from JSON or form-encoded request bodies. Tick "Include token / access_token
+URL and body parameters" only when the evidence needs them; that checkbox is the explicit
+opt-in.
 
 The extension asks for `http://*/*` and `https://*/*` host permissions because the Obsidra
 URL is whatever instance you run; it only ever calls that URL, which you set yourself.
