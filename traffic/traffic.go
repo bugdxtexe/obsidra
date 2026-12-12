@@ -643,7 +643,9 @@ func (t *Traffic) ensureFTSHealthy(ctx context.Context, conn *sql.Conn, cleanShu
 	// busy_timeout would park this INSERT in SQLite's busy handler for 30s.
 	if _, err := conn.ExecContext(ctx, `PRAGMA busy_timeout=0`); err == nil {
 		defer func() {
-			_, _ = conn.ExecContext(context.Background(), `PRAGMA busy_timeout=30000`)
+			if _, err := conn.ExecContext(context.Background(), `PRAGMA busy_timeout=30000`); err != nil {
+				log.Printf("[traffic] failed to restore busy_timeout after fts integrity check: %v", err)
+			}
 		}()
 	}
 	ictx, cancel := context.WithTimeout(ctx, ftsIntegrityTimeout)
@@ -1792,10 +1794,14 @@ func (t *Traffic) RecordingHealth() RecordingHealth {
 	}
 	if t.db != nil && t.fts {
 		var pending, dead int64
-		if err := t.db.QueryRow(`SELECT count(*) FROM ex_fts_pending WHERE COALESCE(dead,0)=0`).Scan(&pending); err == nil {
+		if err := t.db.QueryRow(`SELECT count(*) FROM ex_fts_pending WHERE COALESCE(dead,0)=0`).Scan(&pending); err != nil {
+			log.Printf("[traffic] failed to count pending full-text rows for recording health: %v", err)
+		} else {
 			h.FTSPending = pending
 		}
-		if err := t.db.QueryRow(`SELECT count(*) FROM ex_fts_pending WHERE COALESCE(dead,0)!=0`).Scan(&dead); err == nil {
+		if err := t.db.QueryRow(`SELECT count(*) FROM ex_fts_pending WHERE COALESCE(dead,0)!=0`).Scan(&dead); err != nil {
+			log.Printf("[traffic] failed to count dead-lettered full-text rows for recording health: %v", err)
+		} else {
 			h.FTSDeadLetter = dead
 		}
 	}

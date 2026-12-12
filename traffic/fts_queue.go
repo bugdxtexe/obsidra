@@ -93,9 +93,11 @@ func (q *ftsQueue) sweepPending() int {
 	var jobs []ftsJob
 	for rows.Next() {
 		var j ftsJob
-		if err := rows.Scan(&j.rowid, &j.id); err == nil {
-			jobs = append(jobs, j)
+		if err := rows.Scan(&j.rowid, &j.id); err != nil {
+			slog.Error("[traffic] failed to scan pending full-text entry", "err", err)
+			continue
 		}
+		jobs = append(jobs, j)
 	}
 	rows.Close()
 	n := 0
@@ -145,7 +147,9 @@ WHERE rowid = ? AND id = ?`, ftsMaxAttempts, j.rowid, j.id)
 		return
 	}
 	var attempts, dead int
-	if err := q.t.db.QueryRow(`SELECT attempts, COALESCE(dead,0) FROM ex_fts_pending WHERE rowid=? AND id=?`, j.rowid, j.id).Scan(&attempts, &dead); err == nil && dead != 0 {
+	if err := q.t.db.QueryRow(`SELECT attempts, COALESCE(dead,0) FROM ex_fts_pending WHERE rowid=? AND id=?`, j.rowid, j.id).Scan(&attempts, &dead); err != nil {
+		slog.Error("[traffic] failed to read full-text pending row after indexing failure", "exchange", j.id, "err", err)
+	} else if dead != 0 {
 		slog.Error("[traffic] full-text row dead-lettered after repeated indexing failures", "exchange", j.id, "attempts", attempts)
 	}
 }
