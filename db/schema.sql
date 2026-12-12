@@ -1408,6 +1408,33 @@ CREATE TABLE IF NOT EXISTS kb_entries (
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
+-- Legislation proposals (schema v52): automated drafts of KB entries mined
+-- from hunt-memory clusters (P6). Nothing auto-applies: a proposal carries
+-- the would-be KB entry (title/description/detail/commands/tags) plus its
+-- evidence basis (cluster stats as JSONB), and stays pending until an
+-- agent/operator applies it (creating the KB entry and stamping
+-- applied_kb_id) or dismisses it. The partial unique index makes the
+-- pending title the dedupe key: the generator can re-run daily without
+-- piling up identical drafts, while an applied/dismissed title may be
+-- proposed again later. kind is 'kb' in this pass (prompt diffs may follow).
+CREATE TABLE IF NOT EXISTS legislation_proposals (
+    id            BIGSERIAL PRIMARY KEY,
+    kind          TEXT NOT NULL DEFAULT 'kb',
+    title         TEXT NOT NULL,
+    description   TEXT NOT NULL DEFAULT '',
+    detail        TEXT NOT NULL DEFAULT '',
+    commands      JSONB NOT NULL DEFAULT '[]'::jsonb,
+    tags          JSONB NOT NULL DEFAULT '[]'::jsonb,
+    basis         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status        TEXT NOT NULL DEFAULT 'pending'
+                  CHECK (status IN ('pending','applied','dismissed')),
+    applied_kb_id BIGINT NOT NULL DEFAULT 0,
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_legislation_pending_title
+    ON legislation_proposals(title) WHERE status = 'pending';
+CREATE INDEX IF NOT EXISTS idx_legislation_status ON legislation_proposals(status, id);
+
 -- =====================================================================
 -- K. Intercept rules
 -- =====================================================================
