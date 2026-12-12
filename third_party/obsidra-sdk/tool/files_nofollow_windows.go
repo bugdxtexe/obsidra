@@ -131,13 +131,26 @@ func winWalkOnce(root, rootFinal, rel string, flag int, noFollowFinal bool, path
 			return nil, "", &os.PathError{Op: "open", Path: path, Err: err}
 		}
 		if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-			finalPath, ferr := winFinalPathByHandle(h)
 			windows.CloseHandle(h)
+			if final && noFollowFinal {
+				return nil, "", fmt.Errorf("refusing to follow symlink: %s", path)
+			}
+			// GetFinalPathNameByHandle on an OPEN_REPARSE_POINT handle returns
+			// the link's OWN path, not its target — resolving through the
+			// reparse handle would restart the walk with the same component
+			// forever (observed on the CI windows runner). Open the candidate
+			// FOLLOWING the link so the kernel hands back the target, then
+			// ask where that handle ultimately resolves.
+			fh, ferr := windows.CreateFile(windows.StringToUTF16Ptr(cand), windows.GENERIC_READ,
+				windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
+				windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 			if ferr != nil {
 				return nil, "", &os.PathError{Op: "open", Path: path, Err: ferr}
 			}
-			if final && noFollowFinal {
-				return nil, "", fmt.Errorf("refusing to follow symlink: %s", path)
+			finalPath, ferr := winFinalPathByHandle(fh)
+			windows.CloseHandle(fh)
+			if ferr != nil {
+				return nil, "", &os.PathError{Op: "open", Path: path, Err: ferr}
 			}
 			targetRel, ok := winRelBeneathFinal(rootFinal, finalPath)
 			if !ok {
