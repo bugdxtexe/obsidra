@@ -1390,6 +1390,24 @@ ALTER TABLE scheduler_events ADD COLUMN IF NOT EXISTS fired_at   TIMESTAMPTZ;
 ALTER TABLE scheduler_events ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ;
 CREATE INDEX IF NOT EXISTS idx_scheduler_events_pending ON scheduler_events(created_at) WHERE fired_at IS NULL;
 
+-- KB entries (schema v51): agent-writable experiential playbook memory,
+-- ported from sapper-v2's kb design (two-stage retrieval: briefs via search,
+-- full detail via Get). Title is the natural key (append-only semantics:
+-- re-adding an existing title is a hard error, corrections are new entries
+-- or operator edits). task_id is provenance only (no FK: entries must
+-- outlive the task that discovered them).
+CREATE TABLE IF NOT EXISTS kb_entries (
+    id          BIGSERIAL PRIMARY KEY,
+    title       TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    detail      TEXT NOT NULL DEFAULT '',
+    commands    JSONB NOT NULL DEFAULT '[]'::jsonb,
+    tags        JSONB NOT NULL DEFAULT '[]'::jsonb,
+    source      TEXT NOT NULL DEFAULT '',
+    task_id     BIGINT NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
 -- =====================================================================
 -- K. Intercept rules
 -- =====================================================================
