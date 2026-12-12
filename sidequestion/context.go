@@ -256,6 +256,9 @@ func (b *contextBuilder) prepare(ctx context.Context, snapshot Snapshot, questio
 	if err != nil {
 		return req, err
 	}
+	// GD-26 parity with BuildRequest: the side-question model cannot execute
+	// tools, so never declare the snapshot's tool schemas on this path either.
+	req.Tools = nil
 	req.MaxTokens = outputBudget(req, options.OutputTokens)
 	base := llm.MessagesForAPI(req.Messages)
 	limit := inputBudget(snapshot, req.MaxTokens)

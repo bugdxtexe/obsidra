@@ -14,6 +14,8 @@
 #   OBSIDRA_EGRESS_SOCKS      extra upstreams already listening (default: 1081)
 #   OBSIDRA_EGRESS_GATEWAY    gateway listen port (default 18080)
 #   OBSIDRA_EGRESS_COOLDOWN   skip seconds after an upstream failure (default 30)
+#   EGRESS_AUTH_TOKEN         REQUIRED (egressgw refuses to start without it):
+#                             the proxy password clients must present
 set -euo pipefail
 
 cd "$(cd "$(dirname "$0")/.." && pwd)"
@@ -36,6 +38,10 @@ upstreams() {
 }
 
 start() {
+  if [ -z "${EGRESS_AUTH_TOKEN:-}" ]; then
+    echo "EGRESS_AUTH_TOKEN is required (egressgw refuses to start without it); export a >=32-char token first" >&2
+    exit 1
+  fi
   mkdir -p "$RUN_DIR"
   for pair in ${TUNNELS//,/ }; do
     local port="${pair%%:*}" host="${pair#*:}"
@@ -53,13 +59,14 @@ start() {
   else
     (cd "$(pwd)" && go build -o "$BIN" ./cmd/egressgw)
     EGRESS_UPSTREAMS="$(upstreams)" EGRESS_LISTEN="127.0.0.1:$GATEWAY_PORT" \
+      EGRESS_AUTH_TOKEN="$EGRESS_AUTH_TOKEN" \
       EGRESS_COOLDOWN="$COOLDOWN" EGRESS_CANARY_URL="$CANARY_URL" \
       EGRESS_CANARY_INTERVAL="$CANARY_INTERVAL" nohup "$BIN" >"$RUN_DIR/egressgw.log" 2>&1 &
     echo $! >"$PIDFILE"
     sleep 1
     echo "egressgw pid $(cat "$PIDFILE") on 127.0.0.1:$GATEWAY_PORT"
   fi
-  echo "wire it: settings global_proxy = http://host.docker.internal:$GATEWAY_PORT"
+  echo "wire it: settings global_proxy = http://obsidra:$EGRESS_AUTH_TOKEN@host.docker.internal:$GATEWAY_PORT"
 }
 
 stop() {
@@ -80,7 +87,7 @@ status() {
   echo "last canary: $(grep -i 'egressgw canary' "$RUN_DIR/egressgw.log" 2>/dev/null | tail -1 || echo 'n/a')"
   echo "exit IPs seen through the gateway:"
   for _ in 1 2 3 4 5 6; do
-    curl -s -m 8 -x "http://127.0.0.1:$GATEWAY_PORT" https://api.ipify.org || true
+    curl -s -m 8 -x "http://127.0.0.1:$GATEWAY_PORT" --proxy-user "obsidra:${EGRESS_AUTH_TOKEN:-}" https://api.ipify.org || true
     printf ' '
   done
   echo
