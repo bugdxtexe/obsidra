@@ -155,15 +155,28 @@ func (s *Server) startOOBDNSLocked(addr string) error {
 		return errors.New("the oob dns listener is already running")
 	}
 	handler := dns.HandlerFunc(s.oobDNSHandler)
-	udpConn, err := net.ListenPacket("udp", addr)
-	if err != nil {
-		return err
-	}
-	bound := udpConn.LocalAddr().String()
-	tcpLn, err := net.Listen("tcp", bound)
-	if err != nil {
+	// UDP and TCP share the bound port. With an ephemeral port (:0) another
+	// process can claim the TCP side between the two binds ("address already
+	// in use"); rebind a fresh UDP port and retry a few times instead of
+	// failing listener startup on that won race.
+	var udpConn net.PacketConn
+	var tcpLn net.Listener
+	var bound string
+	var lastErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		udpConn, lastErr = net.ListenPacket("udp", addr)
+		if lastErr != nil {
+			return lastErr
+		}
+		bound = udpConn.LocalAddr().String()
+		tcpLn, lastErr = net.Listen("tcp", bound)
+		if lastErr == nil {
+			break
+		}
 		_ = udpConn.Close()
-		return err
+	}
+	if tcpLn == nil {
+		return lastErr
 	}
 	udpSrv := &dns.Server{PacketConn: udpConn, Handler: handler}
 	tcpSrv := &dns.Server{Listener: tcpLn, Handler: handler}
