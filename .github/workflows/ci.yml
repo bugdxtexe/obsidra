@@ -33,6 +33,44 @@ jobs:
           ./llmpool/ ./llmrec/ ./mcphttp/
           ./guard/ ./intercept/ ./agent/ ./traffic/ ./config/
 
+  # Postgres-backed packages (db/server/agent/guard/intercept) against a
+  # real Postgres 16 service matching the docker-compose major. db, server
+  # and agent TestMain each take pg_advisory_lock(7337741002) for the whole
+  # suite on the shared DB, so the suites serialize against each other;
+  # guard uses the shared DSN with per-test unique task ids, and intercept
+  # uses a dedicated <db>_intercept_it scratch database. One invocation in
+  # this package order is how local runs worked.
+  pg:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        # postgres:16-alpine pinned by the same digest docker-compose.yml
+        # uses for its postgres service.
+        image: postgres:16-alpine@sha256:81e77a4833487b8132fe4b00bedd39dc3f74b8641e387f19312a48f7de218c2e
+        env:
+          POSTGRES_USER: obsidra
+          # Throwaway CI-only credential for the ephemeral service database;
+          # this password is never used anywhere else.
+          POSTGRES_PASSWORD: testpass
+          POSTGRES_DB: obsidra
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U obsidra -d obsidra"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    env:
+      OBSIDRA_PG_DSN: "postgres://obsidra:testpass@localhost:5432/obsidra?sslmode=disable"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: go test (Postgres packages)
+        run: go test ./db/ ./server/ ./agent/ ./guard/ ./intercept/ -count=1 -timeout 30m
+
   # TR-8 residual: the Windows LockFileEx index lock (traffic/index_lock_windows.go)
   # is only cross-compiled/vetted on non-Windows hosts; this job executes it on a
   # real Windows runner (TestWindowsIndexLockBlocksSecondAcquire is windows-only,
@@ -51,6 +89,13 @@ jobs:
         run: go vet ./traffic/
       - name: go test windows index lock (TR-8)
         run: go test ./traffic/ -run 'TestWindowsIndexLock|TestIndexLockBlocksGCBlobs' -count=1
+      # GD-15 pass-6: the SDK's windows rooted reparse walk
+      # (third_party/obsidra-sdk/tool/files_nofollow_windows.go) only runs
+      # on a real windows runner; the SDK is a nested module the main go
+      # job does not cover.
+      - name: go test SDK rooted opens (windows, GD-15)
+        working-directory: third_party/obsidra-sdk
+        run: go test ./tool/ -run Rooted -count=1
 
   web:
     runs-on: ubuntu-latest
