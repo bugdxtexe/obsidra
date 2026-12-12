@@ -36,11 +36,18 @@ const resolveBeneath = 0x0001
 // redirect the open outside the root — the kernel refuses the escape in the
 // same syscall that performs the open, closing the check-to-open window.
 //
-// Fallback: a kernel without openat2 (< 5.6, ENOSYS) falls back to the plain
-// O_NOFOLLOW open and the parent-swap residual reopens there; other errors
-// (including EXDEV escapes) fail closed. x/sys/unix is not a dependency of
-// this module, so the syscall is issued raw with the per-arch number in
-// sysOpenat2 (437 on amd64/arm64 and the generic table).
+// Fallback: a kernel without openat2 (< 5.6, ENOSYS — including seccomp
+// policies that answer ENOSYS for it) falls back to the shared fd-walk
+// (openRelFDWalk in files_fdwalk_unix.go, the darwin/BSD rooted open):
+// per-component openat(O_NOFOLLOW) from the root fd with symlink components
+// resolved+confined via readlinkat and capped restarts, so the parent-swap
+// residual does not reopen there. EPERM (e.g. a seccomp policy denying the
+// syscall) stays fail-closed, as do all other errors (including EXDEV
+// escapes). Only a platform with no openat helper at all (never on linux —
+// files_openat_nr_linux.go always provides one) would degrade further, to
+// the plain O_NOFOLLOW open. x/sys/unix is not a dependency of this module,
+// so the syscall is issued raw with the per-arch number in sysOpenat2 (437
+// on amd64/arm64 and the generic table).
 func openFileRooted(path string, flag int, perm os.FileMode, root string, noFollowFinal bool) (*os.File, error) {
 	if root == "" {
 		return openFilePlain(path, flag, perm, noFollowFinal)
@@ -89,7 +96,18 @@ func openFileRooted(path string, flag int, perm os.FileMode, root string, noFoll
 		uintptr(unsafe.Pointer(&how)),
 		unsafe.Sizeof(how), 0, 0)
 	if errno == syscall.ENOSYS {
-		return openFilePlain(path, flag, perm, noFollowFinal)
+		// No openat2 on this kernel: walk rel from the pinned root fd
+		// component-by-component (the darwin/BSD fd-walk), re-judging any
+		// symlink swapped in after canonicalisation. rootFile stays open
+		// for the walk (deferred close above); the returned file owns its
+		// own fd. errFDWalkUnsupported cannot occur with the linux
+		// openatFD provider, but degrade to the historical plain open if
+		// it ever did rather than failing every rooted open.
+		f, werr := openRelFDWalk(int(rootFile.Fd()), realPathLite(root), rel, flag, perm, noFollowFinal, path, root)
+		if errors.Is(werr, errFDWalkUnsupported) {
+			return openFilePlain(path, flag, perm, noFollowFinal)
+		}
+		return f, werr
 	}
 	if errno != 0 {
 		if noFollowFinal && errors.Is(errno, syscall.ELOOP) {

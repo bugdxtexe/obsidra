@@ -28,9 +28,11 @@ func sandboxRoot(tc *ToolContext) string {
 // existing prefix resolves outside the root is refused here — before any
 // syscall. The platform rooted-open layers re-check confinement against a
 // swap landing between this computation and the open (linux: openat2
-// RESOLVE_BENEATH in-kernel; darwin: fd-walk from the root fd with
-// per-component O_NOFOLLOW); this function also guarantees the returned rel
-// never starts with "..", which those checks are not relied on for.
+// RESOLVE_BENEATH in-kernel, fd-walk fallback pre-openat2; darwin/BSD:
+// fd-walk from the root fd with per-component O_NOFOLLOW; windows:
+// reparse-confining component walk); this function also guarantees the
+// returned rel never starts with "..", which those checks are not relied
+// on for.
 func relBeneathRoot(root, target string) (string, error) {
 	return relFromRealRoot(root, target, realPathLite(target))
 }

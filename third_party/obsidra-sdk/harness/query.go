@@ -205,6 +205,22 @@ func (d *QueryDeps) withDefaults(in QueryInput) {
 	if d.CallModelSync == nil && in.Provider != nil {
 		d.CallModelSync = in.Provider.Complete
 	}
+	// A session built when provider resolution failed (e.g. its backing store
+	// closed underneath a still-running planner) reaches streamAndExecute
+	// with no model func at all. Surface that as a terminal configuration
+	// error instead of panicking the host process on a nil func call.
+	if d.CallModel == nil {
+		d.CallModel = func(ctx context.Context, req llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+			return func(yield func(llm.StreamEvent, error) bool) {
+				yield(llm.StreamEvent{}, fmt.Errorf("harness: no model provider configured (QueryDeps.CallModel and QueryInput.Provider are both nil)"))
+			}
+		}
+	}
+	if d.CallModelSync == nil {
+		d.CallModelSync = func(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+			return llm.Message{}, "", llm.Usage{}, fmt.Errorf("harness: no model provider configured (QueryDeps.CallModelSync and QueryInput.Provider are both nil)")
+		}
+	}
 	if d.NewID == nil {
 		var n int64
 		d.NewID = func() string { return "id_" + strconv.FormatInt(atomic.AddInt64(&n, 1), 10) }
