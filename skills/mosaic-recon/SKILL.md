@@ -2,7 +2,7 @@
 name: mosaic-recon
 category: tooling
 aliases: ["mosaic", "recon-engine", "mosaic-recon"]
-description: "Using the Mosaic recon engine (exposed as the Mosaic MCP data source) for verified subdomain enumeration with provenance: triggering quick/deep scans, reading host detail and source health, triaging juicy hosts, and syncing verified assets into companies/programs. States the scope discipline (map only saved targets, identify headers are built in), cost notes (deep scans are slow; the embedded bbot brute force dominates), and known-dead channels (certspotter 410, FOFA wallet, SecurityTrails quota)."
+description: "Using the Mosaic recon engine (exposed as the Mosaic MCP data source) for subdomain enumeration with provenance: triggering quick/deep scans, reading host detail and source health, triaging juicy hosts, and syncing verified assets into companies/programs. States the scope discipline (map only saved targets, identify headers are built in), cost notes (deep scans are slow; the embedded bbot brute force dominates), and known-dead channels (certspotter 410, FOFA wallet, SecurityTrails quota)."
 depends_on: []
 ---
 

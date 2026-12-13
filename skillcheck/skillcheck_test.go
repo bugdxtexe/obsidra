@@ -541,6 +541,11 @@ func TestSkillCrossReferencesResolve(t *testing.T) {
 		"hypothesis-001.md": true, "evidence-verification-report.md": true, "notes.md": true,
 		"validation-report.md": true, "hypothesis-001-rebuttal.md": true, "hypothesis-001-confirmed.md": true,
 		"recon_summary.md": true,
+		// electron-desktop-security protocol-handler output artefacts.
+		"link-inputs.md": true, "classification.md": true,
+		"handler-inventory.md": true, "client-sync-map.md": true,
+		"wrapper-sinks.md": true, "translation-proof.md": true,
+		"report-draft.md": true,
 	}
 	root, err := filepath.Abs("..")
 	if err != nil {
