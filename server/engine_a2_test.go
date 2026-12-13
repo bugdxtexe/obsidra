@@ -2,7 +2,7 @@ package server
 
 import (
 	"context"
-	"strings"
+	"errors"
 	"testing"
 	"time"
 
@@ -147,12 +147,53 @@ func TestExtendTaskTimeoutStartsDeadlineCoordinatorWhenPreviouslyUnlimited(t *te
 	}
 }
 
-func TestClaimPausedIntentForChatSQLUpdatesOwnerAndHeartbeat(t *testing.T) {
-	sql := strings.ToLower(claimPausedIntentForChatSQL)
-	for _, want := range []string{"owner='chat'", "heartbeat_at=now()", "state='running'", "state='paused'"} {
-		if !strings.Contains(sql, want) {
-			t.Fatalf("claimPausedIntentForChatSQL missing %q:\n%s", want, claimPausedIntentForChatSQL)
-		}
+func TestClaimPausedIntentForChatFencesByToken(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skip("no test database configured")
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	expID, err := d.CreateExploration("claim-paused-chat", "paused chat claim fencing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM exploration_nodes WHERE exploration_id = $1`, expID)
+		_, _ = d.Exec(`DELETE FROM explorations WHERE id = $1`, expID)
+	})
+	st := d.Exploration(expID)
+	intentID, err := st.AddIntent(map[string]any{"summary": "paused chat claim test"}, 5, nil, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := st.ClaimIntentToken(intentID, "work#1")
+	if err != nil || first == "" {
+		t.Fatalf("claim intent: token=%q err=%v", first, err)
+	}
+	if err := st.SettleIntentClaim(intentID, first, "paused"); err != nil {
+		t.Fatalf("settle to paused: %v", err)
+	}
+	token, err := claimPausedIntentForChat(st, intentID)
+	if err != nil || token == "" || token == first {
+		t.Fatalf("claimPausedIntentForChat: token=%q err=%v, want a fresh token", token, err)
+	}
+	node, err := st.GetNode(intentID)
+	if err != nil || node == nil || node.State != "running" || node.Owner != "chat" {
+		t.Fatalf("node after chat claim = %+v, %v; want running/chat", node, err)
+	}
+	// The previous run's token is fenced out; the chat claim's token works.
+	if err := st.SettleIntentClaim(intentID, first, "done"); !errors.Is(err, db.ErrIntentClaimLost) {
+		t.Fatalf("stale token settle err=%v, want ErrIntentClaimLost", err)
+	}
+	if err := st.HeartbeatIntentClaim(intentID, token); err != nil {
+		t.Fatalf("chat heartbeat: %v", err)
+	}
+	if again, err := claimPausedIntentForChat(st, intentID); err != nil || again != "" {
+		t.Fatalf("second chat claim = %q, %v; want (\"\", nil) while running", again, err)
 	}
 }
 

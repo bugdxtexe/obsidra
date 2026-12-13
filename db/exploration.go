@@ -3,7 +3,9 @@ package db
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,6 +18,21 @@ import (
 // ErrIntentStateConflict marks a failed compare-and-set transition. Callers use
 // it to distinguish an expected control race (HTTP 409) from a storage failure.
 var ErrIntentStateConflict = errors.New("intent state changed concurrently")
+
+// ErrIntentClaimLost marks a heartbeat or a result write rejected by the claim
+// fence: the caller's unclaim token is no longer the intent's current one (its
+// claim expired and another worker took the intent over, or it was already
+// settled). Nothing was written; the caller must stop working on that intent.
+var ErrIntentClaimLost = errors.New("intent claim lost")
+
+// newUnclaimToken returns a fresh random claim token (128 bits, hex).
+func newUnclaimToken() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
 
 // utf8Clean makes a string safe for a PostgreSQL text column. It (1) replaces
 // invalid UTF-8 byte sequences with U+FFFD and (2) strips NUL (0x00) bytes.
@@ -526,8 +543,67 @@ func (s *ExplorationStore) CompareAndSetIntentStateOwned(id int64, owner, expect
 	}
 	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
 	return stateCASChanged(s.db.Exec(`UPDATE exploration_nodes
-SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $6 THEN now() ELSE NULL END
+SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $6 THEN now() ELSE NULL END, unclaim_token=NULL
 WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4 AND owner=$5`, state, id, s.expID, expected, owner, terminal))
+}
+
+// CompareAndSetIntentStateClaimed is CompareAndSetIntentStateOwned fenced by
+// the per-claim unclaim token instead of the owner name. The owner-name CAS
+// cannot fence out a same-named worker loop after a reclaim (the re-claim
+// rotates the token, not the name); the token can. A settled transition
+// releases the claim (unclaim_token=NULL), so a replayed settle matches no
+// row. An empty token never matches: current tokens are 32 hex chars, and
+// NULL (unclaimed/settled) never equals ”.
+func (s *ExplorationStore) CompareAndSetIntentStateClaimed(id int64, token, expected, state string) (bool, error) {
+	terminal := state == "done" || state == "blocked" || state == "exhausted" || state == "stopped"
+	return stateCASChanged(s.db.Exec(`UPDATE exploration_nodes
+SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $6 THEN now() ELSE NULL END, unclaim_token=NULL
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4 AND unclaim_token=$5`, state, id, s.expID, expected, token, terminal))
+}
+
+// SettleIntentClaim is the fenced write of a worker's intent result: it moves
+// the running intent to state and releases the claim, but only while token is
+// still the intent's current unclaim token. A worker whose claim was taken
+// over gets ErrIntentClaimLost and nothing is written. ErrIntentStateConflict
+// means the claim is still the caller's but the intent left 'running'
+// concurrently. (ARTEX db/exploration.go SettleIntentClaim; Obsidra keeps its
+// expected-state CAS as the state half of the fence.)
+func (s *ExplorationStore) SettleIntentClaim(id int64, token, state string) error {
+	changed, err := s.CompareAndSetIntentStateClaimed(id, token, "running", state)
+	if err != nil || changed {
+		return err
+	}
+	return s.settleIntentClaimResult(id, token)
+}
+
+// SettleIntentClaimBlocked is the fenced counterpart of SetIntentBlockedReason:
+// it settles the running intent as blocked with reason under the same token
+// check as SettleIntentClaim.
+func (s *ExplorationStore) SettleIntentClaimBlocked(id int64, token, reason string) error {
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='blocked', blocked_reason=NULLIF($1,''), completed_at=now(), unclaim_token=NULL
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='running' AND unclaim_token=$4`, reason, id, s.expID, token)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 1 {
+		return nil
+	}
+	return s.settleIntentClaimResult(id, token)
+}
+
+// settleIntentClaimResult turns a fenced settle that matched no row into the
+// explicit rejection: claim lost unless the token is still the current one.
+func (s *ExplorationStore) settleIntentClaimResult(id int64, token string) error {
+	var current sql.NullString
+	err := s.db.QueryRow(`SELECT unclaim_token FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='intent'`, id, s.expID).Scan(&current)
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	if current.Valid && current.String == token {
+		return fmt.Errorf("%w: intent %d is no longer in the running state", ErrIntentStateConflict, id)
+	}
+	return fmt.Errorf("%w: result write for intent %d rejected", ErrIntentClaimLost, id)
 }
 
 // CompareAndSetNodeStateOwned is the owner+state CAS for SetNodeState
@@ -1509,21 +1585,68 @@ WHERE exploration_id=$1 AND kind='goal' AND state='open')`, s.expID).Scan(&exist
 }
 
 // ClaimIntent atomically moves an open intent to running and starts its lease. Returns
-// true if claimed.
+// true if claimed. Retained for callers that hold no token; the engine claims
+// through ClaimIntentToken so its heartbeat and settlement stay fenced.
 func (s *ExplorationStore) ClaimIntent(id int64, owner string) (bool, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes
-SET state='running', owner=$1, claimed_at=now(), heartbeat_at=now()
-WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id, s.expID)
+	token, err := s.ClaimIntentToken(id, owner)
+	return token != "", err
+}
+
+// ClaimIntentToken is ClaimIntent returning the claim's unclaim token ("" when
+// the intent was not claimable). Every claim gets a fresh random token and
+// starts its lease (claimed_at/heartbeat_at) in the same statement; the
+// claimer must present the token to HeartbeatIntentClaim and to the
+// SettleIntentClaim* writes. Rotating the token on every claim is what fences
+// the previous claimer out even when the new claimer reuses its name.
+func (s *ExplorationStore) ClaimIntentToken(id int64, owner string) (string, error) {
+	token, err := newUnclaimToken()
 	if err != nil {
-		return false, err
+		return "", err
+	}
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='running', owner=$1, unclaim_token=$4, claimed_at=now(), heartbeat_at=now()
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='open'`, owner, id, s.expID, token)
+	if err != nil {
+		return "", err
 	}
 	n, _ := res.RowsAffected()
-	return n == 1, nil
+	if n != 1 {
+		return "", nil
+	}
+	return token, nil
+}
+
+// ClaimPausedIntentToken is the paused->running counterpart of
+// ClaimIntentToken (the human-message path, which never goes through
+// 'open'). It applies the same column updates as claimPausedIntentForChatSQL
+// did and starts a claim with a fresh token under owner. Returns "" when the
+// intent is no longer paused.
+func (s *ExplorationStore) ClaimPausedIntentToken(id int64, owner string) (string, error) {
+	owner = strings.TrimSpace(owner)
+	if owner == "" {
+		return "", fmt.Errorf("intent owner is required to claim a paused intent")
+	}
+	token, err := newUnclaimToken()
+	if err != nil {
+		return "", err
+	}
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='running', owner=$1, unclaim_token=$4, claimed_at=now(), heartbeat_at=now(), blocked_reason=NULL, content_version=content_version+1, completed_at=NULL
+WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='paused'`, owner, id, s.expID, token)
+	if err != nil {
+		return "", err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return "", nil
+	}
+	return token, nil
 }
 
 // HeartbeatIntent refreshes the lease of a running intent this owner holds. Returns false
 // when the claim is no longer ours (reclaimed, finished or stolen): the caller must then
-// stop rather than keep writing under a claim it does not hold.
+// stop rather than keep writing under a claim it does not hold. Retained for
+// owner-named callers; the engine heartbeats by token (HeartbeatIntentClaim)
+// so a same-named re-claim cannot be kept alive by a stale worker.
 func (s *ExplorationStore) HeartbeatIntent(id int64, owner string) (bool, error) {
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET heartbeat_at=now()
 WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running' AND owner=$3`,
@@ -1533,6 +1656,21 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running' AND owne
 	}
 	n, _ := res.RowsAffected()
 	return n == 1, nil
+}
+
+// HeartbeatIntentClaim renews the lease of the claim identified by token. It
+// touches the row only while token is the running intent's current unclaim
+// token; otherwise it returns ErrIntentClaimLost and writes nothing.
+func (s *ExplorationStore) HeartbeatIntentClaim(id int64, token string) error {
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET heartbeat_at=now()
+WHERE id=$1 AND exploration_id=$2 AND kind='intent' AND state='running' AND unclaim_token=$3`, id, s.expID, token)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n != 1 {
+		return fmt.Errorf("%w: heartbeat for intent %d rejected", ErrIntentClaimLost, id)
+	}
+	return nil
 }
 
 // ReclaimStaleIntents returns running intents whose lease expired to the frontier and
@@ -1545,7 +1683,7 @@ func (s *ExplorationStore) ReclaimStaleIntents(lease time.Duration) ([]int64, er
 	}
 	rows, err := s.db.Query(`
 UPDATE exploration_nodes
-SET state='open', owner=NULL, claimed_at=NULL, heartbeat_at=NULL, updated_at=now()
+SET state='open', owner=NULL, claimed_at=NULL, heartbeat_at=NULL, unclaim_token=NULL, updated_at=now()
 WHERE exploration_id=$1 AND kind='intent' AND state='running'
   AND (heartbeat_at IS NULL OR heartbeat_at < now() - $2::interval)
 RETURNING id`, s.expID, lease.String())
