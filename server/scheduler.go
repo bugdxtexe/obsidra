@@ -18,7 +18,7 @@ import (
 // Each fire enqueues a NEW conversation on the agent's per-agent trigger queue
 // (StartTriggeredRun): fires for the same agent run one at a time in FIFO order,
 // distinct agents still run concurrently. State is persisted (per-trigger last_fire
-// + finding watermark + fired-goal set) after successful enqueue (SV-4), so a
+// + finding watermark + fired-goal/timeout sets) after successful enqueue (SV-4), so a
 // restart resumes at-least-once: a crash between enqueue and persist can
 // re-fire once, but a failed fire is never silently consumed.
 // SV-4 pass-3: fires go through the persistent outbox (see scheduler_outbox.go)
@@ -61,9 +61,15 @@ type Scheduler struct {
 }
 
 const (
-	schedKeyLastFinding    = "last_finding_id"    // watermark: max finding node id fired for
-	schedKeyFiredGoals     = "fired_goals"        // JSON array of goal node ids already fired
-	schedKeyLastTimeout    = "last_timeout_id"    // watermark: max task id fired for task timeout
+	schedKeyLastFinding = "last_finding_id" // watermark: max finding node id fired for
+	schedKeyFiredGoals  = "fired_goals"     // JSON array of goal node ids already fired
+	// fired_timeouts (P1-14): JSON map task id → timeout episode stamp
+	// (completed_at unixnano) already consumed. A set, not a watermark,
+	// because tasks time out in deadline order, not id order.
+	schedKeyFiredTimeouts = "fired_timeouts"
+	// schedKeyLastTimeout is the pre-P1-14 watermark. Read exactly once by
+	// init() to seed fired_timeouts on upgrade, then never used again.
+	schedKeyLastTimeout    = "last_timeout_id"
 	schedKeyLastToolCall   = "last_toolcall_id"   // watermark: max activity id fired for tool call
 	schedKeyLastTaskCreate = "last_taskcreate_id" // watermark: max task id fired for task create
 	// triage_recovery_attempts maps finding id → recovery fires already made, so an
@@ -124,16 +130,34 @@ func (sc *Scheduler) init() {
 		}
 		sc.saveFiredGoalSet(set)
 	}
-	if sc.mustState(schedKeyLastTimeout) == "" {
-		var maxID int64
-		if evs, err := sc.pg.TimedOutTasksSince(0); err == nil {
-			for _, e := range evs {
-				if e.NodeID > maxID {
-					maxID = e.NodeID
-				}
+	if sc.mustState(schedKeyFiredTimeouts) == "" {
+		// P1-14: seed the consumed set once. On upgrade from the watermark
+		// scheme, seedFiredTimeoutSet seeds only tasks at/below the legacy
+		// watermark (already passed by the old scan); tasks above it may be
+		// unscanned pending timeouts and must still fire. Fresh installs
+		// (no watermark) seed every current timeout, like fired_goals.
+		// A failed read saves nothing so the next start retries the seed
+		// instead of storm-firing the historical backlog.
+		wmRaw := sc.mustState(schedKeyLastTimeout)
+		var wm int64
+		hasWM := wmRaw != ""
+		if hasWM {
+			v, perr := strconv.ParseInt(wmRaw, 10, 64)
+			if perr != nil {
+				// Corrupt legacy watermark: seeding everything (fresh
+				// semantics) is the storm-safe choice.
+				log.Printf("[scheduler] legacy %s=%q unparsable (%v); seeding all timed-out tasks", schedKeyLastTimeout, wmRaw, perr)
+				hasWM = false
+			} else {
+				wm = v
 			}
 		}
-		sc.setStateLogged(schedKeyLastTimeout, strconv.FormatInt(maxID, 10))
+		evs, err := sc.pg.TimedOutTasks()
+		if err != nil {
+			log.Printf("[scheduler] seed fired timeouts: %v (retried on next start; timeout scan is fail-closed until seeded)", err)
+		} else {
+			sc.saveFiredTimeoutSet(seedFiredTimeoutSet(evs, wm, hasWM))
+		}
 	}
 	if sc.mustState(schedKeyLastToolCall) == "" {
 		var maxID int64
@@ -447,8 +471,13 @@ func (sc *Scheduler) fireGoals(triggers []*db.AgentTrigger) {
 	}
 }
 
-// fireTaskTimeouts fires on_task_timeout triggers for tasks that newly reached
-// status='timeout' above the persisted watermark (task id → no double-fire).
+// fireTaskTimeouts fires on_task_timeout triggers for tasks that reached
+// status='timeout' in an episode not yet consumed (P1-14, ported from
+// ARTEX's fired-set). Tasks time out in deadline order, not id order, so
+// the old max-task-id watermark permanently skipped an older task that
+// timed out after a newer one had already fired. Consumption is therefore
+// tracked per task+episode in a persisted set (see dispatchTaskTimeouts)
+// and this scan reads every currently timed-out task, filtering by the set.
 func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 	var want []*db.AgentTrigger
 	for _, tr := range triggers {
@@ -456,28 +485,98 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 			want = append(want, tr)
 		}
 	}
-	last, _ := strconv.ParseInt(sc.mustState(schedKeyLastTimeout), 10, 64)
-	events, err := sc.pg.TimedOutTasksSince(last)
+	// Fail closed until init() has seeded the consumed set: an absent key
+	// (seed read/save failed at startup) reads as an empty set, which would
+	// storm-fire every historical timeout. Skipping this tick loses
+	// nothing — episodes stay unconsumed and fire once seeded.
+	if sc.mustState(schedKeyFiredTimeouts) == "" {
+		log.Printf("[scheduler] fired timeouts not seeded yet; skipping timeout scan this tick")
+		return
+	}
+	events, err := sc.pg.TimedOutTasks()
 	if err != nil {
-		log.Printf("[scheduler] timed-out tasks since %d: %v", last, err)
+		log.Printf("[scheduler] timed-out tasks: %v", err)
 		return
 	}
-	if len(events) == 0 {
-		return
+	consumed, changed := sc.dispatchTaskTimeouts(events, sc.firedTimeoutSet(), want)
+	if changed {
+		sc.saveFiredTimeoutSet(consumed)
 	}
-	// Advance the watermark even with no active trigger — see fireFindings.
-	// SV-4: only past fully enqueued events.
-	advanced := scanAdvance(events, last,
-		func(e db.TaskEvent) int64 { return e.NodeID },
-		func(e db.TaskEvent) []triggerFire {
-			if len(want) == 0 {
-				return nil
-			}
+}
+
+// taskTimeoutEpisode identifies one timeout episode of a task: its
+// completed_at stamp (stable within an episode — COALESCE on terminal
+// entry, cleared on revive — see db.SetStatus). 0 for unstamped legacy
+// rows; a revive+re-timeout always restamps, so episodes differ.
+func taskTimeoutEpisode(e db.TaskEvent) int64 {
+	if e.CompletedAt.IsZero() {
+		return 0
+	}
+	return e.CompletedAt.UnixNano()
+}
+
+// seedFiredTimeoutSet builds the initial consumed set for init(). With a
+// legacy watermark, only episodes at/below it are seeded: the old scan
+// already passed them (fired, or consumed with no trigger live), and
+// seeding them prevents a post-upgrade replay storm. Late-timeout victims
+// the old watermark skipped at/below it are indistinguishable from fired
+// tasks, so they stay consumed — they were already lost under the old
+// scheme and cannot be resurrected without refiring the whole backlog.
+// Episodes above the watermark may be pending unscanned timeouts and are
+// left unseeded so the first scan fires them. Without a watermark (fresh
+// install) every current timeout is seeded, mirroring fired_goals.
+func seedFiredTimeoutSet(events []db.TaskEvent, watermark int64, hasWatermark bool) map[int64]int64 {
+	set := make(map[int64]int64, len(events))
+	for _, e := range events {
+		if hasWatermark && e.NodeID > watermark {
+			continue
+		}
+		set[e.NodeID] = taskTimeoutEpisode(e)
+	}
+	return set
+}
+
+// dispatchTaskTimeouts walks every currently timed-out task and returns the
+// consumed set for this snapshot (task id → episode stamp) plus whether it
+// differs from fired. Hybrid by design (P1-14):
+//
+//   - The persisted set is the scan filter and the permanent consumption
+//     record. It must exist alongside the outbox because outbox dedup only
+//     retains fired rows for 24h (GC): a pure-outbox scan of all timed-out
+//     tasks would re-fire the whole historical backlog once rows aged out.
+//     An episode is recorded only after dispatch ensured its fires
+//     (enqueued in the outbox, or fired inline on the fallback path), and
+//     with no active trigger it is consumed silently — the same
+//     live-at-the-moment semantics the watermark had (see fireFindings).
+//   - The outbox (when present) is the crash transport, reused unchanged:
+//     fires are enqueued under "<trigger>:task_timeout:<task>:<episode>"
+//     and fired by replay/claim/mark. A crash between enqueue and the
+//     set save in fireTaskTimeouts re-dispatches the same episode key on
+//     restart, which the outbox dedups (pending replays once;
+//     fired-retained is skipped) before the set is saved — at-least-once
+//     preserved, no double-fire. The episode stamp in the key scopes
+//     dedup to one timeout: a revived task that times out again has a
+//     new stamp and fires again, where a bare per-task key would be
+//     suppressed by the retained fired row.
+//
+// A failed dispatch leaves that episode unconsumed (retried next tick)
+// without blocking other tasks — per-episode consumption has no ordering
+// invariant a watermark would need. Episodes no longer timed out (revived
+// or deleted) drop out of the returned set, as in ARTEX's newTaskTimeouts.
+func (sc *Scheduler) dispatchTaskTimeouts(events []db.TaskEvent, fired map[int64]int64, want []*db.AgentTrigger) (map[int64]int64, bool) {
+	consumed := make(map[int64]int64, len(events))
+	for _, e := range events {
+		episode := taskTimeoutEpisode(e)
+		if stamp, ok := fired[e.NodeID]; ok && stamp == episode {
+			consumed[e.NodeID] = episode
+			continue
+		}
+		if len(want) > 0 {
 			msgCtx := "\n\n[This run was triggered by the task timing out]"
 			fires := make([]triggerFire, 0, len(want))
 			for _, tr := range want {
 				fires = append(fires, triggerFire{
-					Key: fmt.Sprintf("%d:task_timeout:%d", tr.ID, e.NodeID),
+					Key: fmt.Sprintf("%d:task_timeout:%d:%d", tr.ID, e.NodeID, episode),
 					Payload: schedulerFirePayload{
 						TriggerID: tr.ID, Kind: "task_timeout", AgentKey: tr.AgentKey,
 						Title: fmt.Sprintf("timeout trigger · task#%d", e.TaskID), Message: tr.TaskTimeoutMessage + msgCtx,
@@ -485,9 +584,26 @@ func (sc *Scheduler) fireTaskTimeouts(triggers []*db.AgentTrigger) {
 					},
 				})
 			}
-			return fires
-		}, sc.dispatchFires)
-	sc.advanceWatermarkLogged(schedKeyLastTimeout, last, advanced)
+			if !sc.dispatchFires(fires) {
+				log.Printf("[scheduler] task %d timeout (episode %d) not fully enqueued; left unconsumed for retry", e.TaskID, episode)
+				continue
+			}
+		}
+		consumed[e.NodeID] = episode
+	}
+	return consumed, !equalTimeoutEpisodes(consumed, fired)
+}
+
+func equalTimeoutEpisodes(a, b map[int64]int64) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for id, episode := range a {
+		if stamp, ok := b[id]; !ok || stamp != episode {
+			return false
+		}
+	}
+	return true
 }
 
 // fireTaskCreates fires on_task_create triggers for tasks newly created above the
@@ -666,5 +782,35 @@ func (sc *Scheduler) saveFiredGoalSet(set map[int64]bool) {
 	b, _ := json.Marshal(ids)
 	if err := sc.pg.SetSchedState(schedKeyFiredGoals, string(b)); err != nil {
 		log.Printf("[scheduler] save fired goals failed: %v", err)
+	}
+}
+
+// firedTimeoutSet loads the consumed timeout episodes (task id → episode
+// stamp). Unlike fired_goals (a bare id array) the stamp matters: it scopes
+// both consumption and the outbox dedup key to one timeout episode, so a
+// revived task's next timeout is a fresh episode rather than a duplicate.
+func (sc *Scheduler) firedTimeoutSet() map[int64]int64 {
+	out := map[int64]int64{}
+	raw := sc.mustState(schedKeyFiredTimeouts)
+	if raw == "" {
+		return out
+	}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		log.Printf("[scheduler] fired timeouts state corrupt (%v); treating as empty (episodes re-dispatch through outbox dedup)", err)
+		return map[int64]int64{}
+	}
+	if out == nil {
+		return map[int64]int64{}
+	}
+	return out
+}
+
+func (sc *Scheduler) saveFiredTimeoutSet(set map[int64]int64) {
+	if set == nil {
+		set = map[int64]int64{}
+	}
+	b, _ := json.Marshal(set)
+	if err := sc.pg.SetSchedState(schedKeyFiredTimeouts, string(b)); err != nil {
+		log.Printf("[scheduler] save fired timeouts failed: %v", err)
 	}
 }

@@ -23,6 +23,7 @@ import (
 	actool "obsidra-sdk/tool"
 	"obsidra/agent"
 	"obsidra/db"
+	"obsidra/egress"
 	"obsidra/netguard"
 	"obsidra/requestpolicy"
 )
@@ -564,9 +565,13 @@ func (s *Server) runHTTPTool(ctx context.Context, execRaw json.RawMessage, param
 			return customToolCheckURL(r.URL.String())
 		},
 	}
+	var base http.RoundTripper = http.DefaultTransport
 	if tr := s.httpProxyTransport(spec); tr != nil {
-		client.Transport = tr
+		base = tr
 	}
+	// The current egress governor paces every request and redirect hop per host
+	// under the noise profile (off by default: the base transport itself).
+	client.Transport = egress.Current().Transport("http-customtool", base)
 	resp, err := client.Do(req)
 	if err != nil {
 		return actool.Errorf("request failed: " + err.Error()), nil

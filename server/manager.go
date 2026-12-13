@@ -21,6 +21,7 @@ import (
 	"obsidra/browser"
 	"obsidra/config"
 	pgdb "obsidra/db"
+	"obsidra/egress"
 	"obsidra/enrich"
 	"obsidra/guard"
 	"obsidra/intercept"
@@ -354,6 +355,9 @@ const (
 	settingGlobalProxy = "global_proxy"
 	settingWorkers     = "workers"
 	settingLLMRecord   = "llm_record"
+	// Target noise profile (off|quiet|balanced|aggressive; default off): stored
+	// here, else OBSIDRA_EGRESS_PROFILE. Applied at startup and by PUT /api/settings.
+	settingNoiseProfile = "noise_profile"
 	// LLM round-robin (failover). Off by default -- when enabled, an agent using "the globally active profile" automatically
 	// switches to the next profile when the current one is unavailable (out of credit / invalid key / rate limited / service error).
 	// settingLLMPoolBindFallback only matters while round-robin is on: off by default, meaning an agent/task explicitly
@@ -477,6 +481,7 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 	} else {
 		log.Printf("[secrets] %s is not set; secrets are stored in plaintext", config.MasterKeyFileEnv)
 	}
+	egress.SetProfile(startupNoiseProfile(pg))
 	if err := pg.RecoverFindingRetests(); err != nil {
 		pg.Close()
 		return nil, fmt.Errorf("recover finding retests: %w", err)

@@ -14,6 +14,7 @@ import (
 
 	"obsidra/agent"
 	"obsidra/db"
+	"obsidra/egress"
 	"obsidra/intercept"
 	"obsidra/runctx"
 	"obsidra/sidequestion"
@@ -536,7 +537,7 @@ func (s *Server) runConversationSyncWithTask(c *db.Conversation, msg, busyKey st
 func (s *Server) conversationRunContext(id int64, busyKey string) (context.Context, context.CancelCauseFunc) {
 	// Per-run cancellable context so a manual stop (pgStopConversation) can abort
 	// just this session. Registered under chatMu so the stop handler can find it.
-	ctx, cancel := context.WithCancelCause(intercept.WithConvID(s.ctx, id))
+	ctx, cancel := context.WithCancelCause(egress.WithTaskKey(intercept.WithConvID(s.ctx, id), "conv:"+strconv.FormatInt(id, 10)))
 	s.chatMu.Lock()
 	s.chatCancel[busyKey] = cancel
 	s.chatMu.Unlock()

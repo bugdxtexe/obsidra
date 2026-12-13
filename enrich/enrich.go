@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"obsidra/db"
+	"obsidra/egress"
 	"obsidra/requestpolicy"
 
 	"github.com/miekg/dns"
@@ -117,7 +118,10 @@ func buildClient(proxy func() string) *http.Client {
 		}
 	}
 	return &http.Client{
-		Transport: tr,
+		// Governed by the egress governor current at each request (the noise
+		// profile; off = the plain transport). Probes carry no task key, so
+		// they are paced/backed-off but never coalesced or cached.
+		Transport: egress.Dynamic("enrich", tr),
 		Timeout:   httpTimeout,
 		// cap redirects; keep them within scope by re-checking at probe time
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },

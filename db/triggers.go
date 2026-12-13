@@ -192,6 +192,11 @@ type TaskEvent struct {
 	ToolInput  string `json:"tool_input"`  // tool-call only: input arguments (JSON text)
 	ToolOutput string `json:"tool_output"` // tool-call only: returned content
 	ToolIsErr  bool   `json:"tool_is_err"` // tool-call only: whether the tool call returned an error
+	// CompletedAt is the owning task's terminal stamp (timeout only, set by
+	// TimedOutTasks): stable within one timeout episode (COALESCE on entry to
+	// a terminal state, cleared on revive — see SetStatus), so it identifies
+	// the episode. Zero when the row predates the stamp or is not a timeout.
+	CompletedAt time.Time `json:"completed_at,omitempty"`
 }
 
 // NewFindingsSince returns findings with node id > lastID across all live tasks,
@@ -225,13 +230,19 @@ ORDER BY n.id LIMIT $2`, lastID, schedEventBatchLimit)
 	return out, rows.Err()
 }
 
-// TimedOutTasksSince returns tasks that reached status='timeout' with id > lastID,
-// ordered by id (monotonic watermark → no double-fire across restarts).
-func (d *DB) TimedOutTasksSince(lastID int64) ([]TaskEvent, error) {
+// TimedOutTasks returns every task currently at status='timeout', ordered by
+// id. Deliberately unbounded like MetGoals: the scheduler filters consumed
+// episodes itself (persisted fired-set, P1-14), and a LIMIT would strand
+// tasks past the limit forever because the consumed head rows (still
+// status='timeout') would refill every page. The old id-watermark variant
+// (TimedOutTasksSince) was wrong for timeouts: tasks time out in deadline
+// order, not id order, so advancing a max-id watermark past a newer task
+// permanently skipped an older task that timed out later.
+func (d *DB) TimedOutTasks() ([]TaskEvent, error) {
 	rows, err := d.Query(`
-SELECT id, description, goal FROM tasks
-WHERE status='timeout' AND deleted_at IS NULL AND id > $1
-ORDER BY id LIMIT $2`, lastID, schedEventBatchLimit)
+SELECT id, description, goal, completed_at FROM tasks
+WHERE status='timeout' AND deleted_at IS NULL
+ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -239,10 +250,14 @@ ORDER BY id LIMIT $2`, lastID, schedEventBatchLimit)
 	out := []TaskEvent{}
 	for rows.Next() {
 		var e TaskEvent
-		if err := rows.Scan(&e.NodeID, &e.TaskDesc, &e.TaskGoal); err != nil {
+		var completed sql.NullTime
+		if err := rows.Scan(&e.NodeID, &e.TaskDesc, &e.TaskGoal, &completed); err != nil {
 			return nil, err
 		}
-		e.TaskID = e.NodeID // task id doubles as NodeID for the watermark
+		if completed.Valid {
+			e.CompletedAt = completed.Time
+		}
+		e.TaskID = e.NodeID // task id doubles as NodeID for the scheduler fired-set
 		e.Summary = e.TaskGoal
 		out = append(out, e)
 	}
