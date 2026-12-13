@@ -11,6 +11,7 @@ import (
 	actool "obsidra-sdk/tool"
 	"obsidra-sdk/transcript"
 	"obsidra/db"
+	"obsidra/egress"
 	"obsidra/guard"
 	"obsidra/intercept"
 	"obsidra/netguard"
@@ -130,19 +131,20 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 
 	system, boundary := deferredSystem(chatSystem(agentKey, c.workDir, sessionWorkDir), def)
 	opts := agentcore.Options{
-		Provider:           c.prov,
-		SystemPrompt:       system,
-		DynamicBoundary:    boundary,
-		Tools:              tools,
-		DeferredTools:      def.Deferred,
-		UnlockSet:          def.Unlock,
-		PermissionMode:     permission.ModeBypass,
-		EnableWebFetch:     true, // go through the recording proxy for a trail; load the proxy CA to verify the HTTPS certs re-signed by the MITM
-		WebFetchProxy:      c.proxyAddr,
-		WebFetchURLPolicy:  netguard.Policy, // refuse private ranges and cloud metadata before fetching
-		WebFetchUserAgents: uapool.All(),
-		WebFetchProxies:    httpProxies(),
-		WebFetchCACert:     c.proxyCACert,
+		Provider:                 c.prov,
+		SystemPrompt:             system,
+		DynamicBoundary:          boundary,
+		Tools:                    tools,
+		DeferredTools:            def.Deferred,
+		UnlockSet:                def.Unlock,
+		PermissionMode:           permission.ModeBypass,
+		EnableWebFetch:           true, // go through the recording proxy for a trail; load the proxy CA to verify the HTTPS certs re-signed by the MITM
+		WebFetchProxy:            c.proxyAddr,
+		WebFetchURLPolicy:        netguard.Policy, // refuse private ranges and cloud metadata before fetching
+		WebFetchUserAgents:       uapool.All(),
+		WebFetchProxies:          httpProxies(),
+		WebFetchCACert:           c.proxyCACert,
+		WebFetchTransportWrapper: egress.WebFetchWrapper,
 		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
 		// WebSearchProxy is a separate egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty means direct.
 		EnableWebSearch:       ws.Enabled,

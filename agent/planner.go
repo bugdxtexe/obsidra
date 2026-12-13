@@ -17,6 +17,7 @@ import (
 	actool "obsidra-sdk/tool"
 	"obsidra-sdk/transcript"
 	"obsidra/db"
+	"obsidra/egress"
 	"obsidra/intercept"
 	"obsidra/netguard"
 	"obsidra/uapool"
@@ -849,19 +850,20 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		settle = wrapupSettlementForTask("planner", nil, clamped)
 	}
 	opts := agentcore.Options{
-		Provider:           p.prov,
-		SystemPrompt:       system,
-		DynamicBoundary:    boundary,
-		Tools:              tools,
-		DeferredTools:      def.Deferred,
-		UnlockSet:          def.Unlock,
-		PermissionMode:     permission.ModeBypass,
-		EnableWebFetch:     true, // go through the recording proxy for a trail; load the proxy CA to verify the HTTPS certs re-signed by the MITM
-		WebFetchProxy:      p.proxyAddr,
-		WebFetchURLPolicy:  netguard.Policy, // refuse private ranges and cloud metadata before fetching
-		WebFetchUserAgents: suffixUserAgents(uapool.All(), p.uaSuffix),
-		WebFetchProxies:    egressPool(p.egressProxies),
-		WebFetchCACert:     p.proxyCACert,
+		Provider:                 p.prov,
+		SystemPrompt:             system,
+		DynamicBoundary:          boundary,
+		Tools:                    tools,
+		DeferredTools:            def.Deferred,
+		UnlockSet:                def.Unlock,
+		PermissionMode:           permission.ModeBypass,
+		EnableWebFetch:           true, // go through the recording proxy for a trail; load the proxy CA to verify the HTTPS certs re-signed by the MITM
+		WebFetchProxy:            p.proxyAddr,
+		WebFetchURLPolicy:        netguard.Policy, // refuse private ranges and cloud metadata before fetching
+		WebFetchUserAgents:       suffixUserAgents(uapool.All(), p.uaSuffix),
+		WebFetchProxies:          egressPool(p.egressProxies),
+		WebFetchCACert:           p.proxyCACert,
+		WebFetchTransportWrapper: egress.WebFetchWrapper,
 		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
 		// WebSearchProxy is a separate egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty means direct.
 		EnableWebSearch:       p.webSearch.Enabled,

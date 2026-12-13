@@ -6,7 +6,7 @@ description: "Invoke this skill when a hunt task needs breadth-first recon on an
 
 # bbot-recon: recursive recon under program-policy gates
 
-bbot (blacklanternsecurity/bbot, AGPL-3.0 like ARTEX, pinned v3.0.2 at
+bbot (blacklanternsecurity/bbot, AGPL-3.0 like ARTEX, pinned v3.1.0 at
 `/usr/local/bin/bbot`, venv `/opt/bbot`, module dependencies preinstalled in
 the image) chains every discovery into an event graph and emits structured
 JSON. Use it for breadth. Keep the single-purpose tools (subfinder, httpx,
@@ -37,7 +37,7 @@ a single host.
    If a module still complains about a dependency, record it as unavailable
    and continue without it: runtime pip does not work under egress allowlists.
 
-## Modes and module sets (v3.0.2, all keyless)
+## Modes and module sets (v3.1.0, all keyless)
 
 **Mode P (passive, zero-touch)**: run with seeds only (`-s`, no `-t`) so
 nothing enters scope and no module contacts the target. Sources: `crt`,
@@ -114,15 +114,18 @@ Route every event by `scope_distance` first:
   `insert_assets`: `DNS_NAME` (resolved), `IP_ADDRESS`, `OPEN_TCP_PORT`, `URL`
   become assets and facts, with tags as qualifiers (waf, cloudflare, cdn).
 - `scope_distance > 0` (out of scope) never goes to `insert_assets` and is
-  never auto-scoped (no `add_task_scope` either): record it with `record_fact`
-  as an intel fact only, with `source=third_party_intel` stated in the fact
+  never auto-scoped (no `add_task_scope` either): `ingest_bbot` records each
+  such event as a fact only, with `[source=third_party_intel]` stated in the
+  fact summary and the event's free text kept as a quoted string in the
   detail. Never probe it.
 - `FINDING` / `VULNERABILITY` (baddns, badsecrets, iis_shortnames,
-  aspnet_bin_exposure, telerik, ...) at `scope_distance == 0` become finding
-  candidates: attach the event description, the module, and the scan id. The
-  FINDING text is a lead, not a proof; verify independently with the single
-  tools before any report.
-- `EMAIL_ADDRESS` becomes intel facts (`source=third_party_intel`).
+  aspnet_bin_exposure, telerik, ...) at `scope_distance == 0` are counted by
+  `ingest_bbot` as `in_scope_not_asset` (no asset, no fact filed for them):
+  treat them as finding candidates by attaching the event description, the
+  module, and the scan id yourself. The FINDING text is a lead, not a proof;
+  verify independently with the single tools before any report.
+- `EMAIL_ADDRESS` is never an asset: out-of-scope email events become
+  `third_party_intel` facts via `ingest_bbot`.
 
 Record the scan id and output path in the task so every fact is traceable.
 

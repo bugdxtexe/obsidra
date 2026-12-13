@@ -20,6 +20,7 @@ import (
 	actool "obsidra-sdk/tool"
 	"obsidra-sdk/transcript"
 	"obsidra/db"
+	"obsidra/egress"
 	"obsidra/intercept"
 	"obsidra/llmpool"
 	"obsidra/netguard"
@@ -380,6 +381,14 @@ func (w *Worker) SetWebSearch(o WebSearchOpts) { w.webSearch = o }
 // only reads from ALL_PROXY, not HTTP(S)_PROXY) works in the capture-off path.
 // Empty proxyAddr → nil (direct, unchanged env).
 func proxyEnv(proxyAddr, caCert string) []string {
+	// With a MITM CA (capture on) the proxy URL carries the pace marker
+	// userinfo: the recording proxy then paces this connection's requests by
+	// the noise profile. Only Bash gets the marker; WebFetch, the http custom
+	// tools and enrich keep the plain URL, since egress paces them already.
+	// The global proxy (capture off, no CA) is left as configured.
+	if caCert != "" {
+		proxyAddr = egress.MarkProxyURL(proxyAddr)
+	}
 	var env []string
 	if proxyAddr != "" {
 		env = append(env,
@@ -669,6 +678,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if as != nil {
 		tsx.SetAssetStore(as, as.Companies())
 	}
+	tsx.SetWorkBase(w.workDir)             // ingest_bbot reads its file under the same base as the run directory below
 	tsx.SetOwnerNode(intent.ID)            // assets this worker discovers anchor to its intent → visible to the task
 	tsx.SetEnrich(enr)                     // async DNS/HTTP auto-completion for assets this worker writes
 	tsx.SetNotifyFinding(notifyFinding)    // wake the planner on the spot when report_finding persists, carrying "which intent + finding"
@@ -684,7 +694,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	// base = built-in worker tools ∪ host tools (traffic) ∪ default tools (incl. Bash);
 	// then augment with the agent's visible skills/MCP. During the SDK settlement
 	// phase, Bash is hidden via Settlement.DisabledTools (no local gating needed).
-	base := append(tsx.WorkerTools(), w.extraTools...)
+	base := append(tsx.DropUnconfiguredGhidraTools(tsx.WorkerTools()), w.extraTools...)
 	// The worker deliberately does not get MultiEdit/Glob/Grep: use Edit for precise file edits and Bash (grep/find) for searches,
 	// narrowing the tool surface and cutting low-value calls. The other SDK default tools (Read/Write/Edit/LS/Bash/Sleep) stay as usual.
 	base = append(base, defaultToolsExcept("MultiEdit", "Glob", "Grep")...)
@@ -806,12 +816,13 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		PermissionMode:  permission.ModeBypass,
 		// WebFetch goes through the recording proxy, so its HTTP is traced like curl's; load the proxy CA so HTTPS certs re-signed by the MITM
 		// pass verification [normally] (rather than switching verification off). Empty proxy means direct.
-		EnableWebFetch:     true,
-		WebFetchProxy:      w.proxyAddr,
-		WebFetchURLPolicy:  netguard.Policy, // refuse private ranges and cloud metadata before fetching
-		WebFetchUserAgents: suffixUserAgents(uapool.All(), w.uaSuffix),
-		WebFetchProxies:    egressPool(w.egressProxies),
-		WebFetchCACert:     w.proxyCACert,
+		EnableWebFetch:           true,
+		WebFetchProxy:            w.proxyAddr,
+		WebFetchURLPolicy:        netguard.Policy, // refuse private ranges and cloud metadata before fetching
+		WebFetchUserAgents:       suffixUserAgents(uapool.All(), w.uaSuffix),
+		WebFetchProxies:          egressPool(w.egressProxies),
+		WebFetchCACert:           w.proxyCACert,
+		WebFetchTransportWrapper: egress.WebFetchWrapper,
 		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
 		// WebSearchProxy is a separate egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty means direct.
 		EnableWebSearch:       w.webSearch.Enabled,

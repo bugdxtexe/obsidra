@@ -108,6 +108,16 @@ type ToolSet struct {
 	// learningStore is evidence-gated expiring target memory; nil = learning tools not offered.
 	learningStore    TargetLearningStore
 	exchangeVerifier ExchangeVerifier
+	// Goal-proof provenance seams (P1-15, ARTEX port). trafficProofChecker
+	// verifies a bound traffic_ref exists in the live capture store during
+	// prove_goal; returning an error fails closed. Nil falls back to
+	// trafficURLResolver; both nil means verification is unavailable.
+	// provenanceActivityFn and boundTrafficLoaderFn are AG-3-style test
+	// seams: nil in production, where the helpers in goalproof.go read the
+	// real stores.
+	trafficProofChecker  func(ctx context.Context, trafficID string) (bool, error)
+	provenanceActivityFn func(activityID int64) (kind, detail string, found bool, err error)
+	boundTrafficLoaderFn func(ctx context.Context, nodeID int64) (snaps []boundTrafficSnapshot, hosts, roots []string, hasBindings bool, err error)
 	// ownerNode is the exploration node that writes attach to: assets this run
 	// touches get anchored to it as lineage/provenance (NOT visibility — the asset
 	// graph is global and shared). Worker = its claimed intent; planner = begin root.
@@ -155,6 +165,10 @@ type ToolSet struct {
 	// the planner having to spot it folded into the graph overview. Wired for the main
 	// agent + cross-task orchestration; nil elsewhere → falls back to the bare notify.
 	notifyHint func(texts []string)
+	// workBase is the data directory the run directories live in. ingest_bbot
+	// opens its file through the run's working directory below it; empty = the
+	// tool refuses every path.
+	workBase string
 	// expOnly tracks domain tools built via readExpTool / writeExpTool that
 	// unconditionally require a non-nil ExplorationStore.
 	expOnly map[string]bool
@@ -286,6 +300,10 @@ func (t *ToolSet) SetEnrich(e EnrichTrigger) { t.enrich = e }
 // intent node; planner/main: the begin root). Assets created/referenced while
 // ownerNode is set are anchored to it as lineage (not visibility).
 func (t *ToolSet) SetOwnerNode(id int64) { t.ownerNode = id }
+
+// SetWorkBase sets the data directory the run directories live in, the base of
+// ingest_bbot's confined file read.
+func (t *ToolSet) SetWorkBase(base string) { t.workBase = base }
 
 // anchorOwner records a lineage edge from this run's owner node to an asset
 // (no-op if unset). Provenance only — the asset graph is global and shared, so
@@ -2132,12 +2150,42 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			}
 			// A capability proves a goal only when something backstops it: an unproven
 			// (or closed) capability is a claim, and completion ends all hunting.
-			if cp, isCap := isCapabilityNode(evidenceNode); isCap && !cp.Verified {
+			cp, isCap := isCapabilityNode(evidenceNode)
+			if isCap && !cp.Verified {
 				why := "it has no proving finding/fact or traffic reference"
 				if cp.Status == "closed" {
 					why = "it was closed as unreachable (" + cp.CloseReason + ")"
 				}
 				return actool.Errorf(fmt.Sprintf("goal not proven: capability #%d (%s %s %s) is not verified: %s. Attach proving_ids (a confirmed finding/fact node id) or traffic_refs, then prove again.", ev, cp.Holder, cp.Verb, cp.Object, why)), nil
+			}
+			// P1-15 verbatim provenance (ARTEX prove_goal): a fact whose source
+			// is the target's own response never proves a goal, and a fact that
+			// claims recorded provenance must be observed, correctly paired,
+			// and backed by a recorded activity of THIS exploration whose tool
+			// result holds every evidence line verbatim (or, for operator_input,
+			// a human turn whose quote contains the summary). Lookup errors
+			// fail closed. Legacy facts with no provenance field keep the
+			// Obsidra gates below unchanged. A verified capability is already
+			// backstopped by its proving ids/traffic, so it skips this gate
+			// exactly as in ARTEX.
+			if evidenceNode.Kind == db.KindFact && !isCap {
+				fp := parseFactProofFields(evidenceNode.Payload)
+				needsActivity, issue := factProvenancePhase1(fp)
+				if issue != "" {
+					return actool.Errorf("goal not proven: " + issue + "; the goal stays open"), nil
+				}
+				if needsActivity {
+					actKind, actDetail, found, ferr := t.provenanceActivity(fp.ActivityID)
+					if ferr != nil {
+						return actool.Errorf(fmt.Sprintf("goal not proven (fail-closed): fact %d activity verification unavailable (%v); the goal stays open", ev, ferr)), nil
+					}
+					if !found {
+						return actool.Errorf(fmt.Sprintf("goal not proven (fail-closed): fact %d is not backed by a matching recorded activity in this task; the goal stays open", ev)), nil
+					}
+					if aissue := factProvenanceActivityIssue(fp, actKind, actDetail); aissue != "" {
+						return actool.Errorf("goal not proven: " + aissue + "; the goal stays open"), nil
+					}
+				}
 			}
 			// Gate the proof before recording it. Completion ends all hunting, so the
 			// evidence has to hold up: a class goal needs a finding rather than a fact, a
@@ -2151,7 +2199,13 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			findingSeverity := ""
 			findingVulnClass := ""
 			if evidenceNode.Kind == db.KindFinding {
-				if st, found, serr := t.ts.FindingStatusForNode(ev); serr == nil && found {
+				st, found, serr := t.ts.FindingStatusForNode(ev)
+				if serr != nil {
+					// Fail closed (P1-15): an unverifiable triage status must
+					// not read as deliverable.
+					return actool.Errorf(fmt.Sprintf("goal not proven (fail-closed): cannot verify the finding's status (%v); leave the goal open and retry once the lookup recovers", serr)), nil
+				}
+				if found {
 					findingStatus = st
 				}
 				var ep struct {
@@ -2209,6 +2263,25 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if evidenceNode.Kind == db.KindFinding {
 				if sevIssue := checkFindingMeetsGoalBar(reqs.Text, reqs.SuccessCriteria, reqs.MinSeverity, reqs.VulnClass, findingSeverity, findingVulnClass); sevIssue != "" {
 					return actool.Errorf("goal not proven: " + sevIssue), nil
+				}
+			}
+			// P1-15 bound-traffic host match (ARTEX VerifyFindingProofForNode):
+			// a finding WITH bound traffic closes a goal only when at least one
+			// bound snapshot is verified against the live capture store AND its
+			// host matches the finding's linked assets — recomputed from the
+			// current bindings, so a later bind_finding_traffic counts. Lookup
+			// errors fail closed. Findings without any bound traffic (including
+			// node-only findings with no finding record) keep Obsidra's gates
+			// above: non-HTTP findings legitimately have no packets.
+			if evidenceNode.Kind == db.KindFinding {
+				snaps, hosts, roots, hasBindings, lerr := t.loadBoundTrafficProof(ctx, ev)
+				if lerr != nil {
+					return actool.Errorf(fmt.Sprintf("goal not proven (fail-closed): finding %d proof verification unavailable (%v); the goal stays open", ev, lerr)), nil
+				}
+				if hasBindings {
+					if issue := findingBoundTrafficIssue(snaps, hosts, roots, t.trafficExistsChecker(ctx)); issue != "" {
+						return actool.Errorf(fmt.Sprintf("goal not proven: finding %d cannot close goal %d (%s). The finding remains recorded and visible; bind at least one verified traffic_ref matching the finding's asset via bind_finding_traffic, or prove the goal with an observed fact. The goal stays open.", ev, goal, issue)), nil
+					}
 				}
 			}
 			// Completion gate: refuse the proof if it would mark the LAST goal while real

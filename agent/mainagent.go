@@ -10,6 +10,7 @@ import (
 	actool "obsidra-sdk/tool"
 	"obsidra-sdk/transcript"
 	"obsidra/db"
+	"obsidra/egress"
 	"obsidra/intercept"
 	"obsidra/netguard"
 	"obsidra/uapool"
@@ -164,19 +165,20 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
 	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
 	opts := agentcore.Options{
-		Provider:           m.prov,
-		SystemPrompt:       system,
-		DynamicBoundary:    boundary,
-		Tools:              tools,
-		DeferredTools:      def.Deferred,
-		UnlockSet:          def.Unlock,
-		PermissionMode:     permission.ModeBypass,
-		EnableWebFetch:     true, // go through the recording proxy for a trail; load the proxy CA to verify the HTTPS certs re-signed by the MITM
-		WebFetchProxy:      m.proxyAddr,
-		WebFetchURLPolicy:  netguard.Policy, // refuse private ranges and cloud metadata before fetching
-		WebFetchUserAgents: suffixUserAgents(uapool.All(), m.uaSuffix),
-		WebFetchProxies:    egressPool(m.egressProxies),
-		WebFetchCACert:     m.proxyCACert,
+		Provider:                 m.prov,
+		SystemPrompt:             system,
+		DynamicBoundary:          boundary,
+		Tools:                    tools,
+		DeferredTools:            def.Deferred,
+		UnlockSet:                def.Unlock,
+		PermissionMode:           permission.ModeBypass,
+		EnableWebFetch:           true, // go through the recording proxy for a trail; load the proxy CA to verify the HTTPS certs re-signed by the MITM
+		WebFetchProxy:            m.proxyAddr,
+		WebFetchURLPolicy:        netguard.Policy, // refuse private ranges and cloud metadata before fetching
+		WebFetchUserAgents:       suffixUserAgents(uapool.All(), m.uaSuffix),
+		WebFetchProxies:          egressPool(m.egressProxies),
+		WebFetchCACert:           m.proxyCACert,
+		WebFetchTransportWrapper: egress.WebFetchWrapper,
 		// Web search (optional). ddgs needs no key; brave-free needs BraveKey; tavily needs TavilyKey.
 		// WebSearchProxy is a separate egress proxy (http/https/socks5), unrelated to the traffic-recording MITM proxy; empty means direct.
 		EnableWebSearch:       m.webSearch.Enabled,

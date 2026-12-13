@@ -14,6 +14,7 @@ import (
 	"obsidra-sdk/harness"
 	"obsidra-sdk/permission"
 	actool "obsidra-sdk/tool"
+	"obsidra/egress"
 	"obsidra/llmpool"
 	"obsidra/netguard"
 	"obsidra/uapool"
@@ -191,24 +192,25 @@ func (w *Worker) buildSubprobeRunner(taskID int64, runDir string, hooks harness.
 
 		sysPrompt := "You are a fast, bounded sub-probe spawned by a chain_lead security operator. Execute ONLY the requested sub-chore within your timebox, using the recording proxy and authorized scope. Return a concise, factual summary (exact URLs, status codes, traffic IDs, discovered routes/tokens/bypasses, or exact negative evidence) under 2000 characters. Do not wander outside the sub-chore."
 		opts := agentcore.Options{
-			Provider:           w.prov,
-			SystemPrompt:       []string{sysPrompt},
-			Tools:              subTools,
-			PermissionMode:     permission.ModeBypass,
-			EnableWebFetch:     true,
-			WebFetchProxy:      w.proxyAddr,
-			WebFetchURLPolicy:  netguard.Policy,
-			WebFetchUserAgents: suffixUserAgents(uapool.All(), w.uaSuffix),
-			WebFetchProxies:    egressPool(w.egressProxies),
-			WebFetchCACert:     w.proxyCACert,
-			BashEnv:            withTaskSandbox(w.workDir, taskID, subDir, withUASuffix(proxyEnv(w.proxyAddr, w.proxyCACert), w.uaSuffix)),
-			WorkingDir:         subDir,
-			ToolOutputDir:      cmdOutDir(subDir),
-			MaxTurns:           subprobeMaxTurns,
-			MaxDuration:        maxDur,
-			Compaction:         compactionConfig(32_000),
-			NonStreaming:       w.nonStreaming(),
-			MaxTokens:          w.maxTokens(),
+			Provider:                 w.prov,
+			SystemPrompt:             []string{sysPrompt},
+			Tools:                    subTools,
+			PermissionMode:           permission.ModeBypass,
+			EnableWebFetch:           true,
+			WebFetchProxy:            w.proxyAddr,
+			WebFetchURLPolicy:        netguard.Policy,
+			WebFetchUserAgents:       suffixUserAgents(uapool.All(), w.uaSuffix),
+			WebFetchProxies:          egressPool(w.egressProxies),
+			WebFetchCACert:           w.proxyCACert,
+			WebFetchTransportWrapper: egress.WebFetchWrapper,
+			BashEnv:                  withTaskSandbox(w.workDir, taskID, subDir, withUASuffix(proxyEnv(w.proxyAddr, w.proxyCACert), w.uaSuffix)),
+			WorkingDir:               subDir,
+			ToolOutputDir:            cmdOutDir(subDir),
+			MaxTurns:                 subprobeMaxTurns,
+			MaxDuration:              maxDur,
+			Compaction:               compactionConfig(32_000),
+			NonStreaming:             w.nonStreaming(),
+			MaxTokens:                w.maxTokens(),
 		}
 		if hp, ok := hooks.(innerHooksProvider); ok {
 			if inner := hp.InnerHooks(); inner != nil {
