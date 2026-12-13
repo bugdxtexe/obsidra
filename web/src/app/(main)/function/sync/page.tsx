@@ -152,6 +152,7 @@ function MosaicPanel() {
   };
 
   const filteredTargets = targets.filter((t) => !search || t.root.toLowerCase().includes(search.toLowerCase()));
+  const visibleTargets = filteredTargets.slice(0, 200);
   const toggleAll = () => {
     setSelected((prev) => (prev.size === filteredTargets.length ? new Set() : new Set(filteredTargets.map((t) => t.root))));
   };
@@ -307,7 +308,7 @@ function MosaicPanel() {
                       </TableCell>
                     </TableRow>
                   ) : (
-                    filteredTargets.map((t) => (
+                    visibleTargets.map((t) => (
                       <TableRow key={t.root} className="cursor-pointer" onClick={() => toggle(t.root)}>
                         <TableCell onClick={(e) => e.stopPropagation()}>
                           <Checkbox checked={selected.has(t.root)} onCheckedChange={() => toggle(t.root)} />
@@ -320,6 +321,13 @@ function MosaicPanel() {
                         <TableCell className="text-right">{t.verified ?? "n/a"}</TableCell>
                       </TableRow>
                     ))
+                  )}
+                  {filteredTargets.length > 200 && (
+                    <TableRow>
+                      <TableCell colSpan={4} className="py-2 text-center text-muted-foreground text-xs">
+                        Showing first 200 of {filteredTargets.length.toLocaleString()} — search to narrow.
+                      </TableCell>
+                    </TableRow>
                   )}
                 </TableBody>
               </Table>
