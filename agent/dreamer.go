@@ -238,7 +238,10 @@ func dreamerRateLimited(err error) bool {
 		return false
 	}
 	m := strings.ToLower(err.Error())
-	return strings.Contains(m, "429") || strings.Contains(m, "too many requests") || strings.Contains(m, "rate_limit") || strings.Contains(m, "rate limit")
+	// machine_locked (60db seat held by another machine, HTTP 409) frees on
+	// its own after ~15 idle minutes; retrying within the pass budget is the
+	// only lever available here, and the next claim cycle retries anyway.
+	return strings.Contains(m, "429") || strings.Contains(m, "too many requests") || strings.Contains(m, "rate_limit") || strings.Contains(m, "rate limit") || strings.Contains(m, "machine_locked")
 }
 
 func parseDreamerReview(text string, sources map[dreamerSourceKey]string) ([]DreamerProposal, error) {
