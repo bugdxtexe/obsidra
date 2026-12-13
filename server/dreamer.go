@@ -204,6 +204,16 @@ func (s *Server) runDreamerPass(parent context.Context, t *Task, claim db.Dreame
 		code = "reflection_failed"
 		return
 	}
+	// Blindspots are deduplicated before anything is marshalled or published:
+	// drop any that repeat an already-open intent (or an earlier blindspot in
+	// this batch). Publish requires writebacks to match proposals 1:1, so the
+	// filter must run on the proposals themselves.
+	if kept, ferr := s.filterDreamerBlindspots(ctx, t, result.Proposals); ferr != nil {
+		code = "reflection_failed"
+		return
+	} else {
+		result.Proposals = kept
+	}
 	payload, err := json.Marshal(result)
 	if err != nil {
 		code = "reflection_failed"
@@ -239,6 +249,12 @@ func dreamerWritebacks(review *agent.DreamerReview) []db.DreamerWriteback {
 func dreamerWriteback(proposal agent.DreamerProposal) db.DreamerWriteback {
 	if proposal.Kind == "advice" {
 		return db.DreamerWriteback{Kind: db.KindIntent, Payload: map[string]any{"summary": proposal.Text}}
+	}
+	if proposal.Kind == "blindspot" {
+		return db.DreamerWriteback{Kind: db.KindIntent, Payload: map[string]any{
+			"summary":      proposal.Text,
+			"dreamer_kind": "blindspot",
+		}}
 	}
 	quotes := make([]string, 0, len(proposal.Evidence))
 	for _, citation := range proposal.Evidence {
@@ -341,7 +357,7 @@ ORDER BY id LIMIT 20`, t.ExpID, id)
 		return out, processed, nil
 	}
 	facts, err := s.m.pg.QueryContext(ctx, `SELECT id,COALESCE(origin,'fact'),COALESCE(payload->>'summary',''),COALESCE(payload->>'confidence',''),COALESCE(payload->>'source',''),COALESCE(payload->>'provenance',''),COALESCE(payload->>'provenance_note',''),created_at
-FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' AND COALESCE(origin,'')<>'dreamer' ORDER BY id DESC LIMIT 4`, t.ExpID)
+FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' AND COALESCE(origin,'')<>'dreamer' ORDER BY id DESC LIMIT 8`, t.ExpID)
 	if err != nil {
 		return out, nil, err
 	}
@@ -370,4 +386,67 @@ FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' AND COALESCE(orig
 		}
 	}
 	return out, processed, facts.Err()
+}
+
+// normalizeIntentText folds case/whitespace so a blindspot repeating an open
+// intent's summary (or an earlier blindspot) is caught despite cosmetic edits.
+func normalizeIntentText(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
+}
+
+// filterDreamerBlindspots drops blindspot proposals whose text duplicates an
+// existing open/running intent summary or an earlier blindspot in the batch.
+// Non-blindspot proposals always pass through unchanged.
+func (s *Server) filterDreamerBlindspots(ctx context.Context, t *Task, proposals []agent.DreamerProposal) ([]agent.DreamerProposal, error) {
+	hasBlindspot := false
+	for _, p := range proposals {
+		if p.Kind == "blindspot" {
+			hasBlindspot = true
+			break
+		}
+	}
+	if !hasBlindspot {
+		return proposals, nil
+	}
+	existing, err := s.openIntentSummaries(ctx, t.ExpID)
+	if err != nil {
+		return nil, err
+	}
+	return dedupeBlindspots(proposals, existing), nil
+}
+
+func (s *Server) openIntentSummaries(ctx context.Context, expID int64) (map[string]bool, error) {
+	out := map[string]bool{}
+	rows, err := s.m.pg.QueryContext(ctx, `SELECT COALESCE(payload->>'summary','') FROM exploration_nodes
+WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running')`, expID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var summary string
+		if err := rows.Scan(&summary); err != nil {
+			return nil, err
+		}
+		if n := normalizeIntentText(summary); n != "" {
+			out[n] = true
+		}
+	}
+	return out, rows.Err()
+}
+
+func dedupeBlindspots(proposals []agent.DreamerProposal, existing map[string]bool) []agent.DreamerProposal {
+	seen := map[string]bool{}
+	out := make([]agent.DreamerProposal, 0, len(proposals))
+	for _, p := range proposals {
+		if p.Kind == "blindspot" {
+			n := normalizeIntentText(p.Text)
+			if existing[n] || seen[n] {
+				continue
+			}
+			seen[n] = true
+		}
+		out = append(out, p)
+	}
+	return out
 }

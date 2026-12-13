@@ -87,6 +87,14 @@ is valid). Every item has "kind", "text" (at most 1024 UTF-8 bytes), and "eviden
 fact; quote is an exact, substantive excerpt of at most 512 UTF-8 bytes from Text.
 Kinds:
 - candidate_fact: an observation recovered from an activity; cite that activity.
+- blindspot: a concrete area within the task scope that no supplied record
+  addresses, where an untested vulnerability class plausibly lives. Name the
+  missed surface, input, or class and why the records suggest it was skipped.
+  Cite the records that establish the gap (a scope/inventory record listing
+  the surface, or records showing neighbouring areas were tested while this
+  one was not). Never claim the area is vulnerable. At most 2 blindspot
+  items per response. Describe the gap only; do not write commands, payloads,
+  or probes.
 - relation: a proposed link between two supplied facts; also provide "relation"
   (supports, contradicts, duplicates, or supersedes), "from_fact_id", "to_fact_id".
   Cite both facts. The direction is from -> to (from supersedes to).
@@ -208,9 +216,16 @@ func parseDreamerReview(text string, sources map[dreamerSourceKey]string) ([]Dre
 	if err := dec.Decode(new(any)); err != io.EOF || body.Proposals == nil || len(*body.Proposals) > 6 {
 		return nil, errors.New("dreamer: expected one proposals array with at most 6 items")
 	}
+	blindspots := 0
 	for _, proposal := range *body.Proposals {
 		if !dreamerText(proposal.Text, 1024) || len(proposal.Evidence) < 1 || len(proposal.Evidence) > 4 {
 			return nil, errors.New("dreamer: expected concise text and 1 to 4 citations")
+		}
+		if proposal.Kind == "blindspot" {
+			blindspots++
+			if blindspots > 2 {
+				return nil, errors.New("dreamer: at most 2 blindspot proposals per review")
+			}
 		}
 		cited := make(map[dreamerSourceKey]bool)
 		hasActivity := false
@@ -231,7 +246,9 @@ func parseDreamerReview(text string, sources map[dreamerSourceKey]string) ([]Dre
 			if !hasActivity {
 				return nil, errors.New("dreamer: recovered facts must cite an activity")
 			}
-		case "advice":
+		case "advice", "blindspot":
+			// Any supplied record may establish the gap; citations were
+			// already verified verbatim above.
 		case "relation":
 			if proposal.FromFactID == proposal.ToFactID ||
 				!cited[dreamerSourceKey{"fact", proposal.FromFactID}] || !cited[dreamerSourceKey{"fact", proposal.ToFactID}] {

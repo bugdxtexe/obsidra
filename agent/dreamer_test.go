@@ -275,3 +275,31 @@ func TestDreamerEmptyReviewAndProviderFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestDreamerBlindspotProposalAcceptedAndCapped(t *testing.T) {
+	snapshot := dreamerSnapshot()
+	blind := func(text, quote string) string {
+		return `{"kind":"blindspot","text":"` + text + `","evidence":[{"kind":"activity","id":11,"quote":"` + quote + `"}]}`
+	}
+	resp := `{"proposals":[` +
+		blind("Upload endpoint never tested for traversal.", "Report generated") + "," +
+		blind("Report export path never reviewed.", "3 records were omitted") + `]}`
+	d := Dreamer{Enabled: true, Provider: dreamerProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		return dreamerMessage(resp), "end_turn", llm.Usage{}, nil
+	}}}
+	got, _, err := d.Reflect(context.Background(), snapshot)
+	if err != nil || got == nil || len(got.Proposals) != 2 {
+		t.Fatalf("blindspots rejected: %+v err=%v", got, err)
+	}
+	// Three blindspots in one review must fail the whole parse (cap = 2).
+	resp3 := `{"proposals":[` +
+		blind("A missed.", "Report generated") + "," +
+		blind("B missed.", "3 records were omitted") + "," +
+		blind("C missed.", "Report generated") + `]}`
+	d2 := Dreamer{Enabled: true, Provider: dreamerProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		return dreamerMessage(resp3), "end_turn", llm.Usage{}, nil
+	}}}
+	if got, _, err := d2.Reflect(context.Background(), snapshot); err == nil || got != nil {
+		t.Fatalf("3 blindspots must be rejected: got=%+v err=%v", got, err)
+	}
+}
