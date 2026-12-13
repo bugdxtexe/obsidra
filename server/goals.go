@@ -230,13 +230,25 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 	readyBacklog := enabled && s.hasReadyQueuedTask(t.ID)
 	atCapacity := enabled && s.runningTaskCount(t.ID) >= limit
 	shouldQueue := enabled && (!ready || readyBacklog || atCapacity)
+	// Sandbox gate (Part B): in OBSIDRA_SANDBOX=docker mode a task never
+	// starts against an unreachable runner — it queues with a visible
+	// reason instead of executing locally. Off mode never blocks.
+	sbBlocked, sbReason := s.sandboxGate()
+	if sbBlocked {
+		shouldQueue = true
+	}
 
 	// Install the execution barrier before reviving a terminal/paused task. Without
 	// this ordering, its already-running worker loops can claim the newly-opened
 	// intent in the gap between status=running and queued=true.
 	if shouldQueue || wasTerminal || wasPaused || wasQueued {
-		s.engine.Pause(t.ID, agent.Causef("queued_for_admission", "task is waiting for run admission",
-			"the task is waiting for the concurrency queue or an admission state commit, so this execution stopped; it claims intents again only after it gets a run slot"))
+		if sbBlocked && shouldQueue {
+			s.engine.Pause(t.ID, agent.Causef("sandbox_unavailable", "sandbox runner unavailable; task queued",
+				"with OBSIDRA_SANDBOX=docker the task cannot start while the sandbox runner is unreachable, so this execution stopped instead of running commands locally; it starts automatically once the runner is healthy: %s", sbReason))
+		} else {
+			s.engine.Pause(t.ID, agent.Causef("queued_for_admission", "task is waiting for run admission",
+				"the task is waiting for the concurrency queue or an admission state commit, so this execution stopped; it claims intents again only after it gets a run slot"))
+		}
 	}
 
 	status := lifecycle.Status
@@ -260,6 +272,8 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		if !wasQueued {
 			summary := fmt.Sprintf("Queued: the concurrency limit of %d is reached; it starts automatically once a slot frees up", limit)
 			switch {
+			case sbBlocked:
+				summary = fmt.Sprintf("Queued: sandbox runner unavailable (OBSIDRA_SANDBOX=docker); it starts automatically once the runner is healthy: %s", sbReason)
 			case !ready:
 				summary = "Queued: no runnable LLM profile right now; it starts automatically once the config recovers"
 			case readyBacklog:
@@ -369,6 +383,10 @@ func (s *Server) reconcileConcurrency() {
 		}
 	}
 
+	// Sandbox gate (Part B): while the runner is unreachable no queued task
+	// is promoted; the visible queued reason was emitted at admission.
+	sbBlocked, _ := s.sandboxGate()
+
 	type queuedTask struct {
 		task      *Task
 		lifecycle taskLifecycleState
@@ -414,7 +432,7 @@ func (s *Server) reconcileConcurrency() {
 		// Keep FIFO order, but do not consume a concurrency slot for a task
 		// whose explicit chain/global provider is unavailable. It will be retried
 		// after the user configures or resets its LLM chain.
-		if lifecycle.Paused || (enabled && !s.engine.ReadyFor(task)) {
+		if lifecycle.Paused || (enabled && !s.engine.ReadyFor(task)) || sbBlocked {
 			continue
 		}
 		mode := lifecycle.QueueMode

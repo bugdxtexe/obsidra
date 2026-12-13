@@ -226,6 +226,13 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
+	// Part B sandbox wiring: release the task's worker/proxy containers
+	// before its files vanish; an uncertain cleanup refuses the delete so
+	// it can be retried instead of stranding containers. No-op when off.
+	if err := s.releaseTaskSandbox(r.Context(), id); err != nil {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
 	result, err := s.m.DeleteTask(id, opts)
 	if err != nil {
 		var committed *taskDeleteCommittedError

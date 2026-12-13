@@ -13,10 +13,12 @@ import (
 // sent unpaced: pacing never blocks a command indefinitely.
 const paceWaitMax = 30 * time.Second
 
-// ClientDisconnected forgets a closed connection's pace mark.
+// ClientDisconnected forgets a closed connection's pace mark and its
+// sandbox capture route (capture.go).
 func (s *sink) ClientDisconnected(c *mproxy.ClientConn) {
 	if c != nil {
 		s.paced.Delete(c.Id)
+		s.forgetCaptureRoute(c)
 	}
 }
 

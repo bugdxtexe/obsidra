@@ -983,6 +983,17 @@ func (m *Manager) ProxyCACert() string {
 	return m.traffic.CACertPath()
 }
 
+// ProxyCaptureToken returns the recording proxy's sandbox capture token
+// (Part B): the secret a chained egress proxy presents in its capture
+// marker. Empty unless traffic capture is on, matching ProxyCACert — a
+// sandbox exec then carries no capture state and its proxy stays unchained.
+func (m *Manager) ProxyCaptureToken() string {
+	if m.traffic == nil || !m.TrafficEnabled() {
+		return ""
+	}
+	return m.traffic.CaptureToken()
+}
+
 // GlobalProxy returns the configured global egress proxy URL (empty = direct).
 func (m *Manager) GlobalProxy() string {
 	m.mu.RLock()
