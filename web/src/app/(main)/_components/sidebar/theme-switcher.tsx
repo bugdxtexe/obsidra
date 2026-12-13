@@ -26,14 +26,14 @@ export function ThemeSwitcher() {
     <Button
       size="icon"
       variant="outline"
-      className="bg-background/40"
+      className="bg-background/40 transition-colors hover:border-[var(--signal-line)] hover:bg-[var(--signal-soft)] hover:text-[var(--signal)]"
       onClick={cycleTheme}
       aria-label={`Theme: ${themeMode}. Switch to ${nextTheme}`}
     >
       {/* The icon names the current mode; clicking advances light, dark, system. */}
-      <Monitor className="hidden [html[data-theme-mode=system]_&]:block" aria-hidden="true" />
-      <Moon className="hidden [html[data-theme-mode=dark]_&]:block" aria-hidden="true" />
-      <Sun className="hidden [html[data-theme-mode=light]_&]:block" aria-hidden="true" />
+      <Monitor className="hidden size-4 [html[data-theme-mode=system]_&]:block" aria-hidden="true" />
+      <Moon className="hidden size-4 [html[data-theme-mode=dark]_&]:block" aria-hidden="true" />
+      <Sun className="hidden size-4 [html[data-theme-mode=light]_&]:block" aria-hidden="true" />
     </Button>
   );
 }

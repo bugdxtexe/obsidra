@@ -149,10 +149,11 @@ export function NavMain({ items }: NavMainProps) {
       <SidebarGroup className="px-0">
         <SidebarGroupContent>
           <SidebarMenu className="gap-1">
-            {items.map((group) => (
+            {items.map((group, index) => (
               <NavRailGroup
                 key={group.id}
                 group={group}
+                isFirst={index === 0}
                 activeItemId={activeItemId}
                 pendingApprovals={pendingApprovals}
                 programAlerts={shownProgramAlerts}
@@ -219,12 +220,19 @@ function NavGroupSection({
               "group/nav-group flex h-11 w-full items-center gap-2 rounded-lg px-2 text-left md:h-8",
               "font-mono text-[9px] font-medium uppercase tracking-[0.16em] text-sidebar-foreground/75",
               "transition-colors duration-150 motion-reduce:transition-none",
-              "hover:bg-sidebar-accent/60 hover:text-sidebar-foreground/85",
+              "hover:bg-[var(--signal-soft)] hover:text-sidebar-foreground/85",
               "focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none",
               "data-[state=open]:text-sidebar-foreground/90",
               isActiveGroup && !open && "text-sidebar-foreground shadow-[inset_2px_0_0_var(--signal)]",
             )}
           >
+            <span
+              aria-hidden="true"
+              className={cn(
+                "h-3 w-[3px] shrink-0 rounded-full bg-[var(--signal)] transition-opacity duration-150 motion-reduce:transition-none",
+                isActiveGroup ? "opacity-100" : "opacity-40 group-hover/nav-group:opacity-80",
+              )}
+            />
             <span className="truncate">{group.label}</span>
             <span
               aria-hidden="true"
@@ -295,7 +303,11 @@ function NavItemRow({ item, isActive, pendingApprovals, programAlerts }: NavItem
         tooltip={item.title}
         isActive={isActive}
         aria-disabled={item.disabled}
-        className="group/nav-item max-md:h-11"
+        className={cn(
+          "group/nav-item max-md:h-11 transition-colors duration-150 motion-reduce:transition-none",
+          "hover:bg-[var(--signal-soft)] hover:text-sidebar-accent-foreground",
+          "data-[active=true]:bg-[var(--signal-soft)] data-[active=true]:font-medium data-[active=true]:text-sidebar-accent-foreground data-[active=true]:shadow-[inset_2px_0_0_var(--signal)]",
+        )}
       >
         <Link
           prefetch={false}
@@ -320,22 +332,31 @@ function NavItemRow({ item, isActive, pendingApprovals, programAlerts }: NavItem
 
 interface NavRailGroupProps {
   readonly group: NavGroup;
+  readonly isFirst: boolean;
   readonly activeItemId: string | null;
   readonly pendingApprovals: number;
   readonly programAlerts: number;
 }
 
 /** Icon rail: one icon per group, its pages open as a labelled dropdown. */
-function NavRailGroup({ group, activeItemId, pendingApprovals, programAlerts }: NavRailGroupProps) {
+function NavRailGroup({ group, isFirst, activeItemId, pendingApprovals, programAlerts }: NavRailGroupProps) {
   const isActive = group.items.some((item) => item.id === activeItemId);
   const approvalsWaiting = group.items.some((item) => item.id === APPROVALS_ITEM_ID) ? pendingApprovals : 0;
   const alertsWaiting = group.items.some((item) => item.id === PROGRAMS_ITEM_ID) ? programAlerts : 0;
 
   return (
-    <SidebarMenuItem>
+    <SidebarMenuItem className={cn(!isFirst && "mt-2 border-t border-[var(--signal-line)]/60 pt-2")}>
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
-          <SidebarMenuButton tooltip={group.label} isActive={isActive} className="group/nav-item relative mx-auto">
+          <SidebarMenuButton
+            tooltip={group.label}
+            isActive={isActive}
+            className={cn(
+              "group/nav-item relative mx-auto transition-colors duration-150 motion-reduce:transition-none",
+              "hover:bg-[var(--signal-soft)]",
+              "data-[active=true]:bg-[var(--signal-soft)] data-[active=true]:shadow-[inset_2px_0_0_var(--signal)]",
+            )}
+          >
             <NavAnimatedIcon id={group.id} active={isActive} fallback={group.icon} />
             <span>{group.label}</span>
             {approvalsWaiting > 0 && (
@@ -359,7 +380,8 @@ function NavRailGroup({ group, activeItemId, pendingApprovals, programAlerts }: 
           </SidebarMenuButton>
         </DropdownMenuTrigger>
         <DropdownMenuContent side="right" align="start" sideOffset={12} className="w-56">
-          <DropdownMenuLabel className="font-mono text-[9px] font-medium uppercase tracking-[0.16em] text-muted-foreground">
+          <DropdownMenuLabel className="flex items-center gap-2 font-mono text-[9px] font-medium uppercase tracking-[0.16em] text-muted-foreground">
+            <span aria-hidden="true" className="h-3 w-[3px] shrink-0 rounded-full bg-[var(--signal)]" />
             {group.label}
           </DropdownMenuLabel>
           <DropdownMenuSeparator />
@@ -378,7 +400,10 @@ function NavRailGroup({ group, activeItemId, pendingApprovals, programAlerts }: 
                     target={item.newTab ? "_blank" : undefined}
                     rel={item.newTab ? "noreferrer" : undefined}
                     aria-current={isCurrent ? "page" : undefined}
-                    className={cn("group/nav-item flex items-center gap-2", isCurrent && "font-medium")}
+                    className={cn(
+                      "group/nav-item flex items-center gap-2",
+                      isCurrent && "bg-[var(--signal-soft)] font-medium shadow-[inset_2px_0_0_var(--signal)]",
+                    )}
                   >
                     <NavAnimatedIcon
                       id={item.id}
