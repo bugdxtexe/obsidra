@@ -199,14 +199,17 @@ type PanelConfig struct {
 	RunnerToken string
 }
 
-// ModeFromEnv reads OBSIDRA_SANDBOX. Unset/empty defaults to "off": unlike
-// ARTEX (required by default), Obsidra ships opt-in because agent-exec
-// wiring lands in Part B; an operator sets OBSIDRA_SANDBOX=docker (with the
-// docker-compose.sandbox.yml overlay) to enable it.
+// ModeFromEnv reads OBSIDRA_SANDBOX. Unset/empty defaults to "docker"
+// (operator directive 2026-12-13, matching ARTEX's required-by-default
+// posture): agent exec runs in per-task containers and task admission
+// refuses to start when the runner is unhealthy. Deployments without the
+// docker-compose.sandbox.yml overlay must set OBSIDSA_SANDBOX=off explicitly.
 func ModeFromEnv() (string, error) {
 	raw := strings.ToLower(strings.TrimSpace(os.Getenv(EnvSandboxMode)))
 	switch raw {
-	case "", ModeOff:
+	case "":
+		return ModeDocker, nil
+	case ModeOff:
 		return ModeOff, nil
 	case ModeDocker:
 		return ModeDocker, nil
