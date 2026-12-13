@@ -12,6 +12,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Textarea } from "@/components/ui/textarea";
+import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import type { ChatBridge, ChatBridgeStatus } from "@/lib/types";
 
@@ -83,14 +84,17 @@ export default function ChatBridgePage() {
 
   React.useEffect(() => {
     load(true).catch((e) => toast.error(`Failed to load the chat bot settings: ${(e as Error).message}`));
-    // Only the status is refreshed; the form keeps what the operator is typing.
-    const id = window.setInterval(() => {
-      load(false).catch(() => {
-        // A missed refresh is retried on the next tick; the status card keeps its last value.
-      });
-    }, STATUS_POLL_MS);
-    return () => window.clearInterval(id);
   }, [load]);
+
+  // Only the status is refreshed; the form keeps what the operator is typing.
+  // Missed refreshes back off via usePolling; the status card keeps its last value.
+  usePolling(
+    async (signal) => {
+      if (signal.aborted) return;
+      await load(false);
+    },
+    { intervalMs: STATUS_POLL_MS, immediate: false, onError: () => {} },
+  );
 
   const patch = (p: Partial<Form>) => setForm((f) => ({ ...f, ...p }));
   const storedToken = typeof bridge?.config.bot_token === "string" ? bridge.config.bot_token : "";
