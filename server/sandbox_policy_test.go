@@ -131,3 +131,21 @@ func TestCanonScopeCIDR(t *testing.T) {
 		t.Error("want error for invalid IP")
 	}
 }
+
+// Seeded targets live in linked assets, not task_scope: with no scope rows
+// the asset-derived hosts must still grant egress to the seed target.
+func TestBuildSandboxPolicyAssetHostsGrantSeedTarget(t *testing.T) {
+	domains, cidrs, _, _, err := buildSandboxPolicy(sandboxPolicyInputs{
+		AssetDomains: []string{"example.com"},
+		AssetCIDRs:   []string{"93.184.215.14"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(domains) != 1 || domains[0] != "example.com" {
+		t.Fatalf("domains = %v", domains)
+	}
+	if len(cidrs) != 1 || cidrs[0] != "93.184.215.14/32" {
+		t.Fatalf("cidrs = %v", cidrs)
+	}
+}

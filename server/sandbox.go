@@ -191,6 +191,11 @@ func (s *Server) taskSandboxPolicyFor(ctx context.Context, taskID int64) ([]stri
 		return nil, nil, nil, fmt.Errorf("sandbox policy unavailable: read scope exclusions: %w", err)
 	}
 	in.Exclusions = exclusions
+	assetDomains, assetCIDRs, aerr := s.taskAssetEgressHosts(ctx, taskID)
+	if aerr != nil {
+		return nil, nil, nil, fmt.Errorf("sandbox policy unavailable: read task assets: %w", aerr)
+	}
+	in.AssetDomains, in.AssetCIDRs = assetDomains, assetCIDRs
 	block, allow, err := assets.TaskInterceptRulesSplit(taskID)
 	if err != nil {
 		return nil, nil, nil, fmt.Errorf("sandbox policy unavailable: read task intercept rules: %w", err)
@@ -244,6 +249,39 @@ type sandboxPolicyInputs struct {
 	TaskAllow    []db.AssetInterceptRule
 	TaskBlock    []db.AssetInterceptRule
 	GlobalBlock  []db.AssetInterceptRule
+	// AssetDomains/AssetCIDRs: hosts from assets linked to the task
+	// (task_asset_links). Seeded targets live here, not in task_scope, so
+	// without them a seeded task's own target would be egress-denied.
+	AssetDomains []string
+	AssetCIDRs   []string
+}
+
+// taskAssetEgressHosts returns routable hosts from assets linked to the task
+// (seeded target service/root-domain/IP assets). Fail closed on read error.
+func (s *Server) taskAssetEgressHosts(ctx context.Context, taskID int64) ([]string, []string, error) {
+	rows, err := s.m.pg.QueryContext(ctx, `SELECT DISTINCT COALESCE(a.domain,''),COALESCE(a.root_domain,''),COALESCE(a.ip::text,'')
+FROM assets a JOIN task_asset_links l ON l.asset_id=a.id WHERE l.task_id=$1`, taskID)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	var domains, cidrs []string
+	for rows.Next() {
+		var domain, rootDomain, ip string
+		if err := rows.Scan(&domain, &rootDomain, &ip); err != nil {
+			return nil, nil, err
+		}
+		if domain != "" {
+			domains = append(domains, domain)
+		}
+		if rootDomain != "" && rootDomain != domain {
+			domains = append(domains, rootDomain)
+		}
+		if ip != "" {
+			cidrs = append(cidrs, ip)
+		}
+	}
+	return domains, cidrs, rows.Err()
 }
 
 // buildSandboxPolicy derives the per-task sandbox egress policy (allowlist
@@ -335,6 +373,12 @@ func buildSandboxPolicy(in sandboxPolicyInputs) (domains, cidrs []string, deny [
 		default:
 			// icp/keyword rows carry no routable host and never widen egress.
 		}
+	}
+	for _, d := range in.AssetDomains {
+		addDom(d)
+	}
+	for _, c := range in.AssetCIDRs {
+		addCIDR(c)
 	}
 	for _, r := range in.CompanyRules {
 		switch r.Kind {

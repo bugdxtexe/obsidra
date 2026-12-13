@@ -76,15 +76,14 @@ services:
       # Podman exposes it under XDG_RUNTIME_DIR). The in-container path
       # stays fixed so every deployment dials the same socket.
       - ${OBSIDRA_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
-      # Part B alignment: share the panel's named volume at /app/data so
-      # the task dirs the panel writes are the same files the worker sees
-      # at /workspace. The runner discovers the volume's host path from
-      # this mount (resolveHostWorkspaceRoot) and hands it to the daemon
-      # for worker/proxy binds; leave OBSIDRA_HOST_*_ROOT unset for that
-      # discovery. Rootless Podman / nonstandard volume locations can
-      # override with absolute OBSIDRA_HOST_WORKSPACE_ROOT /
-      # OBSIDRA_HOST_AUDIT_ROOT paths.
-      - obsidra-data:/app/data
+      # Share the panel's data dir at /app/data so the task dirs the panel
+      # writes are the same files the worker sees at /workspace. Obsidra's
+      # base compose bind-mounts ./data (NOT a named volume), so the runner
+      # must bind the SAME host dir: discovery reads this mount's Source and
+      # hands it to the daemon for worker binds. A named volume here would
+      # silently diverge from the panel's files. Override the host dir with
+      # OBSIDRA_HOST_DATA_DIR when the panel bind differs.
+      - ${OBSIDRA_HOST_DATA_DIR:-./data}:/app/data
       # Each OBSIDRA_WORKER_EXTRA_BIND_ROOTS entry MUST also be
       # identity-mounted here, read-only, at the SAME host path, so the
       # runner can resolve the real (symlink-followed) source and prove
@@ -158,6 +157,4 @@ networks:
     driver: bridge
     internal: true
 
-volumes:
-  # Same named volume as the base compose panel service (shared /app/data).
-  obsidra-data:
+volumes: {}
