@@ -244,6 +244,13 @@ func TestShouldFailoverByStatus(t *testing.T) {
 			t.Errorf("status %d: shouldFailover=%v, want %v", c.status, got, c.want)
 		}
 	}
+	// 409 fails over only for gateway seat locks (machine_locked), not generically.
+	if !shouldFailover(context.Background(), fmt.Errorf("openai: status 409: seat is in use (machine_locked)")) {
+		t.Error("machine_locked 409 should fail over")
+	}
+	if shouldFailover(context.Background(), fmt.Errorf("openai: status 409: conflict")) {
+		t.Error("generic 409 should not fail over")
+	}
 	// A transport error carries no status and must fail over.
 	if !shouldFailover(context.Background(), errors.New("dial tcp: connection reset by peer")) {
 		t.Error("network error should fail over")

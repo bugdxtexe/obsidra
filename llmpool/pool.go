@@ -432,6 +432,12 @@ func shouldFailover(ctx context.Context, err error) bool {
 		return false // bad or over-long request: identical everywhere
 	case code == 401, code == 402, code == 403, code == 404, code == 408, code == 429:
 		return true
+	case code == 409:
+		// Gateway seat locks (60db machine_locked: seat held by another
+		// machine) are profile-scoped, not request-shaped: fail over to the
+		// next seat/profile. Generic 409s stay non-failover.
+		m := strings.ToLower(err.Error())
+		return strings.Contains(m, "machine_locked") || strings.Contains(m, "seat is in use")
 	case code >= 500:
 		return true
 	}
