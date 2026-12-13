@@ -141,6 +141,11 @@ func (s *Server) runDreamerPass(parent context.Context, t *Task, claim db.Dreame
 	// pass while planner/workers hold the seat. The 2-minute pass context
 	// still bounds the whole attempt; pass-level single-shot semantics hold.
 	cfg.MaxTokens = 8192
+	// Reflection is extraction, not deep reasoning: a thinking-enabled
+	// profile at max effort burns the whole output cap thinking and the
+	// JSON never lands (observed live: 8192/8192, incomplete completion).
+	cfg.ThinkingType = "disabled"
+	cfg.ReasoningEffort = ""
 	claim.Model, claim.ModelRevision = profile, revision
 	engineOK := func() bool {
 		return s.engine == nil || (!s.engine.IsPaused(t.ID) && !s.engine.IsDeleting(t.ID) && !s.engine.isSettling(t.ID))
