@@ -21,11 +21,11 @@ import (
 // Dreamer background consolidation (P1-16 port from ARTEX), gated by
 // OBSIDRA_DREAMER following the OBSIDRA_RSI_LESSONS flag style:
 //
-//	off (default)  no passes are claimed
+//	on (default)   claim and reflect; publish the batch, promote candidates
+//	               into the task graph and admit advice as RSI lessons
 //	shadow         claim and reflect; store the candidate batch only —
 //	               no graph writebacks, no lesson admission
-//	on             claim and reflect; publish the batch, promote candidates
-//	               into the task graph and admit advice as RSI lessons
+//	off            no passes are claimed
 //
 // The loop mirrors runHuntMemoryGC: a fixed cadence on the server context,
 // started next to it in New. The database lease (ClaimDreamerPass) fences
@@ -33,12 +33,14 @@ import (
 // within the process.
 func dreamerMode() string {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("OBSIDRA_DREAMER"))) {
+	case "off":
+		return "off"
 	case "shadow":
 		return "shadow"
-	case "on":
+	case "on", "":
 		return "on"
 	default:
-		return "off"
+		return "on"
 	}
 }
 
