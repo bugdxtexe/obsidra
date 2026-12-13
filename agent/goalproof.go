@@ -1,7 +1,12 @@
 package agent
 
 import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"obsidra/db"
@@ -262,4 +267,457 @@ func proofDeclaresBlocked(reason string, evidencePayload []byte) bool {
 		}
 	}
 	return false
+}
+
+// --- P1-15: per-proof verbatim provenance (ported from ARTEX prove_goal) ---
+//
+// ARTEX (agent/tools.go prove_goal, #124) refuses a proof unless the evidence
+// is server-tied to a recorded activity: a tool_output fact's every evidence
+// line must appear verbatim in the tool result it cites, an operator_input
+// fact's summary must be contained in its verified operator quote, a fact
+// whose source is the target's own response ("target_response") never proves,
+// and every lookup error fails closed. Obsidra's facts largely carry no
+// source/provenance fields today (record_fact has no source field — see
+// bbot_ingest.go), so the full ARTEX verification applies to facts that DO
+// claim recorded provenance, while the target_response refusal is
+// unconditional. Legacy facts without provenance keep Obsidra's existing
+// gates above (class/coverage/severity/completion), unchanged.
+
+const (
+	factSourceTargetResponse = "target_response" // content the target itself returned; never authoritative
+	factSourceOperatorInput  = "operator_input"  // given by the human operator
+	factSourceInference      = "inference"       // the agent's own reasoning; the default
+	// factSourceToolOutput and factSourceThirdPartyIntel live in bbot_ingest.go.
+)
+
+const (
+	factProvenanceRecorded   = "recorded_activity" // evidence quoted from a recorded tool_result activity
+	factProvenanceOperator   = "operator_input"    // told to the agent by the human operator
+	factProvenanceUnverified = "unverified"        // evidence is missing or its source is uncertain
+)
+
+// factEvidenceMinRunes keeps trivial fragments (a bare tool name, "200 OK")
+// from tying a fact to unrelated activity (ARTEX factEvidenceMinRunes).
+const factEvidenceMinRunes = 12
+
+// factEvidenceMaxLines bounds the containment lookup cost of one fact.
+const factEvidenceMaxLines = 20
+
+// factEvidenceLines splits a fact's evidence into the substantive lines the
+// server can look for verbatim in a recorded tool result (ARTEX port).
+func factEvidenceLines(evidence string) []string {
+	out := make([]string, 0, 4)
+	seen := map[string]bool{}
+	for raw := range strings.SplitSeq(evidence, "\n") {
+		line := strings.TrimSpace(raw)
+		if len([]rune(line)) < factEvidenceMinRunes || seen[line] {
+			continue
+		}
+		seen[line] = true
+		out = append(out, line)
+		if len(out) == factEvidenceMaxLines {
+			break
+		}
+	}
+	return out
+}
+
+// factQuotedLines returns every non-blank line of a fact's evidence, trimmed,
+// once each. A tool_output fact is tied to a tool result only when that result
+// holds all of them (evidenceLinesIn). ok is false when the evidence has more
+// than factEvidenceMaxLines such lines (ARTEX port).
+func factQuotedLines(evidence string) (lines []string, ok bool) {
+	seen := map[string]bool{}
+	for raw := range strings.SplitSeq(evidence, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || seen[line] {
+			continue
+		}
+		seen[line] = true
+		lines = append(lines, line)
+	}
+	return lines, len(lines) <= factEvidenceMaxLines
+}
+
+// evidenceWholeLineRunes is the length below which a quoted evidence line must
+// equal a whole output line (ARTEX db.evidenceWholeLineRunes).
+const evidenceWholeLineRunes = 12
+
+// evidenceLinesIn reports whether output holds every quoted line. A line of
+// evidenceWholeLineRunes runes or more may be any part of the output; a shorter
+// line ("ok", "}") must equal a whole output line, also trimmed, so a short
+// fragment cannot be found inside a longer word (ARTEX db.EvidenceLinesIn).
+func evidenceLinesIn(output string, quoted []string) bool {
+	var whole map[string]bool
+	for _, q := range quoted {
+		q = strings.TrimSpace(q)
+		if q == "" {
+			continue
+		}
+		if len([]rune(q)) >= evidenceWholeLineRunes {
+			if !strings.Contains(output, q) {
+				return false
+			}
+			continue
+		}
+		if whole == nil {
+			whole = map[string]bool{}
+			for line := range strings.SplitSeq(output, "\n") {
+				whole[strings.TrimSpace(line)] = true
+			}
+		}
+		if !whole[q] {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizeOperatorMatchText collapses whitespace runs and lowercases text so
+// an operator_input fact's summary can be verified as contained in its
+// verified operator evidence quote (ARTEX port).
+func normalizeOperatorMatchText(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
+}
+
+// factProofFields is the part of a fact payload the provenance gate reads.
+type factProofFields struct {
+	Source         string // normalized (lowercased, trimmed); "" when absent
+	Provenance     string // normalized; meaningful only with HasProvenance
+	HasProvenance  bool   // a non-empty provenance field is present
+	ProvenanceNote string
+	Confidence     string // normalized
+	Summary        string
+	Evidence       string
+	ActivityID     int64 // provenance_activity_id; 0 when absent/unparseable
+}
+
+func parseFactProofFields(payload []byte) factProofFields {
+	var f factProofFields
+	if len(payload) == 0 {
+		return f
+	}
+	var fp map[string]any
+	if json.Unmarshal(payload, &fp) != nil {
+		return f
+	}
+	str := func(k string) string {
+		if v, ok := fp[k].(string); ok {
+			return v
+		}
+		return ""
+	}
+	norm := func(k string) string { return strings.ToLower(strings.TrimSpace(str(k))) }
+	f.Source = norm("source")
+	f.Confidence = norm("confidence")
+	f.Summary = str("summary")
+	f.Evidence = str("evidence")
+	f.ProvenanceNote = str("provenance_note")
+	if _, present := fp["provenance"]; present {
+		if p := norm("provenance"); p != "" {
+			f.Provenance = p
+			f.HasProvenance = true
+		}
+	}
+	switch v := fp["provenance_activity_id"].(type) {
+	case float64:
+		f.ActivityID = int64(v)
+	case json.Number:
+		n, _ := v.Int64()
+		f.ActivityID = n
+	}
+	return f
+}
+
+// factProvenancePhase1 is the payload-only half of the provenance gate: it
+// refuses target_response facts unconditionally, refuses unverified or
+// unrecognized provenance fail-closed, requires observed confidence and a
+// matching source/provenance pairing for provenance-carrying facts, and
+// reports whether the cited activity must be fetched for phase 2. A fact with
+// no provenance field is a legacy Obsidra fact — no activity is needed and the
+// pre-existing Obsidra gates govern it.
+func factProvenancePhase1(f factProofFields) (needsActivity bool, issue string) {
+	if f.Source == factSourceTargetResponse {
+		return false, "fact has source \"target_response\" (its content comes from the target, which could have planted it), and such a fact never proves a goal; prove it with a verified finding backed by verified bound traffic or with a verified task-scoped tool_output/operator_input fact"
+	}
+	if !f.HasProvenance {
+		return false, ""
+	}
+	switch f.Provenance {
+	case factProvenanceRecorded, factProvenanceOperator:
+	case factProvenanceUnverified:
+		note := f.ProvenanceNote
+		if note == "" {
+			note = "its evidence is not tied to a recorded activity"
+		}
+		return false, fmt.Sprintf("fact is unverified (%s); use a verified finding, a task-scoped observed tool_output fact tied to recorded tool_result activity, or a fact backed by a recorded operator message", note)
+	default:
+		return false, fmt.Sprintf("fact has unrecognized provenance %q (fail-closed); prove it with a verified finding, a task-scoped observed tool_output fact tied to recorded tool_result activity, or an operator_input fact", f.Provenance)
+	}
+	if f.Confidence != "observed" {
+		conf := f.Confidence
+		if conf == "" {
+			conf = "none"
+		}
+		return false, fmt.Sprintf("fact has confidence %q, and a fact with recorded provenance proves a goal only when its confidence is \"observed\"; prove it with a finding backed by verified bound traffic, a task-scoped observed tool_output fact, or an operator_input fact", conf)
+	}
+	switch {
+	case f.Source == factSourceOperatorInput && f.Provenance == factProvenanceOperator:
+	case f.Source == factSourceToolOutput && f.Provenance == factProvenanceRecorded:
+	default:
+		return false, fmt.Sprintf("fact source %q with provenance %q cannot prove a goal (fail-closed); use a verified finding, a task-scoped recorded tool_output fact, or an operator_input fact", f.Source, f.Provenance)
+	}
+	if f.ActivityID <= 0 {
+		return false, "fact claims recorded provenance but carries no provenance_activity_id, so it cannot be verified (fail-closed); prove it with a verified finding or a fact tied to a recorded activity"
+	}
+	return true, ""
+}
+
+// factProvenanceActivityIssue is phase 2: the cited activity has been loaded
+// server-side from THIS exploration. For a recorded tool_output fact every
+// evidence line must appear verbatim in that tool result; for an
+// operator_input fact the activity must be a human turn and the normalized
+// summary must be contained in the verified operator evidence quote (so a
+// benign quote cannot smuggle an unrelated summary claim). An empty issue
+// means the proof is acceptable.
+func factProvenanceActivityIssue(f factProofFields, actKind, actDetail string) string {
+	if f.Provenance == factProvenanceOperator {
+		if actKind != "user" {
+			return "fact is not backed by a recorded operator activity in this task (fail-closed); use a verified finding, a task-scoped recorded tool_output fact, or an operator_input fact backed by a recorded operator message"
+		}
+		normSummary := normalizeOperatorMatchText(f.Summary)
+		normEvidence := normalizeOperatorMatchText(f.Evidence)
+		if normSummary == "" || normEvidence == "" || !strings.Contains(normEvidence, normSummary) {
+			return fmt.Sprintf("operator_input fact summary %q is not contained in its verified operator evidence quote (fail-closed); quote the operator's actual statement in summary without extrapolating", f.Summary)
+		}
+		return ""
+	}
+	if actKind != "tool_result" {
+		return "fact is not backed by a matching recorded tool_result activity in this task (fail-closed); use a verified finding, a task-scoped recorded tool_output fact tied to recorded tool_result activity, or an operator_input fact"
+	}
+	quoted, fits := factQuotedLines(f.Evidence)
+	if !fits || len(quoted) == 0 || !evidenceLinesIn(actDetail, quoted) {
+		return "a line of the fact's evidence is not in the tool result it is tied to (fail-closed); record a fact whose every evidence line quotes that tool output verbatim"
+	}
+	return ""
+}
+
+// boundTrafficSnapshot is one bound traffic_ref as loaded server-side: the
+// captured exchange ID and the snapshot URL recorded at bind time.
+type boundTrafficSnapshot struct {
+	TrafficID string
+	URL       string
+}
+
+func normalizeProofHost(h string) string {
+	return strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+}
+
+func proofHostMatches(snapHost string, assetHosts map[string]bool, assetRootDomains []string) bool {
+	if assetHosts[snapHost] {
+		return true
+	}
+	for _, rd := range assetRootDomains {
+		if snapHost == rd || strings.HasSuffix(snapHost, "."+rd) {
+			return true
+		}
+	}
+	return false
+}
+
+// findingBoundTrafficIssue verifies a finding's bound traffic server-side
+// (ARTEX db.VerifyFindingProofForNode port): at least one bound snapshot must
+// exist in the live capture store (exists) AND its URL host must match one of
+// the finding's linked asset hosts (exact, or under a linked root domain).
+// A checker error — or a nil checker when bindings exist — fails closed.
+// The caller invokes this only when the finding actually has bound traffic;
+// findings with no bindings keep Obsidra's existing gates (non-HTTP findings
+// legitimately have no packets). An empty issue means verified.
+func findingBoundTrafficIssue(snaps []boundTrafficSnapshot, assetHosts, assetRootDomains []string, exists func(trafficID string) (bool, error)) string {
+	if len(snaps) == 0 {
+		return ""
+	}
+	hostSet := map[string]bool{}
+	for _, h := range assetHosts {
+		if h = normalizeProofHost(h); h != "" {
+			hostSet[h] = true
+		}
+	}
+	var roots []string
+	for _, rd := range assetRootDomains {
+		if rd = normalizeProofHost(rd); rd != "" {
+			roots = append(roots, rd)
+		}
+	}
+	if len(hostSet) == 0 && len(roots) == 0 {
+		return "finding has no linked asset with a host, so its bound traffic cannot be matched to a target (fail-closed)"
+	}
+	if exists == nil {
+		return "traffic capture verification is unavailable (fail-closed)"
+	}
+	matched := false
+	missingInCapture := false
+	hostMismatch := false
+	for _, sn := range snaps {
+		tid := strings.TrimSpace(sn.TrafficID)
+		if tid == "" {
+			missingInCapture = true
+			continue
+		}
+		ok, err := exists(tid)
+		if err != nil {
+			return fmt.Sprintf("traffic capture lookup failed for %q: %v (fail-closed)", tid, err)
+		}
+		if !ok {
+			missingInCapture = true
+			continue
+		}
+		snapHost := ""
+		if u, perr := url.Parse(strings.TrimSpace(sn.URL)); perr == nil {
+			snapHost = normalizeProofHost(u.Hostname())
+		}
+		if snapHost == "" || !proofHostMatches(snapHost, hostSet, roots) {
+			hostMismatch = true
+			continue
+		}
+		matched = true
+		break
+	}
+	if matched {
+		return ""
+	}
+	reason := "finding has no verified bound traffic_ref"
+	if hostMismatch && !missingInCapture {
+		reason = "bound traffic host does not match any asset of the finding"
+	} else if missingInCapture {
+		reason = "bound traffic_ref does not exist in this task's capture"
+	}
+	return reason
+}
+
+// SetTrafficProofChecker wires a live capture-store verifier used by
+// prove_goal when checking a finding's bound traffic_refs. Returning an
+// error fails closed (ARTEX parity). When unset, prove_goal falls back to
+// the trafficURLResolver seam; with neither wired, bound-traffic
+// verification is unavailable and fails closed.
+func (t *ToolSet) SetTrafficProofChecker(fn func(ctx context.Context, trafficID string) (bool, error)) {
+	t.trafficProofChecker = fn
+}
+
+// provenanceActivity loads one activity of THIS exploration by ID for the
+// phase-2 provenance check. ActivityByIDs is exploration-scoped, so an
+// activity from a linked task reads as not found. An error is returned to
+// the caller, which fails closed.
+func (t *ToolSet) provenanceActivity(activityID int64) (kind, detail string, found bool, err error) {
+	if t.provenanceActivityFn != nil {
+		return t.provenanceActivityFn(activityID)
+	}
+	if t.ts == nil {
+		return "", "", false, errors.New("exploration store unavailable")
+	}
+	acts, err := t.ts.ActivityByIDs([]int64{activityID})
+	if err != nil {
+		return "", "", false, err
+	}
+	if len(acts) == 0 {
+		return "", "", false, nil
+	}
+	return acts[0].Kind, acts[0].Detail, true, nil
+}
+
+// trafficExistsChecker builds the capture-existence check for bound
+// traffic: the explicit proof checker when wired, else the URL resolver
+// (resolved = the exchange exists in the capture store). Both nil yields a
+// nil checker, which findingBoundTrafficIssue treats as unavailable
+// (fail-closed) whenever bindings exist.
+func (t *ToolSet) trafficExistsChecker(ctx context.Context) func(trafficID string) (bool, error) {
+	if t.trafficProofChecker != nil {
+		fn := t.trafficProofChecker
+		return func(id string) (bool, error) { return fn(ctx, id) }
+	}
+	if t.trafficURLResolver != nil {
+		resolve := t.trafficURLResolver
+		return func(id string) (bool, error) { _, ok := resolve(id); return ok, nil }
+	}
+	return nil
+}
+
+// loadBoundTrafficProof recomputes a finding node's bound-traffic proof
+// inputs from the CURRENT bindings (so a later bind_finding_traffic
+// counts): bound snapshots, plus the hosts/root domains of the finding's
+// linked assets. hasBindings is false when the finding has no bound
+// traffic at all — including a node-only finding with no findings record —
+// in which case prove_goal keeps Obsidra's existing gates. A real lookup
+// error is returned for the caller to fail closed on.
+func (t *ToolSet) loadBoundTrafficProof(ctx context.Context, nodeID int64) (snaps []boundTrafficSnapshot, hosts, roots []string, hasBindings bool, err error) {
+	if t.boundTrafficLoaderFn != nil {
+		return t.boundTrafficLoaderFn(ctx, nodeID)
+	}
+	if t.ts == nil || t.ts.DB() == nil {
+		return nil, nil, nil, false, errors.New("exploration store unavailable")
+	}
+	d := t.ts.DB()
+	findingID, ferr := d.FindingIDByNodeID(nodeID)
+	if errors.Is(ferr, sql.ErrNoRows) {
+		return nil, nil, nil, false, nil
+	}
+	if ferr != nil {
+		return nil, nil, nil, false, ferr
+	}
+	ft, ferr := d.GetFindingTraffic(ctx, findingID)
+	if errors.Is(ferr, db.ErrFindingNotFound) {
+		return nil, nil, nil, false, nil
+	}
+	if ferr != nil {
+		return nil, nil, nil, false, ferr
+	}
+	if ft == nil || len(ft.Bindings) == 0 {
+		return nil, nil, nil, false, nil
+	}
+	for _, b := range ft.Bindings {
+		snaps = append(snaps, boundTrafficSnapshot{TrafficID: b.Snapshot.SourceTrafficID, URL: b.Snapshot.URL})
+	}
+	f, ferr := d.GetFinding(findingID)
+	if ferr != nil {
+		return snaps, nil, nil, true, ferr
+	}
+	if f == nil {
+		return snaps, nil, nil, true, fmt.Errorf("finding %d record missing", findingID)
+	}
+	if len(f.AssetIDs) == 0 {
+		return snaps, nil, nil, true, nil
+	}
+	assets, ferr := d.Assets().GetByIDs(f.AssetIDs)
+	if ferr != nil {
+		return snaps, nil, nil, true, fmt.Errorf("load finding assets: %w", ferr)
+	}
+	addHost := func(h string) {
+		if h = normalizeProofHost(h); h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	for _, a := range assets {
+		if a == nil {
+			continue
+		}
+		if a.Type == "root_domain" {
+			if rd := normalizeProofHost(a.Domain); rd != "" {
+				roots = append(roots, rd)
+			}
+		}
+		if rd := normalizeProofHost(a.RootDomain); rd != "" {
+			roots = append(roots, rd)
+		}
+		addHost(a.Domain)
+		addHost(a.IP)
+		for _, bd := range a.BoundDomains {
+			addHost(bd)
+		}
+		if a.URL != "" {
+			if u, perr := url.Parse(a.URL); perr == nil {
+				addHost(u.Hostname())
+			}
+		}
+	}
+	return snaps, hosts, roots, true, nil
 }

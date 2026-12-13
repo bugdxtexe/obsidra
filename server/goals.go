@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"log/slog"
 	"sort"
 	"strconv"
 	"strings"
@@ -483,6 +484,24 @@ func structuredFallbackGoal(text, source string) map[string]any {
 	return payload
 }
 
+// logGoalDecompositionFallback is the loud failure signal for goal
+// decomposition (P1-18): the LLM decomposer produced nothing usable, so
+// createGoals fell back to a structured/default goal. The fallback still
+// seeds a provable goal — availability is preserved — but the failure is
+// logged at error level with structured fields (tag=goals) instead of
+// being silently swallowed. The deterministic targets-only "default" goal
+// path does not call this: no LLM was involved, so there is nothing to
+// complain about.
+func logGoalDecompositionFallback(taskID, planMode, fallback string) {
+	slog.Error("goal decomposition produced no usable goal; using fallback goal",
+		slog.String("tag", "goals"),
+		slog.String("event", "goal_decomposition_fallback"),
+		slog.String("task_id", taskID),
+		slog.String("plan_mode", planMode),
+		slog.String("fallback", fallback),
+	)
+}
+
 func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity)) []goalSpec {
 	if t == nil {
 		return nil
@@ -605,6 +624,7 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 			drafts := goalspec.DeriveAreaGoals(candidates, t.Description)
 			if len(drafts) > 0 {
 				log.Printf("[goals] task %s: LLM decomposition produced nothing; deriving %d structured goal(s) from the description", t.ID, len(drafts))
+				logGoalDecompositionFallback(t.ID, string(plan.Mode), "description_derived")
 				if emit != nil {
 					emit(db.Activity{Worker: "planner", Kind: "text", Summary: "Goal decomposition unavailable — derived structured goals from the task description."})
 				}
@@ -628,6 +648,7 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 			// No target could be derived from the description either; a goal-less task
 			// cannot be judged or driven, so fall back to the default hunt goal and say so.
 			log.Printf("[goals] task %s: goal derivation from the description produced nothing; falling back to the default hunt goal", t.ID)
+			logGoalDecompositionFallback(t.ID, string(plan.Mode), "default_hunt_goal")
 			if emit != nil {
 				emit(db.Activity{Worker: "planner", Kind: "text", Summary: "Goal derivation failed — using the default hunt goal; add a goal to refine it."})
 			}
@@ -643,6 +664,7 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 		// executable fields so it is provable and budgeted instead of raw prose.
 		if g := strings.TrimSpace(goalText); g != "" {
 			log.Printf("[goals] task %s: the LLM goal decomposition produced nothing; storing the provided goal with structured fallback fields", t.ID)
+			logGoalDecompositionFallback(t.ID, string(plan.Mode), "structured_fallback_goal")
 			origin, _ := t.Store.OriginFactID()
 			id, _ := t.Store.AddNode(db.KindGoal, structuredFallbackGoal(g, "fallback"), 0, "open", "system", nil)
 			if origin > 0 && id > 0 {
