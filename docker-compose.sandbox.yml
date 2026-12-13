@@ -44,6 +44,9 @@
 services:
   obsidra:
     networks:
+      # default is REQUIRED here: listing networks replaces the base
+      # compose membership, and postgres lives on the default network.
+      - default
       - runner-net
       # Part B: the recording proxy (:8788) is the capture-chain upstream the
       # per-task egress proxies dial. Internal net, panel only serves its
@@ -53,7 +56,7 @@ services:
       obsidra-runner:
         condition: service_healthy
     environment:
-      OBSIDRA_SANDBOX: ${OBSIDRA_SANDBOX:-off}
+      OBSIDRA_SANDBOX: ${OBSIDRA_SANDBOX:-docker}
       OBSIDRA_RUNNER_URL: ${OBSIDRA_RUNNER_URL:-http://obsidra-runner:8789}
       OBSIDRA_RUNNER_TOKEN: ${OBSIDRA_RUNNER_TOKEN:?Please set OBSIDRA_RUNNER_TOKEN in .env}
 
