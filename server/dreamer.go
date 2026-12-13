@@ -134,7 +134,7 @@ func (s *Server) runDreamerPass(parent context.Context, t *Task, claim db.Dreame
 	}
 	// Optional consolidation never multiplies a pass through provider retries.
 	cfg.Retry = agent.RetryConfig{ConnectAttempts: -1, EmptyAttempts: -1, StreamAttempts: -1}
-	cfg.MaxTokens = 4096
+	cfg.MaxTokens = 8192
 	claim.Model, claim.ModelRevision = profile, revision
 	engineOK := func() bool {
 		return s.engine == nil || (!s.engine.IsPaused(t.ID) && !s.engine.IsDeleting(t.ID) && !s.engine.isSettling(t.ID))
