@@ -69,6 +69,10 @@ services:
       - ALL
     cap_add:
       - CHOWN
+      # Panel data dirs are host-owned (bind deployment, not a root-owned
+      # named volume): without DAC_OVERRIDE the cap-dropped runner cannot
+      # create egress-audit/task dirs inside /app/data (0755 host-owned).
+      - DAC_OVERRIDE
     networks:
       - runner-net
     volumes:
