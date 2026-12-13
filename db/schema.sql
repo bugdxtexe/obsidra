@@ -188,6 +188,12 @@ CREATE TABLE IF NOT EXISTS exploration_nodes (
     -- leaves a phantom 'running' intent that blocks the frontier forever.
     claimed_at     TIMESTAMPTZ,
     heartbeat_at   TIMESTAMPTZ,
+    -- Fencing token of the current intent claim (ARTEX P1-13 port): a fresh
+    -- random token per claim. Heartbeat and settlement writes must present
+    -- it; once the claim is reclaimed and re-claimed — even by a same-named
+    -- worker, which the owner-name CAS cannot fence out — the previous
+    -- claimer's token no longer matches and its writes are rejected.
+    unclaim_token  TEXT,
     -- ev_score orders the frontier by expected value (payout x likelihood / cost) instead
     -- of an ad-hoc priority. priority stays as the planner's own tie-breaker.
     ev_score       DOUBLE PRECISION NOT NULL DEFAULT 0,
@@ -2453,6 +2459,8 @@ CREATE INDEX IF NOT EXISTS idx_oob_hits_token ON oob_hits(token, id DESC);
 -- above is IF NOT EXISTS, so editing it alone would never touch an existing table.
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS claimed_at   TIMESTAMPTZ;
 ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS heartbeat_at TIMESTAMPTZ;
+-- Claim fencing token (v54): nullable, existing rows get NULL = no claim.
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS unclaim_token TEXT;
 
 -- Lease index: the reaper scans running intents by heartbeat age.
 CREATE INDEX IF NOT EXISTS idx_exploration_nodes_intent_lease
@@ -2536,6 +2544,73 @@ CREATE TABLE IF NOT EXISTS rsi_lesson_usage (
     shown_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     PRIMARY KEY (lesson_id, task_id, mode)
 );
+
+-- Dreamer memory consolidation (P1-16 port from ARTEX). Display-only candidate
+-- batches are deliberately separate from exploration_nodes: saving a batch must
+-- not enter graph_overview, list_facts or planner triggers. Publication (the
+-- server background pass) promotes candidates into the graph and routes
+-- advice through the RSI lesson admission above.
+CREATE TABLE IF NOT EXISTS task_dreamer_batches (
+    id BIGSERIAL PRIMARY KEY,
+    task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    input_hash TEXT NOT NULL CHECK (input_hash ~ '^[0-9a-f]{64}$'),
+    payload JSON NOT NULL CHECK (json_typeof(payload) = 'object'),
+    record_ids BIGINT[],
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, input_hash)
+);
+CREATE INDEX IF NOT EXISTS task_dreamer_batches_page ON task_dreamer_batches(task_id, id DESC);
+
+-- Per-task opt-in, lease fencing and budget for background dreamer passes.
+-- revision fences publications across settings/lifecycle changes; the lease
+-- token + expiry fence concurrent servers; passes_today (charged at claim)
+-- bounds the daily budget even if the process crashes mid-pass.
+CREATE TABLE IF NOT EXISTS task_dreamer_state (
+    task_id BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    enabled BOOLEAN NOT NULL DEFAULT false,
+    revision BIGINT NOT NULL DEFAULT 1,
+    cursor_id BIGINT NOT NULL DEFAULT 0,
+    lease_token TEXT NOT NULL DEFAULT '',
+    lease_until TIMESTAMPTZ,
+    next_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    budget_day DATE NOT NULL DEFAULT CURRENT_DATE,
+    passes_today INTEGER NOT NULL DEFAULT 0,
+    input_tokens BIGINT NOT NULL DEFAULT 0,
+    output_tokens BIGINT NOT NULL DEFAULT 0,
+    last_error TEXT NOT NULL DEFAULT '',
+    last_run_at TIMESTAMPTZ
+);
+
+-- Sequence IDs are not commit ordered. Track consumed records individually so
+-- an earlier ID committed late is still eligible for a later pass.
+CREATE TABLE IF NOT EXISTS task_dreamer_activity (
+    task_id BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    activity_id BIGINT NOT NULL,
+    PRIMARY KEY(task_id, activity_id)
+);
+
+-- Record the transition in the same transaction as the task update. A remote
+-- reader can miss a short pause entirely between two status checks.
+CREATE OR REPLACE FUNCTION invalidate_dreamer_lease() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+    UPDATE task_dreamer_state
+    SET revision = revision + 1, lease_token = '', lease_until = NULL
+    WHERE task_id = NEW.id AND enabled;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS invalidate_dreamer_lease ON tasks;
+CREATE TRIGGER invalidate_dreamer_lease
+AFTER UPDATE OF paused, queued, status, deleted_at, archived_at ON tasks
+FOR EACH ROW WHEN (
+    OLD.status = 'running' AND NOT OLD.paused AND NOT OLD.queued
+    AND OLD.deleted_at IS NULL AND OLD.archived_at IS NULL
+    AND (NEW.paused OR NEW.queued OR NEW.status <> 'running'
+         OR NEW.deleted_at IS NOT NULL OR NEW.archived_at IS NOT NULL)
+)
+EXECUTE FUNCTION invalidate_dreamer_lease();
 
 
 -- Machine-checked finding verification (POE L3+ and verbatim evidence quotes).

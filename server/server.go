@@ -28,6 +28,7 @@ import (
 	"obsidra/agent"
 	"obsidra/archivestore"
 	"obsidra/db"
+	"obsidra/egress"
 	"obsidra/intercept"
 	"obsidra/llmpolicy"
 	"obsidra/llmpool"
@@ -348,6 +349,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		go s.evidenceStore().RunGC(s.ctx)
 		go s.reconcileProviderCosts()         // one-shot: fill any missing OpenRouter charge from the provider's generation record
 		go s.runHuntMemoryGC(s.ctx)           // hunt memory is a prior, not a record: pruned by age and volume
+		go s.runDreamer(s.ctx)                // P1-16 dreamer consolidation; OBSIDRA_DREAMER=off|shadow|on (off = no passes claimed)
 		go s.runLegislationGenerator(s.ctx)   // P6: draft KB proposals from hunt-memory clusters (pending review, never auto-applied)
 		go s.captureHealthLoop()              // warn if capture is off while intents run (evidence unverifiable)
 		go s.startTrafficDiscoveryLoop(s.ctx) // promote captured parameterized traffic into endpoint assets
@@ -962,6 +964,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerOOB(mux)
 	s.registerHuntMemory(mux)
 	s.registerEvPriors(mux)
+	s.registerNoise(mux)
 
 	mux.HandleFunc("GET /api/exploration/frontier", s.frontier)
 	mux.HandleFunc("GET /api/exploration/findings", s.findings)
@@ -4005,6 +4008,8 @@ func (s *Server) settingsPayload() map[string]any {
 		"browser_collaborator_host": browserCollaboratorHostSetting(s.m.pg),
 		"egress_scope_mode":         egressScopeModeSettingValue(s.m.pg),
 		"hackerone_username":        hackeroneUsernameSettingValue(s.m.pg),
+		// Effective target noise profile (off by default): the stored setting, else OBSIDRA_EGRESS_PROFILE.
+		"noise_profile": egress.CurrentProfile().Name,
 	}
 }
 
@@ -4170,10 +4175,25 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		BrowserCollaboratorHost *string `json:"browser_collaborator_host"`
 		EgressScopeMode         *string `json:"egress_scope_mode"`
 		HackerOneUsername       *string `json:"hackerone_username"`
+		// Target noise profile: off|quiet|balanced|aggressive; null = unchanged. Applies to the next request, no agent rebuild.
+		NoiseProfile *string `json:"noise_profile"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
+	}
+	// Validated before any other field is written, so a bad value changes nothing.
+	if req.NoiseProfile != nil {
+		noise, ok := egress.ProfileByName(*req.NoiseProfile)
+		if !ok {
+			writeErr(w, 400, "noise_profile must be off, quiet, balanced or aggressive")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingNoiseProfile, noise.Name); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+		egress.SetProfile(noise)
 	}
 	if req.EgressScopeMode != nil {
 		mode, err := normalizeEgressScopeMode(*req.EgressScopeMode)
