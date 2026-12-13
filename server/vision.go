@@ -183,6 +183,7 @@ func (s *Server) visionProvider(id int64) (llmpool.VisionProvider, string, strin
 		MaxTokens:        cfg.MaxTokens,
 		MaxTokensField:   cfg.MaxTokensField,
 		SessionHeaderKey: cfg.SessionHeaderKey,
+		Options:          cfg.Options,
 	})
 	if err != nil {
 		return nil, "", "", err

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/pprof"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -28,6 +29,7 @@ import (
 	"obsidra/archivestore"
 	"obsidra/db"
 	"obsidra/intercept"
+	"obsidra/llmpolicy"
 	"obsidra/llmpool"
 	"obsidra/llmrec"
 	"obsidra/report"
@@ -52,8 +54,15 @@ type Server struct {
 	jwtKey   []byte       // HS256 signing key loaded from / generated into dataDir/jwt.key
 	jumpKey  []byte       // at-rest key for per-task jump-host SSH passwords
 	login    loginLimiter // per-IP failed-login throttle for the unauthenticated login endpoint
+	// pwdLimit mirrors login for POST /api/auth/change-password: a valid
+	// session must not get unlimited guesses at the current password.
+	pwdLimit loginLimiter
+	// trustedProxies (OBSIDRA_TRUSTED_PROXIES) are the only peers whose
+	// X-Forwarded-For the auth limiters read; see clientIP. Empty = trust none.
+	trustedProxies []netip.Prefix
 	// setupToken guards first-run password setup from non-loopback callers; it is
-	// minted and logged once while the admin password is unset.
+	// minted once and printed to the server console (stderr only) while the
+	// admin password is unset.
 	setupToken string
 
 	// concMu serializes concurrency-cap decisions (admission + reconcile) so a
@@ -192,6 +201,13 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+	if trusted, err := ParseTrustedProxies(os.Getenv("OBSIDRA_TRUSTED_PROXIES")); err != nil {
+		// Fail closed: an unparsable list trusts nobody, so X-Forwarded-For
+		// is ignored instead of being attributed per a guessed config.
+		log.Printf("[auth] ignoring invalid OBSIDRA_TRUSTED_PROXIES: %v", err)
+	} else {
+		s.trustedProxies = trusted
+	}
 	if store, err := archivestore.FromEnv(); err != nil {
 		log.Printf("[task-archive] S3 archive storage disabled: %v", err)
 	} else {
@@ -501,6 +517,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.Stream = p.Streaming
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
+	cfg.Options = p.Options
 	s.applyProfileRetry(&cfg, p)
 	if cfg.APIKey == "" {
 		return cfg, false
@@ -526,6 +543,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 	var maxTokens int
 	var maxTokensField string
 	var sessionHeaderKey string
+	var affinityOptions llmpolicy.Options
 	var retry db.RetryOverride
 	if profs, _ := s.m.pg.ListProfiles(); profs != nil {
 		for _, p := range profs {
@@ -533,6 +551,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 				id, priority, poolExclude, streaming = p.ID, p.Priority, p.PoolExclude, p.Streaming
 				maxTokens, maxTokensField = p.MaxTokens, p.MaxTokensField
 				sessionHeaderKey = p.SessionHeaderKey
+				affinityOptions = p.Options
 				retry = p.Retry
 				break
 			}
@@ -544,7 +563,8 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
 		Priority: priority, PoolExclude: poolExclude, Streaming: streaming,
 		MaxTokens: maxTokens, MaxTokensField: maxTokensField, SessionHeaderKey: sessionHeaderKey,
-		Retry: retry,
+		Options: affinityOptions,
+		Retry:   retry,
 	})
 	if err != nil {
 		return err
@@ -677,6 +697,7 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.Stream = p.Streaming
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 	cfg.SessionHeaderKey = p.SessionHeaderKey
+	cfg.Options = p.Options
 	s.applyProfileRetry(&cfg, p)
 	if cfg.APIKey == "" {
 		return cfg, false
@@ -1720,6 +1741,11 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		ProfileID        *int64 `json:"profile_id"`         // pass when testing a stored profile: if api_key is empty, use its stored key
 		Streaming        *bool  `json:"streaming"`          // omitted = streaming, same defaults as when saving a profile
 		SessionHeaderKey string `json:"session_header_key"` // non-empty = also send this custom session header during the test, with a one-off random session id
+		// Session-affinity modes (ARTEX llmpolicy port); pointers preserve
+		// omitted vs explicit, mirroring ARTEX resolveAffinityInput.
+		SessionHeaderMode   *string `json:"session_header_mode"`
+		SessionRecoveryMode *string `json:"session_recovery_mode"`
+		PromptCacheKeyMode  *string `json:"prompt_cache_key_mode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -1775,6 +1801,29 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 	cfg.SessionHeaderKey = req.SessionHeaderKey
 	if stored != nil && cfg.SessionHeaderKey == "" {
 		cfg.SessionHeaderKey = stored.SessionHeaderKey
+	}
+	// Affinity modes follow the stored profile; an explicit header in the form
+	// means Custom (unless a mode is also sent), then explicit mode fields win.
+	if stored != nil {
+		cfg.Options = stored.Options
+	}
+	if req.SessionHeaderKey != "" {
+		cfg.Options.SessionHeaderMode = llmpolicy.Custom
+	}
+	if req.SessionHeaderMode != nil {
+		cfg.Options.SessionHeaderMode = *req.SessionHeaderMode
+	}
+	if req.SessionRecoveryMode != nil {
+		cfg.Options.SessionRecoveryMode = *req.SessionRecoveryMode
+	}
+	if req.PromptCacheKeyMode != nil {
+		cfg.Options.PromptCacheKeyMode = *req.PromptCacheKeyMode
+	}
+	if normalized, nerr := cfg.Options.Normalize(cfg.SessionHeaderKey); nerr != nil {
+		writeErr(w, 400, nerr.Error())
+		return
+	} else {
+		cfg.Options = normalized
 	}
 	// If no key was available from either the form or a stored profile, retain the
 	// legacy fallback to the global active configuration.

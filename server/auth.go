@@ -8,8 +8,10 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -128,18 +130,22 @@ func signJWT(key []byte) (string, error) {
 }
 
 // verifyJWT returns true when tokenStr is a valid, non-expired HS256 token.
+// A token without an exp claim is refused: every token this server issues
+// carries one (signJWT), so a signature-valid token with no exp can only be
+// foreign or tampered and must not live forever.
 func verifyJWT(tokenStr string, key []byte) bool {
 	t, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
 		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
 			return nil, fmt.Errorf("unexpected signing method")
 		}
 		return key, nil
-	})
+	}, jwt.WithExpirationRequired())
 	return err == nil && t.Valid
 }
 
 // jwtIssuedAt parses a token and returns the moment it was issued. ok=false means
-// the token is not valid at all; a valid token without iat reports 0, which the
+// the token is not valid at all (including a token without exp, see verifyJWT);
+// a valid token without iat reports 0, which the
 // session-epoch check treats as expired once a rotation has happened.
 func jwtIssuedAt(tokenStr string, key []byte) (int64, bool) {
 	t, err := jwt.Parse(tokenStr, func(t *jwt.Token) (any, error) {
@@ -147,7 +153,7 @@ func jwtIssuedAt(tokenStr string, key []byte) (int64, bool) {
 			return nil, fmt.Errorf("unexpected signing method")
 		}
 		return key, nil
-	})
+	}, jwt.WithExpirationRequired())
 	if err != nil || !t.Valid {
 		return 0, false
 	}
@@ -447,7 +453,7 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !setupAuthorized(r, s.setupToken) {
-		writeErr(w, 403, "first-run setup requires the setup token from the server log (or a loopback connection)")
+		writeErr(w, 403, "first-run setup requires the setup token printed on the server console (stderr) (or a direct loopback connection)")
 		return
 	}
 	var req struct {
@@ -482,6 +488,9 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "password already set")
 		return
 	}
+	// The one-time token has done its job; drop it so it cannot be replayed
+	// if the password row is ever cleared while this process keeps running.
+	s.setupToken = ""
 	tok, err := signJWT(s.jwtKey)
 	if err != nil {
 		writeErr(w, 500, "failed to generate token")
@@ -537,6 +546,17 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 401, "session expired, sign in again")
 		return
 	}
+	// Per-IP throttle on guessing the current password, mirroring the login
+	// limiter: a stolen session token must not get unlimited guesses at the
+	// old password. Only a wrong current password counts (below); malformed
+	// requests do not burn the budget. Checked only after the session is
+	// valid, so unauthenticated calls cannot lock an IP out of this route.
+	ip := clientIP(r, s.trustedProxies)
+	if ok, wait := s.pwdLimit.allow(ip, time.Now()); !ok {
+		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds()+0.999)))
+		writeErr(w, http.StatusTooManyRequests, "too many failed password change attempts, retry later")
+		return
+	}
 	var req struct {
 		OldPassword string `json:"old_password"`
 		NewPassword string `json:"new_password"`
@@ -563,6 +583,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.OldPassword)); err != nil {
+		s.pwdLimit.fail(ip, time.Now())
 		writeErr(w, 401, "current password is wrong")
 		return
 	}
@@ -580,6 +601,7 @@ func (s *Server) authChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
+	s.pwdLimit.reset(ip)
 	// Rotation revoked every outstanding token including the caller's
 	// cookie session; clear it so the client re-authenticates cleanly.
 	clearSessionCookie(w, r)
@@ -655,15 +677,83 @@ func (l *loginLimiter) reset(ip string) {
 	delete(l.byIP, ip)
 }
 
-// loginIP is the client address the limiter counts: the request's peer, with the
-// port stripped.
-func loginIP(r *http.Request) string {
+// peerIP is the host part of the TCP peer address. It is the actual wire
+// peer, never a forwarded header value.
+func peerIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil || host == "" {
 		return r.RemoteAddr
 	}
 	return host
 }
+
+// clientIP is the address the auth limiters count against. It is the TCP
+// peer unless the peer is in trusted: then X-Forwarded-For is read from the
+// right, past trusted hops, and the first untrusted hop is the client.
+// Entries left of that hop come from the client itself and are never used,
+// so a client cannot pick its own bucket by spoofing the header. With
+// trusted empty (the default) the header is ignored entirely.
+func clientIP(r *http.Request, trusted []netip.Prefix) string {
+	peer := peerIP(r)
+	addr, err := netip.ParseAddr(peer)
+	if err != nil || !isTrustedProxy(addr, trusted) {
+		return peer
+	}
+	hops := strings.Split(strings.Join(r.Header.Values("X-Forwarded-For"), ","), ",")
+	for _, raw := range slices.Backward(hops) {
+		hop, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil {
+			break // keep the last address a trusted proxy reported
+		}
+		addr = hop
+		if !isTrustedProxy(addr, trusted) {
+			break
+		}
+	}
+	return addr.Unmap().WithZone("").String()
+}
+
+func isTrustedProxy(a netip.Addr, trusted []netip.Prefix) bool {
+	a = a.Unmap().WithZone("")
+	for _, p := range trusted {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseTrustedProxies parses OBSIDRA_TRUSTED_PROXIES: comma-separated CIDRs
+// (a bare address means that one host). Empty means no trusted proxy, so
+// X-Forwarded-For is ignored. Server.New applies it; an invalid value is
+// dropped (fail closed: nobody is trusted) rather than guessed at.
+func ParseTrustedProxies(s string) ([]netip.Prefix, error) {
+	var out []netip.Prefix
+	for _, f := range strings.Split(s, ",") {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		if p, err := netip.ParsePrefix(f); err == nil {
+			out = append(out, p.Masked())
+			continue
+		}
+		a, err := netip.ParseAddr(f)
+		if err != nil || a.Zone() != "" {
+			return nil, fmt.Errorf("%q is not a CIDR or an IP address", f)
+		}
+		a = a.Unmap()
+		out = append(out, netip.PrefixFrom(a, a.BitLen()))
+	}
+	return out, nil
+}
+
+// dummyPasswordHash is a bcrypt hash, at bcrypt.DefaultCost, of a random
+// value nobody knows. Login compares the supplied password with it when the
+// username is not the known admin (or no password is stored), so those
+// failures take as long as a wrong password instead of returning instantly
+// and leaking which usernames exist by timing.
+const dummyPasswordHash = "$2a$10$q3PtCPdK54phQysOf2IZZOHePImU5CNoJzh0KZMQzAGcM38h3tthy"
 
 func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -678,27 +768,38 @@ func (s *Server) authLogin(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err, "malformed request")
 		return
 	}
-	ip := loginIP(r)
+	ip := clientIP(r, s.trustedProxies)
 	if ok, wait := s.login.allow(ip, time.Now()); !ok {
 		w.Header().Set("Retry-After", strconv.Itoa(int(wait.Seconds()+0.999)))
 		writeErr(w, http.StatusTooManyRequests, "too many failed login attempts, retry later")
 		return
 	}
-	if !strings.EqualFold(strings.TrimSpace(req.Username), "obsidra") {
-		s.login.fail(ip, time.Now())
-		writeErr(w, 401, "wrong username or password")
-		return
-	}
-	hash, ok, err := pg.GetSetting(authPassKey)
+	hash, stored, err := pg.GetSetting(authPassKey)
 	if err != nil {
 		writeErr(w, 503, errDataSourceUnavailable)
 		return
 	}
-	if !ok || hash == "" {
+	// Always run one bcrypt comparison, against the dummy hash when the
+	// username is unknown or no password is stored, so a wrong username is
+	// not distinguishable from a wrong password by response time. The dummy
+	// comparison can never authenticate: the known-user and stored checks
+	// below still gate the token.
+	knownUser := strings.EqualFold(strings.TrimSpace(req.Username), "obsidra")
+	compareHash := dummyPasswordHash
+	if knownUser && stored && hash != "" {
+		compareHash = hash
+	}
+	match := bcrypt.CompareHashAndPassword([]byte(compareHash), []byte(req.Password)) == nil
+	if !knownUser {
+		s.login.fail(ip, time.Now())
+		writeErr(w, 401, "wrong username or password")
+		return
+	}
+	if !stored || hash == "" {
 		writeErr(w, 403, "password not initialized, set one first")
 		return
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(req.Password)); err != nil {
+	if !match {
 		s.login.fail(ip, time.Now())
 		writeErr(w, 401, "wrong username or password")
 		return

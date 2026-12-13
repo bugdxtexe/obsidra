@@ -38,9 +38,12 @@ secret store (the app never reads the admin password from an environment
 variable) and retrieve it from there when you need to log in. Change it in the
 UI (top right -> Settings) once logged in, and rotate it after any handover or
 suspected exposure, updating your secret store at the same time. First-run
-setup is guarded: a loopback caller may initialize directly, but any other
-caller must send the one-time setup token printed in the server log
-(`[auth] admin password is not set; setup token: …`) in the
+setup is guarded: a direct loopback caller (peer and `Host` both
+127.0.0.1/localhost) may initialize directly, but any other
+caller must send the one-time setup token printed on the server console
+(stderr only, never the persisted `/api/logs` sink:
+`[auth] admin password is not set; setup token (send as the X-Obsidra-Setup-Token header): …`,
+visible via `docker compose logs obsidra`) in the
 `X-Obsidra-Setup-Token` header — an exposed-but-uninitialized instance must not
 be claimable by whoever reaches it first.
 

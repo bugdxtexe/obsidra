@@ -317,6 +317,8 @@ server {
 
 > Set `NEXT_PUBLIC_SSE_BASE` **at build time** only when SSE must come from an origin different from the page (e.g. a separate subdomain); the variable is baked into the static bundle by `next build` and setting it while the container runs has no effect.
 
+> **Login throttling behind this proxy:** set `OBSIDRA_TRUSTED_PROXIES` to the proxy's address (e.g. `127.0.0.1/32` for the same-host nginx above) and have the proxy send `proxy_set_header X-Forwarded-For $remote_addr;`. The login and change-password limiters then key on the real client; without it they key on the proxy's address (everyone shares one bucket) and the header is ignored. A direct loopback caller may still run first-run setup without the setup token, but a request arriving *through* this proxy carries the public `Host` and must present the token printed on the server console.
+
 ---
 
 

@@ -80,6 +80,10 @@ services:
         condition: service_healthy
     environment:
       OBSIDRA_PG_DSN: postgres://${POSTGRES_USER:-obsidra}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-obsidra}?sslmode=disable
+      # Reverse proxies whose X-Forwarded-For the login/change-password
+      # limiters trust (comma-separated CIDRs). Empty: header ignored, so
+      # behind a proxy every client shares the proxy's limiter bucket.
+      OBSIDRA_TRUSTED_PROXIES: ${OBSIDRA_TRUSTED_PROXIES:-}
       ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
       OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       OBSIDRA_LLM_PROVIDER: ${OBSIDRA_LLM_PROVIDER:-}

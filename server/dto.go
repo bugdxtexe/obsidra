@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"obsidra/db"
+	"obsidra/llmpolicy"
 	"obsidra/traffic"
 )
 
@@ -664,6 +665,7 @@ func agentDTOs(in []*db.Agent) []AgentDTO {
 // ---- LLMProfile (frontend "LLMProfile") — string id ----
 
 type LLMProfileDTO struct {
+	llmpolicy.Options
 	ID              string  `json:"id"`
 	Name            string  `json:"name"`
 	Format          string  `json:"format"`
@@ -699,6 +701,7 @@ type LLMProfileDTO struct {
 
 func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 	return LLMProfileDTO{
+		Options:          p.Options,
 		ID:               i64s(p.ID),
 		Name:             p.Name,
 		Format:           p.Format,
