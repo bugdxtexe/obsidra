@@ -4,11 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 
 	"obsidra/db"
+	"obsidra/pathguard"
 )
 
 var (
@@ -40,6 +40,26 @@ func currentSkillRoot() string {
 	return skillRoot
 }
 
+// readSkillMDConfined reads <root>/<slug>/SKILL.md only when the slug
+// directory stays under root and SKILL.md stays under that directory, so a
+// planted symlink cannot make the router digest text from outside the skill
+// catalog. A SKILL.md symlink whose target stays inside its own skill
+// directory is permitted.
+func readSkillMDConfined(root, slug string) ([]byte, bool) {
+	exists, cp, err := pathguard.ResolveSkillFile(root, slug, "SKILL.md")
+	if err != nil || !exists || !cp.Exists {
+		return nil, false
+	}
+	if fi, serr := os.Stat(cp.RealPath); serr != nil || fi.IsDir() {
+		return nil, false
+	}
+	data, rerr := os.ReadFile(cp.RealPath)
+	if rerr != nil {
+		return nil, false
+	}
+	return data, true
+}
+
 // loadSkillCatalogIndex caches frontmatter metadata across every <root>/*/SKILL.md
 // so SelectSkillsForIntent can dynamically match all 400+ shipped skills for any
 // novel or unlisted vulnerability class, not just the static seed table.
@@ -66,8 +86,8 @@ func loadSkillCatalogIndex(root string) []skillCatalogMeta {
 			continue
 		}
 		slug := ent.Name()
-		raw, rerr := os.ReadFile(filepath.Join(root, slug, "SKILL.md"))
-		if rerr != nil || len(raw) == 0 {
+		raw, ok := readSkillMDConfined(root, slug)
+		if !ok || len(raw) == 0 {
 			continue
 		}
 		head := string(raw)
@@ -268,8 +288,8 @@ func loadSkillDigest(root, slug string, maxChars int) string {
 	if root == "" || slug == "" {
 		return ""
 	}
-	raw, err := os.ReadFile(filepath.Join(root, slug, "SKILL.md"))
-	if err != nil || len(raw) == 0 {
+	raw, ok := readSkillMDConfined(root, slug)
+	if !ok || len(raw) == 0 {
 		return ""
 	}
 	text := strings.TrimSpace(string(raw))

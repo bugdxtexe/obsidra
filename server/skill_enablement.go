@@ -20,7 +20,7 @@ func (s *Server) warnUnenabledSkills() {
 	if s == nil || s.m == nil || s.m.pg == nil || strings.TrimSpace(s.skillDir) == "" {
 		return
 	}
-	reg, err := skill.LoadDir(s.skillDir)
+	reg, err := loadSkillsConfined(s.skillDir)
 	if err != nil || reg == nil {
 		return
 	}
@@ -98,7 +98,7 @@ func (s *Server) seedDefaultSkillVisibility() {
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
-	reg, err := skill.LoadDir(s.skillDir)
+	reg, err := loadSkillsConfined(s.skillDir)
 	if err != nil || reg == nil {
 		return
 	}
