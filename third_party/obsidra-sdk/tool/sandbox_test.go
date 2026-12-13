@@ -22,11 +22,38 @@ func TestSandboxEnvRoundTripAndChildScrubbing(t *testing.T) {
 	joined := strings.Join(child, "\n")
 	for _, want := range []string{
 		"HOME=/tmp/task/.home", "TMPDIR=/tmp/task/.tmp", "PYTHONNOUSERSITE=1",
-		"PYTHONDONTWRITEBYTECODE=1", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_KEY_0=core.hooksPath",
+		"PYTHONSAFEPATH=1", "PYTHONDONTWRITEBYTECODE=1",
+		"PYTHONPYCACHEPREFIX=/tmp/task/.tmp/pycache",
+		"GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_SYSTEM=/dev/null",
+		"GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_COUNT=5",
+		"GIT_CONFIG_KEY_0=core.hooksPath", "GIT_CONFIG_VALUE_0=/dev/null",
+		"GIT_CONFIG_KEY_1=core.fsmonitor", "GIT_CONFIG_VALUE_1=false",
+		"GIT_CONFIG_KEY_2=credential.helper", "GIT_CONFIG_VALUE_2=/bin/true",
+		"GIT_CONFIG_KEY_3=core.pager", "GIT_CONFIG_VALUE_3=cat",
+		"GIT_CONFIG_KEY_4=protocol.ext.allow", "GIT_CONFIG_VALUE_4=never",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("child env missing %q:\n%s", want, joined)
 		}
+	}
+}
+
+func TestSandboxEnvPycachePrefixDerivation(t *testing.T) {
+	cases := []struct {
+		name string
+		sb   *ExecSandbox
+		want string
+	}{
+		{"tempdir", &ExecSandbox{UID: 1, GID: 1, HomeDir: "/tmp/h", TempDir: "/tmp/t"}, "PYTHONPYCACHEPREFIX=" + filepath.Join("/tmp/t", "pycache")},
+		{"homeonly", &ExecSandbox{UID: 1, GID: 1, HomeDir: "/tmp/h"}, "PYTHONPYCACHEPREFIX=" + filepath.Join("/tmp/h", ".cache", "pycache")},
+		{"uidonly", &ExecSandbox{UID: 1, GID: 1}, "PYTHONPYCACHEPREFIX=" + filepath.Join(os.TempDir(), "obsidra-pycache")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if joined := strings.Join(tc.sb.Env(nil), "\n"); !strings.Contains(joined, tc.want) {
+				t.Fatalf("child env missing %q:\n%s", tc.want, joined)
+			}
+		})
 	}
 }
 

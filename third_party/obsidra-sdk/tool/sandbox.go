@@ -145,23 +145,57 @@ func (s *ExecSandbox) Env(env []string) []string {
 	set("PYTHONNOUSERSITE", "1")
 	set("PYTHONSAFEPATH", "1")
 	set("PYTHONDONTWRITEBYTECODE", "1")
+	// Redirect any bytecode cache out of the workspace. PYTHONDONTWRITEBYTECODE
+	// is the primary guard; this covers tools that explicitly py_compile or
+	// otherwise write .pyc despite it, mirroring ARTEX (sandbox/docker.go sets
+	// PYTHONPYCACHEPREFIX to a dedicated prefix). Derive the prefix from the
+	// per-run TempDir already computed above so concurrent runs do not collide
+	// and the cache is cleaned up with the run; fall back to HOME/.cache, then
+	// to os.TempDir()/obsidra-pycache for UID-only sandboxes that carry neither.
+	pycachePrefix := ""
+	switch {
+	case s.TempDir != "":
+		pycachePrefix = filepath.Join(s.TempDir, "pycache")
+	case s.HomeDir != "":
+		pycachePrefix = filepath.Join(s.HomeDir, ".cache", "pycache")
+	default:
+		pycachePrefix = filepath.Join(os.TempDir(), "obsidra-pycache")
+	}
+	set("PYTHONPYCACHEPREFIX", pycachePrefix)
 	set("PIP_DISABLE_PIP_VERSION_CHECK", "1")
 	set("PIP_CONFIG_FILE", "/dev/null")
 	set("WGETRC", "/dev/null")
 	set("NPM_CONFIG_GLOBALCONFIG", "/dev/null")
 	set("NPM_CONFIG_USERCONFIG", "/dev/null")
-	// Git: no system/global config, no terminal prompt, no hooks, no fsmonitor.
+	// Git: no system/global config, no terminal prompt, no hooks, no fsmonitor,
+	// no pager or credential-helper command from repo config, and no ext::
+	// transport (which executes an arbitrary command). core.pager and
+	// protocol.ext.allow are safe appends: they do not affect normal https
+	// (or ssh/file) clones. credential.helper=/bin/true is kept from before.
+	// NOT fixed here: per-filter smudge/clean drivers (filter.<name>.clean/
+	// .smudge in repo-local config, selected via .gitattributes) cannot be
+	// globally disabled — git has no single "disable filters" key and driver
+	// names are repo-defined, so filter.<known>.clean=cat style entries cannot
+	// enumerate them. Mitigation for filter checkout-exec remains the sandbox
+	// uid/root and the intercept layer, not this env. diff.external and
+	// merge.tool are likewise left unset: empty values do not reliably
+	// neutralize repo-local settings and risk breaking legitimate diffs.
 	set("GIT_CONFIG_NOSYSTEM", "1")
 	set("GIT_CONFIG_GLOBAL", "/dev/null")
+	set("GIT_CONFIG_SYSTEM", "/dev/null")
 	set("GIT_TERMINAL_PROMPT", "0")
 	set("GIT_ASKPASS", "/bin/true")
-	set("GIT_CONFIG_COUNT", "3")
+	set("GIT_CONFIG_COUNT", "5")
 	set("GIT_CONFIG_KEY_0", "core.hooksPath")
 	set("GIT_CONFIG_VALUE_0", "/dev/null")
 	set("GIT_CONFIG_KEY_1", "core.fsmonitor")
 	set("GIT_CONFIG_VALUE_1", "false")
 	set("GIT_CONFIG_KEY_2", "credential.helper")
 	set("GIT_CONFIG_VALUE_2", "/bin/true")
+	set("GIT_CONFIG_KEY_3", "core.pager")
+	set("GIT_CONFIG_VALUE_3", "cat")
+	set("GIT_CONFIG_KEY_4", "protocol.ext.allow")
+	set("GIT_CONFIG_VALUE_4", "never")
 	return env
 }
 
