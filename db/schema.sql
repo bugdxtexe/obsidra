@@ -409,6 +409,19 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     -- is the current run's session id (chat conversation / worker intent). For gateways that do prompt caching or
     -- sticky routing off a session-id header. '' = do not send.
     session_header_key TEXT NOT NULL DEFAULT '',
+    -- Session-affinity intent (ported from ARTEX llmpolicy): how the session
+    -- header / prompt_cache_key / session recovery are resolved per endpoint.
+    -- session_header_mode: auto = endpoint table by host+format (custom key wins
+    -- when set, see the backfill below); custom = always send session_header_key;
+    -- off = never send a session header. prompt_cache_key_mode: auto = send
+    -- prompt_cache_key only on endpoints whose table entry confirms it;
+    -- session = always (openai formats only); off = never.
+    session_header_mode   TEXT NOT NULL DEFAULT 'auto'
+        CHECK (session_header_mode IN ('auto','custom','off')),
+    session_recovery_mode TEXT NOT NULL DEFAULT 'off'
+        CHECK (session_recovery_mode IN ('auto','off')),
+    prompt_cache_key_mode TEXT NOT NULL DEFAULT 'auto'
+        CHECK (prompt_cache_key_mode IN ('auto','session','off')),
     -- Retry overrides: attempts 0 = use the global default / -1 = off / >0 = that value; interval 0 = use the
     -- default exponential backoff / >0 = fixed milliseconds.
     -- The three groups cover connect retry, empty-response retry, and same-provider safe-window retry; see the
@@ -450,6 +463,23 @@ ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_tokens_check
     CHECK (max_tokens >= 0);
 -- Custom session header name; backfills older databases. Default '' = do not send, old configs unchanged.
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_header_key TEXT NOT NULL DEFAULT '';
+
+-- Session-affinity modes (ARTEX llmpolicy port, schema v53); backfills older databases.
+-- An existing custom session_header_key keeps winning ('custom'); profiles without
+-- one default to 'auto' so the endpoint table can supply a header only on hosts
+-- that document one (unknown hosts still send nothing).
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_header_mode TEXT
+    CHECK (session_header_mode IN ('auto','custom','off'));
+UPDATE llm_profiles SET session_header_mode=CASE WHEN btrim(session_header_key)='' THEN 'auto' ELSE 'custom' END
+    WHERE session_header_mode IS NULL;
+ALTER TABLE llm_profiles ALTER COLUMN session_header_mode SET DEFAULT 'auto';
+ALTER TABLE llm_profiles ALTER COLUMN session_header_mode SET NOT NULL;
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_recovery_mode TEXT NOT NULL DEFAULT 'off'
+    CHECK (session_recovery_mode IN ('auto','off'));
+ALTER TABLE llm_profiles ALTER COLUMN session_recovery_mode SET DEFAULT 'off';
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS prompt_cache_key_mode TEXT NOT NULL DEFAULT 'auto'
+    CHECK (prompt_cache_key_mode IN ('auto','session','off'));
+ALTER TABLE llm_profiles ALTER COLUMN prompt_cache_key_mode SET DEFAULT 'auto';
 
 -- Per-profile retry overrides (see docs/llm-retry-design.md). Each of the three groups is a pair of
 -- "attempts + fixed interval" with the same semantics: attempts 0 = keep the global default, -1 = disable

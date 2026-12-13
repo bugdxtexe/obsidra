@@ -3,7 +3,9 @@ package llmpool
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +21,7 @@ import (
 
 	"obsidra-sdk/llm"
 	"obsidra-sdk/transcript"
+	"obsidra/llmpolicy"
 )
 
 // The vision lane is a boundary, not a general image API: every cap here exists
@@ -161,6 +164,11 @@ type VisionConfig struct {
 	MaxTokens        int // 0 = visionDefaultOutputTokens
 	MaxTokensField   string
 	SessionHeaderKey string
+	// Options is the profile's session-affinity intent (ARTEX llmpolicy port).
+	// An explicit SessionHeaderKey (Custom) wins; otherwise the endpoint table
+	// resolves the header by host+format. Recovery is not applied on this
+	// single-shot lane.
+	Options llmpolicy.Options
 	// HTTPClient is optional and exists for tests/private transports. When nil
 	// the lane builds its own client with the 90 second timeout and the proxy.
 	HTTPClient *http.Client
@@ -290,6 +298,15 @@ func (p *httpVisionProvider) Analyze(ctx context.Context, req VisionRequest) (Vi
 	if err != nil {
 		return VisionResult{}, err
 	}
+	// Session affinity (ARTEX llmpolicy port): resolve once for this endpoint.
+	// On a resolution error (invalid stored modes) fail open to the legacy
+	// custom header only, mirroring agent.quotaAwareTransport.
+	policy, perr := llmpolicy.Resolve(endpoint, string(p.cfg.Format), p.cfg.SessionHeaderKey, p.cfg.Options)
+	sid := transcript.SessionIDFrom(ctx)
+	if perr == nil && sid != "" && policy.PromptCacheKey {
+		sum := sha256.Sum256([]byte(sid))
+		body["prompt_cache_key"] = hex.EncodeToString(sum[:])
+	}
 	raw, err := json.Marshal(body)
 	if err != nil {
 		return VisionResult{}, fmt.Errorf("vision: encode request: %w", err)
@@ -306,9 +323,13 @@ func (p *httpVisionProvider) Analyze(ctx context.Context, req VisionRequest) (Vi
 	} else {
 		httpReq.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
 	}
-	if p.cfg.SessionHeaderKey != "" {
-		if id := transcript.SessionIDFrom(ctx); id != "" {
-			httpReq.Header.Set(p.cfg.SessionHeaderKey, id)
+	if sid != "" {
+		if perr == nil {
+			if policy.SessionHeader != "" {
+				httpReq.Header.Set(policy.SessionHeader, sid)
+			}
+		} else if p.cfg.SessionHeaderKey != "" {
+			httpReq.Header.Set(p.cfg.SessionHeaderKey, sid)
 		}
 	}
 	resp, err := p.client.Do(httpReq)

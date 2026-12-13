@@ -7,10 +7,10 @@ import (
 
 // Schema v52 contract (PG-free): the legislation_proposals table and the
 // pending-title partial unique index are present in schema.sql, and
-// schemaVersion was bumped 51 -> 52.
+// schemaVersion was bumped 51 -> 52 (later bumped to 53 by the llmpolicy port).
 func TestSchemaV52LegislationContract(t *testing.T) {
-	if schemaVersion != 52 {
-		t.Fatalf("schemaVersion = %d, want 52 (51 kb_entries + 52 legislation_proposals)", schemaVersion)
+	if schemaVersion != 53 {
+		t.Fatalf("schemaVersion = %d, want 53 (51 kb_entries + 52 legislation_proposals + 53 llmpolicy session-affinity modes)", schemaVersion)
 	}
 	for _, s := range []string{
 		"CREATE TABLE IF NOT EXISTS legislation_proposals",

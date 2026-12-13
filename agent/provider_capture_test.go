@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"obsidra/llmpolicy"
 	"obsidra/llmrec"
 )
 
@@ -21,7 +22,7 @@ func TestRoundTripCapturesRawBodies(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := quotaAwareHTTPClient("", "")
+	client, err := quotaAwareHTTPClient("", "", "", llmpolicy.Options{})
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}
@@ -65,7 +66,7 @@ func TestRoundTripCaptures429BodyAlongsideQuotaRewrite(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := quotaAwareHTTPClient("", "")
+	client, err := quotaAwareHTTPClient("", "", "", llmpolicy.Options{})
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}
@@ -106,7 +107,7 @@ func TestRoundTripWithoutCaptureIsUnchanged(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client, err := quotaAwareHTTPClient("", "")
+	client, err := quotaAwareHTTPClient("", "", "", llmpolicy.Options{})
 	if err != nil {
 		t.Fatalf("client: %v", err)
 	}

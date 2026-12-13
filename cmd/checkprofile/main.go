@@ -58,6 +58,7 @@ func main() {
 	cfg := agent.ConfigFrom(p.Format, p.Model, p.BaseURL, p.APIKey, p.Proxy)
 	cfg.Stream = p.Streaming
 	cfg.SessionHeaderKey = p.SessionHeaderKey
+	cfg.Options = p.Options
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
 
 	prov, err := cfg.NewProvider()
@@ -69,12 +70,12 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Second)
 	defer cancel()
 	// Gateways such as OpenCode Zen require a per-session routing header
-	// (x-opencode-session). The engine attaches it from the transcript session id on
-	// the request context; this tool must do the same or every such profile 400s with
-	// MissingSessionID and looks broken while the real engine path works fine.
-	if strings.TrimSpace(p.SessionHeaderKey) != "" {
-		ctx = transcript.WithSessionID(ctx, fmt.Sprintf("checkprofile-session-%d", time.Now().UnixNano()))
-	}
+	// (x-opencode-session), and llmpolicy auto-resolution may supply one even
+	// without a custom key. The engine attaches the session id from the
+	// transcript on the request context; this tool must do the same or such
+	// profiles 400 with MissingSessionID and look broken while the real engine
+	// path works fine. Endpoints with no session header never read it.
+	ctx = transcript.WithSessionID(ctx, fmt.Sprintf("checkprofile-session-%d", time.Now().UnixNano()))
 
 	req := llm.CompletionRequest{
 		System:    []string{"You are a terse assistant."},

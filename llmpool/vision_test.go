@@ -19,6 +19,7 @@ import (
 
 	"obsidra-sdk/llm"
 	"obsidra-sdk/transcript"
+	"obsidra/llmpolicy"
 )
 
 // pngBytes encodes img as PNG so every PrepareImage case starts from a real
@@ -408,5 +409,44 @@ func TestHTTPVisionProviderParsesEmptyReply(t *testing.T) {
 	}
 	if _, err := AnalyzeImage(t.Context(), prov, PreparedImage{Data: []byte("jpg"), MIME: "image/jpeg"}, "q"); err == nil {
 		t.Fatal("an empty provider reply was treated as a successful analysis")
+	}
+}
+
+type captureVisionRT struct{ header http.Header }
+
+func (c *captureVisionRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	c.header = req.Header.Clone()
+	body := `{"content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":1,"output_tokens":1}}`
+	return &http.Response{StatusCode: 200, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+// Session-affinity (ARTEX llmpolicy port): with no custom key, Auto resolves
+// the OpenRouter header from the endpoint table; a custom key still wins.
+func TestVisionAffinityAutoHeaderAndCustomWins(t *testing.T) {
+	for _, tc := range []struct {
+		name, custom, want string
+		options            llmpolicy.Options
+	}{
+		{"auto table", "", "x-session-id", llmpolicy.Options{SessionHeaderMode: llmpolicy.Auto}},
+		{"custom wins", "X-Vision-Custom", "X-Vision-Custom", llmpolicy.Options{SessionHeaderMode: llmpolicy.Custom}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := &captureVisionRT{}
+			prov, err := NewVisionProvider(VisionConfig{
+				Format: llm.FormatAnthropic, BaseURL: "https://openrouter.ai/api", APIKey: "k", Model: "m",
+				SessionHeaderKey: tc.custom, Options: tc.options,
+				HTTPClient: &http.Client{Transport: rt},
+			})
+			if err != nil {
+				t.Fatalf("NewVisionProvider: %v", err)
+			}
+			ctx := transcript.WithSessionID(t.Context(), "vision-session-1")
+			if _, err := AnalyzeImage(ctx, prov, PreparedImage{Data: []byte("jpg"), MIME: "image/jpeg"}, "q"); err != nil {
+				t.Fatalf("AnalyzeImage: %v", err)
+			}
+			if got := rt.header.Get(tc.want); got != "vision-session-1" {
+				t.Fatalf("%s=%q, want vision-session-1 (headers=%v)", tc.want, got, rt.header)
+			}
+		})
 	}
 }

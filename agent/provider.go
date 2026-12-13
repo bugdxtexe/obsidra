@@ -10,6 +10,9 @@ package agent
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -18,6 +21,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"obsidra-sdk/agentcore"
@@ -25,11 +29,16 @@ import (
 	"obsidra-sdk/llm"
 	acperm "obsidra-sdk/permission"
 	"obsidra-sdk/transcript"
+	"obsidra/llmpolicy"
 	"obsidra/llmrec"
 )
 
 // Config describes the LLM backend resolved from the environment.
 type Config struct {
+	// Session-affinity intent (ARTEX llmpolicy port). Zero value preserves the
+	// legacy behavior (a non-empty SessionHeaderKey is sent as a custom header,
+	// nothing else); DB profiles always carry explicit modes (see db.SaveProfile).
+	llmpolicy.Options
 	Format  llm.Format
 	BaseURL string
 	APIKey  string
@@ -68,11 +77,12 @@ type Config struct {
 	// OpenAI reasoning models (o series/GPT-5) only accept the latter and report
 	// unsupported_parameter when they get max_tokens, while most compatible gateways only accept the former, so it is not inferred automatically - the user picks per endpoint.
 	MaxTokensField string
-	// SessionHeaderKey, when non-empty, makes every LLM request carry a custom HTTP header whose name is this value
-	// and whose value is [the current session's session id] (chat session = conv-<id>, worker = exp<x>-worker-i<intent>
-	// etc., see WorkerSessionID). Used by gateways that do prompt caching/sticky routing by session-id header.
-	// Empty = do not send. The value is attached to the request context by transcript.WithSessionID and read/filled in by the RoundTripper,
-	// so even one shared provider can send a different header value per session.
+	// SessionHeaderKey names the custom session header. With Options (llmpolicy)
+	// it resolves per endpoint: Custom sends this name on every request, Auto
+	// uses the endpoint table by host+format (this name is then ignored), Off
+	// sends nothing. The value is the current session id from
+	// transcript.WithSessionID, so one shared provider sends a different value
+	// per session. Zero Options + non-empty key = legacy custom behavior.
 	SessionHeaderKey string
 	// Retry holds this configuration's resolved retry parameters (profile override → global policy → built-in default, resolved
 	// server-side). See RetryConfig for what the three layers mean; a zero value = keep the built-in defaults entirely.
@@ -292,7 +302,7 @@ func (c Config) Provider() string {
 // limiter lives on the single provider instance — so planner + all workers +
 // main agent (which share this provider) are bounded by one shared rate limit.
 func (c Config) NewProvider() (llm.Provider, error) {
-	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey)
+	client, err := quotaAwareHTTPClient(c.Proxy, c.SessionHeaderKey, string(c.Format), c.Options)
 	if err != nil {
 		return nil, err
 	}
@@ -369,32 +379,114 @@ func IsQuotaExhaustedMessage(message string) bool {
 // retry loop treats every 429 as transient; normalizing only that response to
 // 402 lets a task router fail over immediately while retaining the original
 // response body for provider-specific classification and audit logs.
+//
+// It is also the single session-affinity application point (ARTEX llmpolicy
+// port): per request it resolves llmpolicy for the actual URL+format and
+// applies the resolved session header, the prompt_cache_key body field, and
+// TokenHub 410 session recovery. An explicit custom SessionHeaderKey wins;
+// otherwise the endpoint table applies by host+format.
 type quotaAwareTransport struct {
 	base http.RoundTripper
 	// sessionHeaderKey, when non-empty, is the HTTP header name each request
 	// carries; its value is the session id read from the request context. Empty
 	// disables it. See Config.SessionHeaderKey.
 	sessionHeaderKey string
+	format           string
+	options          llmpolicy.Options
+	mu               sync.Mutex
+	routes           map[string]routeBinding
 }
 
-func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	// Custom session-id header: name is user-configured, value is THIS run's
-	// session id (the SDK stashes it on the context via transcript.WithSessionID).
-	// Stable across a session's turns and distinct across sessions — exactly what
-	// a session-keyed prompt cache wants. Skipped when no session id is present.
-	if t.sessionHeaderKey != "" {
-		if sid := transcript.SessionIDFrom(req.Context()); sid != "" {
-			req.Header.Set(t.sessionHeaderKey, sid)
+type routeBinding struct {
+	id      string
+	expires time.Time
+}
+
+const maxAffinityBindings = 4096
+const affinityIdleTTL = 24 * time.Hour
+
+func (t *quotaAwareTransport) routeKey(req *http.Request, sid string) string {
+	return strings.ToLower(req.URL.Scheme+"://"+req.URL.Host) + "\x00" + sid
+}
+
+// Only rotated IDs occupy the bounded map. A cold/new session uses the existing
+// logical ID, preserving the bindings established before this feature.
+func (t *quotaAwareTransport) routeFor(req *http.Request, sid string) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	key := t.routeKey(req, sid)
+	if b, ok := t.routes[key]; ok {
+		if time.Now().Before(b.expires) {
+			b.expires = time.Now().Add(affinityIdleTTL)
+			t.routes[key] = b
+			return b.id
 		}
+		delete(t.routes, key)
+	}
+	return sid
+}
+
+func (t *quotaAwareTransport) rotateFor(req *http.Request, sid, previous string) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	key := t.routeKey(req, sid)
+	if b, ok := t.routes[key]; ok && b.id != previous && time.Now().Before(b.expires) {
+		return b.id
+	}
+	if t.routes == nil {
+		t.routes = make(map[string]routeBinding)
+	}
+	if len(t.routes) >= maxAffinityBindings {
+		var oldest string
+		var expiry time.Time
+		for k, b := range t.routes {
+			if oldest == "" || b.expires.Before(expiry) {
+				oldest, expiry = k, b.expires
+			}
+		}
+		delete(t.routes, oldest)
+	}
+	id := "obsidra-" + transcript.NewSessionID()
+	t.routes[key] = routeBinding{id, time.Now().Add(affinityIdleTTL)}
+	return id
+}
+
+func (t *quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	sid := transcript.SessionIDFrom(req.Context())
+	policy, perr := llmpolicy.Resolve(req.URL.String(), t.format, t.sessionHeaderKey, t.options)
+	outgoing := req
+	if perr == nil {
+		if sid != "" && policy.PromptCacheKey && generationRequest(req, t.format) {
+			rewritten, err := withPromptCacheKey(req, sid)
+			if err != nil {
+				if req.Body != nil {
+					_ = req.Body.Close()
+				}
+				return nil, err
+			}
+			outgoing = rewritten
+		}
+		if sid != "" && policy.SessionHeader != "" {
+			route := sid
+			if policy.RecoverSession {
+				route = t.routeFor(outgoing, sid)
+			}
+			outgoing.Header.Set(policy.SessionHeader, route)
+		}
+	} else if sid != "" && t.sessionHeaderKey != "" {
+		// Invalid stored affinity settings fail open to the legacy custom
+		// header rather than failing every request. SaveProfile validates new
+		// writes, so this only covers pre-existing rows.
+		outgoing.Header.Set(t.sessionHeaderKey, sid)
 	}
 	// When LLM recording is on, the Recorder puts a Capture on the context so the
 	// raw wire bodies can be persisted. This is the only layer that still sees
 	// them: the SDK builds the request body internally and decodes the SSE response
 	// before either reaches the recorder.
 	capt := llmrec.CaptureFrom(req.Context())
-	capt.SetRequest(requestBodySnapshot(req))
+	capt.SetRequest(requestBodySnapshot(outgoing))
 
-	resp, err := t.base.RoundTrip(req)
+	resp, err := t.base.RoundTrip(outgoing)
 	if err != nil || resp == nil {
 		return resp, err
 	}
@@ -402,6 +494,46 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 	// 429 branch below reads through this wrapper, so its body lands in the
 	// capture before being replaced.
 	resp.Body = capt.TeeResponse(resp.StatusCode, resp.Body)
+
+	// TokenHub session recovery (ARTEX llmpolicy port): a 410 whose body code
+	// is 410001 means the gateway expired the session binding. Rotate to a
+	// fresh binding id and retry this request exactly once; later attempts
+	// reuse the binding via routeFor. The 410 body (already captured by the
+	// tee) is preserved verbatim unless it matches the expiry code.
+	if perr == nil && policy.RecoverSession && resp.StatusCode == http.StatusGone {
+		const maxErrorBody = 64 << 10
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody+1))
+		if readErr != nil || len(body) > maxErrorBody {
+			resp.Body = &prefixBody{Reader: io.MultiReader(bytes.NewReader(body), resp.Body), Closer: resp.Body}
+		} else {
+			_ = resp.Body.Close()
+			resp.Body = io.NopCloser(bytes.NewReader(body))
+			if tokenHubSessionExpired(body) && outgoing.GetBody != nil {
+				retryBody, gerr := outgoing.GetBody()
+				if gerr == nil {
+					next := t.rotateFor(outgoing, sid, outgoing.Header.Get(policy.SessionHeader))
+					retry := outgoing.Clone(req.Context())
+					retry.Body = retryBody
+					retry.Header.Set(policy.SessionHeader, next)
+					_ = resp.Body.Close()
+					log.Printf("[llm-affinity] platform=tokenhub status=410 code=410001 recovery_attempt=1")
+					recovered, rerr := t.base.RoundTrip(retry)
+					status := 0
+					if recovered != nil {
+						status = recovered.StatusCode
+						recovered.Body = capt.TeeResponse(recovered.StatusCode, recovered.Body)
+					}
+					log.Printf("[llm-affinity] platform=tokenhub recovery_status=%d transport_error=%t", status, rerr != nil)
+					if recovered == nil || rerr != nil {
+						return recovered, rerr
+					}
+					// Fall through with the recovered response so the 429
+					// quota normalization below still applies to it.
+					resp = recovered
+				}
+			}
+		}
+	}
 
 	if resp.StatusCode != http.StatusTooManyRequests {
 		return resp, nil
@@ -418,6 +550,75 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 		resp.Status = "402 Payment Required"
 	}
 	return resp, nil
+}
+
+// withPromptCacheKey adds prompt_cache_key (ARTEX llmpolicy port): the SDK
+// serializes requests into replayable JSON bodies, so keep the fields as raw
+// JSON and only add the request-scoped cache key. Never mutate caller headers
+// or reuse a body reader across retries.
+func withPromptCacheKey(req *http.Request, sid string) (*http.Request, error) {
+	if req.GetBody == nil {
+		return nil, fmt.Errorf("cache affinity requires a replayable JSON request")
+	}
+	body, err := req.GetBody()
+	if err != nil {
+		return nil, err
+	}
+	data, err := io.ReadAll(body)
+	_ = body.Close()
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil || fields == nil {
+		return nil, fmt.Errorf("cache affinity requires a JSON object")
+	}
+	sum := sha256.Sum256([]byte(sid))
+	fields["prompt_cache_key"], _ = json.Marshal(hex.EncodeToString(sum[:]))
+	data, err = json.Marshal(fields)
+	if err != nil {
+		return nil, err
+	}
+	outgoing := req.Clone(req.Context())
+	outgoing.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(data)), nil }
+	outgoing.Body, _ = outgoing.GetBody()
+	outgoing.ContentLength = int64(len(data))
+	outgoing.Header.Del("Content-Length")
+	if req.Body != nil {
+		_ = req.Body.Close()
+	}
+	return outgoing, nil
+}
+
+type prefixBody struct {
+	io.Reader
+	io.Closer
+}
+
+func tokenHubSessionExpired(body []byte) bool {
+	// ARTEX decoded into a typed struct, which rejects the whole body when
+	// "error" is a plain string (a shape TokenHub also returns). Decode the
+	// top level loosely instead so the code check survives either shape.
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(body, &fields) != nil {
+		return false
+	}
+	code := bytes.TrimSpace(fields["code"])
+	if len(code) == 0 {
+		var errObj map[string]json.RawMessage
+		if json.Unmarshal(fields["error"], &errObj) == nil {
+			code = bytes.TrimSpace(errObj["code"])
+		}
+	}
+	return bytes.Equal(code, []byte("410001")) || bytes.Equal(code, []byte(`"410001"`))
+}
+
+func generationRequest(req *http.Request, format string) bool {
+	if req.Method != http.MethodPost {
+		return false
+	}
+	suffix := map[string]string{"openai": "/chat/completions", "openai-responses": "/responses", "anthropic": "/messages"}[format]
+	return suffix != "" && strings.HasSuffix(strings.TrimRight(req.URL.Path, "/"), suffix)
 }
 
 // requestBodySnapshot copies an outgoing request body without consuming it.
@@ -439,7 +640,7 @@ func requestBodySnapshot(req *http.Request) string {
 	return string(b)
 }
 
-func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) {
+func quotaAwareHTTPClient(proxy, sessionHeaderKey, format string, options llmpolicy.Options) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	// Bound upstream hangs: OpenRouter/proxy stalls previously hung open for up to 3.2 hours
 	// when ResponseHeaderTimeout was 0 (infinite). 180s allows slow reasoning prefill while
@@ -463,7 +664,7 @@ func quotaAwareHTTPClient(proxy, sessionHeaderKey string) (*http.Client, error) 
 		}
 		transport.Proxy = http.ProxyURL(proxyURL)
 	}
-	return &http.Client{Transport: quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey)}}, nil
+	return &http.Client{Transport: &quotaAwareTransport{base: transport, sessionHeaderKey: strings.TrimSpace(sessionHeaderKey), format: format, options: options}}, nil
 }
 
 // logTestConnection prints the raw HTTP status code(s) and response body of a
