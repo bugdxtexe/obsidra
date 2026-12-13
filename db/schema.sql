@@ -2561,13 +2561,13 @@ CREATE TABLE IF NOT EXISTS task_dreamer_batches (
 );
 CREATE INDEX IF NOT EXISTS task_dreamer_batches_page ON task_dreamer_batches(task_id, id DESC);
 
--- Per-task opt-in, lease fencing and budget for background dreamer passes.
+-- Per-task enable (default on), lease fencing and budget for background dreamer passes.
 -- revision fences publications across settings/lifecycle changes; the lease
 -- token + expiry fence concurrent servers; passes_today (charged at claim)
 -- bounds the daily budget even if the process crashes mid-pass.
 CREATE TABLE IF NOT EXISTS task_dreamer_state (
     task_id BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
-    enabled BOOLEAN NOT NULL DEFAULT false,
+    enabled BOOLEAN NOT NULL DEFAULT true,
     revision BIGINT NOT NULL DEFAULT 1,
     cursor_id BIGINT NOT NULL DEFAULT 0,
     lease_token TEXT NOT NULL DEFAULT '',
@@ -2580,6 +2580,8 @@ CREATE TABLE IF NOT EXISTS task_dreamer_state (
     last_error TEXT NOT NULL DEFAULT '',
     last_run_at TIMESTAMPTZ
 );
+
+ALTER TABLE task_dreamer_state ALTER COLUMN enabled SET DEFAULT true;
 
 -- Sequence IDs are not commit ordered. Track consumed records individually so
 -- an earlier ID committed late is still eligible for a later pass.
