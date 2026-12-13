@@ -113,6 +113,9 @@ func (s *Server) runDreamerPass(parent context.Context, t *Task, claim db.Dreame
 	defer cancel()
 	code := "canceled"
 	defer func() {
+		if code != "" {
+			log.Printf("[dreamer] task %d pass failed code=%s tokens=%d/%d", claim.TaskID, code, claim.InputTokens, claim.OutputTokens)
+		}
 		if code == "" {
 			return // Successful commits include usage.
 		}
@@ -205,6 +208,7 @@ func (s *Server) runDreamerPass(parent context.Context, t *Task, claim db.Dreame
 	}
 	if err != nil || result == nil {
 		code = "reflection_failed"
+		log.Printf("[dreamer] task %d reflection error: %v", claim.TaskID, err)
 		return
 	}
 	// Blindspots are deduplicated before anything is marshalled or published:
