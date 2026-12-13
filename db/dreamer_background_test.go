@@ -38,7 +38,7 @@ func TestDreamerSettingsAndPauseFence(t *testing.T) {
 	}
 	// PostgreSQL accepts infinity, but it cannot be scanned into time.Time.
 	// A failed response read must roll back the opt-in.
-	if _, err := d.Exec(`INSERT INTO task_dreamer_state(task_id,last_run_at) VALUES ($1,'infinity')`, task.ID); err != nil {
+	if _, err := d.Exec(`INSERT INTO task_dreamer_state(task_id,enabled,last_run_at) VALUES ($1,false,'infinity')`, task.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.SetDreamerEnabled(ctx, task.ID, true); err == nil {
@@ -120,8 +120,11 @@ func TestDreamerLeaseBudgetAndPublication(t *testing.T) {
 		t.Fatal(err)
 	}
 	state, err := d.DreamerSettings(ctx, task.ID)
-	if err != nil || state.Enabled {
-		t.Fatal("default must be off", state, err)
+	if err != nil || !state.Enabled {
+		t.Fatal("default must be on", state, err)
+	}
+	if err := d.SetDreamerEnabled(ctx, task.ID, false); err != nil {
+		t.Fatal(err)
 	}
 	if c, err := d.ClaimDreamerPass(ctx, task.ID); err != nil || c != nil {
 		t.Fatal("disabled task claimed", c, err)
@@ -342,5 +345,36 @@ FROM rsi_lesson_evidence e JOIN rsi_lessons l ON l.id=e.lesson_id
 WHERE e.source_kind='dreamer' AND e.source_id=$1 AND e.withdrawn_at IS NULL`, rows[0].ID).Scan(&lessonCount, &lessonKind, &lessonAction)
 	if err != nil || lessonCount != 1 || lessonKind != "caution" || lessonAction != "record the missing details" {
 		t.Fatalf("advice lesson admission: count=%d kind=%q action=%q err=%v", lessonCount, lessonKind, lessonAction, err)
+	}
+}
+
+// Default-on must claim for a task that never had a settings save: the claim
+// self-provisions task_dreamer_state instead of requiring an opt-in write.
+func TestDreamerDefaultOnClaimsWithoutSettingsSave(t *testing.T) {
+	d, task := dreamerTestTask(t)
+	ctx := context.Background()
+	if _, err := d.Exploration(task.ExplorationID).AppendActivity(Activity{Kind: "tool_result", Summary: "one record"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetStatus(task.ID, "running"); err != nil {
+		t.Fatal(err)
+	}
+	var before int64
+	if err := d.QueryRow(`SELECT count(*) FROM task_dreamer_state WHERE task_id=$1`, task.ID).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if before != 0 {
+		t.Fatal("fixture should not pre-create the dreamer state row")
+	}
+	claim, err := d.ClaimDreamerPass(ctx, task.ID)
+	if err != nil || claim == nil {
+		t.Fatalf("default-on task did not claim: %+v %v", claim, err)
+	}
+	var enabled bool
+	if err := d.QueryRow(`SELECT enabled FROM task_dreamer_state WHERE task_id=$1`, task.ID).Scan(&enabled); err != nil || !enabled {
+		t.Fatalf("self-provisioned row enabled=%v err=%v", enabled, err)
+	}
+	if err := d.FinishDreamerAttempt(ctx, *claim, ""); err != nil {
+		t.Fatal(err)
 	}
 }

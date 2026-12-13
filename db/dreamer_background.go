@@ -124,6 +124,14 @@ func (d *DB) ClaimDreamerPass(ctx context.Context, taskID int64) (*DreamerClaim,
 		return nil, err
 	}
 	c := &DreamerClaim{TaskID: taskID, Token: hex.EncodeToString(random[:])}
+	// Self-provision the state row: with per-task enabled defaulting true,
+	// the UPDATE below must not depend on a prior settings save having
+	// created the row (ARTEX's opt-in flow created it via SaveDreamerSettings).
+	// enabled is set explicitly: pre-existing databases keep the old column
+	// DEFAULT false unless the v56 migration re-ran its ALTER.
+	if _, ierr := d.ExecContext(ctx, `INSERT INTO task_dreamer_state(task_id,enabled) VALUES($1,true) ON CONFLICT(task_id) DO NOTHING`, taskID); ierr != nil {
+		return nil, ierr
+	}
 	err := d.QueryRowContext(ctx, `UPDATE task_dreamer_state s SET lease_token=$2,lease_until=now()+interval '3 minutes',
 next_at=now()+interval '5 minutes',passes_today=CASE WHEN budget_day=CURRENT_DATE THEN passes_today+1 ELSE 1 END,budget_day=CURRENT_DATE
 FROM tasks t WHERE s.task_id=$1 AND t.id=s.task_id AND s.enabled AND t.status='running' AND NOT t.paused AND NOT t.queued
