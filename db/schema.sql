@@ -3112,3 +3112,67 @@ DROP TRIGGER IF EXISTS trg_tasks_softdelete_clear_links ON tasks;
 CREATE TRIGGER trg_tasks_softdelete_clear_links
     AFTER UPDATE OF deleted_at ON tasks
     FOR EACH ROW EXECUTE FUNCTION clear_task_asset_links_on_soft_delete();
+
+-- v56 (P2-20, ported from ARTEX migrations 0015/0016/0018/0019/0020): inbound
+-- chat bridges. One row per transport kind ('telegram' first). config is
+-- sealed at rest by db/secrets.go (sealJSON, like notification channels; it
+-- holds the bot token) and masked in API responses. allowed_chats is the
+-- allowlist of chat ids, a JSON array of strings. Only listed chats are
+-- served; an empty list serves none and only tells each chat its ID.
+-- allowed_users lists the user ids that may use the bot inside an allowed
+-- group chat. poll_offset is the transport's update cursor, committed before
+-- an update is acted on so a restart never replays a command. config_version
+-- grows on every save; the poller writes its cursor only for the version it
+-- read. share_text gates free-form excerpts (main-agent answers, unnamed-task
+-- descriptions); off keeps every message to fixed wording, titles, statuses,
+-- counts and links.
+CREATE TABLE IF NOT EXISTS chat_bridges (
+    id             BIGSERIAL PRIMARY KEY,
+    kind           TEXT NOT NULL UNIQUE,
+    enabled        BOOLEAN NOT NULL DEFAULT false,
+    config         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    allowed_chats  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    allowed_users  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    share_text     BOOLEAN NOT NULL DEFAULT false,
+    poll_offset    BIGINT NOT NULL DEFAULT 0,
+    config_version BIGINT NOT NULL DEFAULT 1,
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- The task each chat selected with /task, so the selection survives a
+-- restart. chat_type decides whether a chat can act on an approval push: a
+-- group needs at least one allowed user to press the buttons. Rows written
+-- before the type was recorded keep '' and count as groups.
+CREATE TABLE IF NOT EXISTS chat_bridge_chats (
+    kind       TEXT NOT NULL REFERENCES chat_bridges(kind) ON DELETE CASCADE,
+    chat_id    TEXT NOT NULL,
+    task_id    BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    chat_type  TEXT NOT NULL DEFAULT '',
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (kind, chat_id)
+);
+CREATE INDEX IF NOT EXISTS chat_bridge_chats_task_idx ON chat_bridge_chats(task_id);
+
+-- One row per (chat, pending request). nonce_hash is the SHA-256 of the
+-- one-time nonce carried in the buttons' callback data. The nonce itself is
+-- never stored, so reading this table does not give a usable button press. A
+-- press counts once, only from the chat and message it was sent to, and only
+-- before expires_at. closed_at records when the buttons stopped working, and
+-- closed_by why: the user who pressed, "decided" when Obsidra decided first,
+-- "expired", or "send-failed".
+CREATE TABLE IF NOT EXISTS chat_bridge_approvals (
+    id           BIGSERIAL PRIMARY KEY,
+    kind         TEXT NOT NULL REFERENCES chat_bridges(kind) ON DELETE CASCADE,
+    chat_id      TEXT NOT NULL,
+    pending_id   BIGINT NOT NULL REFERENCES intercept_pending(id) ON DELETE CASCADE,
+    nonce_hash   TEXT NOT NULL UNIQUE,
+    message_id   TEXT NOT NULL DEFAULT '',
+    message_text TEXT NOT NULL DEFAULT '',
+    expires_at   TIMESTAMPTZ NOT NULL,
+    closed_at    TIMESTAMPTZ,
+    closed_by    TEXT NOT NULL DEFAULT '',
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (kind, chat_id, pending_id)
+);
+CREATE INDEX IF NOT EXISTS chat_bridge_approvals_open_idx ON chat_bridge_approvals(kind) WHERE closed_at IS NULL;

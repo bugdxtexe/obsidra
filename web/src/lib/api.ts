@@ -118,6 +118,8 @@ import type {
   TaskArchivePage,
   TaskAssetMutation,
   TaskAssetScopeMutation,
+  ChatBridge,
+  ChatBridgeIdentity,
   TaskCategory,
   TaskConstraint,
   TaskFileEntry,
@@ -1173,6 +1175,23 @@ export const api = {
   // instead of being crammed into the flat settings key/value store.
   notifyMeta: () => get<NotificationMeta>(`/notify/meta`),
   notifyChannels: () => get<{ channels: NotificationChannel[] }>(`/notify/channels`).then((r) => arr(r.channels)),
+  // Inbound chat bridges (P2-20): one row per transport kind. Config comes back
+  // masked; sending the masked token back unchanged keeps the stored one.
+  chatBridges: () => get<ChatBridge[]>(`/chat-bridges`).then(arr),
+  chatBridgeSave: (
+    kind: string,
+    payload: {
+      enabled?: boolean;
+      config?: Record<string, unknown>;
+      allowed_chats?: string[];
+      allowed_users?: string[];
+      share_text?: boolean;
+    },
+  ) => put<ChatBridge>(`/chat-bridges/${encodeURIComponent(kind)}`, payload),
+  chatBridgeTest: (kind: string) =>
+    post<{ ok: boolean; bot: ChatBridgeIdentity; latency_ms: number }>(
+      `/chat-bridges/${encodeURIComponent(kind)}/test`,
+    ),
   notifyCreateChannel: (payload: {
     name: string;
     kind: string;

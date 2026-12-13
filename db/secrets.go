@@ -215,7 +215,12 @@ func (d *DB) PlaintextSecretCount() (int, error) {
 		WHERE COALESCE(password,'') <> '' AND password NOT LIKE '` + sealedSecretPrefix + `%'`).Scan(&credentials); err != nil {
 		return 0, err
 	}
-	return n + settings + channels + credentials, nil
+	var bridges int
+	if err := d.QueryRow(`SELECT count(*) FROM chat_bridges
+		WHERE COALESCE(jsonb_typeof(config),'') <> 'string'`).Scan(&bridges); err != nil {
+		return 0, err
+	}
+	return n + settings + channels + credentials + bridges, nil
 }
 
 // EncryptPlaintextSecrets re-seals every stored secret that is still plaintext,
@@ -326,6 +331,31 @@ func (d *DB) EncryptPlaintextSecrets() (int, error) {
 	}
 	rows4.Close()
 
+	// Chat bridge configs: same sealed-JSON-string shape as channel configs.
+	rows5, err := d.Query(`SELECT kind, config::text FROM chat_bridges
+		WHERE COALESCE(jsonb_typeof(config),'') <> 'string'`)
+	if err != nil {
+		return 0, err
+	}
+	type bridgeRow struct {
+		kind   string
+		config string
+	}
+	var bridgesTodo []bridgeRow
+	for rows5.Next() {
+		var r bridgeRow
+		if err := rows5.Scan(&r.kind, &r.config); err != nil {
+			rows5.Close()
+			return 0, err
+		}
+		bridgesTodo = append(bridgesTodo, r)
+	}
+	if err := rows5.Err(); err != nil {
+		rows5.Close()
+		return 0, err
+	}
+	rows5.Close()
+
 	for _, r := range settingsTodo {
 		sealed, err := sealSecret(d.masterKey, r.value)
 		if err != nil {
@@ -362,6 +392,23 @@ func (d *DB) EncryptPlaintextSecrets() (int, error) {
 		}
 	}
 
+	for _, r := range bridgesTodo {
+		sealed, err := sealSecret(d.masterKey, r.config)
+		if err != nil {
+			return n, fmt.Errorf("seal chat bridge %s: %w", r.kind, err)
+		}
+		encoded, err := json.Marshal(sealed)
+		if err != nil {
+			return n, err
+		}
+		res, err := d.Exec(`UPDATE chat_bridges SET config=$2::jsonb WHERE kind=$1 AND config::text=$3`, r.kind, string(encoded), r.config)
+		if err != nil {
+			return n, fmt.Errorf("update chat bridge %s: %w", r.kind, err)
+		}
+		if affected, rerr := res.RowsAffected(); rerr == nil && affected == 1 {
+			n++
+		}
+	}
 	for _, r := range credentialsTodo {
 		sealed, err := sealSecret(d.masterKey, r.password)
 		if err != nil {

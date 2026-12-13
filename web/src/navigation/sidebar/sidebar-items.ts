@@ -110,6 +110,7 @@ export const sidebarItems: NavGroup[] = [
     icon: ShieldCheck,
     items: [
       { id: "notify", title: "Notifications", url: "/system/notify", icon: BellRing },
+      { id: "chat-bridge", title: "Chat Bot", url: "/system/chat-bridge", icon: MessageSquare },
       { id: "intercept", title: "Intercept Rules", url: "/system/intercept", icon: ShieldAlert },
       { id: "asset-intercept", title: "Asset Interception", url: "/system/intercept/assets", icon: Ban },
       { id: "approvals", title: "Approvals", url: "/system/intercept/approvals", icon: ClipboardList },

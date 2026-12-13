@@ -149,13 +149,26 @@ type Server struct {
 	// taskAgentGen invalidates in-flight builds: a bundle started before the cache
 	// was flushed is discarded, because it was built from replaced settings.
 	taskAgentGen uint64
-	archiveStore *archivestore.Store
+	// Sandbox (Part B wiring): runner client + mode from OBSIDRA_* env,
+	// initialized by initSandbox in New. Zero values = off mode.
+	sandboxClient   SandboxClient
+	sandboxMode     string
+	sandboxHealthMu sync.Mutex
+	sandboxHealthAt time.Time
+	sandboxHealthOK bool
+	sandboxHealthErr error
+	archiveStore    *archivestore.Store
 
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
 	// channel coalesces enqueue bursts; the database remains the source of truth.
 	archiveWake chan struct{}
 	archiveWG   sync.WaitGroup
 	side        *sideQuestionState
+
+	// chatBridges runs the inbound chat bridges (P2-20, ported from ARTEX
+	// issue #5): one long-poll loop per transport kind plus approval pushes.
+	// Nil without a DB.
+	chatBridges *chatBridgeRunner
 
 	// programPoller keeps the bounty program inventory fresh. Nil without a DB.
 	programPoller *ProgramPoller
@@ -214,6 +227,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	} else {
 		s.archiveStore = store
 	}
+	// Sandbox runner wiring (Part B): off by default; in docker mode this
+	// installs the agent executor that routes Bash through obsidra-runner.
+	s.initSandbox()
 	// A private-network lab target is legitimate when the task scope authorizes it;
 	// the browser reach guard allows exactly that and keeps loopback/link-local/
 	// metadata blocked (netguard's hard blocks stay unconditional).
@@ -359,6 +375,14 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// Vulnerability IM push delivery engine. Runs alongside the Scheduler but independently: the push latency requirement (3s)
 		// differs from the trigger cadence, and their failures stay independent — a stuck push must not affect agent triggering.
 		go newNotifier(s).Run(s.ctx)
+		// Inbound chat bridges (P2-20): long-poll loops re-read their config
+		// row every round, so saving settings takes effect without a restart.
+		// The approvals loop pushes pending intercept requests to chats that
+		// selected the task, with Allow/Block buttons.
+		s.chatBridges = newChatBridgeRunner(m.pg)
+		s.chatBridges.handlers = s.chatBridgeHandlers
+		go s.chatBridges.Run(s.ctx)
+		go s.runChatBridgeApprovals(s.ctx)
 		// Bounty program polling: refreshes programs, scope and public stats on each
 		// platform's own schedule (15-30 minutes) and records what changed.
 		s.programPoller = newProgramPoller(s.m.pg)
@@ -1209,6 +1233,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/intercept/judge", s.interceptGetJudgeConfig)
 	mux.HandleFunc("PUT /api/intercept/judge", s.interceptSetJudgeConfig)
 	mux.HandleFunc("GET /api/intercept/judge/usage", s.interceptJudgeUsage) // cumulative token usage of fallback approval
+
+	// Inbound chat bridges (P2-20): addressed by transport kind; behind the
+	// same JWT auth as every other /api route (requireAuth below).
+	mux.HandleFunc("GET /api/chat-bridges", s.chatBridgeList)
+	mux.HandleFunc("PUT /api/chat-bridges/{kind}", s.chatBridgeSave)
+	mux.HandleFunc("POST /api/chat-bridges/{kind}/test", s.chatBridgeTest)
 
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (public — auth is enforced client-side and on the API). With the

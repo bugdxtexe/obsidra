@@ -424,6 +424,38 @@ func redactTransportError(err error) string {
 	return redactURLsInText(err.Error())
 }
 
+// NewGuardedClient returns an HTTP client with the same dial guard and
+// cross-host-redirect refusal as the delivery client, but with the caller's
+// timeout. The inbound chatbridge needs a longer window than a push: its
+// Telegram long poll waits server-side, and a client timeout below that
+// window would turn every idle poll into an error.
+func NewGuardedClient(timeout time.Duration) *http.Client {
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: notifyTransport,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if len(via) > 0 && req.URL.Host != via[0].URL.Host {
+				return fmt.Errorf("refusing a cross-host redirect (%s -> %s)", via[0].URL.Host, req.URL.Host)
+			}
+			return nil
+		},
+	}
+}
+
+// ValidateEndpointURL checks that raw is a usable delivery endpoint URL.
+func ValidateEndpointURL(raw string) error { return validateHTTPURL(raw) }
+
+// RedactTransportError strips credential-bearing addresses out of a transport
+// error so it is safe to log or to show in a UI.
+func RedactTransportError(err error) string { return redactTransportError(err) }
+
+// AllowLocalTargets reports whether loopback delivery targets are opted in
+// (AllowLocalTargetsEnv=1), e.g. for a local Bot API test server.
+func AllowLocalTargets() bool { return allowLocalTargets() }
+
 // redactURLsInText replaces every http(s) address appearing in a piece of text with its
 // redacted form.
 //
