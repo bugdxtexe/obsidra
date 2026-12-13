@@ -49,7 +49,7 @@ func TestDreamerReturnsReviewWithoutToolsOrMutatingSources(t *testing.T) {
 			t.Fatalf("unexpected tools, budget or message count: %+v", req)
 		}
 		deadline, ok := ctx.Deadline()
-		if !ok || time.Until(deadline) > 2*time.Minute {
+		if !ok || time.Until(deadline) > 5*time.Minute {
 			t.Fatal("completion must have a bounded deadline")
 		}
 		input := req.Messages[0].Text()

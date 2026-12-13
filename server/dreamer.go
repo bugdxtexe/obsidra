@@ -72,7 +72,7 @@ func (s *Server) runDreamer(ctx context.Context) {
 				if err != nil || claim == nil {
 					continue
 				}
-				passCtx, cancel := context.WithTimeout(s.engine.execContextFor(ctx, task.ID), 2*time.Minute)
+				passCtx, cancel := context.WithTimeout(s.engine.execContextFor(ctx, task.ID), 5*time.Minute)
 				stop := context.AfterFunc(ctx, cancel)
 				s.runDreamerPass(passCtx, task, *claim, nil)
 				cancel()

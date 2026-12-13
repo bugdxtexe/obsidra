@@ -132,7 +132,7 @@ func (d *DB) ClaimDreamerPass(ctx context.Context, taskID int64) (*DreamerClaim,
 	if _, ierr := d.ExecContext(ctx, `INSERT INTO task_dreamer_state(task_id,enabled) VALUES($1,true) ON CONFLICT(task_id) DO NOTHING`, taskID); ierr != nil {
 		return nil, ierr
 	}
-	err := d.QueryRowContext(ctx, `UPDATE task_dreamer_state s SET lease_token=$2,lease_until=now()+interval '3 minutes',
+	err := d.QueryRowContext(ctx, `UPDATE task_dreamer_state s SET lease_token=$2,lease_until=now()+interval '6 minutes',
 next_at=now()+interval '5 minutes',passes_today=CASE WHEN budget_day=CURRENT_DATE THEN passes_today+1 ELSE 1 END,budget_day=CURRENT_DATE
 FROM tasks t WHERE s.task_id=$1 AND t.id=s.task_id AND s.enabled AND t.status NOT IN ('done','failed','timeout') AND NOT t.paused AND NOT t.queued
 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND s.next_at<=now() AND (s.lease_until IS NULL OR s.lease_until<=now())

@@ -132,7 +132,7 @@ func (d Dreamer) Reflect(ctx context.Context, snapshot DreamerSnapshot) (*Dreame
 		return nil, usage, errors.New("dreamer: source window exceeds 24 KiB; supply a smaller window")
 	}
 	env := newDataEnvelope()
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute) // wider than the SDK retry ladder: seat saturation can outlast 2m (see retry loop below)
 	defer cancel()
 	req := llm.CompletionRequest{
 		System:    []string{dreamerSystem},
@@ -153,10 +153,10 @@ func (d Dreamer) Reflect(ctx context.Context, snapshot DreamerSnapshot) (*Dreame
 		usage.OutputTokens += u.OutputTokens
 		usage.CacheReadTokens += u.CacheReadTokens
 		usage.CacheWriteTokens += u.CacheWriteTokens
-		if err == nil || !dreamerRateLimited(err) || attempt >= 3 || ctx.Err() != nil {
+		if err == nil || !dreamerRateLimited(err) || attempt >= 4 || ctx.Err() != nil {
 			break
 		}
-		backoff := []time.Duration{10 * time.Second, 20 * time.Second, 40 * time.Second}[attempt]
+		backoff := []time.Duration{10 * time.Second, 20 * time.Second, 40 * time.Second, 80 * time.Second}[attempt]
 		select {
 		case <-ctx.Done():
 			break
