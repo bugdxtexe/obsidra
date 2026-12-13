@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"iter"
+	"net/http"
 	"strings"
 	"time"
 
@@ -109,6 +110,9 @@ type Options struct {
 	// WebFetchUserAgent is the parent-resolved User-Agent for target requests.
 	// Empty uses OBSIDRA_HTTP_USER_AGENT when set, then the common Chrome identity.
 	WebFetchUserAgent string
+	// WebFetchTransportWrapper wraps WebFetch's transport (the host injects its
+	// egress governor; see tool.WebFetchConfig.TransportWrapper). Nil = plain fetch.
+	WebFetchTransportWrapper func(http.RoundTripper) http.RoundTripper
 	// WebFetchCACert is a path to a PEM CA cert WebFetch adds to the system trust
 	// pool — verifies HTTPS through a MITM proxy without disabling TLS (preferred
 	// over WebFetchInsecureTLS).
@@ -301,13 +305,14 @@ func NewSession(opts Options) *Session {
 	}
 	if opts.EnableWebFetch {
 		tools = append(tools, tool.NewWebFetch(tool.WebFetchConfig{
-			Proxy:       opts.WebFetchProxy,
-			UserAgent:   opts.WebFetchUserAgent,
-			CACert:      opts.WebFetchCACert,
-			InsecureTLS: opts.WebFetchInsecureTLS,
-			URLPolicy:   opts.WebFetchURLPolicy,
-			UserAgents:  opts.WebFetchUserAgents,
-			Proxies:     opts.WebFetchProxies,
+			Proxy:            opts.WebFetchProxy,
+			UserAgent:        opts.WebFetchUserAgent,
+			CACert:           opts.WebFetchCACert,
+			InsecureTLS:      opts.WebFetchInsecureTLS,
+			URLPolicy:        opts.WebFetchURLPolicy,
+			UserAgents:       opts.WebFetchUserAgents,
+			Proxies:          opts.WebFetchProxies,
+			TransportWrapper: opts.WebFetchTransportWrapper,
 		}))
 	}
 	if opts.EnableWebSearch {

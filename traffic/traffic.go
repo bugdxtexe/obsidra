@@ -38,6 +38,7 @@ import (
 	"obsidra-sdk/permission"
 	actool "obsidra-sdk/tool"
 	"obsidra/db"
+	"obsidra/egress"
 	"obsidra/requestpolicy"
 )
 
@@ -1607,11 +1608,31 @@ func (t *Traffic) penalizeHost(host string) {
 type sink struct {
 	mproxy.BaseAddon
 	t *Traffic
+	// paced holds client-connection ids whose proxy URL carried the egress
+	// pace marker (see pace.go): their requests are paced by the noise profile.
+	paced sync.Map
 }
 
 func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f == nil || f.Request == nil {
 		return
+	}
+	// Pace marker: a Bash env proxy URL marked by egress.MarkProxyURL makes
+	// clients send Proxy-Authorization for it. Mark this client connection so
+	// every request on it (including inside its TLS tunnel) is paced below,
+	// and drop the header before anything is forwarded or recorded: the
+	// recording proxy takes no credentials. Unmarked connections (WebFetch,
+	// http custom tools, enrich — governed at their own client) are not paced
+	// here, so no request is paced twice by the governor.
+	var connID any
+	if f.ConnContext != nil && f.ConnContext.ClientConn != nil {
+		connID = f.ConnContext.ClientConn.Id
+	}
+	if auth := f.Request.Header.Get("Proxy-Authorization"); auth != "" {
+		if connID != nil && egress.IsPaceMarker(auth) {
+			s.paced.Store(connID, struct{}{})
+		}
+		f.Request.Header.Del("Proxy-Authorization")
 	}
 	host := ""
 	if f.Request.URL != nil {
@@ -1631,6 +1652,11 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 		s.t.applyHostPolicyHeaders(host, req)
 	}
 	f.Request.Header = req.Header
+	if connID != nil && f.Request.Method != http.MethodConnect {
+		if _, marked := s.paced.Load(connID); marked {
+			pace(f)
+		}
+	}
 }
 
 func (s *sink) Response(f *mproxy.Flow) {

@@ -56,6 +56,12 @@ type WebFetchConfig struct {
 	// gap. The SDK cannot import obsidra/netguard (module boundary), so the
 	// blocked categories mirror netguard.BlockedIP; keep them in sync.
 	DialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+	// TransportWrapper, when set, wraps the fetch transport (e.g. with the
+	// host's egress governor from obsidra/egress: per-host pacing, backoff and
+	// bot-checkpoint detection). The SDK module cannot import the host module,
+	// so the host injects it; nil leaves fetching unchanged. Wrapping resolves
+	// the current governor per request when the wrapper is egress.Dynamic-based.
+	TransportWrapper func(http.RoundTripper) http.RoundTripper
 }
 
 // NewWebFetch builds the WebFetch tool: fetches a URL over HTTP(S) and returns
@@ -211,7 +217,11 @@ func newFetchTransportClient(cfg WebFetchConfig) *http.Client {
 		// gateway by design) and check the target via URLPolicy instead.
 		tr.DialContext = validatingDialContext
 	}
-	return &http.Client{Transport: tr}
+	client := &http.Client{Transport: tr}
+	if cfg.TransportWrapper != nil {
+		client.Transport = cfg.TransportWrapper(tr)
+	}
+	return client
 }
 
 // blockedFetchIP mirrors obsidra/netguard.BlockedIP categories (the SDK module
@@ -399,10 +409,10 @@ func webFetchRunner(cfg WebFetchConfig) func(context.Context, json.RawMessage, *
 	}
 	clients := make([]*http.Client, 0, len(proxies))
 	for _, proxy := range proxies {
-		clients = append(clients, newFetchClient(WebFetchConfig{Proxy: proxy, CACert: cfg.CACert, InsecureTLS: cfg.InsecureTLS, URLPolicy: cfg.URLPolicy, DialContext: cfg.DialContext}))
+		clients = append(clients, newFetchClient(WebFetchConfig{Proxy: proxy, CACert: cfg.CACert, InsecureTLS: cfg.InsecureTLS, URLPolicy: cfg.URLPolicy, DialContext: cfg.DialContext, TransportWrapper: cfg.TransportWrapper}))
 	}
 	if len(clients) == 0 {
-		clients = []*http.Client{newFetchClient(WebFetchConfig{CACert: cfg.CACert, InsecureTLS: cfg.InsecureTLS, URLPolicy: cfg.URLPolicy, DialContext: cfg.DialContext})}
+		clients = []*http.Client{newFetchClient(WebFetchConfig{CACert: cfg.CACert, InsecureTLS: cfg.InsecureTLS, URLPolicy: cfg.URLPolicy, DialContext: cfg.DialContext, TransportWrapper: cfg.TransportWrapper})}
 	}
 	var rotate atomic.Uint64
 	// GD-17: there is deliberately NO direct retry. A proxy-shaped failure
