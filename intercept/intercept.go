@@ -260,6 +260,36 @@ func (i *Interceptor) Invalidate() {
 	i.mu.Unlock()
 }
 
+// SetRulesForTest installs rules as the loaded rule set, with the default
+// enabled-tools set, so pure Match tests need no database (mirrors the ARTEX
+// helper of the same name). Rules are stored in the order given; callers
+// pass them priority-DESC. Panics on an uncompilable regex: a test fixture
+// with a bad pattern must fail loudly, not silently match nothing.
+func (i *Interceptor) SetRulesForTest(rules []db.InterceptRule) {
+	out := []compiledRule{}
+	for _, r := range rules {
+		if !r.Enabled {
+			continue
+		}
+		cr := compiledRule{InterceptRule: r}
+		if r.MatchType == "regex" {
+			re, err := regexp.Compile(r.Pattern)
+			if err != nil {
+				panic("SetRulesForTest: bad pattern " + r.Pattern + ": " + err.Error())
+			}
+			cr.re = re
+		}
+		out = append(out, cr)
+	}
+	tools := make(map[string]bool, len(defaultEnabledTools))
+	for _, n := range defaultEnabledTools {
+		tools[n] = true
+	}
+	i.mu.Lock()
+	i.cached, i.enabledTools = out, tools
+	i.mu.Unlock()
+}
+
 // ValidateInterceptRulePattern reports whether a rule pattern is usable:
 // regex patterns must compile, other match types are literal and always pass.
 // Rule save paths should call this so a bad regex is rejected at save time;
