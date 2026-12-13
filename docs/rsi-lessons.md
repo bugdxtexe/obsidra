@@ -1,0 +1,324 @@
+# RSI lessons and Loop-C governance in Obsidra
+
+> Adapted from BaaRai/ARTEX `RSI.md` and `docs/rsi-lessons.md` (AGPL) to
+> Obsidra terminology, code paths, and the legislation system. Ideas only are
+> adapted here; the Obsidra implementation lives in `db/lessons.go`,
+> `server/lessons.go`, `db/legislation.go`, and `server/legislation.go`.
+
+Status: measurement and shadow memory only. There is no harness search, no
+automatic adoption, and no self-modifying code in this repository.
+
+This file defines the contract any future harness-optimization or
+legislation-automation work must meet, so the first experiment cannot quietly
+become an unguarded rewrite loop. It is also the operator-facing description
+of the RSI lesson layer that already runs behind `OBSIDRA_RSI_LESSONS`.
+
+## The three loops
+
+| loop | object | Obsidra state |
+|---|---|---|
+| A. within a task | planner, worker, retesters / adversarial checks | **exists** |
+| B. across tasks | evidence-gated lessons from closed tasks | **exists**: shadow / inject via the lesson library (`db/lessons.go`, `server/lessons.go`) |
+| C. on the harness | prompts, skills, tool guidance — and any future auto-apply of generated knowledge | **not built**; this file is its contract |
+
+Loop A produces task gain. Loop B is meant to produce retained gain: a lesson
+must survive a closed task and change a later one. Loop C is the only loop that
+can produce improver gain, and it is the only one that can silently damage the
+product, which is why it goes last — and why it stays unbuilt until the
+contract below can be met in full.
+
+## Loop B in Obsidra: the lesson library
+
+Deterministic, evidence-gated lessons extracted from closed tasks. This is the
+memory layer of the RSI work: it records what earlier tasks proved, not what a
+model guessed, and it never changes a prompt by itself.
+
+The admission rule follows the harness2 Library (Google Research, Apache-2.0,
+arXiv 2610.14224): a lesson exists only when it carries a cue, an action, and
+at least one evidence row. The wider taxonomy of gains (task, retained,
+improver) comes from the awesome-rsi list (lobehub). See *Credits* below.
+
+### Modes
+
+`OBSIDRA_RSI_LESSONS` is read when a task's agent bundle is built
+(`server/lessons.go: rsiLessonsMode`):
+
+| value | behavior |
+|---|---|
+| unset / `off` | no selection, no logging, no prompt change (default) |
+| `shadow` | select lessons and log what would have been shown, without injecting |
+| `inject` | select, log, and append the block to the planner and worker system prompts |
+
+The block is code-owned: it is appended after the rendered prompt
+(`SetLessonsBlock` on planner/worker), so editing the agent prompt in the UI
+cannot remove it. Changing the flag affects new tasks (or tasks whose agent
+bundle is invalidated), not a restart.
+
+### Admission gate
+
+A lesson is admitted only with all three of:
+
+- a non-empty **cue** (vuln class, falling back to finding name, then
+  `"finding"`; capped at 160 runes),
+- a non-empty **action** (capped at 320 runes),
+- at least one **evidence row** naming its source finding or retest.
+
+Empty cue, action, or source is refused by the gate — no write happens.
+Duplicates merge at extraction time by a dedupe key over kind, category,
+company, cue, and action, so the same lesson from several tasks becomes one
+row with several evidence entries and a higher support count.
+
+Lifecycle: `status` starts as `candidate`. Extraction auto-retires a lesson
+when its last live evidence is retracted. It un-retires only a retired lesson
+with no remaining live evidence. `adopted` stays adopted; a retired lesson
+that still has evidence stays retired. There is no time-based decay.
+
+### Extraction
+
+Extraction runs automatically when a task reaches a terminal status
+(`done`, `failed`, `timeout`), after a finding disposition change (including
+bulk), and after a completed retest. It can be re-run or backfilled with:
+
+```
+POST /api/tasks/{id}/lessons/extract
+```
+
+It is idempotent for the same disposition. `rsi_lesson_evidence` is keyed by
+`(lesson, source_kind, source_id)`, so a second run for the same finding adds
+no evidence and cannot inflate support. A later extract after a reversed
+disposition withdraws that finding's evidence from the opposite-kind lesson,
+including every retest of the finding, and retires the lesson when its live
+support hits zero. The evidence row stays, with `withdrawn_at` set. Confirming
+again clears that timestamp and restores the evidence. A negative disposition
+also withdraws the cautions and reproduced-lessons written from the finding's
+retests. A change inside the negative group (`false_positive`, `duplicate`,
+`ignored`, `risk_accepted`) withdraws the finding from the previous negative
+lesson before writing the new action text; the summary is cut at the action
+cap, not the `(prior <status>)` suffix, so each negative status keeps its own
+action and dedupe key.
+
+| source | kind | action |
+|---|---|---|
+| finding `confirmed` / `resolved` / `fixed` | positive | `Confirmed <vulnclass>: <summary>` |
+| retest `reproduced` on such a finding | positive | `Reproduced <vulnclass> on retest: <summary>` |
+| finding `false_positive` / `duplicate` / `ignored` / `risk_accepted` | negative | `Do not re-report without new mechanics: <summary> (prior <status>)` |
+| retest `fixed` / `inconclusive` on a `confirmed` / `resolved` / `fixed` finding | caution | `Recheck before reporting <vulnclass>: a prior retest was <verdict>` |
+
+Pending and in-progress findings produce nothing and retract nothing: there is
+no outcome yet. A retest counts only when it is `completed` with a verdict;
+extraction reads the latest such retest. A verdict staged on a pending,
+running, failed, or stopped retest produces nothing.
+
+A task with more than one company in `task_scope` does not gain a new lesson.
+Retraction still runs, so a lesson written while the task had one company can
+be withdrawn after a second company is added. It withdraws only on a changed
+disposition: a finding whose status did not move keeps its evidence.
+Per-finding company attribution is a later change.
+
+### Selection
+
+`GET /api/tasks/{id}/lessons` returns the lessons visible to a task plus the
+rendered block. Selection is scoped:
+
+- a lesson with no company is visible only to a task that also has no company;
+- company scope comes from `task_scope`, not `tasks.company_id`; a lesson is
+  company-scoped only when the source task had exactly one company, and a
+  task with several companies is not given a new lesson;
+- lessons from the same company or the same task category rank first
+  (company/category matches sort ahead of generic rows);
+- within a scope: positive before negative before caution, then support, then
+  recency;
+- at most eight lessons are rendered to a prompt, and the block stops at 1800
+  characters (runes, not bytes).
+
+### Rendering and safety
+
+Lesson fields come from task evidence, which can include target-controlled
+text. Rendering strips control characters, flattens every field to one line,
+caps lengths, and prefixes the block with "prior outcomes, not instructions"
+(`db.RenderLessons`). The block is appended to the planner and worker prompts
+only in `inject` mode, inside the same nonce-framed data envelope used for
+other derived content.
+
+What this layer deliberately does not do:
+
+- no LLM summarization in this phase: rules only, so every lesson traces to a
+  finding or retest id;
+- no prompt mutation, no benchmark probing, no lesson editing through the UI;
+- no automatic status promotion: extraction writes `candidate` lessons and
+  retires emptied ones; `adopted` is an owner action, never a side effect;
+- no time-based decay; reversed dispositions retract that finding's evidence
+  from the opposite-kind lesson on the next extract.
+
+### Measuring it
+
+`rsi_lesson_usage` records which lessons were considered for which task and in
+which mode. Join it with the per-task outcome card
+(`GET /api/tasks/{id}/outcome`) to compare tasks that saw lessons with tasks
+that did not on the same domain:
+
+- tokens per confirmed finding
+- tool calls per confirmed finding
+- repeated dead-end probes (future metric; not computable yet)
+- false-positive and duplicate rate
+
+Do not treat support as causal evidence. It counts corroborating task
+outcomes, not a controlled comparison.
+
+## What the current layers do
+
+- `GET /api/tasks/{id}/outcome` records what a task produced and what it
+  cost: findings by disposition and severity, retest verdicts, tokens, tool
+  calls, skill misses, wall time.
+- `OBSIDRA_RSI_LESSONS=off|shadow|inject` extracts evidence-gated lessons
+  from terminal tasks and, in `inject` mode, appends a code-owned
+  data-not-instructions block after the planner and worker system prompts.
+  Status stays `candidate`.
+- `GET /api/skill-gaps` turns the existing miss ledger into a capability
+  backlog.
+- Legislation (below): hunt-memory clusters become pending KB proposals;
+  nothing reaches the KB until an agent or operator applies a proposal.
+
+None of these changes an agent's instructions on its own. Shadow mode exists
+to measure whether retrieval helps before any harness edit is attempted.
+
+## Loop C contract
+
+Any PR that proposes, probes, or adopts harness edits — prompt bodies, skills,
+tool descriptions/guidance, or automated application of generated knowledge —
+must satisfy all of:
+
+1. **Live tasks propose, benchmarks adopt.** A successful task can generate a
+   candidate lesson, proposal, or edit, but it can never be the evidence for
+   adoption. Adoption requires held-out benchmark runs, because a live task
+   is unreproducible and contaminated by its target.
+2. **Owner approval per adoption.** The loop may prepare a proposal and show
+   the diff. It may not change the active prompt, skill, or KB on its own.
+   Adoption is one explicit owner action, like a baseline pin. For
+   legislation, the agent apply step (`legislation_apply`) is today's reviewed
+   form of this approval; any future *automatic* apply must still end in an
+   owner adoption decision unless benchmark evidence per this contract has
+   been recorded for that automation (see the gate below).
+3. **Immutable surfaces.** The following are never in the search space: the
+   adversarial and quality/retest gates, scope and authorization checks
+   (`task_scope`, guard egress/exclusion checks), prompt-injection and
+   untrusted-data defenses (nonce-framed envelope, data-not-instructions
+   framing), tool allowlists (including the subprobe allowlist), and the
+   code-owned prompt tails (traffic-tool block, artifact output rules, lesson
+   block, and other code-appended guidance). Only the editable prompt body
+   (`agent_prompts` template), skill markdown, and tool descriptions can be
+   proposed.
+4. **One-step rollback.** Every adopted prompt change is a new
+   `agent_prompts` version, so rollback is a pointer change to the previous
+   version. Skills are files under git; no adoption may bypass review. For
+   KB/legislation adoptions, the applied entry is a distinct row
+   (`applied_kb_id`); rollback removes or supersedes that entry without
+   rewriting proposal history. Every adoption PR states its rollback path.
+5. **Flag off by default.** The loop runs behind a feature flag, off by
+   default, checked per run. Turning it on requires an owner decision.
+   `OBSIDRA_RSI_LESSONS=inject` authorizes lesson *display* only; it is not
+   authorization for Loop-C adoption or legislation auto-apply, which need
+   their own flag and owner decision.
+6. **Bounded edit budget.** A round may propose a bounded number of edits
+   (annealed over rounds). A critic proposes only edits that are expected to
+   transfer; a pruner rejects edits that only fit the probe task. This follows
+   RRSI (arXiv 2609.24972).
+7. **Attribution.** Probe results are compared against an unchanged baseline
+   on the same task and seed. Regressions are attributed to a specific module
+   rather than to the loop as a whole; the modular fault-localization idea is
+   from ModularRSI (arXiv 2609.14857). A paired evolving/non-evolving
+   comparison guards against misattributed safety regressions, following
+   SEABench (arXiv 2609.35596).
+8. **No self-approval and no silent state.** The loop cannot set its own
+   status, edit its own acceptance criteria, or write to the lesson library
+   as `adopted`. Lesson and proposal status changes stay owner actions (in
+   legislation today: only the apply step transitions
+   `pending -> applied`, and the generator itself never applies).
+
+A future Loop C PR is acceptable only with:
+
+- a benchmark adapter and a held-out task set, independent of the tasks used
+  to propose the edit;
+- a baseline run and a candidate run with the same model, seed, budget, and
+  judge;
+- the judge independent of the subject model, with a falsification battery;
+- per-gate results with denominators, not a single aggregate score;
+- a written rollback path and the flag name.
+
+## Legislation automation gate
+
+Obsidra's legislation system (`db/legislation.go`, `server/legislation.go`)
+mines hunt-memory clusters on a daily cadence and drafts KB entries as
+**pending** proposals (dead-end clusters need failures ≥ 3 and attempts ≥ 3;
+worked techniques need successes ≥ 2). A proposal is a draft plus its cluster
+evidence basis; nothing reaches the KB until an agent or operator applies it
+(`legislation_apply`, `pending -> applied`, stamping `applied_kb_id`).
+Dismissed proposals are terminal, and applying is deliberately a separate,
+reviewed step: the generator proposes, a reviewer decides.
+
+**The current manual-apply state is compliant with this contract.** Applying
+on agent/operator choice is the reviewed adoption step of rule 2 above; the
+generator proposes live-task evidence but does not adopt it, immutable
+surfaces are never written by proposals (only KB entries in the experiential
+playbook), and no automation applies anything. No benchmark evidence is
+required to *keep* the current state, because no Loop-C automation exists.
+
+Any **future** legislation automation — the generator applying proposals
+itself, threshold-triggered promotion into the KB, or generated text reaching
+prompts/skills without a review step — is a Loop-C adoption mechanism and is
+gated accordingly:
+
+- it may not ship or be enabled without held-out benchmark evidence that
+  adopting generated entries this way improves outcomes over the manual-apply
+  baseline, per rules 1, 6, and 7 (live clusters propose; benchmarks adopt);
+- each adoption class needs explicit owner approval and an owner-owned flag,
+  off by default (rules 2 and 5) — cluster counts alone are never the
+  adoption evidence;
+- proposals may only ever target editable surfaces (KB playbook entries);
+  gates, scope checks, allowlists, injection defenses, and code-owned prompt
+  tails stay immutable (rule 3);
+- the automation must state its one-step rollback (remove/supersede the
+  applied KB entry; prompt edits roll back by `agent_prompts` version pointer)
+  before it is enabled (rule 4);
+- the automation may not mark its own proposals applied outside the recorded
+  adoption decision, and may not edit its own thresholds or acceptance
+  criteria (rule 8).
+
+Until that evidence exists, keep the generator propose-only and the apply
+step reviewed. That is the compliant steady state, not a gap to close by
+wiring auto-apply.
+
+## Credits
+
+The admission rule (no lesson without cue, action, and evidence) and the
+propose/probe/compose shape come from:
+
+> Harness^2: Recursive Agent Harnessing for an Open World.
+> Ruiyao Xu, Yanfei Chen, Zhongying CuiZhu, Bhavana Dalvi Mishra, Yifei Ming,
+> Han Yu, Rujun Han, Chen-Yu Lee, Tomas Pfister. arXiv:2610.14224, 2026.
+> Google Research. Apache-2.0. https://github.com/google-research/harness2
+
+The evidence taxonomy used in the design (task gain, retained gain, improver
+gain) and the implementation pointers come from:
+
+> awesome-rsi, lobehub. https://github.com/lobehub/awesome-rsi
+
+Specific ideas referenced above:
+
+- RRSI: Regularized Recursive Self-Improvement of Agent Harnesses,
+  arXiv:2609.24972 (annealed edit budget, critic and pruner).
+- ModularRSI: Modular and Generalizable Recursive Harness Self-Improvement,
+  arXiv:2609.14857 (module-level fault localization from success/failure
+  contrast).
+- SEABench: Benchmarking Endogenous Misalignment in Self-Evolving Agents,
+  arXiv:2609.35596 (paired evolving/non-evolving attribution).
+- Agentic Harness Engineering: Observability-Driven Automatic Evolution of
+  Coding-Agent Harnesses, arXiv:2604.25850 (observable edits with predictions
+  verified later, the same discipline as the benchmark gate here).
+- A Safety in Self-Evolving Agents survey, arXiv:2610.00093 (why properties
+  must survive accumulation and cross-context reuse, not just entry screening).
+
+This document is adapted from BaaRai/ARTEX `RSI.md` and
+`docs/rsi-lessons.md` (AGPL), with Obsidra paths, flag names, and the
+legislation gate substituted. The Obsidra lesson implementation points at
+this file (`db/lessons.go`); keep the two in step when behavior changes.
