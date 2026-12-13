@@ -16,9 +16,18 @@ import (
 
 // BlockedIP reports whether ip must not be reached, with a short reason.
 func BlockedIP(ip net.IP) (string, bool) {
-	switch {
-	case ip == nil:
+	if ip == nil {
 		return "", false
+	}
+	// Management-overlay and transition-mechanism forms are checked before the
+	// generic cases below: fd7a:115c:a1e0::/48 is ULA, so IsPrivate would claim
+	// it as an ordinary private address a task scope may open, and a NAT64/6to4
+	// spelling of a blocked IPv4 address is global-unicast IPv6 that no case
+	// below matches at all. Both must stay hard blocks (see blockedEmbeddedIP).
+	if reason, blocked := blockedEmbeddedIP(ip); blocked {
+		return reason, true
+	}
+	switch {
 	case ip.IsUnspecified():
 		return "unspecified address", true
 	case ip.IsLoopback():
@@ -49,6 +58,72 @@ func BlockedIP(ip net.IP) (string, bool) {
 	return "", false
 }
 
+// blockedEmbeddedIP refuses the IPv6 spellings of addresses BlockedIP already
+// refuses in IPv4 (folded in from ARTEX's managementnet deny set), plus the
+// Tailscale management overlay itself:
+//
+//   - fd7a:115c:a1e0::/48 (Tailscale's ULA allocation) — management overlay,
+//     never a diffuse lab target, so it is not scope-exemptible private space.
+//   - NAT64 well-known prefix 64:ff9b::/96 (RFC 6052): the low 32 bits are the
+//     IPv4 address a NAT64 gateway would connect to.
+//   - 6to4 2002::/16 (RFC 3056): bits 16-48 are the embedded IPv4 address.
+//
+// An embedding is refused exactly when the embedded IPv4 address is itself
+// blocked (private, loopback, link-local, CGNAT, a metadata literal, ...),
+// and allowed when it is public — a NAT64 address for a public IPv4 is a
+// legitimate destination. The reason names the embedding ("NAT64-embedded
+// …"), never bare "private address", so CheckURLScoped's scope allowance
+// cannot open a wrapped form: whatever a dutyholder declared in scope, the
+// wrapped spelling stays refused, matching ARTEX's unconditional
+// management-network never-list. This also covers the metadata endpoint
+// 100.100.100.200 in NAT64/6to4/IPv4-mapped dress: the embedded check reaches
+// the CGNAT block that contains it.
+func blockedEmbeddedIP(ip net.IP) (string, bool) {
+	if ip.To4() != nil {
+		return "", false // IPv4 (incl. ::ffff:a.b.c.d): no embedding to unwrap
+	}
+	b := ip.To16()
+	if b == nil {
+		return "", false
+	}
+	// Tailscale fd7a:115c:a1e0::/48.
+	if b[0] == 0xfd && b[1] == 0x7a && b[2] == 0x11 && b[3] == 0x5c && b[4] == 0xa1 && b[5] == 0xe0 {
+		return "Tailscale management address", true
+	}
+	embedded := func(v4 net.IP) (string, bool) {
+		if reason, blocked := BlockedIP(v4); blocked {
+			return reason, true
+		}
+		return "", false
+	}
+	// NAT64 well-known prefix 64:ff9b::/96: bytes 4-11 zero, IPv4 in 12-15.
+	if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
+		b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 {
+		if reason, blocked := embedded(net.IPv4(b[12], b[13], b[14], b[15])); blocked {
+			return "NAT64-embedded " + reason, true
+		}
+		return "", false
+	}
+	// 6to4 2002::/16: IPv4 in bytes 2-5.
+	if b[0] == 0x20 && b[1] == 0x02 {
+		if reason, blocked := embedded(net.IPv4(b[2], b[3], b[4], b[5])); blocked {
+			return "6to4-embedded " + reason, true
+		}
+	}
+	return "", false
+}
+
+// stripIPZone drops an IPv6 zone suffix ("fd7a:115c:a1e0::42%eth0"): zones
+// name a local interface, they do not change which address is meant, and
+// net.ParseIP rejects the zoned spelling outright — which would read as
+// "not an IP" and skip the literal checks.
+func stripIPZone(host string) string {
+	if i := strings.IndexByte(host, '%'); i >= 0 {
+		return host[:i]
+	}
+	return host
+}
+
 // BlockedHost checks a literal host/IP or the special name localhost.
 func BlockedHost(host string) (string, bool) {
 	host = strings.TrimSpace(strings.ToLower(host))
@@ -60,7 +135,7 @@ func BlockedHost(host string) (string, bool) {
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return "localhost", true
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if ip := net.ParseIP(stripIPZone(host)); ip != nil {
 		return BlockedIP(ip)
 	}
 	// Browsers, curl and getaddrinfo all accept inet_aton aliases - 2130706433,
@@ -238,7 +313,8 @@ func ValidatingDialContext(d *net.Dialer) func(ctx context.Context, network, add
 }
 
 // CheckURLScoped is CheckURL with an explicit task-scope allowance. The hard blocks
-// (loopback, link-local, multicast, unspecified, carrier-grade NAT and metadata) stay
+// (loopback, link-local, multicast, unspecified, carrier-grade NAT, Tailscale
+// management space, NAT64/6to4-embedded blocked addresses and metadata) stay
 // unconditional: an authorized lab target is private-network, but it is never the
 // console, the proxy, the database or a metadata service. A private address is allowed
 // only when the host is named in the task scope or the address falls inside a declared
@@ -274,7 +350,7 @@ func CheckURLScoped(raw string, allowHost func(string) bool, allowNets []*net.IP
 		}
 		return fmt.Errorf("refusing to reach %s: it resolves to %s (%s)", host, addr, reason)
 	}
-	if ip := net.ParseIP(host); ip != nil {
+	if ip := net.ParseIP(stripIPZone(host)); ip != nil {
 		return checkAddr(ip)
 	}
 	if ip, ok := parseLegacyIPv4(host); ok {

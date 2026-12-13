@@ -1,6 +1,7 @@
 package netguard
 
 import (
+	"net"
 	"strings"
 	"testing"
 )
@@ -116,6 +117,76 @@ func TestBlockedHostParsesInetAtonAliases(t *testing.T) {
 	for _, host := range []string{"example.com", "93.184.216.34"} {
 		if reason, blocked := BlockedHost(host); blocked {
 			t.Fatalf("BlockedHost(%q) = blocked (%s), want allowed", host, reason)
+		}
+	}
+}
+
+// TestBlockedManagementOverlayForms: the ARTEX managementnet deny set folded
+// into BlockedIP/BlockedHost — plain CGNAT (incl. the 100.100.100.200 metadata
+// endpoint inside it), the Tailscale overlay fd7a:115c:a1e0::/48, and the
+// NAT64 (64:ff9b::/96) / 6to4 (2002::/16) spellings of a blocked IPv4 address.
+// An embedding of a PUBLIC IPv4 address stays allowed.
+func TestBlockedManagementOverlayForms(t *testing.T) {
+	blocked := []string{
+		// Plain CGNAT and the metadata endpoint inside it.
+		"100.64.0.1", "100.127.255.255", "100.100.100.200", "::ffff:100.100.100.200",
+		// Tailscale management overlay, incl. a zoned spelling.
+		"fd7a:115c:a1e0::42", "fd7a:115c:a1e0:ffff:ffff:ffff:ffff:ffff", "fd7a:115c:a1e0::42%eth0",
+		// NAT64-wrapped metadata / CGNAT / loopback / private / link-local.
+		"64:ff9b::6464:64c8", // 100.100.100.200 metadata
+		"64:ff9b::6440:2a",   // 100.64.0.42 CGNAT
+		"64:ff9b::7f00:1",    // 127.0.0.1 loopback
+		"64:ff9b::a00:1",     // 10.0.0.1 private
+		"64:ff9b::a9fe:a9fe", // 169.254.169.254 link-local metadata
+		// 6to4-wrapped metadata / CGNAT / loopback / private.
+		"2002:6464:64c8::1", // 100.100.100.200 metadata
+		"2002:6440:2a::1",   // 100.64.0.42 CGNAT
+		"2002:7f00:1::1",    // 127.0.0.1 loopback
+		"2002:a00:1::1",     // 10.0.0.1 private
+	}
+	for _, host := range blocked {
+		if reason, is := BlockedHost(host); !is {
+			t.Errorf("BlockedHost(%q) = allowed (%s), want blocked", host, reason)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if reason, is := BlockedIP(ip); !is {
+				t.Errorf("BlockedIP(%s) = allowed (%s), want blocked", host, reason)
+			}
+		}
+	}
+	allowed := []string{
+		"100.63.255.255", "100.128.0.0", // CGNAT boundaries
+		"64:ff9b::808:808",     // NAT64 of public 8.8.8.8
+		"64:ff9b::643f:ffff",   // NAT64 of 100.63.255.255 (below CGNAT)
+		"64:ff9b::6480:0",      // NAT64 of 100.128.0.0 (above CGNAT)
+		"2002:808:808::1",      // 6to4 of public 8.8.8.8
+		"2002:643f:ffff::1",    // 6to4 of 100.63.255.255
+		"2606:4700:4700::1111", // ordinary public IPv6
+	}
+	for _, host := range allowed {
+		if reason, is := BlockedHost(host); is {
+			t.Errorf("BlockedHost(%q) = blocked (%s), want allowed", host, reason)
+		}
+		if ip := net.ParseIP(host); ip != nil {
+			if reason, is := BlockedIP(ip); is {
+				t.Errorf("BlockedIP(%s) = blocked (%s), want allowed", host, reason)
+			}
+		}
+	}
+
+	// Reasons: the overlay and embedding forms must not masquerade as bare
+	// "private address" — that is the one reason CheckURLScoped may exempt by
+	// scope, and these forms stay hard blocks there.
+	for host, want := range map[string]string{
+		"fd7a:115c:a1e0::42": "Tailscale management address",
+		"64:ff9b::6464:64c8": "NAT64-embedded carrier-grade NAT address",
+		"64:ff9b::a00:1":     "NAT64-embedded private address",
+		"2002:7f00:1::1":     "6to4-embedded loopback address",
+		"100.100.100.200":    "carrier-grade NAT address",
+		"fd7a:115c:a1e1::42": "private address", // ULA neighbour: only the /48 is Tailscale
+	} {
+		if reason, is := BlockedHost(host); !is || reason != want {
+			t.Errorf("BlockedHost(%q) = (%q, %v), want (%q, true)", host, reason, is, want)
 		}
 	}
 }

@@ -216,12 +216,18 @@ func newFetchTransportClient(cfg WebFetchConfig) *http.Client {
 
 // blockedFetchIP mirrors obsidra/netguard.BlockedIP categories (the SDK module
 // cannot import the parent module): unspecified, loopback, link-local,
-// multicast, RFC1918 private, 0/8, CGNAT 100.64/10, and the Azure wire-server
-// / IETF protocol-assignment metadata literals.
+// multicast, RFC1918 private, 0/8, CGNAT 100.64/10, the Azure wire-server
+// / IETF protocol-assignment metadata literals, the Tailscale management
+// overlay fd7a:115c:a1e0::/48, and NAT64 (64:ff9b::/96) / 6to4 (2002::/16)
+// spellings of any blocked IPv4 address (incl. 100.100.100.200 metadata).
 func blockedFetchIP(ip net.IP) (string, bool) {
-	switch {
-	case ip == nil:
+	if ip == nil {
 		return "", false
+	}
+	if reason, blocked := blockedEmbeddedFetchIP(ip); blocked {
+		return reason, true
+	}
+	switch {
 	case ip.IsUnspecified():
 		return "unspecified address", true
 	case ip.IsLoopback():
@@ -244,6 +250,42 @@ func blockedFetchIP(ip net.IP) (string, bool) {
 			return "cloud metadata endpoint (Azure wire server)", true
 		case v4[0] == 192 && v4[1] == 0 && v4[2] == 0 && v4[3] == 192:
 			return "IETF protocol assignment address", true
+		}
+	}
+	return "", false
+}
+
+// blockedEmbeddedFetchIP is the SDK mirror of netguard.blockedEmbeddedIP:
+// Tailscale fd7a:115c:a1e0::/48, and NAT64 64:ff9b::/96 / 6to4 2002::/16 forms
+// whose embedded IPv4 address blockedFetchIP refuses. A public embedded
+// address stays allowed.
+func blockedEmbeddedFetchIP(ip net.IP) (string, bool) {
+	if ip.To4() != nil {
+		return "", false
+	}
+	b := ip.To16()
+	if b == nil {
+		return "", false
+	}
+	if b[0] == 0xfd && b[1] == 0x7a && b[2] == 0x11 && b[3] == 0x5c && b[4] == 0xa1 && b[5] == 0xe0 {
+		return "Tailscale management address", true
+	}
+	embedded := func(v4 net.IP) (string, bool) {
+		if reason, blocked := blockedFetchIP(v4); blocked {
+			return reason, true
+		}
+		return "", false
+	}
+	if b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xff && b[3] == 0x9b &&
+		b[4] == 0 && b[5] == 0 && b[6] == 0 && b[7] == 0 && b[8] == 0 && b[9] == 0 && b[10] == 0 && b[11] == 0 {
+		if reason, blocked := embedded(net.IPv4(b[12], b[13], b[14], b[15])); blocked {
+			return "NAT64-embedded " + reason, true
+		}
+		return "", false
+	}
+	if b[0] == 0x20 && b[1] == 0x02 {
+		if reason, blocked := embedded(net.IPv4(b[2], b[3], b[4], b[5])); blocked {
+			return "6to4-embedded " + reason, true
 		}
 	}
 	return "", false
