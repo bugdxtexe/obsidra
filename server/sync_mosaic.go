@@ -201,22 +201,6 @@ func (s *Server) syncMSTargets(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 502, "parsing the target list failed: "+err.Error())
 		return
 	}
-	// Enrich with verified-host counts (the workbench shows asset
-	// counts per project; the mosaic workbench mirrors that column).
-	for _, t := range targets {
-		root, _ := t["root"].(string)
-		if root == "" {
-			continue
-		}
-		if htext, herr := cl.Call(ctx, "list_verified_hosts", map[string]any{"target_root": root, "limit": 1}); herr == nil {
-			var env struct {
-				Total int `json:"total"`
-			}
-			if json.Unmarshal([]byte(htext), &env) == nil {
-				t["verified"] = env.Total
-			}
-		}
-	}
 	writeJSON(w, 200, map[string]any{"targets": targets})
 }
 
