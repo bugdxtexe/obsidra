@@ -350,13 +350,14 @@ WHERE e.source_kind='dreamer' AND e.source_id=$1 AND e.withdrawn_at IS NULL`, ro
 
 // Default-on must claim for a task that never had a settings save: the claim
 // self-provisions task_dreamer_state instead of requiring an opt-in write.
+// The fixture task's DB status stays 'created' (engine running state is
+// in-memory in Obsidra; DB status only moves to terminal states), so this
+// also pins the v58 gate: claim/publish key on NOT-terminal, not DB
+// status='running'.
 func TestDreamerDefaultOnClaimsWithoutSettingsSave(t *testing.T) {
 	d, task := dreamerTestTask(t)
 	ctx := context.Background()
 	if _, err := d.Exploration(task.ExplorationID).AppendActivity(Activity{Kind: "tool_result", Summary: "one record"}); err != nil {
-		t.Fatal(err)
-	}
-	if err := d.SetStatus(task.ID, "running"); err != nil {
 		t.Fatal(err)
 	}
 	var before int64

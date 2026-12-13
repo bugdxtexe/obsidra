@@ -2607,9 +2607,9 @@ DROP TRIGGER IF EXISTS invalidate_dreamer_lease ON tasks;
 CREATE TRIGGER invalidate_dreamer_lease
 AFTER UPDATE OF paused, queued, status, deleted_at, archived_at ON tasks
 FOR EACH ROW WHEN (
-    OLD.status = 'running' AND NOT OLD.paused AND NOT OLD.queued
+    OLD.status NOT IN ('done','failed','timeout') AND NOT OLD.paused AND NOT OLD.queued
     AND OLD.deleted_at IS NULL AND OLD.archived_at IS NULL
-    AND (NEW.paused OR NEW.queued OR NEW.status <> 'running'
+    AND (NEW.paused OR NEW.queued OR NEW.status IN ('done','failed','timeout')
          OR NEW.deleted_at IS NOT NULL OR NEW.archived_at IS NOT NULL)
 )
 EXECUTE FUNCTION invalidate_dreamer_lease();
