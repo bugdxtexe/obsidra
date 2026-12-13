@@ -135,8 +135,11 @@ func (s *Server) runDreamerPass(parent context.Context, t *Task, claim db.Dreame
 		code = "model_unavailable"
 		return
 	}
-	// Optional consolidation never multiplies a pass through provider retries.
-	cfg.Retry = agent.RetryConfig{ConnectAttempts: -1, EmptyAttempts: -1, StreamAttempts: -1}
+	// Bounded provider retries stay ON (SDK defaults): the dreamer provider
+	// is a private instance whose rate limiter is not shared with the pool,
+	// so on seat-capped gateways (2 concurrent) an unretried burst 429s every
+	// pass while planner/workers hold the seat. The 2-minute pass context
+	// still bounds the whole attempt; pass-level single-shot semantics hold.
 	cfg.MaxTokens = 8192
 	claim.Model, claim.ModelRevision = profile, revision
 	engineOK := func() bool {
