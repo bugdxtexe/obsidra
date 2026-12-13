@@ -84,7 +84,10 @@ func (s *Server) runDreamer(ctx context.Context) {
 
 func (s *Server) dreamerTaskActive(t *Task) bool {
 	l := t.lifecycleSnapshot()
-	if l.Status != "running" || l.Paused || l.Queued || s.engine == nil {
+	// NOTE: t.Status is never "running" in memory (engine run state lives in
+	// the engine started-set; DB status stays 'created' until terminal), so
+	// the gate must key on engine state, not the lifecycle status string.
+	if l.Paused || l.Queued || s.engine == nil {
 		return false
 	}
 	return s.engine.Started(t.ID) && !s.engine.IsPaused(t.ID) && !s.engine.IsDeleting(t.ID) && !s.engine.isSettling(t.ID)
