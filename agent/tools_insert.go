@@ -458,6 +458,9 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.insertAssets(), t.listAssets(),
 		// scanner artifact ingest: structured parsers write assets/facts directly.
 		t.ingestNmapXML(), t.ingestNucleiJSONL(), t.ingestSARIF(), t.ingestLockfiles(), t.ingestFFUFJSON(), t.ingestSubfinderText(),
+		// bbot output by path: in-scope assets via insert_assets, the rest as
+		// third_party_intel facts (never auto-scoped). Worker only, as in ARTEX.
+		t.ingestBbot(),
 		// search_all_worker_traces: no need to know intent_id first; pull matching steps globally by keyword;
 		// get_worker_trace: after locking onto one work, list its steps / search in place / fetch full content.
 		t.searchAllWorkerTraces(), t.getWorkerTrace(),
@@ -475,6 +478,12 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// record reusable primitives/tokens/gates and mid-chain handovers directly.
 		t.canonicalSurfaceMatrix(), t.proposeHypothesis(), t.recordCapability(), t.recordChainCheckpoint(),
 		t.knowledgeLookup(),
+		// ghidra_*: optional static binary analysis sidecar (OBSIDRA_GHIDRA_URL).
+		// Kept in this list for DB catalog seeding; the worker composition drops
+		// them at runtime when the sidecar is not configured
+		// (DropUnconfiguredGhidraTools, mirroring DropCoverageTools).
+		t.ghidraStatus(), t.ghidraAnalyze(), t.ghidraJob(),
+		t.ghidraFunctions(), t.ghidraDecompile(), t.ghidraStrings(), t.ghidraAttackSurface(),
 	}
 	if t.visionAnalyze != nil {
 		// analyze_image: read a screenshot this run captured, via the separate vision lane.
