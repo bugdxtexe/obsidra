@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <style>
+      body { font: 13px system-ui, sans-serif; width: 340px; margin: 0; padding: 12px; }
+      h1 { font-size: 14px; margin: 0 0 4px; }
+      label { display: block; margin: 8px 0 2px; color: #444; }
+      label.row { display: flex; align-items: center; gap: 8px; }
+      input, select { width: 100%; box-sizing: border-box; padding: 5px; font: inherit; }
+      input[type="checkbox"] { width: auto; }
+      button { margin-top: 10px; padding: 6px 12px; cursor: pointer; font: inherit; }
+      #start { background: #1d4ed8; color: #fff; border: 0; border-radius: 4px; }
+      #stop { background: #eee; border: 1px solid #ccc; border-radius: 4px; }
+      #status { margin-top: 10px; line-height: 1.5; color: #333; white-space: pre-wrap; }
+      #error { color: #b91c1c; white-space: pre-wrap; }
+      .muted { color: #777; font-size: 11px; margin-top: 10px; line-height: 1.5; }
+      .warn { color: #b45309; font-size: 11px; margin-top: 6px; line-height: 1.5; }
+    </style>
+  </head>
+  <body>
+    <h1>Obsidra continuous capture</h1>
+    <p class="muted">
+      Captures the active tab's text requests/responses into the task below as imported
+      evidence. The DevTools panel keeps working as before; this mode needs no DevTools.
+    </p>
+
+    <label for="base">Obsidra URL</label>
+    <input id="base" type="url" placeholder="https://obsidra.example" />
+    <label for="token">Access token</label>
+    <input id="token" type="password" placeholder="paste the token your browser uses" />
+    <label for="task">Task</label>
+    <select id="task"><option value="">load tasks first</option></select>
+    <button id="load" type="button">Load tasks</button>
+
+    <label class="row"><input id="identity" type="checkbox" /> <span>Include cookie and authorization headers</span></label>
+    <label class="row"><input id="tokenparams" type="checkbox" /> <span>Include token / access_token URL and body parameters</span></label>
+
+    <div>
+      <button id="save" type="button">Save settings</button>
+      <button id="start" type="button">Start capture</button>
+      <button id="stop" type="button">Stop</button>
+      <button id="flush" type="button">Flush now</button>
+    </div>
+
+    <div id="status"></div>
+    <div id="error"></div>
+
+    <p class="muted">
+      Privacy, same as the DevTools panel: cookie, Set-Cookie, Authorization, X-Api-Key,
+      X-Auth-Token and Proxy-Authorization headers are dropped from both sides, and
+      token/access_token parameters are stripped from the URL and JSON/form bodies —
+      applied before anything is queued or sent. Tick an Include box only when the
+      evidence needs the authenticated form; Obsidra stores what you send. Binary
+      bodies (images, fonts, audio, video) are skipped and text bodies are truncated
+      at 256 KiB. One tab at a time; Stop flushes the queue.
+    </p>
+    <p class="warn">
+      Chrome shows a “debugging this browser” banner while capture runs, and opening
+      DevTools on the tab ends the capture. Settings — token included — are stored in
+      this browser profile; use a profile you are comfortable keeping a token in.
+    </p>
+
+    <script src="lib.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -4,17 +4,11 @@
 // sent again from here: the capture is evidence, the worker decides what to test.
 
 const MAX_REQUESTS = 200;
-// Headers that carry the operator's own credentials. They are dropped from both sides by
-// default: a request Cookie or Authorization header, and a response Set-Cookie, which is a
-// live session token just as much as the request side is.
-const IDENTITY_HEADERS = new Set([
-  "cookie",
-  "set-cookie",
-  "authorization",
-  "proxy-authorization",
-  "x-api-key",
-  "x-auth-token",
-]);
+// Headers that carry the operator's own credentials (cookie, set-cookie,
+// authorization, proxy-authorization, x-api-key, x-auth-token) are dropped
+// from both sides by default — the canonical list and the drop itself live
+// in lib.js (withoutIdentityHeaders) so the panel and continuous capture
+// can never drift apart.
 
 const el = (id) => document.getElementById(id);
 const state = { requests: [], selected: -1 };
@@ -63,14 +57,10 @@ function headerMap(headers) {
   return out;
 }
 
-function withoutIdentity(headers) {
-  const out = {};
-  for (const [name, value] of Object.entries(headers)) {
-    if (IDENTITY_HEADERS.has(name.toLowerCase())) continue;
-    out[name] = value;
-  }
-  return out;
-}
+// withoutIdentity(headers) is now lib.withoutIdentityHeaders (see lib.js);
+// importSelected only runs when lib loaded (checkedBase fails closed), so
+// reaching it without the library is impossible — and would fail loudly
+// rather than send identity headers unstripped.
 
 function bodyText(request) {
   const text = request?.postData?.text;
@@ -182,8 +172,8 @@ async function importSelected() {
     return;
   }
   const includeIdentity = el("identity").checked;
-  const requestHeaders = includeIdentity ? entry.request.headers : withoutIdentity(entry.request.headers);
-  const responseHeaders = includeIdentity ? entry.response.headers : withoutIdentity(entry.response.headers);
+  const requestHeaders = includeIdentity ? entry.request.headers : lib.withoutIdentityHeaders(entry.request.headers);
+  const responseHeaders = includeIdentity ? entry.response.headers : lib.withoutIdentityHeaders(entry.response.headers);
   // Token-bearing URL/body params are stripped by default (FE-13) — the
   // checkbox is an explicit opt-in for the rare case the evidence needs them.
   let url = entry.request.url;

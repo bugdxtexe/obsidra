@@ -1,9 +1,11 @@
 {
   "manifest_version": 3,
   "name": "Obsidra capture",
-  "version": "1.0.0",
-  "description": "Send a request you captured in DevTools to Obsidra as evidence, with identity headers left behind.",
+  "version": "1.1.0",
+  "description": "Send captures from your own browser to Obsidra as evidence: pick one in DevTools, or record the active tab continuously — with identity headers left behind by default.",
   "devtools_page": "devtools.html",
-  "permissions": ["storage"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "Obsidra capture — continuous capture" },
+  "permissions": ["debugger", "storage"],
   "host_permissions": ["http://*/*", "https://*/*"]
 }
