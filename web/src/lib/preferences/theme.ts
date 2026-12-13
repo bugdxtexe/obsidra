@@ -20,27 +20,27 @@ export const THEME_PRESET_OPTIONS = [
     },
   },
   {
-    label: "Brutalist",
+    label: "Concrete",
     value: "brutalist",
     primary: {
-      light: "oklch(0.6489 0.237 26.9728)",
-      dark: "oklch(0.7044 0.1872 23.1858)",
+      light: "oklch(0.5413 0.2466 293.01)",
+      dark: "oklch(0.709 0.1592 293.54)",
     },
   },
   {
-    label: "Soft Pop",
+    label: "Signal Light",
     value: "soft-pop",
     primary: {
-      light: "oklch(0.5106 0.2301 276.9656)",
-      dark: "oklch(0.6801 0.1583 276.9349)",
+      light: "oklch(0.4907 0.2412 292.58)",
+      dark: "oklch(0.709 0.1592 293.54)",
     },
   },
   {
-    label: "Tangerine",
+    label: "Ember",
     value: "tangerine",
     primary: {
-      light: "oklch(0.64 0.17 36.44)",
-      dark: "oklch(0.64 0.17 36.44)",
+      light: "oklch(0.5553 0.1455 49)",
+      dark: "oklch(0.7686 0.1647 70.08)",
     },
   },
 ] as const;
