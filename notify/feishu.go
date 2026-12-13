@@ -50,6 +50,8 @@ func (c feishuChannel) Send(ctx context.Context, cfg map[string]any, m Message) 
 	if err := c.Validate(cfg); err != nil {
 		return 0, Permanent(err)
 	}
+	// Chat surface: drop code and mask secrets unconditionally (safetext.go).
+	m = sanitizeMessage(m, channelSecrets(cfg, c), true)
 	card, kept := feishuCard(m)
 	payload := map[string]any{
 		"msg_type": "interactive",

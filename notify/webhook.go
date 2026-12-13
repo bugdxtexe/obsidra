@@ -149,6 +149,10 @@ func (c webhookChannel) Send(ctx context.Context, cfg map[string]any, m Message)
 	// receivers of the "a hit triggers a hook" kind.
 	var payload any
 	if method != http.MethodGet {
+		// Mask-only: the receiver is the operator's own service and code
+		// evidence in the summary is legitimate payload; credentials still
+		// never leave (safetext.go).
+		m = sanitizeMessage(m, channelSecrets(cfg, c), false)
 		body, err := renderWebhookBody(cfgString(cfg, "body_template"), m)
 		if err != nil {
 			return 0, Permanent(err)

@@ -50,6 +50,8 @@ func (c weComChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 	if err := c.Validate(cfg); err != nil {
 		return 0, Permanent(err)
 	}
+	// Chat surface: drop code and mask secrets unconditionally (safetext.go).
+	m = sanitizeMessage(m, channelSecrets(cfg, c), true)
 	// A digest batch can be long (50 items x one line each + prefix) and 4096 bytes is
 	// easily exceeded. Truncating here rather than letting the platform complain: a
 	// rejection loses the entire batch, while truncation at least delivers the first

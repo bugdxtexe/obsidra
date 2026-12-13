@@ -72,6 +72,10 @@ func (c emailChannel) Send(ctx context.Context, cfg map[string]any, m Message) (
 	password := cfgString(cfg, "password")
 	implicitTLS := cfgBool(cfg, "tls")
 
+	// Mask-only: email is an operator-configured report sink, so code evidence
+	// in the summary is legitimate report content and stays; credentials do not
+	// (safetext.go).
+	m = sanitizeMessage(m, channelSecrets(cfg, c), false)
 	msg, err := buildEmailMessage(from, to, m)
 	if err != nil {
 		return 0, Permanent(err)

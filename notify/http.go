@@ -286,7 +286,7 @@ func scrubSnippet(raw []byte, target string) string {
 	s := snippet(raw)
 	for _, secret := range urlCredentialValues(target) {
 		if len(secret) >= 6 {
-			s = strings.ReplaceAll(s, secret, "[redacted]")
+			s = strings.ReplaceAll(s, secret, Redacted)
 		}
 	}
 	return s

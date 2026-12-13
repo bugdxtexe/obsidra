@@ -63,6 +63,8 @@ func (c dingTalkChannel) Send(ctx context.Context, cfg map[string]any, m Message
 		return 0, Permanent(err)
 	}
 
+	// Chat surface: drop code and mask secrets unconditionally (safetext.go).
+	m = sanitizeMessage(m, channelSecrets(cfg, c), true)
 	title := markdownTitle(m)
 	// DingTalk markdown has no documented byte limit, but a protective one is still
 	// applied so an abnormally bloated evidence field cannot blow up the request.

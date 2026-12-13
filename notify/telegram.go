@@ -65,6 +65,8 @@ func (c telegramChannel) Send(ctx context.Context, cfg map[string]any, m Message
 	if err != nil {
 		return 0, Permanent(err)
 	}
+	// Chat surface: drop code and mask secrets unconditionally (safetext.go).
+	m = sanitizeMessage(m, channelSecrets(cfg, c), true)
 	text, kept := telegramHTML(m)
 	payload := map[string]any{
 		"chat_id":                  cfgString(cfg, "chat_id"),
