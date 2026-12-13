@@ -7,7 +7,11 @@ import {
   CheckIcon,
   ChevronDownIcon,
   ChevronRightIcon,
+  CircleCheckIcon,
+  CircleXIcon,
   ClipboardListIcon,
+  ClockIcon,
+  HourglassIcon,
   RefreshCwIcon,
   ShieldAlertIcon,
   XIcon,
@@ -108,11 +112,33 @@ function StatusBadge({ status }: { status: string }) {
     denied: "Denied",
     timeout: "Timed out",
   };
-  let variant: "default" | "destructive" | "secondary" | "outline" = "outline";
-  if (status === "allowed") variant = "default";
-  if (status === "denied") variant = "destructive";
-  if (status === "pending") variant = "secondary";
-  return <Badge variant={variant}>{labels[status] ?? status}</Badge>;
+  // Token tints: signal for allowed, amber for pending, rose for denied.
+  const config: Record<string, { icon: typeof ClockIcon; className: string }> = {
+    pending: {
+      icon: ClockIcon,
+      className: "border-amber-500/35 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+    },
+    allowed: {
+      icon: CircleCheckIcon,
+      className: "border-[var(--signal-line)] bg-[var(--signal-soft)] text-[var(--signal)]",
+    },
+    denied: {
+      icon: CircleXIcon,
+      className: "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300",
+    },
+    timeout: {
+      icon: HourglassIcon,
+      className: "border-border bg-muted/60 text-muted-foreground",
+    },
+  };
+  const entry = config[status];
+  const Icon = entry?.icon;
+  return (
+    <Badge variant="outline" className={entry?.className}>
+      {Icon ? <Icon aria-hidden="true" /> : null}
+      {labels[status] ?? status}
+    </Badge>
+  );
 }
 
 function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; showReason?: boolean }) {
@@ -120,8 +146,8 @@ function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; show
   return (
     <div className="flex min-w-0 flex-col gap-1">
       {source(row) === "model" ? (
-        <Badge variant="outline">
-          <BotIcon />
+        <Badge variant="outline" className="border-[var(--signal-line)] bg-[var(--signal-soft)] text-[var(--signal)]">
+          <BotIcon aria-hidden="true" />
           Model decision
         </Badge>
       ) : (
@@ -360,7 +386,7 @@ export function ApprovalDetail({
 
   return (
     <div className="flex min-w-0 flex-col gap-4 p-3 sm:p-5">
-      <div className="grid min-w-0 gap-5 rounded-xl border bg-muted/20 p-4 lg:grid-cols-2">
+      <div className="grid min-w-0 gap-5 rounded-xl border border-[var(--signal-line)] bg-[var(--signal-soft)]/40 p-4 lg:grid-cols-2">
         <div className="flex min-w-0 flex-col gap-3">
           <CodeBlock
             label={`${current.agent_name || current.conv_agent_key || "Agent"} · tool request`}
@@ -591,7 +617,10 @@ function ApprovalTable({
     });
   }
   return (
-    <Table className="table-fixed" aria-label={label}>
+    <Table
+      className="table-fixed text-[13px] [&_td]:py-1.5 [&_th]:h-8 [&_th]:font-mono [&_th]:text-[10px] [&_th]:uppercase [&_th]:tracking-[0.12em] [&_th]:text-muted-foreground"
+      aria-label={label}
+    >
       <TableHeader>
         <TableRow>
           <TableHead className="w-10">
@@ -633,9 +662,11 @@ function ApprovalTable({
                     {open ? <ChevronDownIcon /> : <ChevronRightIcon />}
                   </Button>
                 </TableCell>
-                <TableCell className="hidden text-muted-foreground sm:table-cell">{row.id}</TableCell>
+                <TableCell className="hidden font-mono text-xs tabular-nums text-muted-foreground sm:table-cell">
+                  {row.id}
+                </TableCell>
                 <TableCell>
-                  <code className="block truncate text-xs">{row.tool_name}</code>
+                  <code className="block truncate font-mono text-xs text-foreground">{row.tool_name}</code>
                 </TableCell>
                 <TableCell className="hidden md:table-cell">
                   <div className="flex flex-col gap-1">
@@ -658,10 +689,10 @@ function ApprovalTable({
                 <TableCell>
                   <StatusBadge status={row.status} />
                 </TableCell>
-                <TableCell className="hidden text-muted-foreground text-xs lg:table-cell">
+                <TableCell className="hidden font-mono text-xs tabular-nums text-muted-foreground lg:table-cell">
                   {fmtTime(row.created_at)}
                 </TableCell>
-                <TableCell className="hidden text-muted-foreground text-xs xl:table-cell">
+                <TableCell className="hidden font-mono text-xs tabular-nums text-muted-foreground xl:table-cell">
                   {fmtTime(row.decided_at)}
                 </TableCell>
               </TableRow>
@@ -822,10 +853,28 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
   return (
     <div className="flex min-w-0 flex-col gap-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <ClipboardListIcon className="size-5 text-muted-foreground" />
-          <h1 className="font-semibold text-xl">{title}</h1>
-          {pending.length ? <Badge variant="secondary">{pending.length} pending</Badge> : null}
+        <div className="flex items-center gap-2.5">
+          <span
+            aria-hidden="true"
+            className="flex size-8 items-center justify-center rounded-lg bg-[var(--signal-soft)] text-[var(--signal)] ring-1 ring-[var(--signal-line)]"
+          >
+            <ClipboardListIcon className="size-4" />
+          </span>
+          <h1 className="text-lg font-semibold tracking-tight">{title}</h1>
+          {pending.length ? (
+            <Badge
+              variant="outline"
+              className="border-amber-500/35 bg-amber-500/10 font-mono tabular-nums text-amber-700 dark:text-amber-300"
+            >
+              <ClockIcon aria-hidden="true" />
+              {pending.length} pending
+            </Badge>
+          ) : null}
+          {total ? (
+            <Badge variant="outline" className="font-mono tabular-nums text-muted-foreground">
+              {total} total
+            </Badge>
+          ) : null}
         </div>
         <Button variant="outline" size="sm" onClick={() => void load(true)} disabled={loading || refreshing}>
           <RefreshCwIcon data-icon="inline-start" className={cn(refreshing && "animate-spin")} />
@@ -903,29 +952,33 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
       ) : null}
       {pending.length ? (
         <section className="overflow-hidden rounded-xl border">
-          <div className="flex items-center gap-2 border-b bg-muted/40 px-4 py-3 font-medium text-sm">
-            <ShieldAlertIcon className="size-4" />
-            Pending ({pending.length})<span className="text-muted-foreground text-xs">Expand to allow or deny</span>
+          <div className="flex items-center gap-2 border-b bg-amber-500/[0.06] px-4 py-2.5 text-sm font-medium">
+            <ShieldAlertIcon aria-hidden="true" className="size-4 text-amber-600 dark:text-amber-400" />
+            Pending
+            <span className="font-mono text-xs tabular-nums text-muted-foreground">({pending.length})</span>
+            <span className="text-xs font-normal text-muted-foreground">Expand to allow or deny</span>
           </div>
           <ApprovalTable rows={pending} busy={deciding} decide={decide} revision={revision} label="Pending approvals" />
         </section>
       ) : null}
       <section className="overflow-hidden rounded-xl border">
-        <div className="border-b px-4 py-3 font-medium text-sm">
-          {filtered ? "Filtered results" : "All records"} ({total})
+        <div className="flex items-center gap-2 border-b px-4 py-2.5 text-sm font-medium">
+          <ClipboardListIcon aria-hidden="true" className="size-4 text-[var(--signal)]" />
+          {filtered ? "Filtered results" : "All records"}
+          <span className="font-mono text-xs tabular-nums text-muted-foreground">({total})</span>
         </div>
         {loading ? (
           <div className="flex flex-col gap-3 p-4">
-            <Skeleton className="h-10 w-full" />
-            <Skeleton className="h-10 w-full" />
-            <Skeleton className="h-10 w-full" />
+            <Skeleton className="h-9 w-full" />
+            <Skeleton className="h-9 w-full" />
+            <Skeleton className="h-9 w-full" />
           </div>
         ) : null}
         {!loading && !rows.length && !error ? (
-          <Empty>
+          <Empty className="py-8">
             <EmptyHeader>
               <EmptyMedia variant="icon">
-                <ClipboardListIcon />
+                <ClipboardListIcon aria-hidden="true" />
               </EmptyMedia>
               <EmptyTitle>{filtered ? "No approval records match the filters" : "No approval records yet"}</EmptyTitle>
               <EmptyDescription>

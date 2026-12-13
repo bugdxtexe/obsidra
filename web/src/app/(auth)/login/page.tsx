@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 
+import { CircleAlertIcon } from "lucide-react";
 import { useRouter } from "next/navigation";
 
 import { AnimatedWords } from "@/components/fx/animated-words";
@@ -67,7 +68,7 @@ export default function LoginPage() {
     return (
       <AuthShell>
         <div role="status" aria-live="polite" className="flex items-center gap-3">
-          <span aria-hidden="true" className="size-1.5 rounded-full bg-signal" />
+          <span aria-hidden="true" className="live-dot text-signal" />
           <span className="font-mono text-[10px] uppercase leading-none tracking-[0.16em] text-muted-foreground">
             Checking sign-in status
           </span>
@@ -94,7 +95,12 @@ export default function LoginPage() {
               <Label htmlFor="username" className="text-[13px]">
                 Username
               </Label>
-              <Input id="username" value="obsidra" readOnly className="h-11 bg-muted/60 text-muted-foreground" />
+              <Input
+                id="username"
+                value="obsidra"
+                readOnly
+                className="h-11 bg-muted/60 text-muted-foreground focus-visible:border-signal focus-visible:ring-signal/40"
+              />
             </div>
             <div className="space-y-2">
               <Label htmlFor="password" className="text-[13px]">
@@ -108,17 +114,21 @@ export default function LoginPage() {
                 placeholder="Enter your password"
                 autoFocus
                 autoComplete="current-password"
-                className="h-11"
+                className="h-11 bg-card/60 focus-visible:border-signal focus-visible:ring-signal/40"
               />
             </div>
             {error && (
-              <p role="alert" className="text-sm leading-relaxed text-[#b42345] dark:text-destructive">
-                {error}
+              <p
+                role="alert"
+                className="flex items-start gap-2 text-sm leading-relaxed text-[#b42345] dark:text-destructive"
+              >
+                <CircleAlertIcon aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
+                <span>{error}</span>
               </p>
             )}
             <Button
               type="submit"
-              className="h-11 w-full disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100"
+              className="h-11 w-full font-medium disabled:bg-muted disabled:text-muted-foreground disabled:opacity-100"
               style={loading ? { opacity: 1 } : undefined}
               aria-busy={loading}
               disabled={loading || !password}
