@@ -23,7 +23,7 @@ Method: file-level tree diff + mechanism-level code reads on both sides. Verdict
 
 ## Where ARTEX is better (steal candidates, ranked)
 
-### P0 — small, high value, do first
+### P0 — small, high value, do first — **done** (Wave 1; see Execution status)
 
 | # | Steal | ARTEX source | Adaptation |
 |---|---|---|---|
@@ -34,7 +34,7 @@ Method: file-level tree diff + mechanism-level code reads on both sides. Verdict
 | 5 | `llmpolicy/` session-affinity resolver (per-endpoint cache/session headers: TokenHub, OpenRouter, Fireworks, OpenCode `x-opencode-session`, Ark, Huawei; validated custom headers) | `llmpolicy/` (137 lines, no deps) | Replace/augment single manual `SessionHeaderKey`; wire into pool transport. Auto defaults conservative |
 | 6 | Confined skill loader (refuse symlinks escaping skill root; stage verified files) | `server/pathconfine.go:222` | Obsidra calls `skill.LoadDir` directly — symlinked skill can point anywhere panel reads |
 
-### P1 — medium (days each)
+### P1 — medium (days each) — **done** (Waves 1–2; see Execution status)
 
 | # | Steal | Notes |
 |---|---|---|
@@ -51,13 +51,53 @@ Method: file-level tree diff + mechanism-level code reads on both sides. Verdict
 | 17 | **RSI Loop-C governance contract** (benchmark-adopted, never live-task-adopted; owner approval per adoption; immutable surfaces list) | Policy doc only (RSI.md). Obsidra legislation currently applies on agent choice — adopt the benchmark gate for legislation *automation* |
 | 18 | **Decomposer contract strictness (partial)**: log contract violations at error level even when falling back | Keep Obsidra fallback availability; steal the loud failure signal |
 
-### P2 — strategic (week+, only if pursued)
+### P2 — strategic (week+, only if pursued) — **in progress / deferred** (see Execution status)
 
 | # | Steal | Notes |
 |---|---|---|
 | 19 | **Container-per-task sandbox + CaptureChain egress proxy** (`sandbox/` 65 files + runner service + worker/proxy images + helm admission policies) | The one item that changes Obsidra's trust boundary: real netns + DNS-pinned egress + per-task proxy chained to recording MITM. ARTEX fixed ArtexPot *consequences*, not vectors — but its consequence boundary is real; Obsidra's uid-only sandbox is bypassable by any bash child dialing host loopback. Cost: runner service, image upkeep, Docker-Desktop pain (ARTEX's desktop overlay exists for this) |
 | 20 | **Chatbridge full** (Telegram operator console) | Behind #11 SafeText; highest remote-exposure care |
 | 21 | **K8s backend + helm** | Only behind #19; admission-policy chart assumes kube sandbox |
+
+## Execution status
+
+Recorded 2026-12-13; hashes verified via `git log --oneline` (HEAD `819016c`).
+
+**P0 — all done** (#1–#6). **P1 — done** (#7–#18; #11, #12, #17 landed in Wave 1, the rest in Wave 2).
+**P2 — in progress / deferred** (see below).
+
+### Wave 1 — `cd6a144..4e71bfb` (9 commits)
+
+- `cd6a144` feat(sdk): PYTHONPYCACHEPREFIX redirect + git pager/ext guards (ARTEX P0) — #1, #2
+- `10f0e0f` feat(netguard): managementnet deny forms CGNAT/Tailscale/NAT64/6to4 (ARTEX P0) — #3
+- `f7bd8c3` feat(hardening): intercept rule pack + third-party-code-review skill (ARTEX P0) — #4
+- `accd7f8` feat(llm): llmpolicy session-affinity resolver + schema v53 (ARTEX P0) — #5 (Vyas model excluded from pool: 67–86% error)
+- `1082125` feat(server): auth hardening bits + llmpolicy wiring — #12 (+ #5 wiring)
+- `6c67a8d` feat(server): confined skill loader (symlink-escape refusal, ARTEX P0) — #6
+- `19947e8` feat(notify): outbound SafeText sanitization (secrets masked, chat code dropped) — #11
+- `164f230` docs: RSI lessons governance + Loop-C benchmark adoption contract — #17
+- `4e71bfb` fix(skills): mosaic description under clip limit + electron artefacts allowlisted (follow-up fix)
+
+### Wave 2 — `39e1314..819016c` (8 commits)
+
+- `39e1314` feat(egress): noise governor + bot-checkpoint + traffic pace marker (ARTEX P1) — #7
+- `66bedf8` feat(ghidra): sidecar client + agent tools + skill + compose overlay (ARTEX P1) — #8
+- `81b870b` feat(recon): bbot venv in image + confined ingest_bbot tool (ARTEX P1) — #9
+- `dc8a74e` feat(db): random unclaim_token settlement fencing (ARTEX P1) — #13
+- `0ce6c1f` feat(scheduler): timeout fired-set hybrid + egress wiring in customtool/enrich — #14 (+ #7 wiring)
+- `87ea5bc` feat(agent): goalproof verbatim provenance + decomposer loud fallback logging — #15, #18
+- `0ef9209` feat(dreamer): lease-fenced reflection pass + schema v54/v55 (ARTEX P1) — #16
+- `819016c` feat(extension): continuous debugger capture mode onto traffic import (ARTEX P1) — #10
+
+### P2 — in progress / deferred
+
+- #19 sandbox docker core — in progress (lane dispatched).
+- #20 chatbridge full — in progress (lane dispatched; #11 SafeText already done).
+- #21 helm/K8s — **deferred**: the kube backend was not ported in this pass and the chart assumes a kube sandbox backend; revisit only together with a kube backend port.
+
+### Execution finding
+
+- DB `api_key` sealing (`enc:v1`): stored keys are sealed, so raw-SQL inspection shows ciphertext and is misleading — verify keys via the app/decrypt path, not raw SQL.
 
 ## Already ported (do not re-port)
 
