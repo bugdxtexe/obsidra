@@ -177,7 +177,8 @@ func TestDreamerRejectsUnusableCompletion(t *testing.T) {
 		{"relation fields on advice", strings.Replace(dreamerValidResponse, `"kind":"advice"`, `"kind":"advice","from_fact_id":11`, 1), "end_turn"},
 		{"oversized output", strings.Repeat("a", 32*1024+1), "end_turn"},
 		{"oversized text", strings.Replace(dreamerValidResponse, "The log records three omitted entries.", strings.Repeat("a", 1025), 1), "end_turn"},
-		{"too many proposals", `{"proposals":[` + strings.Repeat(`{"kind":"advice","text":"Review","evidence":[{"kind":"fact","id":11,"quote":"Earlier report"}]},`, 6) + `{"kind":"advice","text":"Review","evidence":[{"kind":"fact","id":11,"quote":"Earlier report"}]}]}`, "end_turn"},
+		// "too many proposals" is no longer a rejection: overflow is trimmed
+		// to 6 and still citation-validated (TestDreamerParseToleratesFencesAndTrimsOverflow).
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
@@ -344,5 +345,35 @@ func TestDreamerRateLimitRetriesWithBackoff(t *testing.T) {
 	}}}
 	if _, _, err := d2.Reflect(context.Background(), dreamerSnapshot()); err == nil || calls != 1 {
 		t.Fatalf("non-429 must fail fast: calls=%d err=%v", calls, err)
+	}
+}
+
+func TestDreamerParseToleratesFencesAndTrimsOverflow(t *testing.T) {
+	sources := map[dreamerSourceKey]string{
+		{"activity", 11}: "Report generated; 3 records were omitted.",
+	}
+	simple := `{"proposals":[{"kind":"advice","text":"one two three four five six seven","evidence":[{"kind":"activity","id":11,"quote":"3 records were omitted"}]}]}`
+	fenced := "```json\n" + simple + "\n```"
+	got, err := parseDreamerReview(fenced, sources)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("fenced response: %+v err=%v", got, err)
+	}
+	prose := "Here is my review:\n" + simple + "\nDone."
+	got, err = parseDreamerReview(prose, sources)
+	if err != nil || len(got) != 1 {
+		t.Fatalf("prose-wrapped response: %+v err=%v", got, err)
+	}
+	many := `{"proposals":[` +
+		`{"kind":"advice","text":"one two three four five six seven","evidence":[{"kind":"activity","id":11,"quote":"3 records were omitted"}]},` +
+		`{"kind":"advice","text":"one two three four five six seven","evidence":[{"kind":"activity","id":11,"quote":"3 records were omitted"}]},` +
+		`{"kind":"advice","text":"one two three four five six seven","evidence":[{"kind":"activity","id":11,"quote":"3 records were omitted"}]},` +
+		`{"kind":"advice","text":"one two three four five six seven","evidence":[{"kind":"activity","id":11,"quote":"3 records were omitted"}]},` +
+		`{"kind":"advice","text":"one two three four five six seven","evidence":[{"kind":"activity","id":11,"quote":"3 records were omitted"}]},` +
+		`{"kind":"advice","text":"one two three four five six seven","evidence":[{"kind":"activity","id":11,"quote":"3 records were omitted"}]},` +
+		`{"kind":"advice","text":"one two three four five six seven","evidence":[{"kind":"activity","id":11,"quote":"3 records were omitted"}]},` +
+		`{"kind":"advice","text":"one two three four five six seven","evidence":[{"kind":"activity","id":11,"quote":"3 records were omitted"}]}]}`
+	got, err = parseDreamerReview(many, sources)
+	if err != nil || len(got) != 6 {
+		t.Fatalf("overflow trim: len=%d err=%v", len(got), err)
 	}
 }

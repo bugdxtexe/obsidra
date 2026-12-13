@@ -245,6 +245,14 @@ func parseDreamerReview(text string, sources map[dreamerSourceKey]string) ([]Dre
 	if len(text) > 32*1024 || !utf8.ValidString(text) {
 		return nil, errors.New("dreamer: oversized or invalid response")
 	}
+	// Providers routinely wrap the JSON in markdown fences or surrounding
+	// prose despite instructions (observed live with GLM). Extract the
+	// outermost object; citation validation below remains exact.
+	if i := strings.Index(text, "{"); i >= 0 {
+		if j := strings.LastIndex(text, "}"); j > i {
+			text = text[i : j+1]
+		}
+	}
 	var body struct {
 		Proposals *[]DreamerProposal `json:"proposals"`
 	}
@@ -253,8 +261,11 @@ func parseDreamerReview(text string, sources map[dreamerSourceKey]string) ([]Dre
 	if err := dec.Decode(&body); err != nil {
 		return nil, errors.New("dreamer: invalid response schema")
 	}
-	if err := dec.Decode(new(any)); err != io.EOF || body.Proposals == nil || len(*body.Proposals) > 6 {
-		return nil, errors.New("dreamer: expected one proposals array with at most 6 items")
+	if err := dec.Decode(new(any)); err != io.EOF || body.Proposals == nil {
+		return nil, errors.New("dreamer: expected one proposals array")
+	}
+	if len(*body.Proposals) > 6 {
+		*body.Proposals = (*body.Proposals)[:6]
 	}
 	blindspots := 0
 	for _, proposal := range *body.Proposals {
