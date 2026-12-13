@@ -29,7 +29,7 @@ import { usePreferencesStore } from "@/stores/preferences/preferences-provider";
 const SEGMENTED_GROUP_CLASS =
   "w-full [&_[data-slot=toggle-group-item]]:flex-1 [&_[data-slot=toggle-group-item]]:text-xs [&_[data-slot=toggle-group-item]]:gap-1.5";
 
-/** Group heading: signal accent bar, small-caps label, fading rule — matches the sidebar sections. */
+/** Group heading: signal accent bar, small-caps label, fading rule (matches the sidebar sections). */
 function ControlSection({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="space-y-3 px-4 py-3.5">
