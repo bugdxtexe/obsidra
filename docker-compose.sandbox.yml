@@ -1,0 +1,160 @@
+# Obsidra sandbox overlay (Part B: wired into agent exec + traffic capture).
+#
+# Usage: docker compose -f docker-compose.yml -f docker-compose.sandbox.yml up -d
+# with OBSIDRA_SANDBOX=docker in .env. The base compose file is untouched;
+# without this overlay nothing changes.
+#
+# Rollout gate (deliberate deviation from ARTEX's required-by-default):
+# OBSIDRA_SANDBOX defaults to "off" here and in sandbox.ModeFromEnv. Part B
+# wires agent Bash exec through obsidra-runner (agent/sandbox_exec.go) and
+# the traffic capture dial-back (traffic/capture.go), but the default stays
+# off so existing deployments are byte-identical. Set
+# OBSIDRA_SANDBOX=docker only when deliberately enabling the sandbox
+# deployment (with this overlay applied); the panel then refuses to start
+# tasks while the runner is unreachable instead of running commands locally.
+#
+# Security boundary:
+# - obsidra (panel): holds DB credentials, keys, LLM keys; never mounts
+#   docker.sock (its browser path uses the base compose docker-socket-proxy,
+#   read-only); joins runner-net to reach the runner.
+# - obsidra-runner: ONLY sandbox service mounting /var/run/docker.sock;
+#   listens on :8789 on the internal runner-net only; requires
+#   Authorization: Bearer $OBSIDRA_RUNNER_TOKEN (constant-time checked).
+# - obsidra-worker / obsidra-egress-proxy images: built via compose
+#   (build-only profiles), instantiated per task by obsidra-runner on an
+#   isolated internal network obsidra-task-<id>; workers have no direct
+#   egress and must use the per-task proxy.
+#
+# CaptureChain (Part B wired): the egress proxy checks policy, then dials
+# the recording proxy (panel :8788 on capture-net) with the obsidra-capture
+# marker; the recording proxy dials back through the egress proxy's direct
+# leg (peer IP + marker port), where policy checks and pins again. Direction:
+# egress proxy -> recording proxy (OBSIDRA_CAPTURE_UPSTREAM=obsidra:8788 on
+# the runner), recording proxy -> direct leg (traffic/capture.go). Setting
+# OBSIDRA_CAPTURE_UPSTREAM empty on the runner unchains proxies (they dial
+# targets directly under policy) while the panel ignores markers unless
+# OBSIDRA_SANDBOX=docker.
+#
+# capture-net membership: Compose cannot join a network conditionally per
+# service env, so this overlay ALWAYS joins the panel (obsidra) to
+# capture-net. That is safe: capture-net is internal (no external route),
+# the only other members are the per-task egress proxies the runner creates
+# there, and the panel publishes no port on it (its :8787/:8788 stay on the
+# base compose networks).
+services:
+  obsidra:
+    networks:
+      - runner-net
+      # Part B: the recording proxy (:8788) is the capture-chain upstream the
+      # per-task egress proxies dial. Internal net, panel only serves its
+      # published ports on the base networks (see header).
+      - capture-net
+    depends_on:
+      obsidra-runner:
+        condition: service_healthy
+    environment:
+      OBSIDRA_SANDBOX: ${OBSIDRA_SANDBOX:-off}
+      OBSIDRA_RUNNER_URL: ${OBSIDRA_RUNNER_URL:-http://obsidra-runner:8789}
+      OBSIDRA_RUNNER_TOKEN: ${OBSIDRA_RUNNER_TOKEN:?Please set OBSIDRA_RUNNER_TOKEN in .env}
+
+  obsidra-runner:
+    build:
+      context: .
+      dockerfile: Dockerfile.runner
+    image: obsidra-runner:local
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+    networks:
+      - runner-net
+    volumes:
+      # Only the host side of the engine socket is configurable (rootless
+      # Podman exposes it under XDG_RUNTIME_DIR). The in-container path
+      # stays fixed so every deployment dials the same socket.
+      - ${OBSIDRA_DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+      # Part B alignment: share the panel's named volume at /app/data so
+      # the task dirs the panel writes are the same files the worker sees
+      # at /workspace. The runner discovers the volume's host path from
+      # this mount (resolveHostWorkspaceRoot) and hands it to the daemon
+      # for worker/proxy binds; leave OBSIDRA_HOST_*_ROOT unset for that
+      # discovery. Rootless Podman / nonstandard volume locations can
+      # override with absolute OBSIDRA_HOST_WORKSPACE_ROOT /
+      # OBSIDRA_HOST_AUDIT_ROOT paths.
+      - obsidra-data:/app/data
+      # Each OBSIDRA_WORKER_EXTRA_BIND_ROOTS entry MUST also be
+      # identity-mounted here, read-only, at the SAME host path, so the
+      # runner can resolve the real (symlink-followed) source and prove
+      # it stays inside the root. Example:
+      # - /srv/kb:/srv/kb:ro
+    environment:
+      DOCKER_SOCK: /var/run/docker.sock
+      OBSIDRA_RUNNER_TOKEN: ${OBSIDRA_RUNNER_TOKEN:?Please set OBSIDRA_RUNNER_TOKEN in .env}
+      OBSIDRA_WORKER_IMAGE: ${OBSIDRA_WORKER_IMAGE:-obsidra-worker:local}
+      OBSIDRA_EGRESS_PROXY_IMAGE: ${OBSIDRA_EGRESS_PROXY_IMAGE:-obsidra-egress-proxy:local}
+      # Extra operator bind mounts added to every worker
+      # (HOST:/mnt/extra/<subpath>[:ro], read-only, strictly under
+      # /mnt/extra outside /workspace). Empty => none.
+      OBSIDRA_WORKER_EXTRA_BINDS: ${OBSIDRA_WORKER_EXTRA_BINDS:-}
+      # Allowlist of host roots extra-bind sources must sit under; each
+      # MUST also be identity-mounted RO into this runner (see volumes).
+      # Empty => extra binds are refused.
+      OBSIDRA_WORKER_EXTRA_BIND_ROOTS: ${OBSIDRA_WORKER_EXTRA_BIND_ROOTS:-}
+      OBSIDRA_WORKSPACE_ROOT: /app/data/tasks
+      # Empty = discover the shared volume's host path from the runner's own
+      # /app/data mount (Part B). Set only for rootless/nonstandard layouts.
+      OBSIDRA_HOST_WORKSPACE_ROOT: ${OBSIDRA_HOST_WORKSPACE_ROOT:-}
+      OBSIDRA_AUDIT_ROOT: /app/data/egress-audit
+      OBSIDRA_HOST_AUDIT_ROOT: ${OBSIDRA_HOST_AUDIT_ROOT:-}
+      # Optional: host path of the key dir, used only to refuse extra
+      # binds that resolve into it.
+      OBSIDRA_HOST_KEYS_ROOT: ${OBSIDRA_HOST_KEYS_ROOT:-}
+      OBSIDRA_TASK_NET_PREFIX: ${OBSIDRA_TASK_NET_PREFIX:-obsidra-task-}
+      OBSIDRA_EGRESS_NET: ${OBSIDRA_EGRESS_NET:-egress-net}
+      OBSIDRA_TASK_DNS: ${OBSIDRA_TASK_DNS:-}
+      OBSIDRA_WORKER_KVM: ${OBSIDRA_WORKER_KVM:-}
+      OBSIDRA_WORKER_KVM_GID: ${OBSIDRA_WORKER_KVM_GID:-}
+      # Traffic capture chain upstream (host:port of the recording proxy on
+      # capture-net; Part B wired, see header). Egress proxies chain TO the
+      # panel's recording proxy here; the env value is host:port, not a URL.
+      # Set empty to unchain (proxies dial targets directly under policy).
+      OBSIDRA_CAPTURE_UPSTREAM: ${OBSIDRA_CAPTURE_UPSTREAM:-obsidra:8788}
+      OBSIDRA_CAPTURE_NET: ${OBSIDRA_CAPTURE_NET:-capture-net}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -H \"Authorization: Bearer $$OBSIDRA_RUNNER_TOKEN\" http://127.0.0.1:8789/v1/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  obsidra-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    image: obsidra-worker:local
+    profiles: ["build-only"]
+
+  obsidra-egress-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile.egress-proxy
+    image: obsidra-egress-proxy:local
+    profiles: ["build-only"]
+
+networks:
+  runner-net:
+    internal: true
+  egress-net:
+    name: ${OBSIDRA_EGRESS_NET:-egress-net}
+    driver: bridge
+  # Part B capture chain: the panel joins always when this overlay is used
+  # (Compose cannot conditional-join); per-task egress proxies are attached
+  # by the runner at exec time. Internal: no route off the host.
+  capture-net:
+    name: ${OBSIDRA_CAPTURE_NET:-capture-net}
+    driver: bridge
+    internal: true
+
+volumes:
+  # Same named volume as the base compose panel service (shared /app/data).
+  obsidra-data:
