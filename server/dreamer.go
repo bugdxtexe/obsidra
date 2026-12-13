@@ -144,11 +144,33 @@ func (s *Server) runDreamerPass(parent context.Context, t *Task, claim db.Dreame
 	}
 	valid := func() bool {
 		state, err := s.m.pg.DreamerSettings(ctx, claim.TaskID)
-		if err != nil || !state.Enabled || state.Revision != claim.Revision {
+		switch {
+		case err != nil:
+			log.Printf("[dreamer] task %d valid: settings err=%v", claim.TaskID, err)
+			return false
+		case !state.Enabled:
+			log.Printf("[dreamer] task %d valid: disabled", claim.TaskID)
+			return false
+		case state.Revision != claim.Revision:
+			log.Printf("[dreamer] task %d valid: revision %d != claim %d", claim.TaskID, state.Revision, claim.Revision)
 			return false
 		}
 		current, rev, err := s.m.pg.DreamerModel(ctx, claim.TaskID)
-		return err == nil && current != nil && *current == *profile && rev == revision && engineOK()
+		switch {
+		case err != nil || current == nil:
+			log.Printf("[dreamer] task %d valid: model err=%v nil=%v", claim.TaskID, err, current == nil)
+			return false
+		case *current != *profile:
+			log.Printf("[dreamer] task %d valid: profile changed", claim.TaskID)
+			return false
+		case rev != revision:
+			log.Printf("[dreamer] task %d valid: chain revision %d != %d", claim.TaskID, rev, revision)
+			return false
+		case !engineOK():
+			log.Printf("[dreamer] task %d valid: engine not ok", claim.TaskID)
+			return false
+		}
+		return true
 	}
 	if !valid() {
 		return
