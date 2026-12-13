@@ -303,3 +303,46 @@ func TestDreamerBlindspotProposalAcceptedAndCapped(t *testing.T) {
 		t.Fatalf("3 blindspots must be rejected: got=%+v err=%v", got, err)
 	}
 }
+
+// Rate-limit (seat-cap) failures get patient pass-level retries; other
+// errors fail fast. Backoff sleeps are real but bounded — provider fails
+// twice with 429 then succeeds.
+func TestDreamerRateLimitRetriesWithBackoff(t *testing.T) {
+	if !dreamerRateLimited(errors.New("openai: status 429: rate_limit_error")) {
+		t.Fatal("429 must classify as rate limited")
+	}
+	if dreamerRateLimited(errors.New("connection reset")) {
+		t.Fatal("non-429 must not classify as rate limited")
+	}
+	calls := 0
+	d := Dreamer{Enabled: true, Provider: dreamerProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		calls++
+		if calls < 3 {
+			return llm.Message{}, "", llm.Usage{}, errors.New("openai: status 429: rate_limit_error")
+		}
+		return dreamerMessage(dreamerValidResponse), "end_turn", llm.Usage{InputTokens: 10, OutputTokens: 5}, nil
+	}}}
+	start := time.Now()
+	got, usage, err := d.Reflect(context.Background(), dreamerSnapshot())
+	if err != nil || got == nil {
+		t.Fatalf("after retries: %+v err=%v", got, err)
+	}
+	if calls != 3 {
+		t.Fatalf("calls=%d want 3", calls)
+	}
+	if usage.InputTokens != 10 || usage.OutputTokens != 5 {
+		t.Fatalf("usage=%+v", usage)
+	}
+	if elapsed := time.Since(start); elapsed < 25*time.Second {
+		t.Fatalf("backoff not applied: %v", elapsed)
+	}
+	// Non-retryable error: exactly one call.
+	calls = 0
+	d2 := Dreamer{Enabled: true, Provider: dreamerProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		calls++
+		return llm.Message{}, "", llm.Usage{}, errors.New("boom")
+	}}}
+	if _, _, err := d2.Reflect(context.Background(), dreamerSnapshot()); err == nil || calls != 1 {
+		t.Fatalf("non-429 must fail fast: calls=%d err=%v", calls, err)
+	}
+}

@@ -134,11 +134,38 @@ func (d Dreamer) Reflect(ctx context.Context, snapshot DreamerSnapshot) (*Dreame
 	env := newDataEnvelope()
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
-	msg, stop, usage, err := d.Provider.Complete(ctx, llm.CompletionRequest{
+	req := llm.CompletionRequest{
 		System:    []string{dreamerSystem},
 		Messages:  []llm.Message{llm.UserText(env.intro() + "\n" + env.wrap("dreamer_sources", string(raw)))},
 		MaxTokens: 8192,
-	})
+	}
+	// Pass-level rate-limit patience: on seat-capped gateways the planner and
+	// workers hold every concurrent slot for tens of seconds, and the SDK's
+	// short retry ladder (~15s) expires inside that window. Retry 429-class
+	// failures with a longer ladder, still bounded by the pass context.
+	// Other errors fail fast as before. Usage accumulates across attempts.
+	var msg llm.Message
+	var stop string
+	for attempt := 0; ; attempt++ {
+		var u llm.Usage
+		msg, stop, u, err = d.Provider.Complete(ctx, req)
+		usage.InputTokens += u.InputTokens
+		usage.OutputTokens += u.OutputTokens
+		usage.CacheReadTokens += u.CacheReadTokens
+		usage.CacheWriteTokens += u.CacheWriteTokens
+		if err == nil || !dreamerRateLimited(err) || attempt >= 3 || ctx.Err() != nil {
+			break
+		}
+		backoff := []time.Duration{10 * time.Second, 20 * time.Second, 40 * time.Second}[attempt]
+		select {
+		case <-ctx.Done():
+			break
+		case <-time.After(backoff):
+		}
+		if ctx.Err() != nil {
+			break
+		}
+	}
 	// Some providers can return a successful response after cancellation.
 	if ctx.Err() != nil {
 		return nil, usage, ctx.Err()
@@ -201,6 +228,17 @@ func dreamerSources(snapshot DreamerSnapshot) ([]DreamerSource, map[dreamerSourc
 
 func dreamerText(s string, limit int) bool {
 	return len(s) <= limit && utf8.ValidString(s) && strings.TrimSpace(s) != ""
+}
+
+// dreamerRateLimited reports whether err is a rate-limit rejection worth a
+// patient retry (seat caps surface as 429 / "Too Many Requests" /
+// rate_limit_error across providers).
+func dreamerRateLimited(err error) bool {
+	if err == nil {
+		return false
+	}
+	m := strings.ToLower(err.Error())
+	return strings.Contains(m, "429") || strings.Contains(m, "too many requests") || strings.Contains(m, "rate_limit") || strings.Contains(m, "rate limit")
 }
 
 func parseDreamerReview(text string, sources map[dreamerSourceKey]string) ([]DreamerProposal, error) {
