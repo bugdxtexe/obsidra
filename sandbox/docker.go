@@ -76,6 +76,13 @@ type captureRequest struct {
 // labelCaptureCA marks a worker created with the capture CA mount.
 const labelCaptureCA = "obsidra.capture_ca"
 
+// labelMountsV versions the worker bind layout. v2 additionally binds the
+// task dir at its panel path (/app/data/tasks/<id>) inside the worker, so
+// agent commands that cd to panel paths (learned from host-side LS/Read
+// outputs) work instead of failing with "No such file or directory".
+const labelMountsV = "obsidra.mounts_v"
+const workerMountsV = "2"
+
 // captureCAFile is the recording CA inside a task's capture directory.
 const captureCAFile = "ca.pem"
 
@@ -99,6 +106,10 @@ type taskContainers struct {
 	capture       bool
 	captureToken  string
 	workerCapture bool
+	workerMountsV string
+	// mountsVChecked distinguishes "version unknown" (in-process seeded
+	// state) from "inspected/recovered and label absent" (= pre-v2 layout).
+	mountsVChecked bool
 	// cleanupMu serializes creation, recovery on exec, and cleanup for this task.
 	// Commands may execute concurrently, but lifecycle changes share this lock.
 	cleanupMu sync.Mutex
@@ -296,6 +307,8 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 		case ComponentWorker:
 			tc.workerID = c.ID
 			tc.workerCapture = c.Labels[labelCaptureCA] == "1"
+			tc.workerMountsV = c.Labels[labelMountsV]
+			tc.mountsVChecked = true
 		case ComponentProxy:
 			// Its scope and never-list are not known here, and a runner update
 			// may have changed them: remove it. ensureTask starts a new one at
@@ -320,6 +333,29 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 		}
 	}
 	return n, nil
+}
+
+// containerLabels reads a container's labels via inspect (best-effort
+// metadata for layout versioning; callers degrade gracefully on error).
+func (b *DockerBackend) containerLabels(ctx context.Context, id string) (map[string]string, error) {
+	resp, err := b.dockerDo(ctx, http.MethodGet, "/containers/"+url.PathEscape(id)+"/json", nil)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+		return nil, fmt.Errorf("inspect container %s: HTTP %d", id, resp.StatusCode)
+	}
+	var info struct {
+		Config struct {
+			Labels map[string]string `json:"Labels"`
+		} `json:"Config"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return nil, err
+	}
+	return info.Config.Labels, nil
 }
 
 func (b *DockerBackend) ensureNetwork(ctx context.Context, name string, internal bool, taskID string) error {
@@ -1182,6 +1218,25 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		}
 		tc.workerID = ""
 	}
+	// Stale bind layout (pre-dual-bind worker): recreate so panel-path cds work.
+	// An empty recorded version means "unknown" (in-process seeded state);
+	// resolve it from the container's labels once instead of recreating on
+	// suspicion. Inspect failure keeps the worker (never recreate blind).
+	if tc.workerID != "" && !tc.mountsVChecked {
+		if labels, lerr := b.containerLabels(ctx, tc.workerID); lerr == nil {
+			tc.workerMountsV = labels[labelMountsV]
+			tc.mountsVChecked = true
+			tc.workerCapture = tc.workerCapture || labels[labelCaptureCA] == "1"
+		}
+	}
+	if tc.workerID != "" && tc.mountsVChecked && tc.workerMountsV != workerMountsV {
+		if err := b.removeContainer(ctx, tc.workerID); err != nil {
+			return nil, err
+		}
+		tc.workerID = ""
+		tc.workerCapture = false
+		tc.workerMountsV = ""
+	}
 
 	if tc.scopeHash == sh {
 		proxyOK := false
@@ -1369,6 +1424,7 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 				LabelTask:      taskID,
 				LabelComponent: ComponentWorker,
 				LabelManagedBy: ManagedByRunner,
+				labelMountsV:   workerMountsV,
 			},
 			"HostConfig": map[string]any{
 				"ReadonlyRootfs": true,
@@ -1388,7 +1444,13 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 					WorkerPycachePrefix + "/home/exec": fmt.Sprintf("rw,noexec,nosuid,size=64m,uid=%d,gid=%d,mode=0700", WorkerUID, WorkerGID),
 				},
 				"Binds": append(
-					[]string{b.hostTaskDir(ctx, taskID) + ":/workspace:rw"},
+					[]string{
+						b.hostTaskDir(ctx, taskID) + ":/workspace:rw",
+						// Same dir at its panel path: host-side tools show
+						// agents /app/data/tasks/<id>/... paths and free-text
+						// `cd` to them must work inside the worker.
+						b.hostTaskDir(ctx, taskID) + ":" + filepath.Join(b.cfg.WorkspaceRoot, taskID) + ":rw",
+					},
 					b.workerExtraBinds(ctx)...,
 				),
 				"NetworkMode": netName,
@@ -1425,6 +1487,8 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		}
 		tc.workerID = wid
 		tc.workerCapture = withCapture
+		tc.workerMountsV = workerMountsV
+		tc.mountsVChecked = true
 	}
 
 	return tc, nil
