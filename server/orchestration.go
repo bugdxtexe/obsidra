@@ -153,7 +153,7 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 // conversation with its own device/MCP tools, not in the caller's turn.
 func (s *Server) toolRequestMobilePentest() actool.CoreTool {
 	return wrTool("request_mobile_pentest",
-		"Hand a mobile app (Android/iOS) assessment to the dedicated mobile-pentest agent: it acquires/reverses the APK or IPA, drives an emulator/real device through the mobile MCP tools, instruments with frida/objection, captures evidence and reports findings through the triager. Use this instead of driving devices from your own turn. Call it once per app/objective. The agent runs in its own conversation and files findings back into this task through add_task_hint, so no tracked intent appears in the graph for it: do not poll the graph waiting for one, and do not duplicate the mobile work yourself.",
+		"Hand a mobile app (Android/iOS) assessment to the dedicated mobile-pentest agent: it acquires/reverses the APK or IPA, drives an emulator/real device through the mobile MCP tools, instruments with frida/objection, captures evidence and hands confirmed issues back as hints. Use this instead of driving devices from your own turn. Call it once per app/objective. The agent runs in its own conversation and files confirmed issues back into this task through add_task_hint: a hint is a brief, not a finding and does not trigger triage by itself — the task's planner/agent must register it with report_finding. No tracked intent appears in the graph for it, so do not poll the graph waiting for one, and do not duplicate the mobile work yourself.",
 		objSchema(map[string]any{
 			"app":       strParam("authorized app artifact: package name (e.g. com.example.app), APK/IPA path or download URL, or the app-store page in scope"),
 			"objective": strParam("what to assess or prove on that app (e.g. exported components and deep-link authorization; payment-flow tampering with two accounts; token storage)"),
@@ -776,13 +776,15 @@ func (s *Server) reseedGoalsPrompt() {
 	log.Printf("[prompts] appended a new default version of the goals prompt (adds the extract-constraints step, one-shot)")
 }
 
-// reseedMainAgentPrompt refreshes the mainagent prompt to the [current code default] -- the default body gained the guidance that
-// "after all goals are met, when add_intent submits an intent directly, ask the human whether to register it as a formal goal", and
-// SeedPromptIfEmpty is first-insert only, so an existing version in an old DB never gets it. Version management [appends a new version]
-// and switches to it (ResetPromptToDefault); older versions stay in history and are recoverable from version records if the user customized them.
-// Guarded by a settings flag -> one-shot. Fresh DBs need nothing (SeedPromptIfEmpty already seeded the latest default). Structurally identical to reseedGoalsPrompt.
+// reseedMainAgentPrompt refreshes the mainagent prompt to the [current code default] -- the default body now
+// defaults to action on safe in-scope goals (register the inferred goal with set_goals and dispatch) and asks the
+// human only when the change is destructive or ambiguous. SeedPromptIfEmpty is first-insert only, so an existing
+// version in an old DB never gets it. Version management [appends a new version] and switches to it
+// (ResetPromptToDefault); older versions stay in history and are recoverable from version records if the user
+// customized them. Guarded by a settings flag -> one-shot. Fresh DBs need nothing (SeedPromptIfEmpty already seeded
+// the latest default). Structurally identical to reseedGoalsPrompt.
 func (s *Server) reseedMainAgentPrompt() {
-	const flag = "mainagent_prompt_goalless_intent_v1"
+	const flag = "mainagent_prompt_default_to_action_v1"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -803,7 +805,7 @@ func (s *Server) reseedMainAgentPrompt() {
 		log.Printf("[prompts] failed to reseed mainagent prompt to the new default: %v", err)
 		return
 	}
-	log.Printf("[prompts] appended a new default version of the mainagent prompt (adds asking whether to create a goal after goals are met, one-shot)")
+	log.Printf("[prompts] appended a new default version of the mainagent prompt (default-to-action on safe in-scope goals, one-shot)")
 }
 
 // reseedPlannerPrompt refreshes the planner prompt to the [current code default] -- the default body was condensed and refactored, "restraint" was downgraded
@@ -845,7 +847,7 @@ func (s *Server) reseedPlannerPrompt() {
 // SeedPromptIfEmpty is first-insert only, so an existing version in an old DB never gets it; version management [appends a new version] and switches to it; older versions stay recoverable in history.
 // Guarded by a settings flag -> one-shot. Fresh DBs need nothing. Structurally identical to reseedGoalsPrompt.
 func (s *Server) reseedWorkerPrompt() {
-	const flag = "worker_prompt_3layer_gist_v3" // v3: hunter behaviours (human pass first, cue sweep, cargo-cult-validation pointer); supersedes worker_prompt_3layer_gist_v2
+	const flag = "worker_prompt_exhaustive_chain_v1" // v4: complete the intent's causal chain, record every verified rung, hand off out-of-scope leads, hunting-decision-logic slug; supersedes worker_prompt_3layer_gist_v3
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
 		return
 	}
@@ -866,7 +868,7 @@ func (s *Server) reseedWorkerPrompt() {
 		log.Printf("[prompts] failed to reseed worker prompt to the new default: %v", err)
 		return
 	}
-	log.Printf("[prompts] appended a new default version of the worker prompt (3-layer gist contract + hunter behaviours: human pass, cue sweep, cargo-cult pointer, one-shot)")
+	log.Printf("[prompts] appended a new default version of the worker prompt (exhaustive causal chain + verified rungs + lead handoff, one-shot)")
 }
 
 // reporterToolCallMessage must unconditionally require reading get_finding_traffic once before writing the report.
@@ -1146,6 +1148,25 @@ func (s *Server) seedTriagerAgent() {
 				log.Printf("[triager] failed to upgrade prompt with validator stance: %v", err)
 			}
 		}
+	}
+	// Baseline-requirement upgrade: IDOR/auth-bypass/tenant-isolation/BFLA findings now need a
+	// proof binding PLUS a distinct baseline binding, and poe_level is derived from bound evidence
+	// instead of being passed on update_finding_report. Existing prompts still carry the old
+	// poe_level=<3 or 4> instruction; refresh the untouched seeded prompt once when the new
+	// requirement marker is absent (operator-edited prompts that already dropped poe_level are
+	// left alone).
+	const baselineFlag = "triager_baseline_requirement_v1"
+	if v, _, _ := s.m.pg.GetSetting(baselineFlag); v != "true" {
+		if a != nil {
+			if current, err := s.m.pg.CurrentPrompt(a.ID); err == nil &&
+				!strings.Contains(current, "Proof binding plus baseline binding") &&
+				strings.Contains(current, "poe_level=<3 or 4>") {
+				if _, err := s.m.pg.SavePrompt(a.ID, agent.TriagerDefaultPrompt, "baseline binding acceptance requirement + derived poe_level", "system"); err != nil {
+					log.Printf("[triager] failed to upgrade prompt with baseline requirement: %v", err)
+				}
+			}
+		}
+		_ = s.m.pg.SetSetting(baselineFlag, "true")
 	}
 	const escalationTriggerFlag = "triager_escalation_trigger_v1"
 	if v, _, _ := s.m.pg.GetSetting(escalationTriggerFlag); v != "true" {
