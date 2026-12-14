@@ -13,6 +13,12 @@ import (
 
 const DreamerDailyPassLimit = 48
 
+// DreamerStartDelay is the minimum task age before Dreamer may claim its first
+// pass. The opening minutes contain only goal/constraint/planning setup;
+// reflecting then produces meta "records are incomplete/truncated" blindspots
+// that get promoted ahead of the planner's real intents (task 78).
+const DreamerStartDelay = 30 * time.Minute
+
 type DreamerState struct {
 	Enabled      bool       `json:"enabled"`
 	Revision     int64      `json:"revision,string"`
@@ -137,10 +143,11 @@ next_at=now()+interval '5 minutes',passes_today=CASE WHEN budget_day=CURRENT_DAT
 FROM tasks t WHERE s.task_id=$1 AND t.id=s.task_id AND s.enabled AND t.status NOT IN ('done','failed','timeout') AND NOT t.paused AND NOT t.queued
 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND s.next_at<=now() AND (s.lease_until IS NULL OR s.lease_until<=now())
 AND (s.budget_day<>CURRENT_DATE OR s.passes_today<$3)
+AND t.created_at <= now()-($4::bigint * interval '1 second')
 AND EXISTS(SELECT 1 FROM activity a WHERE a.exploration_id=t.exploration_id
 AND COALESCE(a.kind,'') NOT IN ('thinking','usage') AND COALESCE(a.worker,'')<>'dreamer'
 AND NOT EXISTS(SELECT 1 FROM task_dreamer_activity seen WHERE seen.task_id=t.id AND seen.activity_id=a.id))
-RETURNING s.revision,s.cursor_id`, taskID, c.Token, DreamerDailyPassLimit).Scan(&c.Revision, &c.Cursor)
+RETURNING s.revision,s.cursor_id`, taskID, c.Token, DreamerDailyPassLimit, int64(DreamerStartDelay/time.Second)).Scan(&c.Revision, &c.Cursor)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

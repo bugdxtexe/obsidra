@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func dreamerTestTask(t *testing.T) (*DB, *Task) {
@@ -22,7 +23,35 @@ func dreamerTestTask(t *testing.T) (*DB, *Task) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { d.DeleteTask(task.ID) })
+	// Dreamer waits DreamerStartDelay after task creation before its first
+	// pass; cadence/budget tests use an already-aged task unless they test
+	// the start gate itself.
+	if _, err := d.Exec(`UPDATE tasks SET created_at=now()-($2::bigint * interval '1 second') WHERE id=$1`, task.ID, int64(DreamerStartDelay/time.Second)+60); err != nil {
+		t.Fatal(err)
+	}
 	return d, task
+}
+
+func TestDreamerWaitsForStartDelay(t *testing.T) {
+	d, _ := dreamerTestTask(t)
+	ctx := context.Background()
+	fresh, err := d.CreateTask(t.Name()+"-fresh", "fresh records", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.DeleteTask(fresh.ID) })
+	if _, err := d.Exploration(fresh.ExplorationID).AppendActivity(Activity{Kind: "tool_result", Summary: "goal setup"}); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := d.ClaimDreamerPass(ctx, fresh.ID); err != nil || c != nil {
+		t.Fatalf("fresh task claimed before start delay: claim=%+v err=%v", c, err)
+	}
+	if _, err := d.Exec(`UPDATE tasks SET created_at=now()-($2::bigint * interval '1 second') WHERE id=$1`, fresh.ID, int64(DreamerStartDelay/time.Second)+1); err != nil {
+		t.Fatal(err)
+	}
+	if c, err := d.ClaimDreamerPass(ctx, fresh.ID); err != nil || c == nil {
+		t.Fatalf("aged task not claimed: claim=%+v err=%v", c, err)
+	}
 }
 
 func TestDreamerSettingsAndPauseFence(t *testing.T) {
