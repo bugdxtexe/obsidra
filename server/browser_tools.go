@@ -1195,7 +1195,10 @@ func (s *Server) browserSessionHTTPClient(taskID int64) *http.Client {
 	}
 	return &http.Client{
 		Transport: transport,
-		Timeout:   60 * time.Second,
+		// The preflight only needs status + headers + a short body sample to see
+		// redirects/scope; a 60s budget let one slow target add 30-49s to navigate
+		// (p90 32.7s live) before the engine even started loading the page.
+		Timeout: 15 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -1265,7 +1268,7 @@ func (s *Server) browserSessionFetchResolved(ctx context.Context, gate browser.N
 		if resp.StatusCode >= 300 && resp.StatusCode < 400 {
 			location := resp.Header.Get("Location")
 			statusCode := resp.StatusCode
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
 			if location == "" {
 				// A redirect status without a Location is the final answer.
@@ -1327,7 +1330,7 @@ func (s *Server) browserSessionFetchResolved(ctx context.Context, gate browser.N
 			}
 			fetch.body = body
 		} else {
-			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
 		}
 		return fetch, nil, nil
