@@ -147,21 +147,7 @@ func (s *Server) releaseTaskSandbox(ctx context.Context, taskID string) error {
 		return nil
 	}
 	if s.sandboxClient == nil {
-		log.Printf("[sandbox] WARNING: release task %s sandbox: no runner client — proceeding with delete; any stranded containers are label-recovered when a runner next starts", taskID)
-		return nil
-	}
-	// Runner unreachable: nothing can be released right now, and refusing
-	// the delete would wedge task lifecycle on infrastructure that may not
-	// exist in this deployment (e.g. CI without the sandbox overlay). The
-	// runner recovers managed containers by label on startup, so proceeding
-	// is safe; a REACHABLE runner returning an error still refuses (below),
-	// since that can strand live containers whose files are about to vanish.
-	hctx, hcancel := context.WithTimeout(ctx, 5*time.Second)
-	_, herr := s.sandboxClient.Health(hctx)
-	hcancel()
-	if herr != nil && sandbox.IsUnavailable(herr) {
-		log.Printf("[sandbox] WARNING: release task %s sandbox: runner unreachable (%v) — proceeding with delete; orphans label-recovered on runner start", taskID, herr)
-		return nil
+		return fmt.Errorf("release task %s sandbox: %w", taskID, sandbox.ErrRunnerUnavailable)
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
