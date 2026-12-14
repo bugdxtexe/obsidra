@@ -189,9 +189,13 @@ func insertDreamerWritebacks(ctx context.Context, tx *sql.Tx, expID int64, write
 		if wb.Kind == KindFact {
 			state = "confirmed"
 		}
+		priority := int64(5)
+		if wb.Payload["dreamer_kind"] == "blindspot" {
+			priority = 7 // blindspot intents outrank routine dreamer output
+		}
 		var node int64
 		if err := tx.QueryRowContext(ctx, `INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
-VALUES($1,$2,$3,$4,$5,'dreamer') RETURNING id`, expID, wb.Kind, string(raw), 5, state).Scan(&node); err != nil {
+VALUES($1,$2,$3,$4,$5,'dreamer') RETURNING id`, expID, wb.Kind, string(raw), priority, state).Scan(&node); err != nil {
 			return err
 		}
 		recordIDs[i] = node

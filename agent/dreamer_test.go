@@ -285,7 +285,10 @@ func TestDreamerBlindspotProposalAcceptedAndCapped(t *testing.T) {
 	resp := `{"proposals":[` +
 		blind("Upload endpoint never tested for traversal.", "Report generated") + "," +
 		blind("Report export path never reviewed.", "3 records were omitted") + `]}`
-	d := Dreamer{Enabled: true, Provider: dreamerProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	d := Dreamer{Enabled: true, Provider: dreamerProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		if !strings.Contains(strings.Join(req.System, "\n"), "seven dimensions") {
+			t.Fatalf("dreamer prompt must carry the what-did-imiss dimensions: %v", req.System)
+		}
 		return dreamerMessage(resp), "end_turn", llm.Usage{}, nil
 	}}}
 	got, _, err := d.Reflect(context.Background(), snapshot)
@@ -375,5 +378,41 @@ func TestDreamerParseToleratesFencesAndTrimsOverflow(t *testing.T) {
 	got, err = parseDreamerReview(many, sources)
 	if err != nil || len(got) != 6 {
 		t.Fatalf("overflow trim: len=%d err=%v", len(got), err)
+	}
+}
+
+func TestDreamerIntentSourceCitations(t *testing.T) {
+	snapshot := dreamerSnapshot()
+	snapshot.Sources = append(snapshot.Sources, DreamerSource{TaskID: 7, Kind: "intent", ID: 55, Origin: "planner", Text: "intent #55 [ssrf] Probe PDF renderer (state=open, priority=5)"})
+	// Blindspot may cite an intent record establishing the gap.
+	resp := `{"proposals":[{"kind":"blindspot","text":"PDF renderer intent open but auth boundary on export never dispatched.","evidence":[{"kind":"intent","id":55,"quote":"Probe PDF renderer"}]}]}`
+	d := Dreamer{Enabled: true, Provider: dreamerProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		if !strings.Contains(req.Messages[0].Text(), "intent #55") {
+			t.Fatalf("intent source missing from window: %s", req.Messages[0].Text())
+		}
+		return dreamerMessage(resp), "end_turn", llm.Usage{}, nil
+	}}}
+	got, _, err := d.Reflect(context.Background(), snapshot)
+	if err != nil || got == nil || len(got.Proposals) != 1 || got.Proposals[0].Kind != "blindspot" {
+		t.Fatalf("blindspot citing intent: %+v err=%v", got, err)
+	}
+	// candidate_fact citing ONLY an intent (no activity) still rejected.
+	resp2 := `{"proposals":[{"kind":"candidate_fact","text":"PDF renderer probed.","evidence":[{"kind":"intent","id":55,"quote":"Probe PDF renderer"}]}]}`
+	d2 := Dreamer{Enabled: true, Provider: dreamerProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		return dreamerMessage(resp2), "end_turn", llm.Usage{}, nil
+	}}}
+	if got, _, err := d2.Reflect(context.Background(), snapshot); err == nil || got != nil {
+		t.Fatalf("candidate_fact from intent-only citation must fail: %+v err=%v", got, err)
+	}
+	// Inventory rides along in the envelope but is not a citable source.
+	snapshot.Inventory = "nodes: fact/confirmed=3; intent classes dispatched: ssrf=1"
+	d3 := Dreamer{Enabled: true, Provider: dreamerProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+		if !strings.Contains(req.Messages[0].Text(), "intent classes dispatched") {
+			t.Fatalf("inventory missing from window: %s", req.Messages[0].Text())
+		}
+		return dreamerMessage(resp), "end_turn", llm.Usage{}, nil
+	}}}
+	if got, _, err := d3.Reflect(context.Background(), snapshot); err != nil || got == nil {
+		t.Fatalf("inventory window: %+v err=%v", got, err)
 	}
 }

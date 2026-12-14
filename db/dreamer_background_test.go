@@ -379,3 +379,28 @@ func TestDreamerDefaultOnClaimsWithoutSettingsSave(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// Blindspot writebacks publish as priority-7 intents (above the routine
+// dreamer priority 5) so the planner reaches them before defaults.
+func TestDreamerBlindspotWritebackPriority(t *testing.T) {
+	d, task := dreamerTestTask(t)
+	ctx := context.Background()
+	if _, err := d.Exploration(task.ExplorationID).AppendActivity(Activity{Kind: "tool_result", Summary: "seed record"}); err != nil {
+		t.Fatal(err)
+	}
+	claim, err := d.ClaimDreamerPass(ctx, task.ID)
+	if err != nil || claim == nil {
+		t.Fatal(claim, err)
+	}
+	payload := json.RawMessage(fmt.Sprintf(`{"task_id":%d,"origin":"dreamer","status":"candidate","proposals":[{"kind":"blindspot","text":"Upload endpoint never tested."}]}`, task.ID))
+	writebacks := []DreamerWriteback{
+		{Kind: KindIntent, Payload: map[string]any{"summary": "Upload endpoint never tested.", "dreamer_kind": "blindspot"}},
+	}
+	if ok, err := d.PublishDreamerPass(ctx, *claim, 0, strings.Repeat("d", 64), payload, writebacks); err != nil || !ok {
+		t.Fatal("blindspot publication", ok, err)
+	}
+	var priority int
+	if err := d.QueryRow(`SELECT priority FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND origin='dreamer'`, task.ExplorationID).Scan(&priority); err != nil || priority != 7 {
+		t.Fatalf("blindspot priority=%d err=%v want 7", priority, err)
+	}
+}

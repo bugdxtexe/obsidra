@@ -40,6 +40,10 @@ type DreamerSnapshot struct {
 	Paused  bool
 	Queued  bool
 	Sources []DreamerSource
+	// Inventory is a compact deterministic coverage summary (node/intent/
+	// asset counts) supplied as context for gap judgment. It is NOT a
+	// citable source: claims must still quote activity/fact/intent records.
+	Inventory string
 }
 
 type DreamerCitation struct {
@@ -86,10 +90,19 @@ is valid). Every item has "kind", "text" (at most 1024 UTF-8 bytes), and "eviden
 (1 to 4 citations, each with "kind", "id", "quote"). Citation kind is activity or
 fact; quote is an exact, substantive excerpt of at most 512 UTF-8 bytes from Text.
 Kinds:
-- candidate_fact: an observation recovered from an activity; cite that activity.
-- blindspot: a concrete area within the task scope that no supplied record
-  addresses, where an untested vulnerability class plausibly lives. Name the
-  missed surface, input, or class and why the records suggest it was skipped.
+- candidate_fact: an observation about the TARGET recovered from an activity;
+  cite that activity. Bookkeeping (goal/constraint registration, intent ids,
+  planner actions) is not a candidate_fact.
+- blindspot: a concrete missed opportunity within the task scope, judged
+  across seven dimensions: coverage (scoped surface never dispatched),
+  classes (surface-implied vulnerability class never tested, or monoculture
+  effort), identity (route tested in one role only), evidence (quarantined
+  or unverified pile aging unreviewed), tooling (stalls/tool errors silently
+  narrowing testing), triage (duplicate clusters, parked highs), goal risk
+  (deadline approaching with scoped surface untested). Use the inventory
+  counts (when present) to judge coverage, but cite records. Prefix the text
+  with its dimension tag, e.g. "[coverage]". Name the missed surface, input,
+  or class and why the records suggest it was skipped.
   Cite the records that establish the gap (a scope/inventory record listing
   the surface, or records showing neighbouring areas were tested while this
   one was not). Never claim the area is vulnerable. At most 2 blindspot
@@ -124,7 +137,11 @@ func (d Dreamer) Reflect(ctx context.Context, snapshot DreamerSnapshot) (*Dreame
 	if d.Provider == nil {
 		return nil, usage, errors.New("dreamer: no provider configured")
 	}
-	raw, err := json.Marshal(sources)
+	window := map[string]any{"sources": sources}
+	if snapshot.Inventory != "" {
+		window["inventory"] = snapshot.Inventory
+	}
+	raw, err := json.Marshal(window)
 	if err != nil {
 		return nil, usage, err
 	}
@@ -203,7 +220,7 @@ func dreamerSources(snapshot DreamerSnapshot) ([]DreamerSource, map[dreamerSourc
 		source.Text = dataMarkerNeutraliser.Replace(source.Text)
 		source.Origin = dataMarkerNeutraliser.Replace(source.Origin)
 		if source.TaskID != snapshot.TaskID || source.ID <= 0 ||
-			(source.Kind != "activity" && source.Kind != "fact") ||
+			(source.Kind != "activity" && source.Kind != "fact" && source.Kind != "intent") ||
 			!dreamerText(source.Text, 4096) || !dreamerText(source.Origin, 128) {
 			return nil, nil, errors.New("dreamer: invalid or cross-task source")
 		}

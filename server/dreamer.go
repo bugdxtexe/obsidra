@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log"
 	"os"
 	"strconv"
@@ -422,7 +423,105 @@ FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' AND COALESCE(orig
 			break
 		}
 	}
-	return out, processed, facts.Err()
+	if err := facts.Err(); err != nil {
+		return out, nil, err
+	}
+	facts.Close()
+
+	// Intent records let blindspot judgment see what was already dispatched
+	// (and skipped), not just the newest activity window. Appended last so
+	// the 24 KiB window budget prefers fresh activity/facts.
+	intents, err := s.m.pg.QueryContext(ctx, `SELECT id,COALESCE(origin,'intent'),COALESCE(state,''),COALESCE(priority,0),
+COALESCE(payload->>'vuln_class',payload->>'class',''),COALESCE(payload->>'summary','')
+FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND COALESCE(origin,'')<>'dreamer'
+ORDER BY id DESC LIMIT 12`, t.ExpID)
+	if err != nil {
+		return out, nil, err
+	}
+	defer intents.Close()
+	for intents.Next() {
+		var record int64
+		var origin, state, class, summary string
+		var priority int
+		if err := intents.Scan(&record, &origin, &state, &priority, &class, &summary); err != nil {
+			return out, nil, err
+		}
+		if strings.TrimSpace(summary) == "" {
+			continue
+		}
+		if origin == "" {
+			origin = "intent"
+		}
+		text := "intent #" + strconv.FormatInt(record, 10)
+		if class != "" {
+			text += " [" + clean(class) + "]"
+		}
+		text += " " + clean(summary) + " (state=" + state + ", priority=" + strconv.Itoa(priority) + ")"
+		if !appendSource(agent.DreamerSource{TaskID: id, Kind: "intent", ID: record, Origin: origin, Text: text}) {
+			break
+		}
+	}
+	if err := intents.Err(); err != nil {
+		return out, nil, err
+	}
+
+	// Deterministic coverage inventory: context for gap judgment (not
+	// citable). Failures degrade to no inventory rather than failing the pass.
+	out.Inventory = s.dreamerInventory(ctx, t)
+	return out, processed, nil
+}
+
+// dreamerInventory renders compact coverage counts for the exploration:
+// node kinds/states, dispatched intent classes, linked asset shapes.
+// Bounded output; any query error yields "" (pass proceeds without it).
+func (s *Server) dreamerInventory(ctx context.Context, t *Task) string {
+	var b strings.Builder
+	rows, err := s.m.pg.QueryContext(ctx, `SELECT kind,state,count(*) FROM exploration_nodes
+WHERE exploration_id=$1 GROUP BY kind,state ORDER BY kind,state`, t.ExpID)
+	if err != nil {
+		return ""
+	}
+	defer rows.Close()
+	var parts []string
+	for rows.Next() {
+		var kind, state string
+		var n int
+		if err := rows.Scan(&kind, &state, &n); err != nil {
+			return ""
+		}
+		parts = append(parts, fmt.Sprintf("%s/%s=%d", kind, state, n))
+	}
+	if rows.Err() != nil || len(parts) == 0 {
+		return ""
+	}
+	b.WriteString("nodes: " + strings.Join(parts, " "))
+	rows.Close()
+
+	var classParts []string
+	crows, err := s.m.pg.QueryContext(ctx, `SELECT COALESCE(NULLIF(payload->>'vuln_class',''),NULLIF(payload->>'class',''),'(unclassed)') AS c, count(*)
+FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' GROUP BY c ORDER BY count(*) DESC LIMIT 8`, t.ExpID)
+	if err == nil {
+		defer crows.Close()
+		for crows.Next() {
+			var c string
+			var n int
+			if err := crows.Scan(&c, &n); err == nil && n > 0 {
+				classParts = append(classParts, fmt.Sprintf("%s=%d", c, n))
+			}
+		}
+		crows.Close()
+	}
+	if len(classParts) > 0 {
+		b.WriteString("; intent classes dispatched: " + strings.Join(classParts, ", "))
+	}
+	var assetCount int
+	if taskID, err := strconv.ParseInt(t.ID, 10, 64); err == nil {
+		_ = s.m.pg.QueryRowContext(ctx, `SELECT count(*) FROM assets WHERE $1 = ANY(task_ids)`, taskID).Scan(&assetCount)
+	}
+	if assetCount > 0 {
+		b.WriteString(fmt.Sprintf("; linked assets=%d", assetCount))
+	}
+	return b.String()
 }
 
 // normalizeIntentText folds case/whitespace so a blindspot repeating an open
