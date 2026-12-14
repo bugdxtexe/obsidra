@@ -226,18 +226,6 @@ func formatSandboxExecResult(resp sandbox.ExecResponse, tc *actool.ToolContext) 
 		b.WriteString("\n[output truncated at 1 MiB]")
 	}
 	out := b.String()
-	// Environment-shape hints for the two recurring worker confusions
-	// (observed live on task 67): agents probing their own sandbox with
-	// host tools, and DNS lookups that can never work in-worker.
-	if resp.ExitCode != 0 {
-		low := strings.ToLower(out)
-		switch {
-		case strings.Contains(low, "network unreachable") || strings.Contains(low, "name or service not known") || strings.Contains(low, "no servers could be reached") || strings.Contains(low, "temporary failure in name resolution"):
-			out += "\n[hint: the sandbox worker has no direct DNS or raw network access — egress goes through the task proxy (HTTP_PROXY/HTTPS_PROXY are already set). dig/nslookup/host cannot work here; use curl for in-scope hosts.]"
-		case strings.Contains(out, "cd: /app/data/"):
-			out += "\n[hint: inside the worker use /workspace/... (your task dir is bind-mounted there; /app/data/tasks/<id> also works on current workers). Host-side tool outputs show panel paths — translate them to /workspace.]"
-		}
-	}
 	if tc != nil {
 		out = actool.Capture(tc, out)
 	}
