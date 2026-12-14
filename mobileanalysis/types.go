@@ -96,8 +96,22 @@ type MobileReport struct {
 	CandidateHosts []string            `json:"candidate_hosts,omitempty"`
 	CustomHeaders  []string            `json:"custom_headers,omitempty"`
 	JSBundles      []ExtractedJSBundle `json:"js_bundles,omitempty"`
-	Counts         map[string]int      `json:"counts"`
-	Warnings       []string            `json:"warnings,omitempty"`
+	// DexClasses holds distinct DEX class descriptors (e.g.
+	// "Lcom/example/A;"), sorted, gathered from classes*.dex members across
+	// the APK and any nested split APKs. Capped at 5000 entries; see
+	// DexClassCount / DexClassesTruncated. Empty for non-Android archives or
+	// when no valid DEX member was found.
+	DexClasses []string `json:"dex_classes,omitempty"`
+	// DexClassCount is the total number of class definitions seen across all
+	// indexed DEX files (before the DexClasses store cap/dedup).
+	DexClassCount int `json:"dex_class_count,omitempty"`
+	// DexClassesTruncated reports that the class index is partial: the
+	// 5000-name store cap, the 256-DEX file cap, the 2M-class budget, the
+	// 256 MiB per-DEX cap, the archive read budget, or a malformed DEX cut
+	// the index short (reason in Warnings).
+	DexClassesTruncated bool           `json:"dex_classes_truncated,omitempty"`
+	Counts              map[string]int `json:"counts"`
+	Warnings            []string       `json:"warnings,omitempty"`
 	// TruncatedEntries names archive entries whose reads were cut at a size
 	// cap (per-entry or the aggregate budget) — their findings may be partial
 	// (IN-29).

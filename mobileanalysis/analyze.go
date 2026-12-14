@@ -179,6 +179,15 @@ type scanAccumulator struct {
 	totalReadBytes int64
 	budgetWarned   bool
 	truncatedSeen  map[string]bool
+	// DEX class index state (see dex.go): dexFiles counts classes*.dex
+	// members accepted for indexing, dexClassTotal counts class definitions
+	// seen, dexClasses/dexClassSeen hold the capped distinct descriptors.
+	dexFiles      int
+	dexClassTotal int
+	dexClasses    []string
+	dexClassSeen  map[string]bool
+	dexTruncated  bool
+	dexCapWarned  bool
 }
 
 func newScanAccumulator() *scanAccumulator {
@@ -556,6 +565,14 @@ func (a *scanAccumulator) inspectZipEntry(zf *zip.File, label string, rep *Mobil
 			a.jsTotalBytes += len(raw)
 			scanTextForMobileSignals(raw, label, a)
 		}
+		return
+	}
+
+	// 4b. Standard DEX members: one bounded read feeds both the class index
+	// and the historical 6 MiB text scan (dex.go). Nested split APKs reach
+	// this same branch via the recursion in AnalyzeArchive.
+	if isDEXClassMember(base) {
+		a.inspectDEXEntry(zf, label, rep)
 		return
 	}
 
@@ -1097,6 +1114,10 @@ func finalizeReport(rep *MobileReport, a *scanAccumulator) {
 		rep.CustomHeaders = append(rep.CustomHeaders, h)
 	}
 	sort.Strings(rep.CustomHeaders)
+	rep.DexClasses = a.dexClasses
+	sort.Strings(rep.DexClasses)
+	rep.DexClassCount = a.dexClassTotal
+	rep.DexClassesTruncated = a.dexTruncated
 	rep.Counts = map[string]int{
 		"split_apks":          len(rep.SplitAPKs),
 		"permissions":         len(rep.Permissions),
@@ -1108,6 +1129,8 @@ func finalizeReport(rep *MobileReport, a *scanAccumulator) {
 		"custom_headers":      len(rep.CustomHeaders),
 		"candidate_hosts":     len(rep.CandidateHosts),
 		"js_bundles":          len(rep.JSBundles),
+		"dex_classes":         rep.DexClassCount,
+		"dex_files":           a.dexFiles,
 		"truncated_entries":   len(rep.TruncatedEntries),
 	}
 }
