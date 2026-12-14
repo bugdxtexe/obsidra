@@ -14,6 +14,8 @@ import (
 	"unicode/utf8"
 
 	"obsidra-sdk/llm"
+	"obsidra-sdk/transcript"
+
 	"obsidra/agent"
 	"obsidra/db"
 	"obsidra/notify"
@@ -232,7 +234,12 @@ func (s *Server) runDreamerPass(parent context.Context, t *Task, claim db.Dreame
 	if ctx.Err() != nil || !valid() {
 		return
 	}
-	result, used, err := (agent.Dreamer{Enabled: true, Provider: provider}).Reflect(ctx, snapshot)
+	// Attach a session id so session-header gateways (OpenCode Go requires
+	// x-opencode-session, else 400 MissingSessionID) receive the header the
+	// pool path sends: the quota transport reads it from context, and a
+	// direct Complete call bypasses the session loop that normally sets it.
+	reflectCtx := transcript.WithSessionID(ctx, "dreamer-"+transcript.NewSessionID())
+	result, used, err := (agent.Dreamer{Enabled: true, Provider: provider}).Reflect(reflectCtx, snapshot)
 	claim.InputTokens, claim.OutputTokens = used.InputTokens, used.OutputTokens
 	if ctx.Err() != nil || !valid() {
 		return
