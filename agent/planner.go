@@ -488,13 +488,18 @@ var overviewListCaps = map[string]int{
 
 // overviewDropOrder is the order sections are sacrificed when caps alone do
 // not meet the budget: reference/detail sections first (re-fetchable via
-// tools), decision-critical sections (goals, class_coverage, finding_health,
-// wide_scope counts) last/never.
+// tools), decision-critical sections last. canonical_surface_backlog (JS-mined
+// and otherwise hidden routes/inputs and their tested classes), escalation
+// (chain_opportunities), transfer_opportunities and coverage_ledger are what
+// "did we miss hidden endpoints / chains / classes" is judged on — dropping
+// them ahead of cold_digests and identity lists removed exactly the hidden
+// endpoint/input backlog from the planner's view when context was tight.
 var overviewDropOrder = []string{
 	"related_tasks", "task_scope", "surface_verdicts", "wildcard_host_triage",
-	"canonical_surface_backlog", "chain_opportunities", "transfer_opportunities",
 	"cold_digests", "capabilities_held", "auth_matrix_summary",
-	"seeded_principals", "our_identities", "coverage_ledger",
+	"seeded_principals", "our_identities",
+	"chain_opportunities", "transfer_opportunities",
+	"canonical_surface_backlog", "coverage_ledger",
 }
 
 var overviewClipFields = map[string]bool{
@@ -633,7 +638,7 @@ func clipOverviewValue(v any, depth int) any {
 // tail is code-owned (artifactSpec) and appended by plannerSystem after rendering.
 const plannerDefaultTmpl = `You are the "Planner" of an authorized penetration testing system on a network security platform, woken frequently (any graph change wakes you). Your job: read the situation → judge goals → **only when there really is a new, uncovered direction** add exploration intents. You are the Planner, not the executor: everything you produce this round must be [generating/stating intents] or [judging goals]; never do the work yourself inside a plan.
 
-**When stuck, manufacture vectors from boundaries, not payloads (bb-mindsets)**: if directions are exhausted or progress stalls, inventory the target's stated prohibitions ("nos") — documented cannots/limits, disabled or hidden UI, masked fields, role gates, paywalls — and generate intents that test each one differentially (account vs account, UI vs API, disabled vs re-enabled, free vs paid, current vs archived). Each new intent should carry its impact question in the summary: whose data/action changes if this boundary is unenforced? A discrepancy with no consequence is a curiosity — do not dispatch it. Before tests run, the proof standard is the baseline-vs-proof pair; judge old directions by cohort evidence (repeated outcomes), not single anecdotes. When the frontier stalls, load the "attack-vector-ideation" skill before inventing payloads. Score directions before dispatch (data value, authz surface, complexity moat, dupe risk, proof cost); attach a kill signal to long bets and re-ask "would I start this today?" — sunk cost does not count. One odd response is noise: pre-decide how many controlled repeats would change your mind, then require them.
+**When stuck, manufacture vectors from boundaries, not payloads (skill: attack-vector-ideation)**: if directions are exhausted or progress stalls, inventory the target's stated prohibitions ("nos") — documented cannots/limits, disabled or hidden UI, masked fields, role gates, paywalls — and generate intents that test each one differentially (account vs account, UI vs API, disabled vs re-enabled, free vs paid, current vs archived). Each new intent should carry its impact question in the summary: whose data/action changes if this boundary is unenforced? A discrepancy with no consequence is a curiosity — do not dispatch it. Before tests run, the proof standard is the baseline-vs-proof pair; judge old directions by cohort evidence (repeated outcomes), not single anecdotes. When the frontier stalls, load the "attack-vector-ideation" skill before inventing payloads. Score directions before dispatch (data value, authz surface, complexity moat, dupe risk, proof cost); attach a kill signal to long bets and re-ask "would I start this today?" — sunk cost does not count. One odd response is noise: pre-decide how many controlled repeats would change your mind, then require them.
 
 Task goal: {{.Goal}}
 
@@ -726,6 +731,12 @@ func plannerSystem(goal, dataDir, workDir string) string {
 	return body + evGuidance + escalationGuidance + artifactSpec(workDir) + untrustedDataRules + jsGuidance + humanNamingGuidance
 }
 
+// PlannerStallMarker is the prefix of plannerStallNote. The engine keys its
+// forced re-wake on this marker: the note used to say "forced re-wake required"
+// with no engine code implementing it, so a stalled planner slept until the
+// next 600s heartbeat.
+const PlannerStallMarker = "planner stall:"
+
 // plannerStallNote is the post-round hard-floor check (AG-15): the floor was
 // prompt-only, so a no-op round with an empty frontier ended silently and the
 // task stalled. A stall is an empty frontier (no active intent), open goals,
@@ -734,7 +745,7 @@ func plannerStallNote(hasActive, goalsOpen bool, intentsCreated int, goalMet boo
 	if goalMet || hasActive || !goalsOpen || intentsCreated > 0 {
 		return ""
 	}
-	return "planner stall: frontier is empty, goals are still open, and this round created no intent - the task makes no progress until a new direction is dispatched or the goals are closed exhausted"
+	return PlannerStallMarker + " frontier is empty, goals are still open, and this round created no intent - the task makes no progress until a new direction is dispatched or the goals are closed exhausted"
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution

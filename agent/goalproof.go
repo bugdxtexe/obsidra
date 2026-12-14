@@ -45,14 +45,18 @@ func proofGateVerdictWithExhaustion(goalVulnClass, evidenceKind, findingStatus s
 		if activeIntents > 0 {
 			return fmt.Sprintf("%d open or running intent(s) are still active; wait for them to finish before closing class goal %q as exhausted", activeIntents, goalClass)
 		}
-		if coverage == nil || coverage.Denominator <= 0 || coverage.Tested < coverage.Denominator {
+		// An empty coverage denominator means the task has no anchored scope to
+		// measure (coverage disabled / unanchored task); matching the quota
+		// comment below, the gate stays silent there instead of refusing as
+		// "0 of 0 untested", which made class goals unclosable.
+		if coverage != nil && coverage.Denominator > 0 && coverage.Tested < coverage.Denominator {
 			untested := 0
 			denom := 0
 			if coverage != nil {
 				denom = coverage.Denominator
 				untested = coverage.Denominator - coverage.Tested
 			}
-			return fmt.Sprintf("cannot close class goal %q as exhausted while coverage is incomplete (%d of %d in-scope assets untested); test the remaining surface first", goalClass, untested, denom)
+			return fmt.Sprintf("cannot close class goal %q as exhausted while coverage is incomplete (%d of %d in-scope assets untested); test the remaining surface first (list_untested_assets), or close surfaces that cannot be tested with set_surface_verdict(surface=<host or root domain>, verdict=blocked|out_of_budget, note=<why>)", goalClass, untested, denom)
 		}
 	}
 	if minCoveragePct > 0 && coverage != nil && coverage.Pct != nil {
@@ -127,6 +131,25 @@ func goalMentionNegated(combined string, idx, length int) bool {
 	return false
 }
 
+// goalIsCaptureObjective reports whether a goal is an objective/capture goal
+// (e.g. "Capture Ferrymoor flag 2"): such goals are proven by the captured
+// artifact (positive evidence) regardless of its severity grade, and they can
+// never be closed by a negative "exhausted" summary.
+func goalIsCaptureObjective(goalText, successCriteria string) bool {
+	combined := strings.ToLower(goalText + " " + successCriteria)
+	// Word tokens, not substrings: "flag" inside "flagship" or "capture" inside
+	// an unrelated phrase must not turn a bounty goal into an objective goal.
+	for _, tok := range strings.FieldsFunc(combined, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
+	}) {
+		switch tok {
+		case "flag", "flags", "capture", "captured", "capturing", "ctf":
+			return true
+		}
+	}
+	return false
+}
+
 // checkFindingMeetsGoalBar verifies that a finding used to prove a goal meets the
 // goal's minimum severity bar and class requirement. In bug-bounty hunting, low/info
 // findings (e.g. username enumeration or exposed package.json) are stepping-stone
@@ -167,10 +190,16 @@ func checkFindingMeetsGoalBar(goalText, successCriteria, goalMinSev, goalVulnCla
 	combinedGoal := strings.ToLower(goalText + " " + successCriteria)
 	structuredSev := strings.ToLower(strings.TrimSpace(goalMinSev))
 	structuredRank := goalSevRank[structuredSev]
+	// A capture/objective goal is proven by the captured artifact itself; a
+	// lab flag or token is often graded low/info and is not a "stepping stone"
+	// to anything. Only an explicit structured min_severity may still bar it.
+	captureGoal := goalIsCaptureObjective(goalText, successCriteria)
 
 	requiredSev := structuredSev
 	allowsLow := false
-	if structuredRank > 0 {
+	if captureGoal {
+		allowsLow = true
+	} else if structuredRank > 0 {
 		allowsLow = structuredRank <= 1
 	} else {
 		allowsLow = goalTextMentions(combinedGoal, "low-severity", "low severity", "informational")
@@ -202,22 +231,27 @@ func checkFindingMeetsGoalBar(goalText, successCriteria, goalMinSev, goalVulnCla
 // the former completionBlockReason/WithRunning wrappers were dead in
 // production — only tests called them — so production and tests now share
 // this one entry point). Bug bounty does not end because the planner feels
-// done: while in-scope assets are untested or queued work is still open,
-// marking the last goal met would cancel live hunting. The caller checks
-// this only at a completion point (last goal, or goal_met), so ordinary
-// per-goal proofs are unaffected. The gate: open/running
-// intents, incomplete coverage (unless the task disabled coverage), and
-// high/critical findings still parked in quarantined/needs-evidence. The
-// stuck-high leg applies regardless of coverageDisabled — evidence quality
-// is not the coverage feature. Ending a task with a critical finding parked
-// in quarantine silently buries it (observed live on finished tasks).
+// done: while in-scope assets are untested, marking the last goal met would
+// cancel live hunting. The caller checks this only at a completion point
+// (last goal, or goal_met), so ordinary per-goal proofs are unaffected.
+//
+// Open/running intents deliberately do NOT block the last-goal proof: together
+// with the planner's hard floor (which keeps the frontier non-empty) that made
+// completion impossible in practice (observed: 2,770 done intents, 18/101 goals
+// met). When the last goal is proven the task becomes terminal and the engine's
+// cancellation stops in-flight work; leftover open intents are marked stopped
+// by the completion path instead of holding the task hostage.
+//
+// The gate keeps: high/critical findings parked in quarantined (evidence that
+// the hunt itself left a serious unresolved item), and incomplete coverage
+// unless the task disabled coverage. The stuck-high leg applies regardless of
+// coverageDisabled — evidence quality is not the coverage feature. Ending a
+// task with a critical finding parked in quarantine silently buries it
+// (observed live on finished tasks). needs_evidence is explicitly not a
+// completion blocker: the triager could not prove it, and the finding stays
+// visible in the report; blocking on it made every triage backlog a deadlock.
 func completionBlockReasonFull(openIntents, runningIntents int, coverage *db.Coverage, coverageDisabled bool, stuckHigh []db.StuckFinding) string {
-	if openIntents > 0 {
-		return fmt.Sprintf("%d open intent(s) are still pending; dispatch or close them before ending the task", openIntents)
-	}
-	if runningIntents > 0 {
-		return fmt.Sprintf("%d running intent(s) are still executing; wait for active workers to finish before ending the task", runningIntents)
-	}
+	_, _ = openIntents, runningIntents // retained in the signature for callers/tests; work is drained by terminal settlement
 	if len(stuckHigh) > 0 {
 		parts := make([]string, 0, len(stuckHigh))
 		for i, sf := range stuckHigh {
@@ -230,7 +264,7 @@ func completionBlockReasonFull(openIntents, runningIntents int, coverage *db.Cov
 		return fmt.Sprintf("%d high/critical finding(s) are still parked: %s; release or revive them (deepen intent with new evidence, or operator release) before ending the task", len(stuckHigh), strings.Join(parts, "; "))
 	}
 	if !coverageDisabled && coverage != nil && coverage.Denominator > 0 && coverage.Tested < coverage.Denominator {
-		return fmt.Sprintf("coverage is open: %d of %d in-scope assets are untested; test them (list_untested_assets) or record why they are unreachable before ending the task", coverage.Denominator-coverage.Tested, coverage.Denominator)
+		return fmt.Sprintf("coverage is open: %d of %d in-scope assets are untested; test them (list_untested_assets) or close the ones that cannot be tested with set_surface_verdict(surface=<host or root domain>, verdict=blocked|out_of_budget, note=<why>) before ending the task", coverage.Denominator-coverage.Tested, coverage.Denominator)
 	}
 	return ""
 }

@@ -479,6 +479,20 @@ WHERE exploration_id=$1 AND kind='intent' AND state='running'
 	return n, nil
 }
 
+// StopOpenIntents moves every unclaimed open intent of this exploration to
+// 'stopped' with reason. Used when the task completes (all goals proven):
+// leftover queued directions must not remain open on a terminal task.
+func (s *ExplorationStore) StopOpenIntents(reason string) (int64, error) {
+	res, err := s.db.Exec(`UPDATE exploration_nodes
+SET state='stopped', blocked_reason=$2, content_version=content_version+1, completed_at=now(), updated_at=now()
+WHERE exploration_id=$1 AND kind='intent' AND state='open'`, s.expID, reason)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, nil
+}
+
 // ReopenIntent flips ONE not-successfully-finished intent (blocked/exhausted/stopped)
 // back to 'open' so a worker re-claims it (graph writes it already produced stay).
 // The worker resumes from its prior LLM transcript instead of restarting from scratch.
@@ -1071,6 +1085,15 @@ func (s *ExplorationStore) countByKindFiltered(kind, q string) (int, error) {
 	return n, err
 }
 
+// CountByKind returns the total number of nodes of one kind in this exploration
+// (not capped by a listing window). Graph overview totals must not be inferred
+// from len(ListByKind(...)) once a graph exceeds the list limit.
+func (s *ExplorationStore) CountByKind(kind string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind=$2`, s.expID, kind).Scan(&n)
+	return n, err
+}
+
 // CountFinishedIntents counts this exploration's intents in a terminal explored
 // state (done/blocked/exhausted) — graph_overview's done_intents_total, so the planner
 // knows recent_done_intents (capped at a recent window) is a truncated view and
@@ -1546,14 +1569,23 @@ func (s *ExplorationStore) FindingIntentsTerminal() (map[int64]int64, error) {
 	return out, rows.Err()
 }
 
-// Frontier returns open intents ordered by priority desc then id (FIFO tiebreak).
+// Frontier returns open intents in claim order: operator directives (human
+// follow-up intents) first, then dreamer blindspot gap-fillers, then the
+// expected-value frontier (ev_score DESC, priority DESC, id ASC). Directives
+// carry no EV estimate; ordering them by ev_score let their 0 score starve
+// them behind every scored planner intent (observed live: 10 blindspots, 0
+// yields), which is the opposite of what "what did I miss" work is for.
 func (s *ExplorationStore) Frontier(limit int) ([]*Node, error) {
 	if limit <= 0 {
 		limit = 50
 	}
 	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
 WHERE exploration_id=$1 AND kind='intent' AND state='open'
-ORDER BY ev_score DESC, priority DESC, id ASC LIMIT $2`, s.expID, limit)
+ORDER BY CASE
+           WHEN origin='human' THEN 0
+           WHEN payload->>'dreamer_kind'='blindspot' THEN 1
+           ELSE 2
+         END, ev_score DESC, priority DESC, id ASC LIMIT $2`, s.expID, limit)
 	if err != nil {
 		return nil, err
 	}

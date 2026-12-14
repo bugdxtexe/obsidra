@@ -69,6 +69,11 @@ func TestProofGateVerdictAllowsExhaustedClassGoalWhenSurfaceCoveredAndDrained(t 
 	if got := proofGateVerdictWithExhaustion("rce", db.KindFact, "", fullCov, 0, true, 0); got != "" {
 		t.Fatalf("expected exhausted class goal with full coverage and 0 active intents to pass, got %q", got)
 	}
+	// An empty denominator (coverage disabled / unanchored task) is "not
+	// measurable", not "0 of 0 untested": it must not block exhausted closure.
+	if got := proofGateVerdictWithExhaustion("rce", db.KindFact, "", &db.Coverage{Denominator: 0}, 0, true, 0); got != "" {
+		t.Fatalf("0/0 coverage must not block exhausted class closure, got %q", got)
+	}
 	// Must refuse if active/running intents remain.
 	if got := proofGateVerdictWithExhaustion("rce", db.KindFact, "", fullCov, 0, true, 1); !strings.Contains(got, "intent") {
 		t.Fatalf("expected active intents to block negative class-goal exhaustion, got %q", got)

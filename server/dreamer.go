@@ -292,14 +292,24 @@ func dreamerWritebacks(review *agent.DreamerReview) []db.DreamerWriteback {
 // because a recovered candidate proves what was recorded, not that a claim
 // is true. Intent summaries trace to the origin fact at publication.
 func dreamerWriteback(proposal agent.DreamerProposal) db.DreamerWriteback {
+	// Intent write-backs carry the class derived from their text when one is
+	// recognisable: the worker prompt and EV estimate key off vuln_class, and a
+	// classless blindspot intent left the worker with no class guidance at all.
+	intentPayload := func() map[string]any {
+		p := map[string]any{"summary": proposal.Text}
+		if cls := db.IntentClassFromSummary(proposal.Text); cls != "" {
+			p["vuln_class"] = cls
+			p["vuln_class_source"] = "derived-from-summary"
+		}
+		return p
+	}
 	if proposal.Kind == "advice" {
-		return db.DreamerWriteback{Kind: db.KindIntent, Payload: map[string]any{"summary": proposal.Text}}
+		return db.DreamerWriteback{Kind: db.KindIntent, Payload: intentPayload()}
 	}
 	if proposal.Kind == "blindspot" {
-		return db.DreamerWriteback{Kind: db.KindIntent, Payload: map[string]any{
-			"summary":      proposal.Text,
-			"dreamer_kind": "blindspot",
-		}}
+		p := intentPayload()
+		p["dreamer_kind"] = "blindspot"
+		return db.DreamerWriteback{Kind: db.KindIntent, Payload: p}
 	}
 	quotes := make([]string, 0, len(proposal.Evidence))
 	for _, citation := range proposal.Evidence {

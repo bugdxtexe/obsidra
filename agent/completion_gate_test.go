@@ -10,9 +10,12 @@ import (
 
 func gatePct(v float64) *float64 { return &v }
 
-// TestCompletionBlockReason: bug-bounty completion is refused while work or untested scope
-// remains; a covered scope with no open intents passes; coverage-off tasks are not blocked
-// by coverage (their operator turned the denominator off).
+// TestCompletionBlockReason: bug-bounty completion is refused while untested
+// scope remains; a covered scope passes; coverage-off tasks are not blocked by
+// coverage. Open/running intents deliberately do NOT block completion: the
+// planner's hard floor keeps the frontier non-empty, so requiring it empty
+// deadlocked completion in practice (live: 2,770 done intents, 18/101 goals
+// met). The last-goal proof settles the task and stops leftover work.
 func TestCompletionBlockReason(t *testing.T) {
 	open := &db.Coverage{Denominator: 10, Tested: 4, Pct: gatePct(0.4)}
 	done := &db.Coverage{Denominator: 10, Tested: 10, Pct: gatePct(1)}
@@ -21,8 +24,8 @@ func TestCompletionBlockReason(t *testing.T) {
 	if got := completionBlockReasonFull(0, 0, open, false, nil); got == "" {
 		t.Fatal("open coverage must block completion")
 	}
-	if got := completionBlockReasonFull(3, 0, done, false, nil); got == "" {
-		t.Fatal("open intents must block completion")
+	if got := completionBlockReasonFull(3, 2, done, false, nil); got != "" {
+		t.Fatalf("open/running intents must not block completion, got %q", got)
 	}
 	if got := completionBlockReasonFull(0, 0, done, false, nil); got != "" {
 		t.Fatalf("covered scope should allow completion, got %q", got)
@@ -32,16 +35,6 @@ func TestCompletionBlockReason(t *testing.T) {
 	}
 	if got := completionBlockReasonFull(0, 0, noScope, false, nil); got != "" {
 		t.Fatalf("empty denominator (scope not anchored) should not invent a failure, got %q", got)
-	}
-}
-
-func TestCompletionBlockReasonBlocksWhileRunningIntentsRemain(t *testing.T) {
-	done := &db.Coverage{Denominator: 10, Tested: 10, Pct: gatePct(1)}
-	if got := completionBlockReasonFull(0, 2, done, false, nil); got == "" {
-		t.Fatal("running sibling intents must block completion so active workers are not cancelled prematurely")
-	}
-	if got := completionBlockReasonFull(0, 0, done, false, nil); got != "" {
-		t.Fatalf("0 open and 0 running intents with full coverage should allow completion, got %q", got)
 	}
 }
 
@@ -64,9 +57,10 @@ func TestCompletionBlockReasonFullStuckHigh(t *testing.T) {
 	if got := completionBlockReasonFull(0, 0, openCov, true, nil); got != "" {
 		t.Fatalf("coverage-disabled with no stuck highs should allow completion, got %q", got)
 	}
-	// Open intents still outrank the stuck-high leg.
-	if got := completionBlockReasonFull(2, 0, done, false, stuck); got == "" {
-		t.Fatal("open intents must block completion")
+	// Open intents no longer shield the gate from the stuck-high leg: the
+	// stuck finding still blocks, and its message still names the finding.
+	if got := completionBlockReasonFull(2, 0, done, false, stuck); got == "" || !strings.Contains(got, "finding #77") {
+		t.Fatalf("stuck high must still block while intents are open, got %q", got)
 	}
 }
 
@@ -75,20 +69,22 @@ func TestCompletionBlockReasonFullStuckHigh(t *testing.T) {
 // it, including fail-closed on lookup errors — not just the pure gate table.
 func TestCompletionBlockThroughToolSet(t *testing.T) {
 	full := &db.Coverage{Denominator: 10, Tested: 10, Pct: gatePct(1)}
+	stuck := []db.StuckFinding{{FindingID: 9, NodeID: 3, Status: db.FindingQuarantined, Severity: "critical", AgeDays: 1}}
 	ts := &ToolSet{}
 	ts.countOpenIntentsFn = func() (int, error) { return 0, nil }
 	ts.countRunningIntentsFn = func() (int, error) { return 2, nil }
 	ts.taskCoverageFn = func() (*db.Coverage, error) { return full, nil }
 	ts.stuckHighFn = func() ([]db.StuckFinding, error) { return nil, nil }
-	if got := ts.completionBlock(); !strings.Contains(got, "running") {
-		t.Fatalf("running siblings must block via completionBlock, got %q", got)
-	}
-
-	ts.countRunningIntentsFn = func() (int, error) { return 0, nil }
 	if got := ts.completionBlock(); got != "" {
-		t.Fatalf("drained + covered must allow completion, got %q", got)
+		t.Fatalf("running siblings must not block via completionBlock, got %q", got)
 	}
 
+	ts.stuckHighFn = func() ([]db.StuckFinding, error) { return stuck, nil }
+	if got := ts.completionBlock(); !strings.Contains(got, "finding #9") {
+		t.Fatalf("stuck high must block via completionBlock, got %q", got)
+	}
+
+	ts.stuckHighFn = func() ([]db.StuckFinding, error) { return nil, nil }
 	ts.taskCoverageFn = func() (*db.Coverage, error) { return nil, errors.New("coverage store down") }
 	if got := ts.completionBlock(); !strings.Contains(got, "cannot verify completion") {
 		t.Fatalf("coverage lookup failure must fail closed, got %q", got)

@@ -60,13 +60,15 @@ tested AS (
   SELECT DISTINCT a.id
   FROM assets a
   JOIN surface_verdict sv ON (
-    sv.surface = a.domain
-    OR sv.surface LIKE a.domain || '/%'
-    OR COALESCE(a.url,'') LIKE '%' || sv.surface || '%'
+    sv.surface = COALESCE(a.root_domain,'')
+    OR sv.surface = COALESCE(a.domain,'')
+    OR (COALESCE(a.domain,'') <> '' AND sv.surface LIKE a.domain || '/%')
+    OR (COALESCE(a.url,'') <> '' AND sv.surface = lower(a.url))
+    OR (COALESCE(a.url,'') <> '' AND COALESCE(a.url,'') LIKE '%' || sv.surface || '%')
   )
   JOIN context_tasks ctx ON ctx.task_id=sv.task_id
-  WHERE a.type='endpoint' AND COALESCE(a.domain,'') <> ''
-    AND sv.verdict IN ('verified','not_confirmed','blocked','out_of_budget')
+  WHERE sv.verdict IN ('verified','not_confirmed','blocked','out_of_budget')
+    AND (COALESCE(a.root_domain,'') <> '' OR COALESCE(a.domain,'') <> '' OR COALESCE(a.url,'') <> '')
 )`
 
 // scopeTargetCTE selects every asset that BELONGS to the current task's (and its

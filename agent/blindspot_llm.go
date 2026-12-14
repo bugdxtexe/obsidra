@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"obsidra-sdk/llm"
+	"obsidra-sdk/transcript"
 )
 
 // Tier-1 blindspot synthesis: when deterministic Tier-0 triggers fire, an LLM
@@ -62,6 +63,10 @@ func (p *Planner) blindspotLLMSection(ctx context.Context, expID int64, round in
 
 	callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
 	defer cancel()
+	// Direct Complete call outside agentcore's session loop: gateways that
+	// route by session header (OpenCode Go: 400 MissingSessionID) otherwise
+	// reject every synthesis and silently fall back to Tier-0.
+	callCtx = transcript.WithSessionID(callCtx, "blindspot-llm-"+transcript.NewSessionID())
 	req := llm.CompletionRequest{
 		System:    []string{blindspotLLMSystemPrompt},
 		Messages:  []llm.Message{llm.UserText("Evidence pack:\n" + sig.evidence)},

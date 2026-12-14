@@ -1114,6 +1114,17 @@ func generatingActivity(agent, label string) db.Activity {
 	return db.Activity{Worker: agent, Kind: "generating", Summary: label + " — model call in progress"}
 }
 
+// Planner resilience tunables. A planner model error used to be log-only and
+// wait for the 600s heartbeat (a single 409/5xx cost up to 10 minutes of dead
+// time); a stalled round (empty frontier, open goals, nothing dispatched) was
+// only noted while its note claimed a forced re-wake that did not exist.
+// Both now schedule a bounded fast re-wake through the task's notify channel.
+const (
+	plannerErrorRetryBase = 5 * time.Second
+	plannerStallReWake    = 20 * time.Second
+	plannerMaxFastRetries = 3
+)
+
 func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	interval := plannerHeartbeatInterval(t)
 	// The heartbeat timer is armed at the loop entry, i.e. timed from task start: even for a seed task that skipped the first planner round
@@ -1121,6 +1132,21 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 	// for the first planning round. Every later wake-up (edge/heartbeat) re-arms it = the time since any last planning trigger.
 	heartbeat := time.NewTimer(interval)
 	defer heartbeat.Stop()
+
+	plannerErrStreak, stallStreak := 0, 0
+	// scheduleReWake asks the planner loop to run one more round after delay.
+	// It goes through t.notify so the normal debounce/guards still apply, and
+	// re-checks terminal/deleting state so a scheduled wake cannot resurrect a
+	// finished task.
+	scheduleReWake := func(delay time.Duration, why string) {
+		time.AfterFunc(delay, func() {
+			if e.IsDeleting(t.ID) || isTerminalStatus(t.lifecycleSnapshot().Status) {
+				return
+			}
+			log.Printf("[planner] task %s: %s; re-waking planner in %s", t.ID, why, delay)
+			t.Notify()
+		})
+	}
 
 	// runRound runs one planning round (with debounce merging + the guards). src only distinguishes the trigger source in logs.
 	runRound := func(src string) {
@@ -1208,7 +1234,12 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		switch {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s planning failed: %v", t.ID, err)
+			plannerErrStreak++
+			if plannerErrStreak <= plannerMaxFastRetries {
+				scheduleReWake(plannerErrorRetryBase<<(plannerErrStreak-1), fmt.Sprintf("planner model error (%d/%d)", plannerErrStreak, plannerMaxFastRetries))
+			}
 		case met:
+			plannerErrStreak, stallStreak = 0, 0
 			log.Printf("[planner] task %s judged the goals reached: %s", t.ID, reason)
 			// All goals reached → persist the task state as done via first-terminal-writer CAS
 			// so a concurrent timeout settlement is never overwritten.
@@ -1216,9 +1247,26 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				log.Printf("[planner] task %s failed to persist completion: %v", t.ID, err)
 			} else if won {
 				e.recordSettlementReview(ctx, t.ID)
+				// The last-goal proof no longer waits for the frontier to drain, so
+				// queued (never claimed) directions would otherwise stay open on a
+				// terminal task; stop them with an explicit reason.
+				if n, serr := t.Store.StopOpenIntents("task completed: all goals proven"); serr != nil {
+					log.Printf("[planner] task %s failed to stop leftover open intents: %v", t.ID, serr)
+				} else if n > 0 {
+					log.Printf("[planner] task %s stopped %d leftover open intent(s) at completion", t.ID, n)
+				}
 				e.cancelExec(t.ID, agent.AbortGoalMet)
 			}
 		default:
+			plannerErrStreak = 0
+			if strings.Contains(reason, agent.PlannerStallMarker) {
+				stallStreak++
+				if stallStreak <= plannerMaxFastRetries {
+					scheduleReWake(plannerStallReWake, fmt.Sprintf("planner stall (%d/%d)", stallStreak, plannerMaxFastRetries))
+				}
+			} else {
+				stallStreak = 0
+			}
 			log.Printf("[planner] task %s planning finished", t.ID)
 		}
 		e.touch(t.ID)

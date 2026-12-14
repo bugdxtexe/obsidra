@@ -102,3 +102,37 @@ func TestProofDeclaresBlockedCatchesExhaustionVocabulary(t *testing.T) {
 		t.Fatal("a genuine capture proof was falsely blocked")
 	}
 }
+
+// Area (non-capture) goals may close as exhausted with a negative summary: the
+// exhaustion declaration IS the proof, and the blocked-marker scan must not
+// reject it. Capture goals keep the guard (see the tests above).
+func TestProveGoalAreaExhaustedAllowsNegativeSummary(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { _ = d.Close() })
+	task, err := d.CreateTask("area exhausted proof", "Find exploitable issues across the API.", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID) })
+	store := d.Exploration(task.ExplorationID)
+	goalID, _ := store.AddNode(db.KindGoal, map[string]any{"text": "Find critical-severity vulnerabilities in the API"}, 0, "open", "system", nil)
+	negFact, _ := store.AddNode(db.KindFact, map[string]any{"summary": "Exhausted: every in-scope endpoint was tested across all applicable classes; nothing was found."}, 0, "confirmed", "worker", nil)
+
+	ts := NewToolSet(store, "planner")
+	ts.SetTaskID(task.ID)
+	ts.as = d.Assets()
+	in, _ := json.Marshal(map[string]any{
+		"goal_id": goalID, "evidence_id": negFact,
+		"reason": "Exhausted: the entire in-scope surface was tested with no finding.", "exhausted": true,
+	})
+	res, err := ts.proveGoal().Call(context.Background(), in, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("area goal exhausted proof refused: %s", res.Flatten())
+	}
+	if g, _ := store.GetNode(goalID); g == nil || g.State != "met" {
+		t.Fatalf("area goal not marked met after exhausted proof: %+v", g)
+	}
+}

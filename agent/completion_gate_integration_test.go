@@ -8,10 +8,12 @@ import (
 	"obsidra/db"
 )
 
-// TestCompletionGateBlocksProveGoalWithOpenWork is the regression for the AtomStore
-// completion: with a broad goal and an open intent, prove_goal used to mark the goal met
-// and the task complete. Now the last-goal proof is refused until the intent is closed.
-func TestCompletionGateBlocksProveGoalWithOpenWork(t *testing.T) {
+// TestCompletionGateAllowsLastGoalWithOpenIntents is the contract change for
+// the completion deadlock: the old gate refused the last-goal proof while any
+// intent was open, and the planner's hard floor kept the frontier non-empty,
+// so a task could never close. The last-goal proof now succeeds; terminal
+// settlement cancels running work and stops leftover open intents.
+func TestCompletionGateAllowsLastGoalWithOpenIntents(t *testing.T) {
 	d := testDB(t)
 	t.Cleanup(func() { _ = d.Close() })
 	task, err := d.CreateTask("completion gate integration", "Find as many exploitable security issues as possible.", nil, 0, 0)
@@ -29,8 +31,7 @@ func TestCompletionGateBlocksProveGoalWithOpenWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	intentID, err := store.AddNode(db.KindIntent, map[string]any{"summary": "untested direction"}, 0, "open", "planner", nil)
-	if err != nil {
+	if _, err := store.AddNode(db.KindIntent, map[string]any{"summary": "untested direction"}, 0, "open", "planner", nil); err != nil {
 		t.Fatal(err)
 	}
 
@@ -44,26 +45,14 @@ func TestCompletionGateBlocksProveGoalWithOpenWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !res.IsError {
-		t.Fatalf("prove_goal completed while an intent was still open")
-	}
-	if g, _ := store.GetNode(goalID); g == nil || g.State == "met" {
-		t.Fatalf("goal was marked met despite the open intent")
-	}
-
-	// Close the open intent: now the last-goal proof may complete.
-	if err := store.SetNodeState(intentID, "done"); err != nil {
-		t.Fatal(err)
-	}
-	res, err = prove.Call(context.Background(), in, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	if res.IsError {
-		t.Fatalf("prove_goal still refused after the intent closed: %s", res.Flatten())
+		t.Fatalf("prove_goal refused the last goal while an intent was still open: %s", res.Flatten())
 	}
 	if !ts.GoalMet {
 		t.Fatal("last goal met but GoalMet not set")
+	}
+	if g, _ := store.GetNode(goalID); g == nil || g.State != "met" {
+		t.Fatalf("goal was not marked met: %+v", g)
 	}
 }
 

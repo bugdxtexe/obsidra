@@ -27,6 +27,21 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 		var p map[string]any
 		_ = json.Unmarshal(n.Payload, &p)
 		m := map[string]any{"id": n.ID, "summary": p["summary"], "state": n.State}
+		// Ordering and recovery state the planner needs to manage the frontier:
+		// priority (a directive band), origin (planner/human/dreamer), the typed
+		// blocked_reason (why an intent stopped/exhausted), and the dreamer kind.
+		if n.Priority != 0 {
+			m["priority"] = n.Priority
+		}
+		if n.Origin != "" {
+			m["origin"] = n.Origin
+		}
+		if n.BlockedReason != "" {
+			m["blocked_reason"] = n.BlockedReason
+		}
+		if dk, ok := p["dreamer_kind"].(string); ok && dk != "" {
+			m["dreamer_kind"] = dk
+		}
 		// The frontier is ordered by expected value, so the number that decided the order
 		// must be visible: otherwise the planner cannot tell why its "important" direction
 		// is below another, and cannot correct a bad estimate.
@@ -650,6 +665,32 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 	}
 	out["running_intents"] = compactIntents(running, parentsOf, yieldsOf)
+	// Paused and stopped intents used to be invisible to the planner: it could
+	// not tell them from never-tried directions and would reissue duplicates or
+	// be forced into the hard floor while paused work existed. Surface bounded
+	// windows with their typed blocked_reason (see compactIntents).
+	const attentionIntentsCap = 10
+	var paused, stopped []*db.Node
+	for _, n := range all {
+		switch n.State {
+		case "paused":
+			paused = append(paused, n)
+		case "stopped":
+			stopped = append(stopped, n)
+		}
+	}
+	if len(paused) > attentionIntentsCap {
+		paused = paused[:attentionIntentsCap]
+	}
+	if len(stopped) > attentionIntentsCap {
+		stopped = stopped[:attentionIntentsCap]
+	}
+	if len(paused) > 0 {
+		out["paused_intents"] = compactIntents(paused, parentsOf, yieldsOf)
+	}
+	if len(stopped) > 0 {
+		out["stopped_intents"] = compactIntents(stopped, parentsOf, yieldsOf)
+	}
 	// escalation + handover digests (P2/P4): deterministic age-bucketed views
 	// over the same intent list, capped by construction (see
 	// handover_digest.go). The escalation section also carries per-host
@@ -887,11 +928,23 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// via node_detail(id).
 	vulnNodes, _ := t.ts.ListByKind(db.KindFinding, 1000)
 	factNodes, _ := t.ts.ListByKind(db.KindFact, 1000) // newest first
-	out["findings_total"] = len(vulnNodes)             // total confirmed vulnerabilities (goal judgment looks at this); details in finding_list (newest window)
+	// Totals must come from SQL, not len(capped newest-1000 window): a large
+	// graph otherwise reports a capped count as the total (and finding nodes
+	// include quarantined/needs_evidence/duplicate rows, so confirmed is
+	// reported separately from the triage health below).
+	findingsTotal := len(vulnNodes)
+	if n, cerr := t.ts.CountByKind(db.KindFinding); cerr == nil {
+		findingsTotal = n
+	}
+	out["findings_total"] = findingsTotal
 	if candidates, err := t.ts.EscalationCandidates(50); err == nil && len(candidates) > 0 {
 		out["escalation_candidates"] = candidates
 	}
-	out["facts"] = len(factNodes) // number of exploration facts/conclusions (including negative conclusions)
+	factsTotal := len(factNodes)
+	if n, cerr := t.ts.CountByKind(db.KindFact); cerr == nil {
+		factsTotal = n
+	}
+	out["facts"] = factsTotal // number of exploration facts/conclusions (including negative conclusions)
 	// findings are the task's highest-value product → the overview carries the newest window (≤10 entries; vulnNodes is already ordered by id descending, i.e. newest first),
 	// so the planner sees the most recently confirmed vulnerabilities at a glance every round when judging goals; use list_findings for everything/older.
 	// Each entry keeps only {id, summary, from_intent?}: from_intent is the intent that produced this vulnerability.
@@ -935,6 +988,8 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// the blocks are simply absent, matching other overview sections.
 	if fh, herr := t.ts.FindingHealthDigest(); herr == nil && len(fh.Counts) > 0 {
 		out["finding_health"] = fh
+		// Deliverable findings only: the number goal acceptance checks care about.
+		out["confirmed_findings_total"] = fh.Counts["confirmed"]
 	}
 	if stallBlocks, topTools, stallByWorker, derr := t.ts.ActivityDigest(); derr == nil && (stallBlocks > 0 || len(topTools) > 0) {
 		out["activity_health"] = map[string]any{
@@ -1580,7 +1635,7 @@ func compactFinding(n *db.Node) map[string]any {
 }
 
 func (t *ToolSet) listFindings() actool.CoreTool {
-	return t.readExpTool("list_findings", "List the [confirmed vulnerabilities] of this task and its directly linked tasks (compact: id+task_id+intent_id+vulnclass+severity+summary+state). Linked-task entries carry source_task_id/inherited=true and are read-only. Only vulnerabilities are listed here; use list_facts for ordinary exploration facts and node_detail(id) for details.",
+	return t.readExpTool("list_findings", "List the registered findings of this task and its directly linked tasks (compact: id+finding_id+task_id+intent_id+vulnclass+severity+summary+state+triage_status). triage_status is the authoritative triage verdict: only confirmed/resolved/fixed/risk_accepted are deliverable; needs_evidence/quarantined/duplicate/pending are not yet confirmed. Linked-task entries carry source_task_id/inherited=true and are read-only. Use list_facts for ordinary exploration facts and node_detail(id) for details.",
 		obj(map[string]any{}),
 		func(context.Context, json.RawMessage) (actool.Result, error) {
 			f, _ := t.ts.ListByKindWithSources(db.KindFinding, 500)
@@ -1598,6 +1653,12 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 				m := compactFinding(n)
 				if n.FindingID > 0 {
 					m["finding_id"], m["finding_node_id"], m["traffic_count"] = n.FindingID, n.ID, n.TrafficCount
+					// The payload state is not the triage verdict; surface the real status
+					// so a quarantined/needs_evidence/duplicate finding cannot be mistaken
+					// for a confirmed vulnerability.
+					if st, found, serr := t.ts.FindingStatusForNode(n.ID); serr == nil && found && st != "" {
+						m["triage_status"] = st
+					}
 				}
 				if n.Inherited {
 					m["task_id"] = n.SourceTaskID
@@ -2071,7 +2132,16 @@ func (t *ToolSet) stuckHighFindings() ([]db.StuckFinding, error) {
 	if err != nil {
 		return nil, err
 	}
-	return fh.StuckHigh, nil
+	// Only quarantined high/critical findings block completion. needs_evidence
+	// means the triager could not prove it yet — the finding is recorded and
+	// visible, and blocking on it turned every triage backlog into a deadlock.
+	stuck := make([]db.StuckFinding, 0, len(fh.StuckHigh))
+	for _, sf := range fh.StuckHigh {
+		if sf.Status == db.FindingQuarantined {
+			stuck = append(stuck, sf)
+		}
+	}
+	return stuck, nil
 }
 
 func (t *ToolSet) listGoalNodes() ([]*db.Node, error) {
@@ -2084,10 +2154,13 @@ func (t *ToolSet) listGoalNodes() ([]*db.Node, error) {
 	return t.ts.ListByKind(db.KindGoal, 1000)
 }
 
-// completionBlock performs the exhaustive-hunt check at a completion point: open intents
-// plus untested in-scope assets (when coverage is enabled). It returns "" when the task may
-// complete. AG-3: any lookup error (or missing data source) is a block
-// reason — completion cannot be verified, so it does not happen.
+// completionBlock performs the exhaustive-hunt check at a completion point:
+// untested in-scope assets (when coverage is enabled) and quarantined
+// high/critical findings. Open/running intents do not block — terminal
+// settlement stops leftover work; the counts are still read so a broken data
+// source fails closed. It returns "" when the task may complete. AG-3: any
+// lookup error (or missing data source) is a block reason — completion cannot
+// be verified, so it does not happen.
 func (t *ToolSet) completionBlock() string {
 	var problems []string
 	open, err := t.countOpenIntents()
@@ -2242,11 +2315,16 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				}
 				activeIntents += n
 			}
-			// An achievement goal (no vulnclass) is closed by a capture fact, so the fact
-			// has to be a POSITIVE capture: a fact saying the target stopped, the budget
-			// ran out, or the goal is unreachable must never close it. The goal stays open
-			// and the operator can restart the target and resume the task.
-			if reqs.VulnClass == "" && evidenceNode.Kind == db.KindFact && proofDeclaresBlocked(a.Reason, evidenceNode.Payload) {
+			// An achievement/capture goal (no vulnclass) is closed by a captured fact, so
+			// the fact has to be a POSITIVE capture: a fact saying the target stopped, the
+			// budget ran out, or the goal is unreachable must never close it. The goal stays
+			// open and the operator can restart the target and resume the task.
+			// exhausted=true on a non-capture area goal is the planner declaring the area
+			// tested with nothing found (mirroring the class-goal exhausted path): the
+			// negative summary IS the declaration, so the blocked-marker scan must not
+			// reject it. Capture goals keep the scan unconditionally.
+			captureGoal := goalIsCaptureObjective(reqs.Text, reqs.SuccessCriteria)
+			if reqs.VulnClass == "" && evidenceNode.Kind == db.KindFact && proofDeclaresBlocked(a.Reason, evidenceNode.Payload) && (!a.Exhausted || captureGoal) {
 				return actool.Errorf("goal not proven: the reason or evidence says the goal is blocked, unreachable, or the target stopped — that proves nothing. Leave the goal open; when the target is back, resume and capture the actual evidence"), nil
 			}
 			// A target reset invalidates every pre-reset observation: an exhausted proof
@@ -2285,8 +2363,10 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 				}
 			}
 			// Completion gate: refuse the proof if it would mark the LAST goal while real
-			// hunting work remains (open intents or untested in-scope assets). A bug-bounty
-			// task does not end on the planner's say-so while the scope is untested.
+			// hunting work remains (untested in-scope assets, or a quarantined
+			// high/critical finding). A bug-bounty task does not end on the planner's
+			// say-so while the scope is untested. Open/running intents no longer block:
+			// terminal settlement stops leftover work (see completionBlockReasonFull).
 			// AG-3: if the goal list itself cannot be read, the last-goal
 			// determination is unverifiable — block rather than skip the
 			// completion gate entirely.
