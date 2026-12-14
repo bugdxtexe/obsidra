@@ -250,6 +250,10 @@ func browserApprovalFlowDeps(pg *pgdb.DB, key []byte) browser.ApprovalFlowDeps {
 		AutoApprove: func(action string, metadata json.RawMessage) bool {
 			return pg != nil && pg.GetBool(settingBrowserAutoApprove, false)
 		},
+		// IN-9 audit: every token minted without a human decision is logged.
+		AuditAutoApprove: func(action string, leaseID int64, operationID string) {
+			log.Printf("[browser] auto-approved action=%s lease=%d operation=%s", action, leaseID, operationID)
+		},
 		Key: key,
 	}
 }
