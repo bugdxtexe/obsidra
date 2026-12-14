@@ -688,3 +688,59 @@ class TestAdbAllInterfacesGuard(unittest.TestCase):
         except Exception:
             pass  # downstream device provisioning is irrelevant here
         self.assertEqual(repaired, [True], "ensure() must repair a loopback-only adb server before use")
+
+
+class TestSMSInbox(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _prov(self):
+        with patch.object(device_agent, "find_tool", side_effect=lambda name, *a, **kw: "/usr/bin/" + name):
+            p = device_agent.Provisioner(self.tmp.name, "test-avd", 5, lambda m: None, start_adb=False)
+            p.vs_cli = ""
+            return p
+
+    SAMPLE = (
+        "Row: 0 address=+85212345678, body=Your code is 482 913, do not share, date=1700000000000, type=1\n"
+        "Row: 1 address=Google, body=G-482913 is your verification code, date=1700000001000, type=1\n"
+    )
+
+    def test_parse_rows_with_commas_in_body(self):
+        msgs = device_agent.parse_sms_content_query(self.SAMPLE, 20)
+        self.assertEqual(len(msgs), 2)
+        self.assertEqual(msgs[0]["address"], "+85212345678")
+        self.assertEqual(msgs[0]["body"], "Your code is 482 913, do not share")
+        self.assertEqual(msgs[0]["date"], "1700000000000")
+        self.assertEqual(msgs[0]["type"], "1")
+        self.assertEqual(msgs[1]["body"], "G-482913 is your verification code")
+        self.assertEqual(device_agent.parse_sms_content_query("", 20), [])
+
+    def test_sms_inbox_uses_argv_list_and_caps_limit(self):
+        p = self._prov()
+        calls = []
+
+        def fake_run(args, timeout=120, check=False):
+            calls.append(args)
+            rows = "".join(
+                "Row: %d address=+1, body=msg%d, date=%d, type=1\n" % (i, i, 1700000000000 + i)
+                for i in range(60)
+            )
+            return FakeCompleted(rows)
+
+        with patch.object(p, "_run", side_effect=fake_run):
+            out = p.sms_inbox({"serial": "localhost:45001", "limit": 500})
+        self.assertTrue(out["ok"])
+        self.assertEqual(len(out["messages"]), 50, "limit must cap at 50")
+        self.assertEqual(
+            calls[0][-7:],
+            ["shell", "content", "query", "--uri", "content://sms/inbox",
+             "--projection", "address:body:date:type"],
+        )
+        self.assertEqual(calls[0][1:3], ["-s", "localhost:45001"])
+
+    def test_sms_inbox_rejects_bad_serial(self):
+        p = self._prov()
+        for bad in ("", "emulator-5554; rm -rf /", "a b", "$(id)"):
+            with self.assertRaises(ValueError):
+                p.sms_inbox({"serial": bad})

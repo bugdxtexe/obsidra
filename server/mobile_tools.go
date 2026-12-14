@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -17,6 +19,7 @@ import (
 	actool "obsidra-sdk/tool"
 	"obsidra/agent"
 	pgdb "obsidra/db"
+	"obsidra/intercept"
 	"obsidra/jsanalysis"
 	"obsidra/mobileanalysis"
 )
@@ -431,6 +434,318 @@ func (s *Server) resolveSafeMobilePath(raw string) (string, error) {
 	return absFull, nil
 }
 
+const phoneVerificationLadder = "Phone-verification ladder: prefer a grizzly-sms MCP number rental (mcp__grizzly-sms__* tools; load via SearchExtraTools if absent) for fresh numbers; the device SMS inbox (mobile_sms_read) is only for numbers already on the device; request_operator_otp is the last resort when the code goes to the operator's own phone/authenticator (it blocks until the operator supplies the code)."
+
+const (
+	operatorOTPToolName = "request_operator_otp"
+	// operatorOTPPendingToolName is the intercept_pending tool_name for OTP
+	// requests (the approvals inbox / UI label key off it).
+	operatorOTPPendingToolName = "operator_otp"
+	mobileSMSReadToolName      = "mobile_sms_read"
+)
+
+// Blocking bounds for request_operator_otp. Vars (not consts) so tests can
+// short-circuit the 10-minute wait.
+var (
+	operatorOTPTimeout      = 10 * time.Minute
+	operatorOTPPollInterval = 2 * time.Second
+)
+
+func validOperatorOTPChannel(channel string) bool {
+	switch channel {
+	case "sms", "voice", "app", "email":
+		return true
+	}
+	return false
+}
+
+// toolRequestOperatorOTP asks the human operator for an OTP code that only
+// they can supply (code on their personal SIM/phone/authenticator). It creates
+// a pending intercept approval (tool_name "operator_otp") — reusing the
+// existing approvals inbox, Telegram buttons and audit chain — then BLOCKS,
+// polling the row until the operator decides: "allowed" carries the code in
+// the decision note, which this tool returns as plain text for immediate
+// entry (codes expire fast).
+func (s *Server) toolRequestOperatorOTP() actool.CoreTool {
+	return wrTool(operatorOTPToolName,
+		"Ask the human operator for an OTP code ONLY when the code can solely come from the operator's personal number/phone/authenticator and no autonomous channel can read it, and BLOCK until they answer (up to 10 minutes). Explicitly NOT for: grizzly-rented numbers, email inboxes, account registration flows, browser actions, or device-SIM inbox codes (mobile_sms_read) — complete all of those autonomously with no approval involved. "+phoneVerificationLadder+" On success it returns the code as plain text — enter it immediately before it expires. If the operator declines or the wait times out, do not retry the login unprompted.",
+		objSchema(map[string]any{
+			"channel": strParam("where the code was sent: sms, voice, app, or email"),
+			"summary": strParam("where the code is needed, e.g. 'login verification code for the payments app on emulator-5554'"),
+		}, "channel", "summary"),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Channel string `json:"channel"`
+				Summary string `json:"summary"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("invalid input"), nil
+			}
+			channel := strings.ToLower(strings.TrimSpace(a.Channel))
+			summary := strings.TrimSpace(a.Summary)
+			if !validOperatorOTPChannel(channel) {
+				return actool.Errorf(fmt.Sprintf("request_operator_otp requires channel sms|voice|app|email, got %q", a.Channel)), nil
+			}
+			if summary == "" {
+				return actool.Errorf("request_operator_otp requires summary (where the code is needed)"), nil
+			}
+			if s == nil || s.m == nil || s.m.pg == nil {
+				return actool.Errorf("operator OTP storage is unavailable"), nil
+			}
+			// Attribution mirrors browser EnqueueApproval: run context first,
+			// RunInfo task as fallback.
+			taskIDStr, agentName := intercept.TaskContextFromContext(ctx)
+			runInfo := agent.RunInfoFrom(ctx)
+			if taskIDStr == "" && runInfo.TaskID > 0 {
+				taskIDStr = strconv.FormatInt(runInfo.TaskID, 10)
+			}
+			if agentName == "" {
+				agentName = "mobile_pentest"
+			}
+			inputJSON, _ := json.Marshal(map[string]any{"channel": channel, "summary": summary})
+			audit := &pgdb.InterceptAudit{
+				Correlation:     "unavailable",
+				InputDigest:     digestHex(inputJSON),
+				CapturedAt:      time.Now().UTC(),
+				InitialAction:   "ask",
+				InitialReason:   summary,
+				ExecutionStatus: "not_started",
+				IntentID:        runInfo.IntentID,
+			}
+			if runInfo.IntentID > 0 {
+				audit.SessionKey = "intent:" + strconv.FormatInt(runInfo.IntentID, 10)
+			}
+			pendingID, err := s.m.pg.CreateInterceptPending(0, intercept.ConvIDFromContext(ctx), taskIDStr, agentName, operatorOTPPendingToolName, inputJSON, summary, audit)
+			if err != nil {
+				return actool.Errorf("creating operator OTP request: " + err.Error()), nil
+			}
+			return s.awaitOperatorOTP(ctx, pendingID, channel)
+		})
+}
+
+// awaitOperatorOTP polls one operator_otp pending row until decided or the
+// wait bound expires. Extracted so tests drive it against a fake/short bound.
+func (s *Server) awaitOperatorOTP(ctx context.Context, pendingID int64, channel string) (actool.Result, error) {
+	deadline := time.Now().Add(operatorOTPTimeout)
+	for {
+		detail, err := s.m.pg.GetInterceptDetail(pendingID)
+		if err != nil {
+			return actool.Errorf(fmt.Sprintf("checking operator OTP request %d: %v", pendingID, err)), nil
+		}
+		if detail != nil {
+			switch detail.Status {
+			case "allowed":
+				code := ""
+				if detail.Audit != nil {
+					code = strings.TrimSpace(detail.Audit.DecisionReason)
+				}
+				if code == "" {
+					return actool.Errorf(fmt.Sprintf("operator allowed request %d but supplied no code in the decision note; ask again only if a fresh code was sent", pendingID)), nil
+				}
+				return actool.Text(fmt.Sprintf("%s (channel=%s) — enter it immediately, codes expire quickly.", code, channel)), nil
+			case "denied":
+				return actool.Errorf(fmt.Sprintf("operator declined OTP request %d; do not retry this login gate unprompted", pendingID)), nil
+			}
+		}
+		if time.Now().After(deadline) {
+			return actool.Errorf(fmt.Sprintf("operator did not supply a code within %s (request %d still pending in the approvals inbox); do not retry the login unprompted", operatorOTPTimeout, pendingID)), nil
+		}
+		select {
+		case <-ctx.Done():
+			return actool.Errorf(fmt.Sprintf("stopped waiting for operator OTP request %d (%v); the request stays pending in the approvals inbox", pendingID, ctx.Err())), nil
+		case <-time.After(operatorOTPPollInterval):
+		}
+	}
+}
+
+type deviceSMSMessage struct {
+	Address string `json:"address"`
+	Body    string `json:"body"`
+	Date    string `json:"date"`
+	Type    string `json:"type"`
+}
+
+// toolMobileSMSRead reads the device SIM SMS inbox via the host device agent
+// (POST /sms/inbox), falling back to a direct adb content query when no device
+// agent is configured. For numbers already on the device only.
+func (s *Server) toolMobileSMSRead() actool.CoreTool {
+	return roTool(mobileSMSReadToolName,
+		"Read recent SMS messages from an Android device's inbox (device-SIM numbers already on the device only). "+phoneVerificationLadder+" For a FRESH number, rent one via the grizzly-sms MCP tools instead of reading this inbox; for codes on the operator's own phone/app use request_operator_otp (blocking).",
+		objSchema(map[string]any{
+			"serial": strParam("optional: adb serial (auto-resolved to the first connected device when omitted)"),
+			"limit":  map[string]any{"type": "integer", "description": "optional: max messages to return (default 20, cap 50)"},
+		}),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				Serial string `json:"serial"`
+				Limit  int    `json:"limit"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("invalid input"), nil
+			}
+			limit := a.Limit
+			if limit <= 0 {
+				limit = 20
+			}
+			if limit > 50 {
+				limit = 50
+			}
+			serial := strings.TrimSpace(a.Serial)
+			if serial == "" {
+				serial = firstADBDeviceSerial(ctx)
+			}
+			if serial == "" {
+				return actool.Errorf("mobile_sms_read needs a device serial (none connected and none given)"), nil
+			}
+			msgs, err := s.fetchDeviceSMSInbox(ctx, serial, limit)
+			if err != nil {
+				return actool.Errorf("reading device SMS inbox: " + err.Error()), nil
+			}
+			if len(msgs) == 0 {
+				return actool.Text(fmt.Sprintf("No SMS messages in the inbox of %s (limit %d).", serial, limit)), nil
+			}
+			var b strings.Builder
+			fmt.Fprintf(&b, "%d SMS message(s) from %s (newest first):\n", len(msgs), serial)
+			for _, m := range msgs {
+				fmt.Fprintf(&b, "- [%s type=%s] from %s: %s\n", m.Date, m.Type, m.Address, m.Body)
+			}
+			return actool.Text(b.String()), nil
+		})
+}
+
+func firstADBDeviceSerial(ctx context.Context) string {
+	adbBin, err := exec.LookPath("adb")
+	if err != nil {
+		return ""
+	}
+	actx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(actx, adbBin, "devices").CombinedOutput()
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(out), "\n")[1:] {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == "device" {
+			return fields[0]
+		}
+	}
+	return ""
+}
+
+// fetchDeviceSMSInbox asks the host device agent for the inbox; when no agent
+// is configured it runs the same content query directly over adb.
+func (s *Server) fetchDeviceSMSInbox(ctx context.Context, serial string, limit int) ([]deviceSMSMessage, error) {
+	if base, token := s.mobileDeviceAgentConfig(); base != "" {
+		payload, _ := json.Marshal(map[string]any{"serial": serial, "limit": limit})
+		reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, base+"/sms/inbox", bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if token != "" {
+			req.Header.Set("X-Obsidra-Device-Token", token)
+		}
+		resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+		if err != nil {
+			return nil, fmt.Errorf("host device agent unreachable at %s: %w", base, err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if resp.StatusCode != http.StatusOK {
+			return nil, fmt.Errorf("device agent refused SMS inbox read (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+		}
+		var out struct {
+			Messages []deviceSMSMessage `json:"messages"`
+		}
+		if err := json.Unmarshal(raw, &out); err != nil {
+			return nil, fmt.Errorf("device agent returned unreadable SMS inbox response: %w", err)
+		}
+		return out.Messages, nil
+	}
+	adbBin, err := exec.LookPath("adb")
+	if err != nil {
+		return nil, fmt.Errorf("no host device agent configured and no adb binary available")
+	}
+	actx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(actx, adbBin, "-s", serial, "shell", "content", "query", "--uri", "content://sms/inbox", "--projection", "address:body:date:type").CombinedOutput()
+	if err != nil {
+		return nil, fmt.Errorf("adb content query failed: %w (%s)", err, strings.TrimSpace(string(out)))
+	}
+	return parseContentQuerySMS(string(out), limit), nil
+}
+
+// parseContentQuerySMS parses `content query` rows ("Row: 0 address=…, body=…,
+// date=…, type=…"). Body is free text, so field values run until the next
+// known key boundary rather than splitting on commas.
+func parseContentQuerySMS(out string, limit int) []deviceSMSMessage {
+	if limit <= 0 {
+		limit = 20
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	var msgs []deviceSMSMessage
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "Row:") {
+			continue
+		}
+		fields := map[string]string{}
+		keys := []string{"address", "body", "date", "type"}
+		type kvSpan struct {
+			key      string
+			valStart int
+			segStart int
+		}
+		var spans []kvSpan
+		for _, k := range keys {
+			for from := 0; ; {
+				idx := strings.Index(line[from:], k+"=")
+				if idx < 0 {
+					break
+				}
+				pos := from + idx
+				if pos == 0 || line[pos-1] == ' ' || line[pos-1] == ',' {
+					spans = append(spans, kvSpan{key: k, valStart: pos + len(k) + 1, segStart: pos})
+					break
+				}
+				from = pos + len(k) + 1
+			}
+		}
+		// spans are collected per-key, not in line order; sort by position.
+		for i := 0; i < len(spans); i++ {
+			for j := i + 1; j < len(spans); j++ {
+				if spans[j].segStart < spans[i].segStart {
+					spans[i], spans[j] = spans[j], spans[i]
+				}
+			}
+		}
+		for i, sp := range spans {
+			end := len(line)
+			if i+1 < len(spans) {
+				end = spans[i+1].segStart
+			}
+			v := strings.TrimSpace(line[sp.valStart:end])
+			v = strings.TrimSuffix(v, ",")
+			fields[sp.key] = strings.TrimSpace(v)
+		}
+		msgs = append(msgs, deviceSMSMessage{
+			Address: fields["address"], Body: fields["body"], Date: fields["date"], Type: fields["type"],
+		})
+		if len(msgs) >= limit {
+			break
+		}
+	}
+	if msgs == nil {
+		msgs = []deviceSMSMessage{}
+	}
+	return msgs
+}
+
 // seedMobileAnalysisTools seeds and binds mobile_pipeline, mobile_doctor, and
 // the JS readback tools (for hybrid RN/Capacitor apps) directly to worker and
 // mobile_pentest with deferred=false so agents always see them immediately.
@@ -440,7 +755,7 @@ func (s *Server) seedMobileAnalysisTools() {
 	}
 	pg := s.m.pg
 	agents := json.RawMessage(`["worker","mobile_pentest"]`)
-	for _, tool := range []actool.CoreTool{s.toolMobilePipeline(), s.toolMobileDoctor()} {
+	for _, tool := range []actool.CoreTool{s.toolMobilePipeline(), s.toolMobileDoctor(), s.toolRequestOperatorOTP(), s.toolMobileSMSRead()} {
 		schema, _ := json.Marshal(tool.InputSchema())
 		if err := pg.SeedTool(tool.Name(), tool.Description(), schema, agents); err != nil {
 			continue
@@ -453,10 +768,32 @@ func (s *Server) seedMobileAnalysisTools() {
 	if v, _, _ := pg.GetSetting(flag); v == "true" {
 		return
 	}
-	bindTools := []string{mobilePipelineToolName, mobileDoctorToolName, "declare_dependency_scope", jsInventoryToolName, jsReadToolName, jsSearchToolName}
+	bindTools := []string{mobilePipelineToolName, mobileDoctorToolName, operatorOTPToolName, mobileSMSReadToolName, "declare_dependency_scope", jsInventoryToolName, jsReadToolName, jsSearchToolName}
 	for _, key := range []string{"worker", mobilePentestAgentKey} {
 		if err := pg.AddAgentToToolBinding(key, bindTools); err != nil {
 			log.Printf("[mobile] binding mobile_pipeline/doctor tools to %s: %v", key, err)
+		}
+	}
+	_ = pg.SetSetting(flag, "true")
+}
+
+// seedOperatorOTPTools binds request_operator_otp and mobile_sms_read
+// to worker and mobile_pentest on existing databases (their own one-shot flag,
+// since mobile_pipeline_tools_v2 already ran there). Tool rows/schemas are
+// seeded unconditionally by seedMobileAnalysisTools above.
+func (s *Server) seedOperatorOTPTools() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	pg := s.m.pg
+	const flag = "operator_otp_tools_v1"
+	if v, _, _ := pg.GetSetting(flag); v == "true" {
+		return
+	}
+	tools := []string{operatorOTPToolName, mobileSMSReadToolName}
+	for _, key := range []string{"worker", mobilePentestAgentKey} {
+		if err := pg.AddAgentToToolBinding(key, tools); err != nil {
+			log.Printf("[handoff] binding %v to %s: %v", tools, key, err)
 		}
 	}
 	_ = pg.SetSetting(flag, "true")

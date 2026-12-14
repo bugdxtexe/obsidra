@@ -1019,6 +1019,13 @@ var ErrAlreadyDecided = errors.New("approval already handled or does not exist, 
 
 // Decide resolves a pending request. Called by the HTTP decide endpoint.
 func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
+	return i.DecideWithReason(pendingID, allowed, "")
+}
+
+// DecideWithReason resolves a pending request, recording an optional operator
+// note as the audit decision_reason (via ResolveIntercept's reason patch).
+// Used by operator_otp approvals, where the note IS the supplied OTP code.
+func (i *Interceptor) DecideWithReason(pendingID int64, allowed bool, note string) error {
 	status := "denied"
 	if allowed {
 		status = "allowed"
@@ -1026,6 +1033,9 @@ func (i *Interceptor) Decide(pendingID int64, allowed bool) error {
 	action, reason := "deny", "denied by a human"
 	if allowed {
 		action, reason = "allow", "allowed by a human"
+	}
+	if strings.TrimSpace(note) != "" {
+		reason = strings.TrimSpace(note)
 	}
 	resolved, err := i.db.ResolveIntercept(pendingID, status, action, reason)
 	if err != nil {

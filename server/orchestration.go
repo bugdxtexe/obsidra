@@ -140,6 +140,8 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolMobileShutdownDevice(),
 		s.toolMobilePipeline(),
 		s.toolMobileDoctor(),
+		s.toolRequestOperatorOTP(),
+		s.toolMobileSMSRead(),
 		s.toolDeclareDependencyScope(),
 	}
 }

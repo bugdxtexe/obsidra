@@ -52,6 +52,7 @@ var mobilePentestTools = []string{
 	"traffic_search", "traffic_get",
 	"list_findings", "list_assets",
 	"list_task_findings", "get_task_graph", "get_task_node_detail",
+	"request_operator_otp", "mobile_sms_read",
 	"get_task_worker_trace", "list_task_worker_traces", "search_task_worker_traces",
 }
 
@@ -333,6 +334,7 @@ func (s *Server) seedMobilePentestAgent() {
 	pg := s.m.pg
 	s.seedMobileDeviceTools()
 	s.seedMobileAnalysisTools()
+	s.seedOperatorOTPTools()
 	// Reconcile an already-seeded database (prompt wording + add_task_hint binding) before
 	// the one-shot seed flag can return: the first live run proved the conversation lane
 	// cannot call report_finding, and the handoff fix must reach existing installs.

@@ -42,6 +42,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 _HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$")
 _USER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 _ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,80}$")
+_SERIAL_RE = re.compile(r"^[A-Za-z0-9._:\-]{1,128}$")
 _REMOTE_RE = re.compile(r"^([A-Za-z0-9._-]+):(\d{1,5})$")
 _VSPHONE_API_BASE = "https://api.vsphone.com/vsphone/api"
 # A pad whose VSPhone padAdb permission check keeps failing (e.g. code=1210
@@ -307,6 +308,45 @@ def match_android_version(dev, want_ver):
     if "." not in want:
         return have[0] == exact[0]
     return have == exact
+
+
+_SMS_KV_RE = re.compile(r"(?:^|,\s*|\s)(address|body|date|type)=")
+
+
+def parse_sms_content_query(text, limit=20):
+    """Parse `content query --projection address:body:date:type` output.
+
+    Rows look like ``Row: 0 address=+1…, body=…, date=…, type=1``. Body is
+    free text (it may contain commas), so each value runs until the next
+    known key boundary instead of splitting the row on commas.
+    """
+    try:
+        limit = int(limit or 20)
+    except (TypeError, ValueError):
+        limit = 20
+    if limit < 1:
+        limit = 20
+    if limit > 50:
+        limit = 50
+    messages = []
+    for line in (text or "").splitlines():
+        line = line.strip()
+        if not line.startswith("Row:"):
+            continue
+        spans = [(m.group(1), m.end(), m.start()) for m in _SMS_KV_RE.finditer(line)]
+        fields = {}
+        for i, (key, val_start, _seg_start) in enumerate(spans):
+            end = spans[i + 1][2] if i + 1 < len(spans) else len(line)
+            fields[key] = line[val_start:end].strip().rstrip(",").strip()
+        messages.append({
+            "address": fields.get("address", ""),
+            "body": fields.get("body", ""),
+            "date": fields.get("date", ""),
+            "type": fields.get("type", ""),
+        })
+        if len(messages) >= limit:
+            break
+    return messages
 
 
 def _is_adb_transport_error(exc):
@@ -1832,6 +1872,36 @@ class Provisioner:
                         return token[0].rstrip("}")
         return ""
 
+    def sms_inbox(self, req):
+        """Read the device SIM SMS inbox via `adb shell content query`.
+
+        For numbers already on the device only; fresh numbers belong to the
+        grizzly-sms rental flow. The adb argv is a list (never a shell string)
+        and the serial is regex-validated first, so no quoting/injection
+        surface exists. Inbox only (v1); sent box is intentionally excluded.
+        """
+        serial = (req.get("serial") or "").strip()
+        if not serial or not _SERIAL_RE.match(serial):
+            raise ValueError("invalid device serial %r" % (serial,))
+        try:
+            limit = int(req.get("limit") or 20)
+        except (TypeError, ValueError):
+            limit = 20
+        if limit < 1:
+            limit = 20
+        if limit > 50:
+            limit = 50
+        p = self._run(
+            [self.adb, "-s", serial, "shell", "content", "query",
+             "--uri", "content://sms/inbox",
+             "--projection", "address:body:date:type"],
+            timeout=30,
+        )
+        if p.returncode != 0:
+            raise RuntimeError("adb SMS inbox query failed for %s: %s" % (
+                serial, (p.stderr or p.stdout or "").strip()[:300]))
+        return {"ok": True, "serial": serial, "messages": parse_sms_content_query(p.stdout or "", limit)}
+
     def release(self, req):
         serial = (req.get("serial") or "").strip()
         cleanup_pkg = (req.get("cleanup_package") or "").strip()
@@ -1939,6 +2009,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(200, PROVISIONER.get_cloud_rtc_token(req))
             if self.path == "/cloud/lease/release":
                 return self._send(200, PROVISIONER.release_leases_by_task(req))
+            if self.path == "/sms/inbox":
+                return self._send(200, PROVISIONER.sms_inbox(req))
             return self._send(404, {"ok": False, "error": "not found"})
         except ValueError as exc:
             return self._send(400, {"ok": False, "error": str(exc)[:800]})

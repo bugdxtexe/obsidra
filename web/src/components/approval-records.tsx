@@ -27,6 +27,7 @@ import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import { Empty, EmptyDescription, EmptyHeader, EmptyMedia, EmptyTitle } from "@/components/ui/empty";
 import { Field, FieldGroup, FieldLabel } from "@/components/ui/field";
+import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
@@ -143,6 +144,9 @@ function StatusBadge({ status }: { status: string }) {
 
 function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; showReason?: boolean }) {
   const reason = row.reason?.replace(/^\[model\]\s*/, "");
+  let ruleLabel = "Rule not recorded or deleted";
+  if (row.tool_name === "operator_otp") ruleLabel = "Operator OTP";
+  else if (row.tool_name.startsWith("browser_")) ruleLabel = "Browser policy";
   return (
     <div className="flex min-w-0 flex-col gap-1">
       {source(row) === "model" ? (
@@ -152,8 +156,7 @@ function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; show
         </Badge>
       ) : (
         <span className="truncate">
-          {row.rule_name ||
-            (row.tool_name.startsWith("browser_") ? "Browser policy" : "Rule not recorded or deleted")}
+          {row.rule_name || ruleLabel}
         </span>
       )}
       {showReason ? (
@@ -312,13 +315,25 @@ function ModelReviewContext({ input }: { input: InterceptReviewInput }) {
   );
 }
 
-type Decide = (id: number, decision: "allowed" | "denied") => Promise<void>;
+type Decide = (id: number, decision: "allowed" | "denied", note?: string) => Promise<void>;
 
 function DecisionActions({ row, busy, decide }: { row: InterceptApprovalRow; busy: boolean; decide: Decide }) {
+  const [note, setNote] = React.useState("");
   if (row.status !== "pending") return null;
+  const isOperatorOTP = row.tool_name === "operator_otp";
   return (
-    <div className="flex flex-wrap gap-2">
-      <Button size="sm" disabled={busy} onClick={() => void decide(row.id, "allowed")}>
+    <div className="flex flex-wrap items-center gap-2">
+      {isOperatorOTP ? (
+        <Input
+          className="h-8 w-44"
+          placeholder="One-time code"
+          value={note}
+          disabled={busy}
+          onChange={(e) => setNote(e.target.value)}
+          aria-label="One-time code supplied to the agent"
+        />
+      ) : null}
+      <Button size="sm" disabled={busy} onClick={() => void decide(row.id, "allowed", isOperatorOTP ? note.trim() || undefined : undefined)}>
         <CheckIcon data-icon="inline-start" />
         Allow
       </Button>
@@ -815,12 +830,12 @@ export function ApprovalRecords({ taskId }: { taskId?: string }) {
     setLoading(true);
   };
 
-  const decide: Decide = async (id, decision) => {
+  const decide: Decide = async (id, decision, note) => {
     if (decisionLock.current) return;
     decisionLock.current = true;
     setDeciding(true);
     try {
-      await api.interceptDecide(id, decision);
+      await api.interceptDecide(id, decision, note);
       // Invalidate a list request started before this decision.
       request.current++;
       // Optimistically drop the decided item from the independent pending queue
