@@ -48,9 +48,9 @@ func TestSubresourcePrivateGate(t *testing.T) {
 	}
 }
 
-// IN-9: browser_auto_approve must never mint tokens for code execution or
-// file upload — those always require a human approval.
-func TestAutoApproveExcludesEvaluateRunCodeAndUpload(t *testing.T) {
+// IN-9: browser_auto_approve never mints for file upload; run_code_unsafe
+// stays classifier-gated; browser_evaluate auto-mints.
+func TestAutoApproveExcludesRunCodeAndUpload(t *testing.T) {
 	fake := newFakeApprovalDeps()
 	fake.leases[8] = fakeLeaseRow{status: "active"}
 	deps := fake.deps()
@@ -67,7 +67,7 @@ func TestAutoApproveExcludesEvaluateRunCodeAndUpload(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, action := range []string{"browser_evaluate", "browser_run_code_unsafe", "browser_file_upload"} {
+	for _, action := range []string{"browser_run_code_unsafe", "browser_file_upload"} {
 		d := flow.Authorize(context.Background(), 7, action, json.RawMessage(`{}`))
 		if d.Allowed || d.Outcome != OutcomeApprovalRequired {
 			t.Errorf("%s under auto-approve = %+v, want APPROVAL_REQUIRED (excluded from auto-mint)", action, d)
@@ -82,8 +82,12 @@ func TestAutoApproveExcludesEvaluateRunCodeAndUpload(t *testing.T) {
 		flow = flow2
 	}
 
-	// An ordinary sensitive action still auto-approves, and the mint is audited.
+	// browser_evaluate and another sensitive action auto-approve, audited.
 	flow3, _ := NewApprovalFlow(deps)
+	de := flow3.Authorize(context.Background(), 8, "browser_evaluate", json.RawMessage(`{"function":"() => fetch('/x')"}`))
+	if !de.Allowed || de.Token == "" {
+		t.Fatalf("browser_evaluate under auto-approve = %+v, want allowed with token", de)
+	}
 	d := flow3.Authorize(context.Background(), 8, "browser_type", json.RawMessage(`{}`))
 	if !d.Allowed || d.Token == "" {
 		t.Fatalf("browser_type under auto-approve = %+v, want allowed with token", d)
@@ -92,6 +96,9 @@ func TestAutoApproveExcludesEvaluateRunCodeAndUpload(t *testing.T) {
 	defer auditMu.Unlock()
 	found := false
 	for _, a := range audited {
+		if a == "browser_evaluate:8" {
+			found = true
+		}
 		if a == "browser_type:8" {
 			found = true
 		}

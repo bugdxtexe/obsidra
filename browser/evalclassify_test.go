@@ -80,9 +80,9 @@ func TestEvaluateArgumentsReadOnlyExtraction(t *testing.T) {
 	}
 }
 
-// Read-only evaluate auto-mints under auto-approve; mutating evaluate still
-// takes the human path even with the setting on.
-func TestAuthorizeEvaluateClassifierGate(t *testing.T) {
+// browser_evaluate auto-mints under auto-approve regardless of payload shape;
+// browser_run_code_unsafe stays classifier-gated and file_upload stays excluded.
+func TestAuthorizeEvaluateAutoApprovesUnderSetting(t *testing.T) {
 	fake := newFakeApprovalDeps()
 	fake.leases[7] = fakeLeaseRow{status: "active"}
 	deps := fake.deps()
@@ -101,10 +101,10 @@ func TestAuthorizeEvaluateClassifierGate(t *testing.T) {
 	flow2, _ := NewApprovalFlow(deps)
 	mut := json.RawMessage(`{"function":"() => fetch('/api/me')"}`)
 	d2 := flow2.Authorize(context.Background(), 7, "browser_evaluate", mut)
-	if d2.Allowed || d2.Outcome != OutcomeApprovalRequired {
-		t.Fatalf("mutating evaluate under auto-approve = %+v, want APPROVAL_REQUIRED", d2)
+	if !d2.Allowed || d2.Token == "" {
+		t.Fatalf("mutating evaluate under auto-approve = %+v, want allowed token", d2)
 	}
-	// run_code_unsafe / file_upload remain unconditionally excluded.
+	// run_code_unsafe stays classifier-gated; file_upload stays excluded.
 	for _, action := range []string{"browser_run_code_unsafe", "browser_file_upload"} {
 		fake.leases[7] = fakeLeaseRow{status: "active"}
 		f3, _ := NewApprovalFlow(deps)
@@ -114,7 +114,7 @@ func TestAuthorizeEvaluateClassifierGate(t *testing.T) {
 		}
 	}
 	if AutoApproveExcluded("browser_evaluate") {
-		t.Fatal("browser_evaluate must leave the unconditional exclusion set (classifier-gated instead)")
+		t.Fatal("browser_evaluate must not be in the unconditional exclusion set")
 	}
 	if !AutoApproveExcluded("browser_file_upload") {
 		t.Fatal("file_upload must stay excluded")
