@@ -31,7 +31,7 @@ jobs:
           ./jsanalysis/ ./jsroute/ ./scannerparse/ ./ingest/ ./netguard/
           ./honeydetect/ ./pathguard/ ./requestpolicy/ ./archivestore/
           ./llmpool/ ./llmrec/ ./mcphttp/
-          ./guard/ ./intercept/ ./agent/ ./traffic/ ./config/
+          ./guard/ ./intercept/ ./agent/ ./traffic/ ./config/ ./retro/
 
   # Postgres-backed packages (db/server/agent/guard/intercept) against a
   # real Postgres 16 service matching the docker-compose major. db, server
