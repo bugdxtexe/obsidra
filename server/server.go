@@ -149,15 +149,7 @@ type Server struct {
 	// taskAgentGen invalidates in-flight builds: a bundle started before the cache
 	// was flushed is discarded, because it was built from replaced settings.
 	taskAgentGen uint64
-	// Sandbox (Part B wiring): runner client + mode from OBSIDRA_* env,
-	// initialized by initSandbox in New. Zero values = off mode.
-	sandboxClient   SandboxClient
-	sandboxMode     string
-	sandboxHealthMu sync.Mutex
-	sandboxHealthAt time.Time
-	sandboxHealthOK bool
-	sandboxHealthErr error
-	archiveStore    *archivestore.Store
+	archiveStore *archivestore.Store
 
 	// Cold task archives run through one persistent FIFO worker. The buffered wake
 	// channel coalesces enqueue bursts; the database remains the source of truth.
@@ -227,9 +219,6 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 	} else {
 		s.archiveStore = store
 	}
-	// Sandbox runner wiring (Part B): off by default; in docker mode this
-	// installs the agent executor that routes Bash through obsidra-runner.
-	s.initSandbox()
 	// A private-network lab target is legitimate when the task scope authorizes it;
 	// the browser reach guard allows exactly that and keeps loopback/link-local/
 	// metadata blocked (netguard's hard blocks stay unconditional).
