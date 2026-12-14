@@ -687,41 +687,16 @@ func (b *DockerBackend) selfMounts(ctx context.Context) []mountPair {
 	return info.Mounts
 }
 
-// hostPathForDest returns the host path backing dest (cleaned) from the
-// runner's own mounts, or "" if none covers it. The longest mount whose
-// Destination is dest or a parent of dest wins, and the remainder is joined
-// onto its Source. Bind mounts are the normal case; volume mounts are also
-// honoured when Source is an absolute host path (the stock Docker daemon
-// reports named volumes that way under /var/lib/docker/volumes/...), which
-// the daemon binds into workers the same way. Tmpfs and other types have no
-// bindable host path and are skipped.
+// hostPathForDest returns the host Source of the runner's own bind mount whose
+// Destination equals dest (cleaned), or "" if there is none. Only bind mounts are
+// considered: a volume or tmpfs Source is not a host path the daemon would bind the
+// same way for a worker.
 func (b *DockerBackend) hostPathForDest(ctx context.Context, dest string) string {
-	return hostPathFromMounts(b.selfMounts(ctx), dest)
-}
-
-func hostPathFromMounts(mounts []mountPair, dest string) string {
 	clean := filepath.Clean(dest)
-	best := ""
-	bestLen := -1
-	for _, m := range mounts {
-		if m.Source == "" || !filepath.IsAbs(m.Source) {
-			continue
+	for _, m := range b.selfMounts(ctx) {
+		if m.Type == "bind" && filepath.Clean(m.Destination) == clean && m.Source != "" {
+			return m.Source
 		}
-		if m.Type != "bind" && m.Type != "volume" {
-			continue
-		}
-		md := filepath.Clean(m.Destination)
-		rel, err := filepath.Rel(md, clean)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			continue
-		}
-		if len(md) > bestLen {
-			best = filepath.Join(m.Source, rel)
-			bestLen = len(md)
-		}
-	}
-	if bestLen >= 0 {
-		return best
 	}
 	return ""
 }
