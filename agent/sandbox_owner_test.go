@@ -35,3 +35,26 @@ func TestOwnershipDiffersOnlyWhenValuesChange(t *testing.T) {
 		t.Fatal("a gid change must be detected")
 	}
 }
+
+// TestDirAlreadyOwnedFastPath: steady-state startup must skip the recursive
+// walk when a task/session root already carries the target ownership/mode;
+// a root-owned 0755 legacy tree or a wrong uid/mode must still be walked.
+func TestDirAlreadyOwnedFastPath(t *testing.T) {
+	dir := t.TempDir()
+	uid, gid := os.Getuid(), os.Getgid()
+	if err := os.Chmod(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !dirAlreadyOwned(dir, uid, gid, 0o700) {
+		t.Fatal("correctly owned directory must take the fast path")
+	}
+	if dirAlreadyOwned(dir, uid, gid, 0o755) {
+		t.Fatal("wrong mode must not take the fast path")
+	}
+	if dirAlreadyOwned(dir, uid+1, gid, 0o700) {
+		t.Fatal("wrong uid must not take the fast path")
+	}
+	if dirAlreadyOwned(filepath.Join(dir, "missing"), uid, gid, 0o700) {
+		t.Fatal("missing directory must not take the fast path")
+	}
+}

@@ -228,12 +228,12 @@ func HardenDataDirLayout(dataDir string) {
 	// The Obscura browser engine runs as uid/gid 65532 (its image USER). Give it
 	// exclusive ownership of the profile tree so it keeps working while agent
 	// sandboxes cannot read other tasks' cookies/sessions.
-	if p := filepath.Join(dataDir, "browser-profiles"); dirExists(p) {
+	if p := filepath.Join(dataDir, "browser-profiles"); dirExists(p) && !dirAlreadyOwned(p, 65532, 65532, 0o700) {
 		chownTreeAll(p, 65532, 65532)
 	}
 	// Shared tooling directories stay world-readable but become root-owned and
 	// non-writable, so a target cannot poison tools used by later tasks.
-	if p := filepath.Join(dataDir, "mobile"); dirExists(p) {
+	if p := filepath.Join(dataDir, "mobile"); dirExists(p) && !dirAlreadyOwned(p, 0, 0, 0o755) {
 		makeTreeReadOnly(p)
 	}
 	// Task and chat-session roots must remain traversable (0755) while each
@@ -254,7 +254,12 @@ func HardenDataDirLayout(dataDir string) {
 			if err != nil {
 				continue
 			}
-			chownTreeAll(filepath.Join(dataDir, "tasks", ent.Name()), taskUID(id), taskUID(id))
+			taskDir := filepath.Join(dataDir, "tasks", ent.Name())
+			if dirAlreadyOwned(taskDir, taskUID(id), taskUID(id), 0o700) {
+				taskCount++
+				continue // steady state: already hardened when created/last walked
+			}
+			chownTreeAll(taskDir, taskUID(id), taskUID(id))
 			taskCount++
 		}
 	}
@@ -264,7 +269,12 @@ func HardenDataDirLayout(dataDir string) {
 				continue
 			}
 			sid := SandboxIdentityForSession(dataDir, ent.Name(), "")
-			chownTreeAll(filepath.Join(dataDir, "sessions", ent.Name()), sid.UID, sid.GID)
+			sessionDir := filepath.Join(dataDir, "sessions", ent.Name())
+			if dirAlreadyOwned(sessionDir, sid.UID, sid.GID, 0o700) {
+				sessionCount++
+				continue
+			}
+			chownTreeAll(sessionDir, sid.UID, sid.GID)
 			sessionCount++
 		}
 	}

@@ -9,3 +9,7 @@ import "os"
 func ownershipDiffers(fi os.FileInfo, uid, gid int, mode os.FileMode) bool {
 	return true
 }
+
+func dirAlreadyOwned(path string, uid, gid int, mode os.FileMode) bool {
+	return false
+}
