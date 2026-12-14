@@ -311,7 +311,7 @@ func defaultToolsExcept(exclude ...string) []actool.CoreTool {
 	for _, n := range exclude {
 		drop[n] = true
 	}
-	all := defaultTools()
+	all := actool.DefaultTools()
 	out := make([]actool.CoreTool, 0, len(all))
 	for _, t := range all {
 		if !drop[t.Name()] {

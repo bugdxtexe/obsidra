@@ -775,7 +775,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	taskDir := ensureRunDir(p.workDir, taskID, 0)
 	// Domain tools + the base default tool set (Read/Write/Edit/MultiEdit/LS/Glob/Grep/Bash)
 	// When the asset coverage feature is off, drop add_task_scope/list_untested_assets (they never enter the prompt).
-	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), defaultTools()...)
+	base := append(tsx.DropCoverageTools(tsx.PlannerTools()), actool.DefaultTools()...)
 	expID := explorationID(ts)
 	ctx = WithRunInfo(ctx, RunInfo{TaskID: taskID, ExplorationID: expID})
 	tools, def, cleanup := AugmentTools(ctx, "planner", base)

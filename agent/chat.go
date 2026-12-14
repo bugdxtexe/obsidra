@@ -120,7 +120,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 	// Pure assistant: DefaultTools as the base; AugmentTools layers in the key's
 	// visible skills/MCP and lets the DB tools table filter/override. DefaultTools
 	// have no tools-table rows, so they always pass through.
-	base := defaultTools()
+	base := actool.DefaultTools()
 	// Preserve caller-injected TaskID/ExplorationID (e.g. task-triggered mobile_pentest runs)
 	// while binding this conversation's sessionID.
 	runInfo := RunInfoFrom(ctx)

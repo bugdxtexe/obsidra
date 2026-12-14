@@ -40,7 +40,6 @@ import (
 	"obsidra/db"
 	"obsidra/egress"
 	"obsidra/requestpolicy"
-	"obsidra/sandbox"
 )
 
 const indexSchema = `
@@ -236,13 +235,6 @@ type Traffic struct {
 	// picker, when set, chooses the upstream per request (a task's rotating proxy
 	// pool). It takes precedence over the static upstream.
 	picker     atomic.Pointer[func(*http.Request) (*url.URL, error)]
-	// captureToken authenticates the capture marker of a sandbox egress proxy
-	// (Part B, see capture.go). captureEnabled is true only in
-	// OBSIDRA_SANDBOX=docker mode; captureRoutes holds the decided upstream
-	// route per marked client connection, keyed by captureConnKey(peer).
-	captureToken    string
-	captureEnabled  bool
-	captureRoutes   sync.Map // captureConnKey(string) -> *captureRoute
 	hostRateMu sync.Mutex
 	hostRate   map[string]*hostRateState
 	hostRPS    float64
@@ -325,13 +317,6 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 		return nil, err
 	}
 	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), wafBreaker: newWAFBreaker(), skipFTSIntegrity: opts.SkipFTSIntegrityCheck || opts.SecondaryInstance, ftsPendingOnly: opts.SecondaryInstance, recordQueue: make(chan *mproxy.Flow, recordQueueCap), recorderDone: make(chan struct{})}
-	// Sandbox capture chain (capture.go): the token is generated per process
-	// either way (invisible while unused); markers are honoured only in
-	// OBSIDRA_SANDBOX=docker mode, so the default off deployment is unchanged.
-	t.captureToken = genCaptureToken()
-	if mode, merr := sandbox.ModeFromEnv(); merr == nil && mode == sandbox.ModeDocker {
-		t.captureEnabled = true
-	}
 	t.hostRPS = envFloat("OBSIDRA_HOST_RATE_RPS", 0)
 	t.hostBurst = envFloat("OBSIDRA_HOST_RATE_BURST", 10)
 	if t.hostBurst < 1 {
@@ -812,11 +797,6 @@ func upstreamDialAddr(u *url.URL) string {
 // when no upstream is configured, or when the operator explicitly opted in
 // via SetUpstreamFailOpen(true) for this instance.
 func (t *Traffic) upstreamForRequest(r *http.Request) (*url.URL, error) {
-	// A sandbox capture-chained connection dials back through the egress
-	// proxy's direct leg (capture.go), decided on its first marked request.
-	if leg, decided, err := t.captureRouteForReq(r); decided {
-		return leg, err
-	}
 	if fn := t.picker.Load(); fn != nil {
 		return (*fn)(r)
 	}
@@ -1649,17 +1629,6 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 		connID = f.ConnContext.ClientConn.Id
 	}
 	if auth := f.Request.Header.Get("Proxy-Authorization"); auth != "" {
-		// Sandbox capture marker (capture.go): decide this connection's
-		// upstream route (dial back through the egress proxy's direct leg)
-		// on its first marked request. The header is deleted with every
-		// other Proxy-Authorization below and never forwarded or recorded.
-		if s.t.captureEnabled && isCaptureMarker(auth) {
-			peer := ""
-			if f.ConnContext != nil && f.ConnContext.ClientConn != nil && f.ConnContext.ClientConn.Conn != nil {
-				peer = f.ConnContext.ClientConn.Conn.RemoteAddr().String()
-			}
-			s.rememberCaptureRoute(connID, peer, auth)
-		}
 		if connID != nil && egress.IsPaceMarker(auth) {
 			s.paced.Store(connID, struct{}{})
 		}
