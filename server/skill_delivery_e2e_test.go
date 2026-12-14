@@ -109,7 +109,7 @@ func TestWorkerSkillDeliveryEndToEnd(t *testing.T) {
 		t.Fatalf("disabled skill browser-session is still loadable: %s", skillToolText(res))
 	}
 	var misses int
-	if err := d.QueryRow(`SELECT COUNT(*) FROM skill_usage WHERE skill='xss' AND agent_key='worker' AND NOT found`).Scan(&misses); err != nil {
+	if err := d.QueryRow(`SELECT COUNT(*) FROM skill_usage WHERE skill='browser-session' AND agent_key='worker' AND NOT found`).Scan(&misses); err != nil {
 		t.Fatal(err)
 	}
 	if misses == 0 {
