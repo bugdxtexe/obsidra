@@ -52,8 +52,8 @@ func TestHuntPackMergeAndTombstone(t *testing.T) {
 			t.Errorf("merge did not enable %q for the worker", name)
 		}
 	}
-	// The user now switches a merged skill off; a later merge must not bring it back.
-	if err := d.ToggleSkillVisibility(a.ID, "http-desync-and-cache", false); err != nil {
+	// The user now switches csrf off; a later merge must not bring it back.
+	if err := d.ToggleSkillVisibility(a.ID, "csrf", false); err != nil {
 		t.Fatal(err)
 	}
 	_ = d.SetSetting("builtin_skill_visibility_huntpack_v1", "")
@@ -68,10 +68,10 @@ func TestHuntPackMergeAndTombstone(t *testing.T) {
 	for _, n := range names {
 		back[n] = true
 	}
-	if back["http-desync-and-cache"] {
-		t.Error("http-desync-and-cache was resurrected by the merge after the user switched it off")
+	if back["csrf"] {
+		t.Error("csrf was resurrected by the merge after the user switched it off")
 	}
-	if !back["ai-saas"] {
-		t.Error("ai-saas should still be enabled")
+	if !back["xxe"] {
+		t.Error("xxe should still be enabled")
 	}
 }

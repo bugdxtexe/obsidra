@@ -23,10 +23,10 @@ func TestSkillRouterMatchesRealSkillsOnDisk(t *testing.T) {
 		summary string
 		want    string
 	}{
-		{"oauth-oidc", "Test accounts.x.ai OAuth redirect_uri and PKCE bypass", "consumer-auth"},
+		{"oauth-oidc", "Test accounts.x.ai OAuth redirect_uri and PKCE bypass", "oauth-oidc-attacks"},
 		{"race-condition", "Test parallel coupon redeem TOCTOU", "race-conditions-methodology"},
-		{"idor", "Test cross-tenant BOLA on /v1/orders/{id}", "auth-matrix-systematic"},
-		{"cache-poisoning", "Test CloudFront cache deception on /v1/me", "http-desync-and-cache"},
+		{"idor", "Test cross-tenant BOLA on /v1/orders/{id}", "bola-systematic-enumeration"},
+		{"cache-poisoning", "Test CloudFront cache deception on /v1/me", "cache-poisoning"},
 		{"business-logic", "Analyze Grok Build Electron desktop AppImage IPC", "business-logic-mapper"},
 	}
 
