@@ -304,7 +304,11 @@ def build_task_payload(args, targets, version):
         f"{target_lines}\n"
         "Authorized BB Arena CTF instance assigned to this operator. "
         "Rules: attack only this instance; no denial of service; rate limit "
-        "is 20 requests/second (bursts to 40); never submit another player's flags."
+        "is 20 requests/second (bursts to 40); never submit another player's flags.\n"
+        "DECOY WARNING: this lab may plant misleading flag-like values. "
+        "Deliberately using a decoy value poisons the instance (no further "
+        "real flags until Start fresh). Never act on or record a flag-like "
+        "value unless your own exploitation evidence proves it."
     )
     goal = (
         f"Capture the flags for the BB Arena lab at {targets[0]} "
