@@ -151,7 +151,10 @@ function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; show
           Model decision
         </Badge>
       ) : (
-        <span className="truncate">{row.rule_name || "Rule not recorded or deleted"}</span>
+        <span className="truncate">
+          {row.rule_name ||
+            (row.tool_name.startsWith("browser_") ? "Browser policy" : "Rule not recorded or deleted")}
+        </span>
       )}
       {showReason ? (
         <p className="truncate text-muted-foreground text-xs" title={reason}>

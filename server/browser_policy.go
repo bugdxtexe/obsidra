@@ -3,7 +3,9 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"obsidra/agent"
 	"obsidra/browser"
@@ -234,8 +237,21 @@ func browserApprovalFlowDeps(pg *pgdb.DB, key []byte) browser.ApprovalFlowDeps {
 				}
 				taskID = hint.TaskID
 			}
-			return pg.CreateInterceptPending(0, intercept.ConvIDFromContext(ctx), taskID, agentName, action, metadata,
-				"sensitive browser action requires approval (operation "+operationID+")")
+			reason := "sensitive browser action requires approval (operation " + operationID + ")"
+			// Seed a minimal audit snapshot so the approval detail view can
+			// reconstruct the verdict path (rule-less browser policy ask);
+			// execution linkage stays honestly "unavailable" — browser
+			// results are not correlated back to this record.
+			audit := &pgdb.InterceptAudit{
+				Correlation:     "unavailable",
+				InputDigest:     digestHex(metadata),
+				CapturedAt:      time.Now().UTC(),
+				InitialAction:   "ask",
+				InitialReason:   reason,
+				ExecutionStatus: "not_started",
+				ToolUseID:       operationID,
+			}
+			return pg.CreateInterceptPending(0, intercept.ConvIDFromContext(ctx), taskID, agentName, action, metadata, reason, audit)
 		},
 		ApprovalStatus: func(pendingID int64) (string, error) {
 			detail, err := pg.GetInterceptDetail(pendingID)
@@ -256,6 +272,11 @@ func browserApprovalFlowDeps(pg *pgdb.DB, key []byte) browser.ApprovalFlowDeps {
 		},
 		Key: key,
 	}
+}
+
+func digestHex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 // wireBrowserPolicy installs the browser action authorization hook (the
