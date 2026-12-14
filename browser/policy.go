@@ -309,8 +309,7 @@ func SensitiveAction(tool string) bool {
 // must not be able to turn them into unattended capabilities. They always
 // take the human APPROVAL_REQUIRED path.
 var autoApproveExcludedActions = map[string]bool{
-	"browser_run_code_unsafe": true,
-	"browser_file_upload":     true,
+	"browser_file_upload": true,
 }
 
 // NOTE: browser_evaluate is deliberately NOT in the exclusion set above.
@@ -645,9 +644,11 @@ func (f *ApprovalFlow) Authorize(ctx context.Context, leaseID int64, action stri
 	fingerprint := ApprovalRequestFingerprint(action, metadata)
 
 	// IN-9: excluded actions never auto-mint, whatever the setting says.
-	// browser_evaluate is classifier-gated instead: read-only-shaped
-	// payloads may auto-mint; everything else falls through to the ask.
-	evaluateBlocked := action == ToolEvaluate && !EvaluateArgumentsReadOnly(metadata)
+	// browser_evaluate / browser_run_code_unsafe are classifier-gated
+	// instead of excluded: provably read-only-shaped payloads may
+	// auto-mint; everything else falls through to the ask.
+	evaluateBlocked := (action == ToolEvaluate && !EvaluateArgumentsReadOnly(metadata)) ||
+		(action == ToolRunCodeUnsafe && !RunCodeArgumentsReadOnly(metadata))
 	if f.deps.AutoApprove != nil && !AutoApproveExcluded(action) && !evaluateBlocked && f.deps.AutoApprove(action, metadata) {
 		state, err := f.deps.LoadLease(leaseID)
 		if err != nil || !state.Found {

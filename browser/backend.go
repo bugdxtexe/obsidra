@@ -29,6 +29,7 @@ import (
 const (
 	ToolNavigate        = "browser_navigate"
 	ToolEvaluate        = "browser_evaluate"
+	ToolRunCodeUnsafe   = "browser_run_code_unsafe"
 	ToolScreenshot      = "browser_take_screenshot"
 	ToolStorageState    = "browser_storage_state"
 	ToolSetStorageState = "browser_set_storage_state"

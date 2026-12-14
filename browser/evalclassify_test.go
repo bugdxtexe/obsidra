@@ -116,7 +116,51 @@ func TestAuthorizeEvaluateClassifierGate(t *testing.T) {
 	if AutoApproveExcluded("browser_evaluate") {
 		t.Fatal("browser_evaluate must leave the unconditional exclusion set (classifier-gated instead)")
 	}
-	if !AutoApproveExcluded("browser_run_code_unsafe") || !AutoApproveExcluded("browser_file_upload") {
-		t.Fatal("run_code_unsafe/file_upload must stay excluded")
+	if !AutoApproveExcluded("browser_file_upload") {
+		t.Fatal("file_upload must stay excluded")
+	}
+}
+
+func TestClassifyRunCodeReadOnlyShape(t *testing.T) {
+	readonly := []string{
+		`async (page) => { return await page.locator('h1').innerText(); }`,
+		`async (page) => { const title = await page.title(); return {title, url: page.url()}; }`,
+		`async (page) => { const rows = await page.locator('table tr').allInnerTexts(); return rows.length; }`,
+		`async (page) => { await page.waitForTimeout(500); return await page.locator('input').count(); }`,
+		`async (page) => { return await page.locator('a').first().getAttribute('href'); }`,
+		`async (page) => { const ctx = page.context(); return (await ctx.pages()).length; }`,
+	}
+	for _, code := range readonly {
+		if sensitive, reasons := ClassifyRunCode(code); sensitive {
+			t.Errorf("want read-only run_code, flagged (%v): %s", reasons, code)
+		}
+	}
+	sensitive := []string{
+		// The screenshot case: navigates to an external host.
+		`async (page) => { const ctx = page.context(); const t = await ctx.newPage(); try { await t.goto('https://www.metalsmine.com/', {waitUntil:'domcontentloaded'}); } catch(e){} }`,
+		`async (page) => { await page.click('#login'); }`,
+		`async (page) => { await page.fill('#email', 'a@b.c'); }`,
+		`async (page) => { return await page.evaluate(() => document.title); }`,
+		`async (page) => { await page.evaluateHandle(() => 1); }`,
+		`async (page) => { const c = await page.context(); return await c.cookies(); }`,
+		`async (page) => { await page.setContent('<h1>x</h1>'); }`,
+		`async (page) => fetch('https://example.com/')`,
+		`async (page) => { await page.locator('input').click(); }`,
+		``,
+	}
+	for _, code := range sensitive {
+		if ok := RunCodeReadOnlyShape(code); ok {
+			t.Errorf("want sensitive run_code, classified read-only: %s", code)
+		}
+	}
+	if !RunCodeArgumentsReadOnly(json.RawMessage(`{"code":"async (page) => page.title()"}`)) {
+		t.Fatal("read-only run_code arg must pass")
+	}
+	if RunCodeArgumentsReadOnly(json.RawMessage(`{}`)) {
+		t.Fatal("missing code arg must fail closed")
+	}
+	// The unconditional exclusion set no longer covers run_code (classifier does).
+	if AutoApproveExcluded("browser_run_code_unsafe") {
+		t.Fatal("run_code must leave the exclusion set (classifier-gated)")
 	}
 }
