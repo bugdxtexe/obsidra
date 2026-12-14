@@ -6,7 +6,7 @@ import "testing"
 // database layer — a load is written, then aggregated per skill with tasks and agents.
 func TestSkillUsageLedgerAggregates(t *testing.T) {
 	d := openIntegrationDB(t)
-	const skill = "sql-injection"
+	const skill = "api-recon"
 	if _, err := d.Exec(`DELETE FROM skill_usage WHERE skill=$1`, skill); err != nil {
 		t.Fatal(err)
 	}
