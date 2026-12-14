@@ -818,6 +818,17 @@ func (s *Server) toolObsidraMail() actool.CoreTool {
 						pub = append(pub, p.Public())
 					}
 				}
+				if len(pub) == 0 {
+					// The tool advertised corporate mailboxes while zero profiles were
+					// configured, so agents spent 159 list_mailboxes calls seeing [].
+					// Say plainly that none are configured and what to use instead.
+					b, _ := json.Marshal(map[string]any{
+						"mailboxes":  []any{},
+						"configured": false,
+						"hint":       "No mailbox profiles are configured. Use obsidra_test_account for disposable test email, or ask the operator to configure Settings → Mailboxes before calling obsidra_mail.",
+					})
+					return actool.Text(string(b)), nil
+				}
 				b, _ := json.Marshal(map[string]any{"mailboxes": pub})
 				return actool.Text(string(b)), nil
 

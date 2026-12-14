@@ -395,6 +395,11 @@ type cdpSession struct {
 	lease     db.BrowserLease
 	closeOnce sync.Once
 	closeErr  error
+	// domStorageUnsupported is set once the engine answers "Unknown domain:
+	// DOMStorage" (the pinned Obscura build has no DOMStorage domain). The
+	// checkpoint still exports cookies; skipping the unsupported domain after
+	// the first failure stops every navigation from paying a failing CDP call.
+	domStorageUnsupported bool
 }
 
 // Capabilities reports what the CDP surface really provides.
@@ -528,8 +533,17 @@ func (s *cdpSession) StorageState(ctx context.Context) ([]byte, error) {
 		Entries [][2]string `json:"entries"`
 	}
 	storageID := map[string]any{"securityOrigin": origin, "isLocalStorage": true}
-	if err := s.conn.call(ctx, s.sessionID, "DOMStorage.getDOMStorageItems", map[string]any{"storageId": storageID}, &storageRes); err != nil {
-		return nil, err
+	if !s.domStorageUnsupported {
+		if err := s.conn.call(ctx, s.sessionID, "DOMStorage.getDOMStorageItems", map[string]any{"storageId": storageID}, &storageRes); err != nil {
+			if !isDOMStorageUnsupported(err) {
+				return nil, err
+			}
+			// The engine has no DOMStorage domain (Obsidra's pinned Obscura):
+			// cookies are still the authentication state, so checkpoint the
+			// cookies and record localStorage as empty instead of failing every
+			// navigation and advertising a resume that never happens.
+			s.domStorageUnsupported = true
+		}
 	}
 	cookies := make([]map[string]any, 0, len(cookieRes.Cookies))
 	for _, cookie := range cookieRes.Cookies {
@@ -561,15 +575,32 @@ func (s *cdpSession) SetStorageState(ctx context.Context, state []byte) error {
 		}
 	}
 	for _, origin := range parsed.Origins {
+		if s.domStorageUnsupported {
+			break
+		}
 		for _, item := range origin.LocalStorage {
 			storageID := map[string]any{"securityOrigin": origin.Origin, "isLocalStorage": true}
 			params := map[string]any{"storageId": storageID, "key": item.Name, "value": item.Value}
 			if err := s.conn.call(ctx, s.sessionID, "DOMStorage.setDOMStorageItem", params, nil); err != nil {
+				if isDOMStorageUnsupported(err) {
+					s.domStorageUnsupported = true
+					break
+				}
 				return err
 			}
 		}
 	}
 	return nil
+}
+
+// isDOMStorageUnsupported reports the pinned Obscura engine's missing DOMStorage
+// domain; cookies remain exportable through Storage.getCookies.
+func isDOMStorageUnsupported(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "domstorage") || strings.Contains(msg, "unknown domain")
 }
 
 // Close closes the page target and the control connection, once.

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -538,18 +539,18 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 			"navigate is asset-gate checked before any request leaves, follows only redirects the flow rules allow (an out-of-scope redirect target is never requested and answers redirect_out_of_scope naming the host), and loads the page through the engine; "+
 			"audit_identity re-runs the identity audit, checkpoint snapshots the session state, screenshot captures SHA-addressed protected evidence with intent provenance, "+
 			"har imports an externally captured HAR into recorded traffic with deterministic ids, and pause/resume/close/status manage the lease honestly. "+
-			"Downloads and form fills are sensitive: the first request returns APPROVAL_REQUIRED with an operation id and never blocks a worker; after a human approves it on the approvals page, the same request returns a one-use authorization token, and re-invoking with that token performs exactly the approved request once (a replayed token is refused). "+
+			"Downloads and form fills are sensitive: browser_file_upload always asks for approval (the first request returns APPROVAL_REQUIRED with an operation id and never blocks a worker; after approval the same request returns a one-use authorization token and re-invoking with it performs exactly that request once; a replayed token is refused). With browser_auto_approve enabled, downloads and form fills are auto-approved like browser_evaluate. "+
 			"Returns lease, checkpoint and artifact pointers only; never page content, secrets or raw bodies. "+
 			"Only engines registered on this deployment can start; omit engine for the default, and an open error names the available engines when the requested one is missing.",
 		objSchema(map[string]any{
 			"action":       map[string]any{"type": "string", "enum": []string{"open", "navigate", "audit_identity", "checkpoint", "screenshot", "har", "pause", "resume", "close", "status"}, "description": "which operation to run"},
 			"engine":       map[string]any{"type": "string", "description": "open only: engine to hold; omit for the deployment default (obscura-cdp). Generic aliases like playwright/chrome auto-resolve to the registered default."},
 			"profile_slot": map[string]any{"type": "string", "description": "open only: optional isolated profile slot (e.g. account-a, account-b, unauth) so Account A, Account B, and unauthenticated flows keep separate concurrent cookie/storage jars"},
-			"proxy_policy": map[string]any{"type": "string", "enum": []string{"capture-proxy", "direct"}, "description": "open only: default capture-proxy when recording is active; use direct for normal-TLS login on strict bot/Cloudflare walls, then checkpoint and switch to capture-proxy"},
+			"proxy_policy": map[string]any{"type": "string", "enum": []string{"capture-proxy", "direct"}, "description": "open only: default capture-proxy when recording is active; use direct for normal-TLS login on strict bot/Cloudflare walls. The policy is fixed for the lease lifetime — switching requires close + open (new profile, session state lost)"},
 			"lease_id":     map[string]any{"type": "integer", "description": "the lease to operate on, as returned by open (required for every action except open); it must belong to the current task"},
 			"url":          map[string]any{"type": "string", "description": "navigate only: the http or https target"},
-			"download":     map[string]any{"type": "boolean", "description": "navigate only: the request is a file download, which always requires explicit approval"},
-			"fill":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "navigate only: form fields to fill after the page loads (selector -> value); a sensitive action that requires explicit approval"},
+			"download":     map[string]any{"type": "boolean", "description": "navigate only: the request is a file download (asks for approval unless browser_auto_approve is enabled)"},
+			"fill":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "navigate only: form fields to fill after the page loads (selector -> value); auto-approved when browser_auto_approve is enabled, otherwise asks first"},
 			"token":        map[string]any{"type": "string", "description": "navigate only: the one-use authorization token an approved sensitive request returned"},
 			"har":          map[string]any{"type": "string", "description": "har only: the externally captured HAR JSON to import into recorded traffic"},
 		}, "action"),
@@ -636,6 +637,79 @@ func (s *Server) seedBrowserTools() {
 		}
 	}
 	s.reconcileStaleBrowserLeasesOnStartup()
+	if s.ctx != nil {
+		go s.reapOrphanBrowserEnginesLoop()
+	}
+}
+
+// orphanEngineContainerName is the deterministic Docker container name
+// browser/launcher.go gives a lease's engine (obsidra-engine-<leaseID>).
+func orphanEngineContainerName(leaseID int64) string {
+	return fmt.Sprintf("obsidra-engine-%d", leaseID)
+}
+
+// removeOrphanBrowserEngines stops engine containers left behind by leases from
+// a previous backend process. Lease IDs are never reused, so removing the named
+// container for an expired lease is safe; the old reconcile only marked rows
+// expired, leaving containers and cookie profiles alive for days (live: six
+// obsidra-engine containers up 5–6 days after their leases expired on restart).
+func (s *Server) removeOrphanBrowserEngines(leaseIDs []int64) {
+	if len(leaseIDs) == 0 {
+		return
+	}
+	dockerBin, err := exec.LookPath("docker")
+	if err != nil {
+		return
+	}
+	for _, id := range leaseIDs {
+		name := orphanEngineContainerName(id)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		out, rerr := exec.CommandContext(ctx, dockerBin, "rm", "-f", name).CombinedOutput()
+		cancel()
+		if rerr != nil {
+			msg := strings.TrimSpace(string(out))
+			if !strings.Contains(msg, "No such container") {
+				log.Printf("[browser] orphan engine cleanup %s: %v (%s)", name, rerr, msg)
+			}
+			continue
+		}
+		log.Printf("[browser] removed orphan engine container %s", name)
+	}
+}
+
+// reapOrphanBrowserEnginesLoop periodically removes engine containers for
+// expired browser leases; ReapExpired had no non-test caller before, so a lease
+// that expired at runtime (or before a crash loop) kept its container forever.
+func (s *Server) reapOrphanBrowserEnginesLoop() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	reap := func() {
+		rows, qerr := s.m.pg.Query(`SELECT id FROM browser_leases WHERE status='expired' ORDER BY id DESC LIMIT 200`)
+		if qerr != nil {
+			return
+		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if rows.Scan(&id) == nil {
+				ids = append(ids, id)
+			}
+		}
+		rows.Close()
+		s.removeOrphanBrowserEngines(ids)
+	}
+	reap()
+	ticker := time.NewTicker(2 * time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			reap()
+		}
+	}
 }
 
 // reconcileStaleBrowserLeasesOnStartup expires browser_leases left in active,
@@ -645,19 +719,29 @@ func (s *Server) reconcileStaleBrowserLeasesOnStartup() {
 	if s == nil || s.m == nil || s.m.PG() == nil {
 		return
 	}
-	res, err := s.m.PG().Exec(`
+	rows, err := s.m.PG().Query(`
 UPDATE browser_leases
 SET status = 'expired',
     awaiting_operation = '',
     last_detail = CASE WHEN COALESCE(last_detail, '') = '' THEN 'expired on backend restart' ELSE last_detail END,
     updated_at = now()
-WHERE status IN ('active', 'awaiting_approval', 'degraded')`)
+WHERE status IN ('active', 'awaiting_approval', 'degraded')
+RETURNING id`)
 	if err != nil {
 		log.Printf("[browser] startup lease reconciliation failed: %v", err)
 		return
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
+	var expiredIDs []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			expiredIDs = append(expiredIDs, id)
+		}
+	}
+	rows.Close()
+	if n := len(expiredIDs); n > 0 {
 		log.Printf("[browser] expired %d orphaned browser lease(s) from prior backend run", n)
+		s.removeOrphanBrowserEngines(expiredIDs)
 	}
 }
 
