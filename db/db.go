@@ -582,6 +582,39 @@ var builtinSkillVisibility = map[string][]string{
 	"mobile-runtime-instrumentation": {"auto", "pentest", "worker"},
 	"mobile-webview-security":        {"auto", "pentest", "worker"},
 	"recon-mobile-apps":              {"auto", "pentest", "worker"},
+	// Skill-router pack: every slug that agent/skill_router.go can auto-route to
+	// (classSkillMap + signalSkillRules) must be visible to the worker, otherwise
+	// the injected digest says "call Skill(<slug>)" and the Skill tool answers
+	// "unknown skill". These routed skills were absent from visibility before.
+	"account-linking-flows":       {"worker"},
+	"account-takeover":            {"worker"},
+	"android-pentesting":          {"worker"},
+	"aws-cloudfront":              {"worker"},
+	"bola-systematic-enumeration": {"worker"},
+	"broken-authentication":       {"worker"},
+	"business-logic-mapper":       {"worker"},
+	"dom-clobbering":              {"worker"},
+	"electron-desktop-security":   {"worker"},
+	"grpc":                        {"worker"},
+	"hunting-decision-logic":      {"worker", "planner"},
+	"inconsistent-authentication": {"worker"},
+	"mass-assignment":             {"worker"},
+	"mutation-xss":                {"worker"},
+	"oast-out-of-band":            {"worker"},
+	"open-redirect":               {"worker"},
+	"prototype-pollution":         {"worker"},
+	"race-conditions-methodology": {"worker"},
+	"rce":                         {"worker"},
+	"saml-security":               {"worker"},
+	"scim-provisioning-security":  {"worker"},
+	"source-secret-detection":     {"worker"},
+	"state-machine-traversal":     {"worker"},
+	"toctou-attacks":              {"worker"},
+	"upload-handler-enumeration":  {"worker"},
+	"vercel":                      {"worker"},
+	"waf-bypass-hunter":           {"worker"},
+	"webhook-callback-security":   {"worker"},
+	"xss":                         {"worker"},
 }
 
 // builtinSkillVisibilityHuntPack is the set added after the first visibility seed.

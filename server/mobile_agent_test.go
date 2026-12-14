@@ -14,6 +14,7 @@ func cleanupMobileAgent(t *testing.T, pg *db.DB) {
 	for _, key := range []string{
 		"mobile_pentest_agent_seed_v1", "mcp_mobile_seed_v1",
 		"mcp_mobile_env_legacy_v1", "skill_android_pentesting_visibility_v1",
+		"mobile_pentest_hint_semantics_v1",
 	} {
 		_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, key)
 	}
@@ -147,6 +148,31 @@ func TestRequestMobilePentestTool(t *testing.T) {
 	}
 }
 
+// The wake-up handoff must not tell the mobile agent that a hint is triaged
+// automatically: a hint is a brief, not a finding, and the task's planner/agent
+// has to register it via report_finding before the triager sees it.
+func TestMobilePentestHandoffMessageStatesHintIsNotAFinding(t *testing.T) {
+	msg := strings.Join(strings.Fields(mobilePentestHandoffMessage), " ")
+	for _, want := range []string{
+		"A hint is a brief, not a finding",
+		"does not trigger triage by itself",
+		"must register it via report_finding",
+		"only then does the triager review it",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Errorf("mobilePentestHandoffMessage missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"the task agent registers it and the triager reviews it",
+		"the triager reviews it automatically",
+	} {
+		if strings.Contains(msg, forbidden) {
+			t.Errorf("mobilePentestHandoffMessage still contains stale wording %q", forbidden)
+		}
+	}
+}
+
 // TestMobilePentestHandoffUpgradeOnSeededDatabase: the first live run showed the agent
 // cannot report_finding from a platform conversation; the fix (bind add_task_hint + prompt
 // wording) must reach databases where the one-shot seed flag is already true. This is the
@@ -255,5 +281,52 @@ func TestMobilePentestAPIUpgradeOnSeededDatabase(t *testing.T) {
 	}
 	if !strings.Contains(prompt, "API behind the app") || !strings.Contains(prompt, "10.0.2.2:8788") {
 		t.Fatalf("prompt missing the API-behind-the-app phase: %q", prompt[:min(len(prompt), 160)])
+	}
+}
+
+// TestMobilePentestHintBriefUpgradeOnSeededDatabase: the earlier mobile prompt told the
+// agent to bind captured exchanges before a finding existed and said the task's agent's hint
+// was reviewed by the triager automatically. A hint is a brief, not a finding; the corrected
+// prompt must reach already-seeded databases where the API phase is already present.
+func TestMobilePentestHintBriefUpgradeOnSeededDatabase(t *testing.T) {
+	f := newAPIFixture(t)
+	cleanupMobileAgent(t, f.pg)
+	t.Cleanup(func() {
+		cleanupMobileAgent(t, f.pg)
+		_, _ = f.pg.Exec(`DELETE FROM settings WHERE key='mobile_pentest_hint_semantics_v1'`)
+	})
+	s := &Server{m: &Manager{pg: f.pg}}
+	s.seedMobilePentestAgent()
+
+	a, err := f.pg.GetAgentByKey(mobilePentestAgentKey)
+	if err != nil || a == nil {
+		t.Fatalf("mobile-pentest agent missing: %v", err)
+	}
+	// Simulate a v3 database: prompt has the API phase but still the old hint/bind wording.
+	oldPrompt := "You are the **mobile application pentester**. API behind the app: 10.0.2.2:8788.\n" +
+		"   - Bind the captured exchanges to confirmed findings (bind_finding_traffic) and note the exact request/response in the brief.\n" +
+		"The task's own agent registers it (the triager reviews it automatically)."
+	if _, err := f.pg.SavePrompt(a.ID, oldPrompt, "v3", "system"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pg.Exec(`DELETE FROM settings WHERE key='mobile_pentest_hint_semantics_v1'`); err != nil {
+		t.Fatal(err)
+	}
+
+	s.seedMobilePentestAgent()
+
+	prompt, err := f.pg.CurrentPrompt(a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"A hint is a brief, not a finding", "does not trigger triage by itself", "must register the issue via report_finding"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing corrected hint/registration wording %q", want)
+		}
+	}
+	for _, forbidden := range []string{"Bind the captured exchanges to confirmed findings", "the triager reviews it automatically"} {
+		if strings.Contains(prompt, forbidden) {
+			t.Fatalf("prompt still contains stale hint/triage wording %q", forbidden)
+		}
 	}
 }

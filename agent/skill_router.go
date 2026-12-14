@@ -312,6 +312,11 @@ func loadSkillDigest(root, slug string, maxChars int) string {
 	return text
 }
 
+// workerSkillDigestChars is the per-skill head injected into the worker prompt. 4000
+// chars carries the overview, the entry table and the first actionable technique while
+// keeping the two-skill block bounded; the full playbook stays one Skill call away.
+const workerSkillDigestChars = 4000
+
 // routeWorkerSkillsBlock resolves the intent's class + text cues into auto-loaded
 // tactical skill digests from Obsidra's local skill catalog, plus concise chaining
 // discipline so workers systematically convert partial findings into Critical chains.
@@ -332,7 +337,7 @@ func routeWorkerSkillsBlock(intent *db.Node) string {
 	var sb strings.Builder
 	loaded := 0
 	for _, slug := range slugs {
-		digest := loadSkillDigest(root, slug, 1200)
+		digest := loadSkillDigest(root, slug, workerSkillDigestChars)
 		if digest == "" {
 			continue
 		}

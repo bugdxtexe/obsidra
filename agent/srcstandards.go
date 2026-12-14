@@ -7,11 +7,14 @@ import (
 
 // The bug-bounty acceptance standard. It exists because the expensive mistakes in a bounty
 // run are not missed vulnerabilities, they are wasted rounds and worthless submissions: a
-// worker that spends its budget proving a class no platform pays for, and a report that
-// carries it. The standard is split in two levels on purpose:
+// worker that self-censors a proven primitive into a fact (so it never reaches the triager
+// or the chain planner), or a report that carries a class no platform pays for. The standard
+// is split in two levels on purpose:
 //
-//   - hard-blocked classes are quarantined when filed. They stay in the graph, an operator
-//     can release them, but they never reach the deliverable and never page anyone.
+//   - hard-blocked classes are not reportable on their own. When the triager is active it
+//     decides whether to downgrade or quarantine a filed finding; with the triager disabled
+//     the legacy keyword gate quarantines at record time. Either way they never reach the
+//     deliverable alone, and they stay testable as vectors toward real impact.
 //   - upgradeable classes are recorded and only flagged, because whether the upgrade
 //     condition holds is a judgement call that keyword matching must not make on its own.
 //
@@ -19,12 +22,20 @@ import (
 // of the model while it works instead of in a skill it may never load.
 const srcAcceptanceStandard = `**Bug bounty acceptance standard (applies to every finding you file)**
 
-Only file a finding you believe a bounty platform would pay for. When you are not sure,
-record a fact with the negative or partial result instead of a finding. A filed finding you
-cannot stand behind costs triage time, reputation and the round you spent.
+File a finding as soon as you have a reproducible, evidence-backed primitive. The triager
+decides whether it is paid, quarantined or needs_evidence, and the planner chains it into
+higher impact. Do not self-censor a proven primitive into a fact: report_finding is how it
+reaches triage and escalation. A filed finding you cannot stand behind costs triage time
+and reputation, so state plainly what the proof does and does not show. record_fact is for
+negative or partial observations that are not a finding (suspicions, dead ends,
+unconfirmed leads, blockers) - not a parking lot for proven primitives.
 
-Blocked classes (the recorder quarantines them: recorded, but never in the report and never
-pushed). Do not spend a round on these unless the program explicitly pays for them:
+Blocked classes (not reportable on their own: the triager downgrades or quarantines them,
+and the legacy gate quarantines them at record time when the triager is disabled). Do not
+file them standalone unless the program explicitly pays for them. Test them as vectors
+toward impact: an exhausted hunter must still try them as paths to a real consequence,
+upgrade the effect, and file the upgraded impact. To keep a blocked-class observation,
+record it as a fact:
 - version, banner, fingerprint or port disclosure
 - clickjacking or iframe framing with no demonstrated impact
 - missing security headers, cookie flags, TLS configuration, SPF/DMARC, CORS policy
@@ -32,15 +43,18 @@ pushed). Do not spend a round on these unless the program explicitly pays for th
 - rate limiting absent, or no lockout on login
 - best-practice advice with no demonstrable harm
 
-Blind classes (the recorder quarantines them without a recorded callback): blind SSRF, blind
-XXE, blind command injection, blind template injection and out-of-band SQL injection are only
-findings when the target actually contacted your collaborator. Mint a token with oob_create,
-embed its url in the payload, confirm the hit with oob_hits, and cite it (remote_addr and
-headers) in the evidence. If nothing ever arrived, file the attempt with record_fact and say
-what you sent, instead of filing a blind finding on suspicion. A time-based or boolean
-channel is in-band proof and does not need a callback.
+Blind classes (the triager downgrades or quarantines them without a recorded callback; with
+the triager disabled the legacy gate does the same): blind SSRF, blind XXE, blind command
+injection, blind template injection and out-of-band SQL injection are only findings when
+the target actually contacted your collaborator. Mint a token with oob_create, embed its
+url in the payload, confirm the hit with oob_hits, and cite it (remote_addr and headers)
+in the evidence. If nothing ever arrived, file the attempt with record_fact and say what
+you sent, instead of filing a blind finding on suspicion. A time-based or boolean channel
+is in-band proof and does not need a callback.
 
-Upgradeable classes. File these only with the upgrade, otherwise they come back as N/A:
+Upgradeable classes. Not reportable on their own either: test them as vectors toward
+impact and upgrade before filing standalone, otherwise the triager returns them as N/A or
+needs_evidence:
 - self-XSS, and reflected XSS with no sensitive action: needs a sensitive context (auth,
   payment, profile) and a victim interaction that does something on their behalf
 - CSRF on a low-value action: needs a sensitive state change (email, phone, funds, admin)
@@ -80,7 +94,8 @@ Hard gates every finding must pass:
 Severity discipline: critical for RCE, bulk data, or core account takeover; high for stored
 XSS, mass access control bypass, payment logic; medium for single-user access control or
 upgraded reflected XSS; low only when the three above do not fit but the harm is real. When
-unsure, downgrade or file a fact and say what is missing.`
+unsure of the severity, file at the lower level and say what is missing - a proven
+primitive is still a finding, not a fact.`
 
 // blockedClass is a class no bounty platform pays for on its own.
 type blockedClass struct {

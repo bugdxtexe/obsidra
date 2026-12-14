@@ -116,7 +116,7 @@ func (r *Registry) List() []Skill {
 // the remaining skills degrade to name-only (never dropped — the model must
 // still be able to invoke them).
 const (
-	maxSkillListingChars = 8000
+	maxSkillListingChars = 20000
 	maxSkillDescChars    = 500
 )
 

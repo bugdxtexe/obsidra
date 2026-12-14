@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"obsidra/agent"
 	"obsidra/db"
 )
 
@@ -143,6 +144,27 @@ func TestTriagerPromptIncludesHostileTriageGatesAndCompressionRules(t *testing.T
 		if !strings.Contains(triagerHostileGateV2Addition, want) {
 			t.Errorf("triagerHostileGateV2Addition missing %q", want)
 		}
+	}
+}
+
+// The triager must know that access-control findings need a proof binding PLUS a
+// distinct baseline binding before verification, and that poe_level is derived from
+// bound evidence rather than declared in update_finding_report.
+func TestTriagerDefaultPromptStatesBaselineRequirementAndDeprecatedPOE(t *testing.T) {
+	prompt := agent.TriagerDefaultPrompt
+	for _, want := range []string{
+		"IDOR, auth-bypass, tenant-isolation and BFLA",
+		"proof binding PLUS a distinct baseline binding",
+		"bind_reviewer_evidence",
+		"baseline refs",
+		"poe_level: it is deprecated and ignored",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Errorf("TriagerDefaultPrompt missing %q", want)
+		}
+	}
+	if strings.Contains(prompt, "poe_level=<3 or 4>") {
+		t.Error("TriagerDefaultPrompt still tells the triager to declare poe_level")
 	}
 }
 

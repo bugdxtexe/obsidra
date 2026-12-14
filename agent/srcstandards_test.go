@@ -117,6 +117,34 @@ func TestSrcAcceptanceStandardText(t *testing.T) {
 	}
 }
 
+// The standard must send proven primitives to the triager instead of teaching the
+// worker to self-censor them into facts, and must not claim the recorder quarantines
+// when the triager is active (the triager decides the status).
+func TestSrcAcceptanceStandardDoesNotSelfCensorProvenPrimitives(t *testing.T) {
+	for _, want := range []string{
+		"reproducible, evidence-backed primitive",
+		"Do not self-censor a proven primitive",
+		"The triager",
+		"Test them as vectors",
+		"upgrade before filing standalone",
+		"record_fact is for",
+	} {
+		if !strings.Contains(srcAcceptanceStandard, want) {
+			t.Errorf("the standard must state %q", want)
+		}
+	}
+	for _, forbidden := range []string{
+		"Only file a finding you believe a bounty platform would pay for",
+		"Do not spend a round on these",
+		"the recorder quarantines them",
+		"When you are not sure,",
+	} {
+		if strings.Contains(srcAcceptanceStandard, forbidden) {
+			t.Errorf("the standard must not contain %q (self-censoring / false quarantine claim)", forbidden)
+		}
+	}
+}
+
 // A blind class is proof-gated: the claim is that the target contacted us, so without a
 // recorded callback there is nothing to stand behind. A time-based or boolean channel is
 // in-band proof and must never be gated, and neither must a class that returned a body.

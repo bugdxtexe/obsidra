@@ -33,10 +33,13 @@ Do this now:
    only where the skill calls for it), with capture through the task proxy when needed.
 4. For every confirmed issue, file a complete brief with
    add_task_hint(task_id=<the task header's id>, hint=<brief>) — vulnclass,
-   severity, one-line name, real evidence and the exact reproduction; the task
-   agent registers it and the triager reviews it. Do not call report_finding:
-   platform conversations have no task context, so it refuses here. Mark
-   unconfirmed candidates honestly.
+   severity, one-line name, real evidence and the exact reproduction. A hint is
+   a brief, not a finding: it does not trigger triage by itself; the task's
+   planner/agent must register it via report_finding, and only then does the
+   triager review it. Do not call report_finding here: platform conversations
+   have no task context, so it refuses. Check list_task_findings whether the
+   finding appeared; if it is still only a hint, say so. Mark unconfirmed
+   candidates honestly.
 5. Restore the device (proxy, frida-server, test builds) and finish with a short summary
    separating confirmed-on-device from static-only.
 
@@ -127,6 +130,34 @@ func (s *Server) upgradeMobilePentestHandoff() {
 				return
 			}
 			log.Printf("[mobile] upgraded the mobile-pentest prompt to hand findings to the task via add_task_hint")
+		}
+	}
+	_ = pg.SetSetting(flag, "true")
+}
+
+// upgradeMobilePentestHintBrief corrects the earlier mobile prompt that told the
+// agent to bind captured exchanges before a finding existed and claimed the task
+// agent's hint was reviewed by the triager automatically. A hint is a brief, not
+// a finding: the task's planner/agent must register it via report_finding before
+// triage sees it. Rewrites only an untouched default prompt, never an operator edit.
+func (s *Server) upgradeMobilePentestHintBrief() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "mobile_pentest_hint_semantics_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	pg := s.m.pg
+	if a, err := pg.GetAgentByKey(mobilePentestAgentKey); err == nil && a != nil {
+		if cur, err := pg.CurrentPrompt(a.ID); err == nil &&
+			strings.Contains(cur, "Bind the captured exchanges to confirmed findings") &&
+			!strings.Contains(cur, "A hint is a brief, not a finding") {
+			if _, err := pg.SavePrompt(a.ID, agent.MobilePentestDefaultPrompt, "mobile lane: a hint is a brief, not a finding (register via report_finding before triage)", "system"); err != nil {
+				log.Printf("[mobile] upgrading the mobile-pentest hint/registration wording: %v", err)
+				return
+			}
+			log.Printf("[mobile] upgraded the mobile-pentest prompt: a hint is a brief, not a finding")
 		}
 	}
 	_ = pg.SetSetting(flag, "true")
@@ -285,7 +316,7 @@ func (s *Server) maybeAutoDispatchMobile(t *Task) {
 		}
 	}
 	if t.Store != nil {
-		hint := fmt.Sprintf("The mobile lane is already running for %s: it was dispatched automatically because the task description names this mobile target. It files findings into this task through add_task_hint. Do not call request_mobile_pentest for it and do not duplicate the mobile static/dynamic analysis.", app)
+		hint := fmt.Sprintf("The mobile lane is already running for %s: it was dispatched automatically because the task description names this mobile target. It hands confirmed issues to this task through add_task_hint as complete briefs: a hint is a brief, not a finding and does not trigger triage, so verify and register it with report_finding. Do not call request_mobile_pentest for it and do not duplicate the mobile static/dynamic analysis.", app)
 		if _, herr := t.Store.AddNode(db.KindHint, map[string]any{"text": hint}, 0, "active", "system", nil); herr == nil {
 			t.NotifyHint([]string{hint})
 		}
@@ -339,6 +370,7 @@ func (s *Server) seedMobilePentestAgent() {
 	// the one-shot seed flag can return: the first live run proved the conversation lane
 	// cannot call report_finding, and the handoff fix must reach existing installs.
 	s.upgradeMobilePentestHandoff()
+	s.upgradeMobilePentestHintBrief()
 	s.upgradeMobilePentestAPI()
 	const flag = "mobile_pentest_agent_seed_v1"
 	if v, _, _ := pg.GetSetting(flag); v == "true" {

@@ -43,8 +43,45 @@ func TestSkillRouterMatchesRealSkillsOnDisk(t *testing.T) {
 		if !strings.Contains(block, "[Skill: "+tc.want+"]") {
 			t.Fatalf("routeWorkerSkillsBlock did not load real SKILL.md for %q (got len=%d)", tc.want, len(block))
 		}
-		if len(block) > 4000 {
+		if len(block) > 2*workerSkillDigestChars+1200 {
 			t.Fatalf("auto-routed skill block too large (%d chars) — must stay bounded", len(block))
+		}
+	}
+}
+
+// Every slug the router can select must exist on disk and produce a digest, so the
+// injected playbook is real content rather than an empty/unknown-skill pointer.
+func TestAllRoutedSkillSlugsLoad(t *testing.T) {
+	root, err := filepath.Abs(filepath.Join("..", "skills"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	SetSkillRoot(root)
+	t.Cleanup(func() { SetSkillRoot("") })
+
+	seen := map[string]bool{}
+	var slugs []string
+	add := func(slug string) {
+		if slug == "" || seen[slug] {
+			return
+		}
+		seen[slug] = true
+		slugs = append(slugs, slug)
+	}
+	for _, list := range classSkillMap {
+		for _, slug := range list {
+			add(slug)
+		}
+	}
+	for _, rule := range signalSkillRules {
+		add(rule.slug)
+	}
+	if len(slugs) == 0 {
+		t.Fatal("router maps no slugs")
+	}
+	for _, slug := range slugs {
+		if got := loadSkillDigest(root, slug, 200); got == "" {
+			t.Errorf("routed slug %q has no readable SKILL.md digest", slug)
 		}
 	}
 }
