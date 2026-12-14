@@ -444,7 +444,7 @@ func assertRunnerSocket(t *testing.T, cfg composeProject, wantSource string) {
 }
 
 func TestComposeSandboxConfigBoundary(t *testing.T) {
-	// Obsidra gate: OBSIDRA_SANDBOX=docker (default docker; see ModeFromEnv).
+	// Obsidra gate: OBSIDRA_SANDBOX=docker (default off; see ModeFromEnv).
 	cfg := composeRendered(t, "OBSIDRA_SANDBOX=docker")
 	rn, ok := cfg.Networks["runner-net"]
 	if !ok || !rn.Internal {
