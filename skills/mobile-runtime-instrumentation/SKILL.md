@@ -21,25 +21,28 @@ findings themselves.
 
 ## Capability Gate (read before planning)
 
-This file has no runnable path in the shipped image. Everything in it is the device
-run the mobile skills call Mode D; the static-only mode they call Mode S is the
-fallback ladder below. Two prerequisites must both hold, or the work is blocked:
+The host clients ship in this image; everything in it is nevertheless the device
+run the mobile skills call Mode D (the static-only mode they call Mode S is the
+fallback ladder below), because the device side does not ship. Two prerequisites
+must both hold, or the work is blocked:
 
 1. **A reachable device.** Either an operator-supplied device exposed over the
    network (`frida -H <host>:<port> -f <bundle>`, with the operator running a
    matching `frida-server` on the device), or a real device allocated from the
    `mobile` MCP remote fleet (billed, and only after the operator approves the
-   allocation). This image has no local device, no `adb` and no USB bridge.
+   allocation). `adb` ships in this image, but there is no local device, emulator
+   or USB bridge.
 2. **A Frida client on the host.** `frida`, `frida-ps`, `frida-tools` and
-   `objection` are NOT installed in this image; they are operator-install only
-   (`pip install frida-tools objection`, which needs egress), and the client version
-   must match `frida-server` on the device.
+   `objection` ARE installed in this image (the pinned `frida` 17.31.1 /
+   `frida-tools` / `objection` pip packages) — no install or egress is needed. The
+   client version must still match `frida-server` on the device, and that
+   device-side server is an opt-in bootstrap, not part of the image.
 
 When either is missing, record the verdict and take the static fallback ladder: do
 not write a hook step you cannot run.
 
 ```text
-blocked: no reachable device and no frida/objection in this image -
+blocked: no reachable device or no running frida-server on it -
 runtime instrumentation not run; static analysis only
 ```
 
@@ -64,17 +67,17 @@ stays "not tested: no device" in facts and in the closing summary.
   device the engagement provides.
 - The device runs inside the engagement scope: instrumentation output is
   reconnaissance on *your* session of the app, never on other users.
-- Frida server (matching version) on the device; `frida-tools` on the host
-  (pip). objection (`pip install objection`) wraps the common flows. Neither is in
-  this image: see the capability gate above, and treat the rest of this file as the
-  procedure for a gated Mode D run.
+- Frida server (matching version) on the device (device-side opt-in bootstrap);
+  `frida-tools` and objection ship on the host in this image (see the capability
+  gate above), and objection wraps the common flows. Treat the rest of this file as
+  the procedure for a gated Mode D run.
 
 ## Workflow
 
 ### 1. Attach and enumerate
 
 ```
-# Gate passed only: neither frida-tools nor objection is installed in this image
+# Gate passed only: reachable device with a matching frida-server running
 frida-ps -Ua                      # list running apps on the device
 objection -g com.target.app explore
 ```
@@ -101,9 +104,40 @@ frida -U -f com.target.app -l unpin.js --no-pause
 ```
 
 Write `unpin.js` against the enumerated class (override the verify method to
-return true). The finding this produces is the traffic visibility itself —
+return true) — or start from the shipped scripts below. The finding this
+produces is the traffic visibility itself —
 and any *unpinned* endpoint you discover (certificate pinning absent on some
 hosts) is its own reportable observation.
+
+### Shipped hook library (`mobileanalysis/frida/`)
+
+These scripts ship embedded in the binary (no download needed); copy them out
+of the repo to load. Full guidance: `mobileanalysis/frida/README.md`.
+
+| Script | Mode | Use it for |
+|---|---|---|
+| `network-observer.js` | **Passive** | Request inventory: logs `OBSIDRA_OBSERVE:` {url, method} for `URL.openConnection()` and OkHttp `Request.Builder.build()` calls. No unpinning, no bodies/headers. |
+| `okhttp-unpin.js` | **Active** | OkHttp apps: bypasses `CertificatePinner.check` + `TrustManagerImpl.checkServerTrusted` + `OkHostnameVerifier` for MITM capture. |
+| `trustmanager-unpin.js` | **Active** | Generic stacks: permissive `X509TrustManager` into `SSLContext.init`, Conscrypt bypass, hostname-verifier swallow, WebView SSL-error proceed. |
+
+`frida-server` comes from the opt-in bootstrap: `mobile_ensure_device` with
+`bootstrap_frida=true` installs a version-matched (client 17.31.1), SHA256-verified
+server in a private per-device dir on a random device port (never the shared
+27042 server) and reports `host.docker.internal:<port>` plus
+version/sha256/dir in the bootstrap result. Typical run:
+
+```
+frida -H host.docker.internal:<port> -f com.target.app \
+  -l mobileanalysis/frida/network-observer.js --no-pause    # passive first
+frida -H host.docker.internal:<port> -f com.target.app \
+  -l mobileanalysis/frida/okhttp-unpin.js --no-pause        # or trustmanager-unpin.js
+```
+
+Spawn mode (`-f`) for the unpinning scripts, before the first connection.
+Evidence discipline: observer output is **diagnostic only** (which URLs the
+app built requests for — redact query tokens; never plaintext evidence);
+traffic after an unpin script proves things about the API behind the app,
+never about its TLS posture — pinning findings come from static analysis.
 
 ### 3. Watch the hidden calls (signing, crypto, tokens)
 

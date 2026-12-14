@@ -19,6 +19,7 @@ require (
 	github.com/miekg/dns v1.1.72
 	github.com/projectdiscovery/dnsx v1.2.3
 	github.com/refraction-networking/utls v1.8.2
+	github.com/ulikunitz/xz v0.5.15
 	github.com/weppos/publicsuffix-go v0.40.3-0.20250408071509-6074bbe7fd39
 	golang.org/x/crypto v0.58.0
 	golang.org/x/net v0.62.0

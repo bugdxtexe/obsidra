@@ -33,7 +33,7 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 			"android_version": strParam("optional: preferred Android version or range from the fleet (e.g. 12, >=13, <=15, 13+, 12-15)"),
 			"region":          strParam("optional: preferred region/country from the fleet (e.g. HK, VN, KR, GB)"),
 			"bootstrap_mitm":  map[string]any{"type": "boolean", "description": "optional (default false): root + install Obsidra's CA into the Android SYSTEM trust store. Needed only for HTTPS inspection of apps that do not trust user CAs (targetSdk >= 24). Rooting trips root/tamper detection in hardened apps, so request it deliberately; proxy-only capture already covers cleartext APIs."},
-			"bootstrap_frida": map[string]any{"type": "boolean", "description": "optional (default false): start cached frida-server and forward it to host.docker.internal:<port>. Requires root and leaves detectable artifacts; enable only for instrumentation/pinning work."},
+			"bootstrap_frida": map[string]any{"type": "boolean", "description": "optional (default false): install a version-matched, hash-verified frida-server under a private per-device dir on a random device port, forward it to host.docker.internal:<port>, and report version/sha256/dir. Requires root and leaves detectable artifacts; enable only for instrumentation/pinning work."},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -157,6 +157,9 @@ func appendBootstrapSummary(b *strings.Builder, bs *mobileBootstrapResult) {
 	}
 	if bs.FridaRunning && bs.FridaEndpoint != "" {
 		fmt.Fprintf(b, "Frida server: RUNNING as root — attach from container with `frida -H %s ...` or `frida-ps -H %s`.\n", bs.FridaEndpoint, bs.FridaEndpoint)
+		if bs.FridaVersion != "" {
+			fmt.Fprintf(b, "Frida lease: version %s, device dir %s, device port %d, sha256 %s (private per-device install; not the shared 27042 server).\n", bs.FridaVersion, bs.FridaDir, bs.FridaDevicePort, bs.FridaSHA256)
+		}
 	}
 	for _, n := range bs.Notes {
 		fmt.Fprintf(b, "Bootstrap note: %s.\n", n)
@@ -249,6 +252,13 @@ func (s *Server) releaseMobileDeviceWithDetails(ctx context.Context, serial, tas
 	if base == "" {
 		return nil, fmt.Errorf("no host device agent configured")
 	}
+	// Best-effort server-side Frida restore (pidfile kill with /proc exe +
+	// sha256 identity checks) while the serial is still reachable; the
+	// device agent's /release below remains authoritative for tunnel/lease
+	// teardown. Extended device_agent-side Frida cleanup is NOT done here —
+	// if the agent keeps its own bookkeeping it must mirror the lease fields
+	// in mobileBootstrapResult (dir/owner/sha/device port).
+	stopFridaForSerial(ctx, serial)
 	payload := map[string]any{
 		"serial":       serial,
 		"shutdown":     true,

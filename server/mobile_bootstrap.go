@@ -1,35 +1,41 @@
 package server
 
 import (
-	"compress/gzip"
 	"context"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 )
 
 type mobileBootstrapResult struct {
-	Rooted        bool     `json:"rooted"`
-	CAInstalled   bool     `json:"ca_installed"`
-	CAHash        string   `json:"ca_hash,omitempty"`
-	CAStore       string   `json:"ca_store,omitempty"`
-	FridaRunning  bool     `json:"frida_running"`
-	FridaEndpoint string   `json:"frida_endpoint,omitempty"`
-	FridaPort     int      `json:"frida_port,omitempty"`
-	Notes         []string `json:"notes,omitempty"`
+	Rooted        bool   `json:"rooted"`
+	CAInstalled   bool   `json:"ca_installed"`
+	CAHash        string `json:"ca_hash,omitempty"`
+	CAStore       string `json:"ca_store,omitempty"`
+	FridaRunning  bool   `json:"frida_running"`
+	FridaEndpoint string `json:"frida_endpoint,omitempty"`
+	FridaPort     int    `json:"frida_port,omitempty"`
+	// FridaVersion/SHA256/Dir/DevicePort identify the per-device lease
+	// installed by startFridaOverADB (see mobile_frida.go): a private
+	// /data/local/tmp/obsidra-frida-<nonce> dir on a random device port,
+	// version- and hash-verified before start. Port is the HOST forward port.
+	FridaVersion    string   `json:"frida_version,omitempty"`
+	FridaSHA256     string   `json:"frida_sha256,omitempty"`
+	FridaDir        string   `json:"frida_dir,omitempty"`
+	FridaDevicePort int      `json:"frida_device_port,omitempty"`
+	Notes           []string `json:"notes,omitempty"`
 }
 
 // bootstrapMobileMITMAndFrida enables adbd root (when supported by the cloud/local image),
 // installs Obsidra's mitmproxy CA into the Android system trust store (both Android 10-13
-// /system/etc/security/cacerts and Android 14+ Conscrypt APEX mount namespaces), and starts
-// the cached frida-server binary matching the device ABI with an adb forward reachable from
-// the container at host.docker.internal:<port>. Best-effort: never aborts provisioning if
-// a device lacks root or cached frida-server.
+// /system/etc/security/cacerts and Android 14+ Conscrypt APEX mount namespaces), and — only
+// when wantFrida (the deliberate bootstrap_frida opt-in) — installs a version-matched,
+// hash-verified frida-server under a private per-device lease with an adb forward reachable
+// from the container at host.docker.internal:<port> (see mobile_frida.go). Best-effort:
+// never aborts provisioning if a device lacks root or a verifiable frida-server.
 func (s *Server) bootstrapMobileMITMAndFrida(ctx context.Context, serial string, abi string, wantCA, wantFrida bool, reverseProxyPort int) *mobileBootstrapResult {
 	res := &mobileBootstrapResult{}
 	if strings.TrimSpace(serial) == "" || (!wantCA && !wantFrida) {
@@ -67,17 +73,22 @@ func (s *Server) bootstrapMobileMITMAndFrida(ctx context.Context, serial string,
 		}
 	}
 
-	// 3. Push (gzip-compressed, cached, size-checked) & launch frida-server + adb forward.
+	// 3. Install & launch a version- and hash-verified frida-server under a
+	// private per-device lease (random device port, pidfile-before-exec,
+	// on-device sha256 + --version checks; see mobile_frida.go).
 	if wantFrida {
-		fridaBin := s.findCachedFridaServer(abi)
-		if fridaBin == "" {
-			res.Notes = append(res.Notes, "no cached frida-server binary found for ABI "+abi+" under data/mobile/bin")
-		} else if port, ferr := startFridaOverADB(ctx, adbBin, serial, fridaBin); ferr != nil {
+		lease, notes, ferr := s.startFridaOverADB(ctx, adbBin, serial, abi)
+		res.Notes = append(res.Notes, notes...)
+		if ferr != nil {
 			res.Notes = append(res.Notes, "frida-server bootstrap failed: "+ferr.Error())
 		} else {
 			res.FridaRunning = true
-			res.FridaPort = port
-			res.FridaEndpoint = fmt.Sprintf("host.docker.internal:%d", port)
+			res.FridaPort = lease.HostPort
+			res.FridaEndpoint = fmt.Sprintf("host.docker.internal:%d", lease.HostPort)
+			res.FridaVersion = lease.Version
+			res.FridaSHA256 = lease.SHA256
+			res.FridaDir = lease.Directory
+			res.FridaDevicePort = lease.DevicePort
 		}
 	}
 	return res
@@ -91,32 +102,6 @@ func (s *Server) trafficCAPEMPath() string {
 		p := filepath.Join(s.m.DataDir(), "traffic", "_ca", name)
 		if info, err := os.Stat(p); err == nil && !info.IsDir() && info.Size() > 0 {
 			return p
-		}
-	}
-	return ""
-}
-
-func (s *Server) findCachedFridaServer(abi string) string {
-	if s == nil || s.m == nil || s.m.DataDir() == "" {
-		return ""
-	}
-	arch := "arm64"
-	low := strings.ToLower(strings.TrimSpace(abi))
-	switch {
-	case strings.Contains(low, "x86_64"):
-		arch = "x86_64"
-	case strings.Contains(low, "x86"):
-		arch = "x86"
-	case strings.Contains(low, "armeabi"):
-		arch = "arm"
-	}
-	matches, _ := filepath.Glob(filepath.Join(s.m.DataDir(), "mobile", "bin", "frida-server*android-"+arch+"*"))
-	for _, m := range matches {
-		if strings.HasSuffix(strings.ToLower(m), ".gz") || strings.HasSuffix(strings.ToLower(m), ".xz") {
-			continue
-		}
-		if info, err := os.Stat(m); err == nil && !info.IsDir() && info.Size() > 0 {
-			return m
 		}
 	}
 	return ""
@@ -246,122 +231,6 @@ fi`, remoteCert, certName, certName, certName, certName, certName, certName, cer
 		return hash, "/apex/com.android.conscrypt/cacerts", nil
 	}
 	return hash, "/system/etc/security/cacerts", nil
-}
-
-func startFridaOverADB(ctx context.Context, adbBin, serial, fridaBin string) (int, error) {
-	info, err := os.Stat(fridaBin)
-	if err != nil {
-		return 0, err
-	}
-	wantSize := info.Size()
-
-	// Skip 34MB push if matching binary is already on the device.
-	needPush := true
-	if szOut, serr := runADBQuick(ctx, adbBin, 10*time.Second, "-s", serial, "shell", "stat -c %s /data/local/tmp/frida-server 2>/dev/null || true"); serr == nil {
-		if got, perr := strconv.ParseInt(strings.TrimSpace(szOut), 10, 64); perr == nil && got == wantSize {
-			needPush = false
-		}
-	}
-
-	if needPush {
-		gzPath := filepath.Join(os.TempDir(), filepath.Base(fridaBin)+".gz")
-		if _, gerr := os.Stat(gzPath); gerr != nil {
-			if cerr := gzipFile(fridaBin, gzPath); cerr != nil {
-				return 0, fmt.Errorf("compress frida-server: %w", cerr)
-			}
-		}
-		if out, perr := runADBQuick(ctx, adbBin, 90*time.Second, "-s", serial, "push", gzPath, "/data/local/tmp/frida-server.gz"); perr != nil {
-			return 0, fmt.Errorf("push frida-server.gz: %s", out)
-		}
-		if out, uerr := runADBQuick(ctx, adbBin, 30*time.Second, "-s", serial, "shell", "gzip -df /data/local/tmp/frida-server.gz && chmod 755 /data/local/tmp/frida-server"); uerr != nil {
-			return 0, fmt.Errorf("extract frida-server: %s", out)
-		}
-	}
-
-	// Only restart if not already running.
-	pidOut, _ := runADBQuick(ctx, adbBin, 10*time.Second, "-s", serial, "shell", "pidof frida-server || true")
-	if strings.TrimSpace(pidOut) == "" {
-		// Always use `pkill -x` (exact name), NEVER `pkill -f` which kills its own shell.
-		_, _ = runADBQuick(ctx, adbBin, 10*time.Second, "-s", serial, "shell", "pkill -x frida-server 2>/dev/null || true")
-		if out, lerr := runADBQuick(ctx, adbBin, 15*time.Second, "-s", serial, "shell", "/data/local/tmp/frida-server -D -l 127.0.0.1:27042"); lerr != nil {
-			return 0, fmt.Errorf("launch frida-server: %s", out)
-		}
-		time.Sleep(1 * time.Second)
-		pidOut, _ = runADBQuick(ctx, adbBin, 10*time.Second, "-s", serial, "shell", "pidof frida-server || true")
-		if strings.TrimSpace(pidOut) == "" {
-			return 0, fmt.Errorf("frida-server exited immediately after daemonize")
-		}
-	}
-
-	// Allocate or reuse a host-side adb forward port for this serial's 27042.
-	port, err := ensureFridaForwardPort(ctx, adbBin, serial)
-	if err != nil {
-		return 0, err
-	}
-	return port, nil
-}
-
-func ensureFridaForwardPort(ctx context.Context, adbBin, serial string) (int, error) {
-	usedPorts := map[int]bool{}
-	if flist, err := runADBQuick(ctx, adbBin, 10*time.Second, "forward", "--list"); err == nil {
-		for _, line := range strings.Split(flist, "\n") {
-			fields := strings.Fields(line)
-			if len(fields) < 3 {
-				continue
-			}
-			devSer, loc, rem := fields[0], fields[1], fields[2]
-			if !strings.HasPrefix(loc, "tcp:") {
-				continue
-			}
-			p, perr := strconv.Atoi(strings.TrimPrefix(loc, "tcp:"))
-			if perr != nil {
-				continue
-			}
-			if devSer == serial && rem == "tcp:27042" {
-				return p, nil
-			}
-			usedPorts[p] = true
-		}
-	}
-	for port := 27042; port <= 27090; port++ {
-		if usedPorts[port] {
-			continue
-		}
-		if _, err := runADBQuick(ctx, adbBin, 10*time.Second, "-s", serial, "forward", fmt.Sprintf("tcp:%d", port), "tcp:27042"); err == nil {
-			return port, nil
-		}
-	}
-	return 0, fmt.Errorf("no free adb forward port in 27042..27090")
-}
-
-func gzipFile(srcPath, dstPath string) error {
-	src, err := os.Open(srcPath)
-	if err != nil {
-		return err
-	}
-	defer src.Close()
-	tmp := dstPath + ".tmp"
-	dst, err := os.Create(tmp)
-	if err != nil {
-		return err
-	}
-	gz := gzip.NewWriter(dst)
-	if _, err := io.Copy(gz, src); err != nil {
-		gz.Close()
-		dst.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := gz.Close(); err != nil {
-		dst.Close()
-		os.Remove(tmp)
-		return err
-	}
-	if err := dst.Close(); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, dstPath)
 }
 
 func shellSingleQuote(s string) string {
