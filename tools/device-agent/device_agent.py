@@ -1157,12 +1157,29 @@ class Provisioner:
             self._teardown_released_serial(serial, dev_id)
         return [s for s, _, _ in expired]
 
+    @staticmethod
+    def _lease_owner_matches_task(owner, task_id):
+        """True when a lease owner belongs to task_id.
+
+        android_stealth_browse leases under "stealth-<taskRef>-<hex>" so an
+        isolated browser run never steals another task's pad. Task-scoped
+        release/reuse must treat that owner as the same task, or every stealth
+        lease wedges the pad until TTL and blocks the task's own ensure.
+        """
+        owner = str(owner or "").strip()
+        task_id = str(task_id or "").strip()
+        if not owner or not task_id:
+            return False
+        if owner == task_id:
+            return True
+        return owner.startswith("stealth-" + task_id + "-")
+
     def _check_lease_conflict_locked(self, dev_id, task_id, force=False):
         """Prevent double-booking a pad already leased or reserved by another task."""
         if force:
             return
         pending_owner = self.pending_leases.get(dev_id)
-        if pending_owner and (not task_id or pending_owner != task_id):
+        if pending_owner and (not task_id or not self._lease_owner_matches_task(pending_owner, task_id)):
             raise RuntimeError("cloud device %s is currently leased by task %s (in-flight)" % (dev_id, pending_owner))
         dev = self.cloud_devices.get(dev_id)
         ser = self._cloud_serial(dev) if dev else ""
@@ -1174,7 +1191,7 @@ class Provisioner:
                     break
         if lease:
             owner = str(lease.get("task_id") or "")
-            if owner and (not task_id or owner != task_id):
+            if owner and (not task_id or not self._lease_owner_matches_task(owner, task_id)):
                 raise RuntimeError("cloud device %s is currently leased by task %s" % (dev_id, owner))
 
     def release_leases_by_task(self, req):
@@ -1185,7 +1202,7 @@ class Provisioner:
         to_release = []
         with self.lock:
             for serial, lease in list(self.leases.items()):
-                if str(lease.get("task_id") or "") != task_id:
+                if not self._lease_owner_matches_task(lease.get("task_id"), task_id):
                     continue
                 dev_id, _ = self._find_cloud_by_serial(serial)
                 if not dev_id:
@@ -1960,6 +1977,12 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if status >= 400:
+            # Never leave an error response on a keep-alive connection: the client
+            # may have sent a body we did not read, which would otherwise be parsed
+            # as the next request line ("400 Bad request syntax '{...}'").
+            self.send_header("Connection", "close")
+            self.close_connection = True
         self.end_headers()
         self.wfile.write(body)
 
@@ -1981,11 +2004,23 @@ class Handler(BaseHTTPRequestHandler):
         return self._send(404, {"ok": False, "error": "not found"})
 
     def do_POST(self):
+        # Drain the declared body BEFORE auth. Reading only after the token check
+        # left the body in the keep-alive stream when auth failed, so the next
+        # request line began with the leftover JSON (400/501 desync).
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except Exception:
+            n = 0
+        raw = b""
+        if n > 0:
+            try:
+                raw = self.rfile.read(n)
+            except Exception:
+                raw = b""
         if not self._allowed():
             return self._send(401, {"ok": False, "error": "unauthorized"})
         try:
-            n = int(self.headers.get("Content-Length") or 0)
-            req = json.loads(self.rfile.read(n) or b"{}")
+            req = json.loads(raw or b"{}")
         except Exception as exc:
             return self._send(400, {"ok": False, "error": "bad json: %s" % exc})
         try:

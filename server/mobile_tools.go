@@ -321,18 +321,24 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 		}
 	}
 
-	// 3. Host device_agent (:8799) health + registered cloud real devices
+	// 3. Host device_agent (:8799) health + registered cloud real devices.
+	// /health returns 200 both for an authenticated caller (full inventory:
+	// cloud_devices/cloud_count) and for an unauthenticated one (minimal body).
+	// Distinguishing the two is how a token mismatch stops looking like an empty
+	// fleet; previously mobile_doctor recommended local/static and agents gave up.
 	devURL, devTok := s.mobileDeviceAgentConfig()
 	devAgentReachable := false
+	devAgentAuthOK := false
+	agentAuthErr := ""
 	var agentHealth map[string]any
 	if devURL != "" {
-		hctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		hctx, cancel := context.WithTimeout(ctx, 6*time.Second)
 		req, rerr := http.NewRequestWithContext(hctx, http.MethodGet, devURL+"/health", nil)
 		if rerr == nil {
 			if devTok != "" {
 				req.Header.Set("X-Obsidra-Device-Token", devTok)
 			}
-			if resp, derr := (&http.Client{Timeout: 3 * time.Second}).Do(req); derr == nil && resp != nil {
+			if resp, derr := (&http.Client{Timeout: 6 * time.Second}).Do(req); derr == nil && resp != nil {
 				if resp.StatusCode == http.StatusOK {
 					devAgentReachable = true
 					_ = json.NewDecoder(resp.Body).Decode(&agentHealth)
@@ -341,6 +347,18 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 			}
 		}
 		cancel()
+	}
+	if devAgentReachable {
+		_, hasDevices := agentHealth["cloud_devices"]
+		_, hasCount := agentHealth["cloud_count"]
+		devAgentAuthOK = hasDevices || hasCount
+	}
+	if devAgentReachable && !devAgentAuthOK {
+		if devTok == "" {
+			agentAuthErr = "mobile_device_agent_token is not configured: the device agent answers only unauthenticated health, so every device/cloud call will 401"
+		} else {
+			agentAuthErr = "device-agent rejected the configured token: the --token passed to obsidra-device-agent must equal the plaintext mobile_device_agent_token setting (rotate both together)"
+		}
 	}
 
 	cloudDevices, _ := agentHealth["cloud_devices"].([]any)
@@ -352,12 +370,17 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 	sshAvailable, _ := agentHealth["ssh_available"].(bool)
 	vsAutoRefresh, _ := agentHealth["vsphone_auto_refresh"].(bool)
 
-	// 4. Pre-staged frida-server cache check under data/mobile/bin
+	// 4. Pre-staged frida-server cache check: mobile_frida.go caches binaries at
+	// data/mobile/bin/frida/<version>/<arch>/frida-server, while this probe used
+	// to glob only data/mobile/bin/frida-server* and always reported none.
 	var fridaCached []string
 	if s != nil && s.m != nil && s.m.dir != "" {
-		if matches, gerr := filepath.Glob(filepath.Join(s.m.dir, "mobile", "bin", "frida-server*")); gerr == nil {
-			for _, m := range matches {
-				fridaCached = append(fridaCached, m)
+		for _, pattern := range []string{
+			filepath.Join(s.m.dir, "mobile", "bin", "frida-server*"),
+			filepath.Join(s.m.dir, "mobile", "bin", "frida", "*", "*", "frida-server*"),
+		} {
+			if matches, gerr := filepath.Glob(pattern); gerr == nil {
+				fridaCached = append(fridaCached, matches...)
 			}
 		}
 	}
@@ -377,18 +400,27 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 	agentSummary := map[string]any{
 		"url":                   devURL,
 		"reachable":             devAgentReachable,
+		"auth_ok":               devAgentAuthOK,
 		"cloud_count":           cloudCount,
 		"cloud_connected_count": cloudConnected,
 		"ssh_available":         sshAvailable,
 		"vsphone_auto_refresh":  vsAutoRefresh,
 	}
+	if agentAuthErr != "" {
+		agentSummary["auth_error"] = agentAuthErr
+	}
 	if cloudDevices != nil {
 		agentSummary["cloud_devices"] = cloudDevices
+	}
+	blocking := []string{}
+	if agentAuthErr != "" {
+		blocking = append(blocking, agentAuthErr)
 	}
 
 	return map[string]any{
 		"recommended_runtime": recommended,
 		"device_preference":   pref,
+		"blocking_issues":     blocking,
 		"local_adb": map[string]any{
 			"socket":    adbSocket,
 			"reachable": adbReachable,

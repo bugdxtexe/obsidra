@@ -212,6 +212,9 @@ func (s *Server) pgDeleteTask(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	// Free any cloud-device leases this task still holds; a deleted task would
+	// otherwise wedge a paid pad until the device-agent TTL.
+	go s.releaseMobileLeasesForTask(id)
 	// Main-agent runs use a separate context from planner/workers. Cancel it, then
 	// wait until both execution domains have returned before removing transcripts.
 	s.cancelTaskChat(id, agent.AbortTaskDeleted)

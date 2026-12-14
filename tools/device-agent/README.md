@@ -23,8 +23,8 @@ POSTs get 401. `GET /health` without the token returns only
 `{"ok": true, "service": "obsidra-device-agent"}` — the full inventory
 requires the token.
 
-Configure Obsidra with the agent URL and the same token (the server sends it
-as `X-Obsidra-Device-Token`):
+Configure Obsidra with the agent URL and the same **plaintext** token (the
+server sends it as `X-Obsidra-Device-Token`):
 
 ```bash
 docker exec obsidra-postgres-1 psql -U obsidra -d obsidra -c \
@@ -32,6 +32,17 @@ docker exec obsidra-postgres-1 psql -U obsidra -d obsidra -c \
                                           ('mobile_device_agent_token','<token>')
    ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value;"
 ```
+
+**Important — the token is sealed at rest.** With a master key configured, Obsidra
+encrypts `mobile_device_agent_token` in the DB as `enc:v1:...` and decrypts it
+before sending the header. The value you start the agent with (`--token`) must be
+the *plaintext* token you generated, never a copy of the sealed `enc:v1:...` DB
+value: the agent compares the header against `--token` literally, so a sealed
+`--token` makes every device/cloud call return 401 while `/health` still answers
+200. If you lose the plaintext, rotate both sides together (save a new token in
+Obsidra and restart the agent with it). After saving/rotating, `mobile_doctor`
+reports `host_device_agent.auth_ok=false` with the mismatch reason instead of
+presenting the fleet as empty.
 
 `/ensure` body: `{"apk":"mobile/<task>.apk","package":"com.example.app","avd":"..."}` (APK paths
 are relative to `--data-root`, which is the host side of Obsidra's `/app/data`). Devices are

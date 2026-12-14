@@ -49,6 +49,25 @@ func (s *Server) seedMobileMCP() {
 	if existing != nil {
 		s.upgradeMobileMCPEnv(existing)
 	}
+	// Phone-verification rung 1 (grizzly-sms) and CAPTCHA solving (2captcha) are MCP
+	// servers the workers can see but the mobile lane could not: the prompt told it to
+	// load grizzly via SearchExtraTools, which only searches the run's visible/deferred
+	// set, so the mobile lane's first OTP path was unreachable. Grant both once;
+	// insert-if-absent preserves operator toggles.
+	const mcpMobilePentestFlag = "mcp_mobile_pentest_grizzly_v1"
+	if v, _, _ := pg.GetSetting(mcpMobilePentestFlag); v != "true" {
+		if a, aerr := pg.GetAgentByKey(mobilePentestAgentKey); aerr == nil && a != nil {
+			for _, srv := range servers {
+				if srv == nil || (srv.Name != "grizzly-sms" && srv.Name != "2captcha") {
+					continue
+				}
+				if err := pg.ToggleVisibility(a.ID, "mcp", srv.ID, true); err != nil {
+					log.Printf("[mcp] %s visibility for %s: %v", srv.Name, mobilePentestAgentKey, err)
+				}
+			}
+		}
+		_ = pg.SetSetting(mcpMobilePentestFlag, "true")
+	}
 	const flag = "mcp_mobile_seed_v1"
 	if v, _, _ := pg.GetSetting(flag); v == "true" {
 		return

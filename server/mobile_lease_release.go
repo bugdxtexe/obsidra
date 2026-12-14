@@ -28,10 +28,14 @@ func (s *Server) releaseMobileLeasesForTask(taskID string) {
 		log.Printf("[mobile] releasing device leases for task #%s: %v", taskID, err)
 		return
 	}
-	if code == http.StatusOK {
-		if released, ok := out["released"].([]any); ok && len(released) > 0 {
-			log.Printf("[mobile] task #%s released %d cloud device lease(s)", taskID, len(released))
-		}
+	if code != http.StatusOK {
+		// A non-200 release used to disappear silently (e.g. the 401 token mismatch
+		// that left pads leased for the full 2h TTL). Always log the outcome.
+		log.Printf("[mobile] releasing device leases for task #%s failed: HTTP %d: %v", taskID, code, out)
+		return
+	}
+	if released, ok := out["released"].([]any); ok && len(released) > 0 {
+		log.Printf("[mobile] task #%s released %d cloud device lease(s)", taskID, len(released))
 	}
 }
 

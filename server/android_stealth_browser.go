@@ -46,24 +46,24 @@ type AndroidStealthBrowseRequest struct {
 }
 
 type AndroidStealthBrowseResult struct {
-	OK             bool                 `json:"ok"`
-	DeviceID       string               `json:"device_id"`
-	Serial         string               `json:"serial"`
-	Model          string               `json:"model,omitempty"`
-	AndroidVersion string               `json:"android_version,omitempty"`
-	Region         string               `json:"region,omitempty"`
-	PublicIP       string               `json:"public_ip,omitempty"`
-	FinalURL       string               `json:"final_url"`
-	Title          string               `json:"title"`
-	Status         int                  `json:"status"`
-	CookieHeader   string               `json:"cookie_header,omitempty"`
-	Cookies        []map[string]any     `json:"cookies,omitempty"`
-	LocalStorage   map[string]string    `json:"local_storage,omitempty"`
-	EvalResult     any                  `json:"eval_result,omitempty"`
-	TextExcerpt    string               `json:"text_excerpt,omitempty"`
-	NetworkURLs    []string             `json:"network_urls,omitempty"`
-	ScreenshotPath string               `json:"screenshot_path,omitempty"`
-	Error          string               `json:"error,omitempty"`
+	OK             bool              `json:"ok"`
+	DeviceID       string            `json:"device_id"`
+	Serial         string            `json:"serial"`
+	Model          string            `json:"model,omitempty"`
+	AndroidVersion string            `json:"android_version,omitempty"`
+	Region         string            `json:"region,omitempty"`
+	PublicIP       string            `json:"public_ip,omitempty"`
+	FinalURL       string            `json:"final_url"`
+	Title          string            `json:"title"`
+	Status         int               `json:"status"`
+	CookieHeader   string            `json:"cookie_header,omitempty"`
+	Cookies        []map[string]any  `json:"cookies,omitempty"`
+	LocalStorage   map[string]string `json:"local_storage,omitempty"`
+	EvalResult     any               `json:"eval_result,omitempty"`
+	TextExcerpt    string            `json:"text_excerpt,omitempty"`
+	NetworkURLs    []string          `json:"network_urls,omitempty"`
+	ScreenshotPath string            `json:"screenshot_path,omitempty"`
+	Error          string            `json:"error,omitempty"`
 }
 
 // --- Pure-Go ADB wire protocol bridge to localabstract:<socket> --------------
@@ -356,6 +356,17 @@ func stealthLeaseOwner(taskRef string) string {
 	return "stealth-" + taskRef + "-" + hex.EncodeToString(b[:])
 }
 
+// stealthLeaseBelongsToTask matches both a plain task lease owner and the
+// per-run stealth owner "stealth-<taskRef>-<hex>", so a task reuses its own
+// connected pad instead of being refused by the task-scoped conflict check.
+func stealthLeaseBelongsToTask(leasedBy, taskRef string) bool {
+	leasedBy, taskRef = strings.TrimSpace(leasedBy), strings.TrimSpace(taskRef)
+	if leasedBy == "" || taskRef == "" {
+		return false
+	}
+	return leasedBy == taskRef || strings.HasPrefix(leasedBy, "stealth-"+taskRef+"-")
+}
+
 func validateStealthBrowseURL(raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	u, err := url.Parse(raw)
@@ -577,22 +588,30 @@ type cloudRegionSummary struct {
 	DeviceIDs []string `json:"device_ids"`
 }
 
-func fetchCloudFleetRegions(ctx context.Context, base, token string) []cloudRegionSummary {
+// fetchCloudFleetRegions reads the device-agent's authenticated inventory and
+// returns (regions, errorText). A mismatched device-agent token used to look
+// identical to an empty fleet (nil regions), so agents wrote "the cloud fleet is
+// empty" and abandoned viable mobile routes. The minimal /health body without
+// cloud_devices means the agent rejected the token.
+func fetchCloudFleetRegions(ctx context.Context, base, token string) ([]cloudRegionSummary, string) {
 	cctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(cctx, http.MethodGet, strings.TrimRight(base, "/")+"/health", nil)
 	if err != nil {
-		return nil
+		return nil, err.Error()
 	}
 	if token != "" {
 		req.Header.Set("X-Obsidra-Device-Token", token)
 	}
 	resp, err := (&http.Client{Timeout: 8 * time.Second}).Do(req)
 	if err != nil {
-		return nil
+		return nil, "device agent unreachable: " + err.Error()
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Sprintf("device agent HTTP %d", resp.StatusCode)
+	}
 	var h struct {
 		CloudDevices []struct {
 			ID       string `json:"id"`
@@ -601,7 +620,10 @@ func fetchCloudFleetRegions(ctx context.Context, base, token string) []cloudRegi
 		} `json:"cloud_devices"`
 	}
 	if json.Unmarshal(raw, &h) != nil {
-		return nil
+		return nil, "device agent returned an unreadable inventory"
+	}
+	if h.CloudDevices == nil {
+		return nil, "device-agent rejected the auth token (unauthenticated minimal /health): the --token passed to obsidra-device-agent must equal the plaintext mobile_device_agent_token setting"
 	}
 	byReg := map[string]*cloudRegionSummary{}
 	for _, d := range h.CloudDevices {
@@ -624,7 +646,7 @@ func fetchCloudFleetRegions(ctx context.Context, base, token string) []cloudRegi
 	for _, v := range byReg {
 		out = append(out, *v)
 	}
-	return out
+	return out, ""
 }
 
 func formatCloudRegionSummary(regs []cloudRegionSummary) string {
@@ -808,11 +830,12 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 		serial                string
 		devID                 string
 		borrowedExistingLease bool
+		leaseOwnerUsed        string // stealth owner created by this call; released when !KeepConnected
 		out                   mobileDeviceResponse
 	)
 	if explicitDevID != "" && strings.TrimSpace(req.TaskID) != "" {
 		if info, ok := fetchCloudDeviceLease(ctx, base, token, explicitDevID); ok &&
-			info.TunnelAlive && info.Serial != "" && info.LeasedBy == taskRef {
+			info.TunnelAlive && info.Serial != "" && stealthLeaseBelongsToTask(info.LeasedBy, taskRef) {
 			serial = info.Serial
 			devID = info.ID
 			borrowedExistingLease = true
@@ -829,6 +852,7 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 		// android_stealth_browse NEVER steals or disconnects a pad currently leased
 		// by another task or by mobile_pentest without an explicit same-task target.
 		leaseOwner := stealthLeaseOwner(taskRef)
+		leaseOwnerUsed = leaseOwner
 		normRegion := normalizeCloudRegion(req.Region)
 		devReq := mobileDeviceRequest{
 			TaskID:   leaseOwner,
@@ -847,7 +871,10 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 		// report the exact available regions in the fleet so the caller can switch cleanly.
 		if (statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "") &&
 			devReq.Region != "" && devReq.DeviceID == "" {
-			regs := fetchCloudFleetRegions(ctx, base, token)
+			regs, regionErr := fetchCloudFleetRegions(ctx, base, token)
+			if regionErr != "" {
+				return nil, fmt.Errorf("no idle cloud phone in region %q and the fleet inventory could not be read: %s", devReq.Region, regionErr)
+			}
 			return nil, fmt.Errorf("no idle cloud phone in region %q (available cloud fleet regions right now: %s — pass one of these in region= or omit region)",
 				devReq.Region, formatCloudRegionSummary(regs))
 		}
@@ -861,9 +888,18 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 		serial = strings.TrimSpace(out.Serial)
 		devID = strings.TrimSpace(out.DeviceID)
 		if !req.KeepConnected {
+			ownedByThisCall := leaseOwnerUsed
 			defer func() {
 				dctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 				defer cancel()
+				if ownedByThisCall != "" {
+					// Release the stealth lease itself: /cloud/disconnect only closes the
+					// tunnel, leaving the pad leased until the 2h TTL blocks the fleet.
+					_, _, _ = s.forwardDeviceAgentJSON(dctx, http.MethodPost, "/cloud/lease/release", map[string]any{
+						"task_id": ownedByThisCall,
+					}, 15*time.Second)
+					return
+				}
 				_, _, _ = s.forwardDeviceAgentJSON(dctx, http.MethodPost, "/cloud/disconnect", map[string]any{
 					"id":     devID,
 					"serial": serial,
@@ -1032,7 +1068,10 @@ func (s *Server) toolAndroidStealthBrowse() actool.CoreTool {
 				if base == "" {
 					return actool.Errorf("host device agent is not configured for VSPhone cloud devices"), nil
 				}
-				regs := fetchCloudFleetRegions(ctx, base, token)
+				regs, regionErr := fetchCloudFleetRegions(ctx, base, token)
+				if regionErr != "" {
+					return actool.Errorf("list_regions failed: " + regionErr), nil
+				}
 				b, _ := json.Marshal(map[string]any{"available_regions": regs})
 				return actool.Text(string(b)), nil
 			}
