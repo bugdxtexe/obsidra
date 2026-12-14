@@ -91,8 +91,9 @@ Then inspect:
 - Hand off: `mobile-api` (API auth/pinning behavior), `android-exported-components`
   (exported component abuse), `mobile-deep-link-hijacking` (link handling),
   `mobile-webview-security` (WebView bridges), `mobile-runtime-instrumentation`
-  (dynamic work — note that adb/frida are NOT installed here, so runtime
-  instrumentation is out of scope for this image), `api-recon` (endpoint map),
+  (dynamic work — `adb`/Frida/objection ship in this image, but it still needs a
+  reachable device with a matching device-side `frida-server`, an opt-in
+  bootstrap), `api-recon` (endpoint map),
   `surface-mapping` (surface registration).
 
 ## Evidence Bar
@@ -100,7 +101,8 @@ Then inspect:
 - Package/bundle id, version, artifact SHA-256, signing certificate.
 - For every claimed endpoint or secret: the decoded file path and the matched
   string (clipped), not a guess from a store description.
-- For "not tested": the concrete reason (no IPA decryption, no adb/frida, app
+- For "not tested": the concrete reason (no IPA decryption, no reachable
+  device/frida-server, app
   requires physical device attestation).
 
 ## Budget and Stop
@@ -116,7 +118,8 @@ decompiling unrelated libraries.
   support.
 - Treating an obfuscated/empty base APK as "no endpoints" when split APKs or
   native libs were not collected.
-- Claiming dynamic/runtime coverage without adb/frida.
+- Claiming dynamic/runtime coverage without a device run (reachable device, plus
+  a running frida-server where Frida is claimed).
 - Pasting keys or customer data from the decoded tree into reports; record the
   finding, not the secret.
 - Redistributing or modifying the app beyond what the program authorizes.

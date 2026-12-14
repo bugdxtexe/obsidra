@@ -566,6 +566,22 @@ var builtinSkillVisibility = map[string][]string{
 	"micro-agent-and-skill-builder": {"worker", "planner"},
 	"secondary-context-mapper":      {"auto", "pentest", "worker", "planner"},
 	"cspt":                          {"auto", "pentest", "worker", "planner"},
+	// Mobile pack: the mobile class skills, default-visible to the same
+	// runtime agents as the hunt pack so a mobile task's worker/auto/pentest
+	// turns can load them without a manual toggle. (The mobile-pentest agent
+	// enables its own lane in server/mobile_agent.go; this binds the general
+	// agents. seedBuiltinSkillVisibility is insert-if-absent on every startup,
+	// so existing databases receive these too.)
+	"android-dast-sast":              {"auto", "pentest", "worker"},
+	"android-exported-components":    {"auto", "pentest", "worker"},
+	"ios-testing":                    {"auto", "pentest", "worker"},
+	"mobile-api":                     {"auto", "pentest", "worker"},
+	"mobile-app-reversing":           {"auto", "pentest", "worker"},
+	"mobile-deep-link-hijacking":     {"auto", "pentest", "worker"},
+	"mobile-local-storage":           {"auto", "pentest", "worker"},
+	"mobile-runtime-instrumentation": {"auto", "pentest", "worker"},
+	"mobile-webview-security":        {"auto", "pentest", "worker"},
+	"recon-mobile-apps":              {"auto", "pentest", "worker"},
 }
 
 // builtinSkillVisibilityHuntPack is the set added after the first visibility seed.

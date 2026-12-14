@@ -16,10 +16,12 @@ world-readable. The bug is the storage choice, not the network.
 ## Image Capability and Fallbacks
 
 Shipped and usable here: `unzip`, `jadx` (1.5.1), `apktool`, `aapt`, `androguard`,
-`keytool`, `strings`/`objdump`, and `python3` with its standard-library `sqlite3`,
-`plistlib` and `zipfile` modules. NOT installed: `adb`, Frida, `objection`, `abe.jar`,
-MobSF, the `sqlite3` CLI, and `jadx-gui` (a GUI, and there is no display). There is no
-local device; the `mobile` MCP remote fleet is billed and needs operator approval.
+`keytool`, `strings`/`objdump`, `adb`, `frida`/`frida-tools` (frida 17.31.1) and
+`objection`, and `python3` with its standard-library `sqlite3`, `plistlib` and
+`zipfile` modules. NOT installed: `abe.jar`, MobSF, the `sqlite3` CLI, and `jadx-gui`
+(a GUI, and there is no display); device-side `frida-server` is an opt-in bootstrap.
+There is no local device; the `mobile` MCP remote fleet is billed and needs operator
+approval.
 
 - **Mode S (static, always available):** a program-supplied APK/IPA is a ZIP, so
   `unzip` it, then `apktool d` / `jadx -d` the APK; read `AndroidManifest.xml` for
@@ -29,8 +31,9 @@ local device; the `mobile` MCP remote fleet is billed and needs operator approva
 - **Operator-supplied artifacts (files pulled from a real device by an operator):**
   parse them with shipped tools only - Python `sqlite3` for `.db` files, `plistlib`
   for plists, `unzip`/`tar` after a backup has been unpacked, `strings`/`rg` for raw
-  files. `abe.jar` (AB backup), MobSF, `jadx-gui`, the `sqlite3` CLI, `adb`, Frida and
-  objection are operator-install only; without them record
+  files. `abe.jar` (AB backup), MobSF, `jadx-gui` and the `sqlite3` CLI are
+  operator-install only (`adb`, Frida and objection ship in this image); without a
+  reachable device record
   `blocked: no device access in this image` and keep the static manifest findings.
 
 ## When This Applies
@@ -149,7 +152,7 @@ operator environment, or substitute the shipped parser on an operator-supplied f
 | External | `adb shell ls /sdcard/Android/data/pkg` | internal only | Files are world-readable |
 | Logs | `adb logcat | grep -i token` | no logs | Secrets are logged |
 | Clipboard | copy a token, read the clipboard | empty | The token is exposed |
-| Keychain | `objection -g pkg explore` then `ios keychain dump` (operator-install) | no items | Keychain items and accessibility |
+| Keychain | `objection -g pkg explore` then `ios keychain dump` (Mode D: reachable device) | no items | Keychain items and accessibility |
 | WebView | inspect `localStorage` | empty | The token is in the WebView |
 | Cache | `run-as pkg ls cache` | empty | The data is cached |
 
@@ -170,7 +173,7 @@ live; do not use it against production data.
 ## Payload Variants
 
 ```bash
-# Mode D only: adb, objection and frida are NOT installed in this image
+# Mode D only: needs a reachable device (adb/frida/objection ship in this image)
 # Android
 adb shell run-as com.example.app ls -R /data/data/com.example.app
 adb shell run-as com.example.app cat shared_prefs/auth.xml
@@ -313,9 +316,9 @@ written. The probes and proof patterns are practitioner experience.
 
 ## Tooling Details
 
-`adb`, `abe.jar`, Frida, `objection` and the `sqlite3` CLI are NOT installed in this
-image; the first block is the operator-environment (Mode D) procedure, the second is
-what runs here.
+`abe.jar` and the `sqlite3` CLI are NOT installed in this image (`adb`, Frida and
+objection ship here); the first block is the Mode D procedure (needs a reachable
+device), the second is what runs here.
 
 ```bash
 # Mode D only: Android backup
@@ -354,12 +357,12 @@ jadx base.apk --no-res -d base_src        # jadx CLI ships; jadx-gui does not
 apktool d base.apk -o base_decoded
 grep -iE "allowBackup|debuggable" base_decoded/AndroidManifest.xml
 
-# Android, Mode D only: adb is not installed here
+# Android, Mode D only: needs a reachable device
 adb shell pm path com.example.app
 adb pull /data/app/.../base.apk
 adb shell run-as com.example.app ls -R
 
-# iOS, Mode D only: frida-ps and objection are not installed here
+# iOS, Mode D only: needs a reachable device with a running frida-server
 frida-ps -U
 objection -g com.example.app explore
 ```

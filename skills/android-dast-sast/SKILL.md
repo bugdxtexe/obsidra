@@ -14,10 +14,10 @@ The deeper artifact-to-protocol reversing ladder, including framework and native
 
 ## Capability Banner (this image)
 
-Static analysis is the only mode that runs here: `apktool`, `aapt`, `jadx` (pinned 1.5.1), `androguard`, `keytool`, `unzip` and `binutils` (`strings`/`objdump`/`readelf`) are installed. `adb` is NOT installed, Frida and objection are NOT installed, and there is no local device or emulator; real devices come only from the `mobile` MCP remote fleet, which is billed and needs operator approval. Every `adb`, Frida, objection and on-device step in this file is therefore Mode D: it runs only when an operator supplies a device and that toolchain, otherwise record `blocked: no adb and no device in this image`.
+Static analysis always runs here: `apktool`, `aapt`, `jadx` (pinned 1.5.1), `androguard`, `keytool`, `unzip` and `binutils` (`strings`/`objdump`/`readelf`) are installed, and so are the Mode D host tools `adb`, `frida`/`frida-tools` (frida 17.31.1) and `objection`. What this image does not ship is a device: there is no local device or emulator, and device-side `frida-server` is an opt-in bootstrap (only where provisioning calls for it); real devices come from the `mobile` MCP remote fleet or an operator-supplied device, which is billed and needs operator approval. Every `adb`, Frida, objection and on-device step in this file is therefore Mode D: it runs only when a device is reachable and (for Frida) a matching `frida-server` runs on it, otherwise record `blocked: no reachable device in this image`.
 
 - **Mode S (static, always available):** sections 1 and 5 plus the manifest and code-review lists. APK acquisition, decode and registration contract live in `recon-mobile-apps`; the runtime gate and static ladder live in `mobile-runtime-instrumentation`.
-- **Mode D (device, operator environment only):** sections 2, 3 and 4.
+- **Mode D (device, reachable device required):** sections 2, 3 and 4.
 
 ## When to Use
 
@@ -71,7 +71,7 @@ grep -rn "api_key\|secret\|token\|password" target_jadx/ target_decompiled/
 
 ### 2. Dynamic Analysis (DAST) - Mode D, operator environment only
 
-Everything in this section needs `adb` (absent from this image) and a connected device; without both, record `blocked: no adb and no device in this image` and keep the static results. Two commands below are also stale on their own terms: `adb backup` is deprecated and neutered from Android 12 (API 31) onward, and `service call clipboard 2 s16 ...` is a pre-Android-10 binder signature.
+Everything in this section needs `adb` (installed in this image) and a reachable device; without a device, record `blocked: no reachable device in this image` and keep the static results. Two commands below are also stale on their own terms: `adb backup` is deprecated and neutered from Android 12 (API 31) onward, and `service call clipboard 2 s16 ...` is a pre-Android-10 binder signature.
 
 **ADB Data Extraction**
 ```bash
@@ -125,7 +125,8 @@ adb shell am startservice -n {package}/{service}
 
 ### 3. Certificate Pinning Bypass (Mode D - operator environment only)
 
-Frida and objection are not installed in this image; the static half that still runs
+Frida and objection ship in this image, but the bypass needs a reachable device
+with a matching device-side `frida-server`; the static half that still runs
 is locating the pinning implementation in the decoded tree (`CertificatePinner`,
 `TrustManager`, `X509TrustManager`, network security config) so a Mode D run has a
 target.
@@ -147,8 +148,10 @@ objection -g {package} explore
 
 ### 4. Runtime Instrumentation (Mode D - operator environment only)
 
-Frida is absent from this image and there is no local device; this section is the
-operator-environment procedure, and its static substitute is the `mobile-runtime-instrumentation`
+Frida ships in this image, but there is no local device and the device-side
+`frida-server` is an opt-in bootstrap; this section is the Mode D procedure
+(needs a reachable device with a matching `frida-server`), and its static
+substitute is the `mobile-runtime-instrumentation`
 fallback ladder.
 
 **Frida Hooks**
@@ -195,16 +198,16 @@ Preserve a working enrollment/recovery path and avoid invalidating shared device
 
 ## Key Commands
 
-Mode S block runs in this image; the ADB, network and Frida blocks are Mode D only (`adb`, `frida-ps` and `objection` are NOT installed here).
+Mode S block runs in this image; the ADB, network and Frida blocks are Mode D only (`adb`, `frida-ps` and `objection` ship here — they additionally need a reachable device, plus a running `frida-server` for Frida).
 
 ```bash
 # APK tools (Mode S)
 apktool d target.apk                    # Decompile
-apktool b target_decompiled -o mod.apk  # Rebuild works; signing needs apksigner (not installed)
+apktool b target_decompiled -o mod.apk  # Rebuild works; signing needs apksigner (ships in this image)
 jadx target.apk -d output               # Java source
 keytool -printcert -jarfile target.apk   # Signing cert info
 
-# ADB essentials (Mode D - adb is not installed in this image)
+# ADB essentials (Mode D - needs a reachable device)
 adb devices                              # List connected devices
 adb shell dumpsys package {pkg}          # Full package info
 adb shell pm list permissions -g         # All permissions
@@ -214,7 +217,7 @@ adb install -r modified.apk             # Install modified APK
 adb reverse tcp:8080 tcp:8080           # Proxy setup
 adb shell settings put global http_proxy host:port
 
-# Frida (Mode D - frida-ps and objection are not installed in this image)
+# Frida (Mode D - needs a reachable device with a running frida-server)
 frida-ps -Ua                            # List running apps
 objection -g {package} explore          # Objection shell
 ```

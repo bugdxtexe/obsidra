@@ -31,8 +31,12 @@ Do this now:
    id explicitly on every device tool).
 3. Static pass, then runtime confirmation of the objective on the device (frida/objection
    only where the skill calls for it), with capture through the task proxy when needed.
-4. report_finding for every confirmed issue with real evidence and the exact
-   reproduction; mark unconfirmed candidates honestly.
+4. For every confirmed issue, file a complete brief with
+   add_task_hint(task_id=<the task header's id>, hint=<brief>) — vulnclass,
+   severity, one-line name, real evidence and the exact reproduction; the task
+   agent registers it and the triager reviews it. Do not call report_finding:
+   platform conversations have no task context, so it refuses here. Mark
+   unconfirmed candidates honestly.
 5. Restore the device (proxy, frida-server, test builds) and finish with a short summary
    separating confirmed-on-device from static-only.
 
