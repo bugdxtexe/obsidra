@@ -597,6 +597,16 @@ var builtinSkillVisibility = map[string][]string{
 	"electron-desktop-security":   {"worker"},
 	"grpc":                        {"worker"},
 	"hunting-decision-logic":      {"worker", "planner"},
+	// The independent "what did we miss?" reviewer skill shipped on disk but was
+	// enabled for no agent (startup warned about it), so Skill("what-did-imiss")
+	// always failed. Its depends_on skills must be planner-visible too.
+	"what-did-imiss":       {"planner", "worker", "mainagent"},
+	"coverage-and-stops":   {"auto", "pentest", "worker", "planner"},
+	"program-intelligence": {"auto", "pentest", "worker", "planner"},
+	// Binary reverse-engineering and recon-engine workbenches: also on disk with
+	// no agent visibility before.
+	"ghidra":                      {"worker", "pentest"},
+	"mosaic-recon":                {"planner", "worker", "pentest", "recon_hunter"},
 	"inconsistent-authentication": {"worker"},
 	"mass-assignment":             {"worker"},
 	"mutation-xss":                {"worker"},
