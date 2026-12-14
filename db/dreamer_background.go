@@ -13,6 +13,19 @@ import (
 
 const DreamerDailyPassLimit = 48
 
+// DreamerPassInterval spaces normal reflection passes; failed passes back off
+// further so a persistently broken profile does not burn the daily budget
+// every five minutes (observed: task 77 failed 7+ consecutive passes).
+const (
+	DreamerPassInterval   = 10 * time.Minute
+	DreamerFailureBackoff = 15 * time.Minute
+)
+
+// DreamerBlindspotPriority keeps Dreamer's speculative blindspot intents
+// below the planner's routine priority 5: they are leads for the planner to
+// weigh, not directives that jump the queue ahead of observed target work.
+const DreamerBlindspotPriority = 4
+
 // DreamerStartDelay is the minimum task age before Dreamer may claim its first
 // pass. The opening minutes contain only goal/constraint/planning setup;
 // reflecting then produces meta "records are incomplete/truncated" blindspots
@@ -139,15 +152,18 @@ func (d *DB) ClaimDreamerPass(ctx context.Context, taskID int64) (*DreamerClaim,
 		return nil, ierr
 	}
 	err := d.QueryRowContext(ctx, `UPDATE task_dreamer_state s SET lease_token=$2,lease_until=now()+interval '6 minutes',
-next_at=now()+interval '5 minutes',passes_today=CASE WHEN budget_day=CURRENT_DATE THEN passes_today+1 ELSE 1 END,budget_day=CURRENT_DATE
+next_at=now()+($5::bigint * interval '1 second'),passes_today=CASE WHEN budget_day=CURRENT_DATE THEN passes_today+1 ELSE 1 END,budget_day=CURRENT_DATE
 FROM tasks t WHERE s.task_id=$1 AND t.id=s.task_id AND s.enabled AND t.status NOT IN ('done','failed','timeout') AND NOT t.paused AND NOT t.queued
 AND t.deleted_at IS NULL AND t.archived_at IS NULL AND s.next_at<=now() AND (s.lease_until IS NULL OR s.lease_until<=now())
 AND (s.budget_day<>CURRENT_DATE OR s.passes_today<$3)
 AND t.created_at <= now()-($4::bigint * interval '1 second')
 AND EXISTS(SELECT 1 FROM activity a WHERE a.exploration_id=t.exploration_id
-AND COALESCE(a.kind,'') NOT IN ('thinking','usage') AND COALESCE(a.worker,'')<>'dreamer'
+AND COALESCE(a.kind,'') IN ('tool_use','tool_result','text','result')
+AND COALESCE(a.worker,'') NOT IN ('goals','compactor','dreamer')
+AND (COALESCE(a.worker,'')<>'planner' OR COALESCE(a.kind,'') IN ('tool_use','tool_result'))
+AND COALESCE(a.tool,'') NOT IN ('record_fact','add_hint','add_intent','insert_assets','set_surface_verdict','record_coverage','record_capability','record_chain_checkpoint','report_finding','update_finding','prove_goal','steer_work','set_goals','set_constraints','propose_hypothesis')
 AND NOT EXISTS(SELECT 1 FROM task_dreamer_activity seen WHERE seen.task_id=t.id AND seen.activity_id=a.id))
-RETURNING s.revision,s.cursor_id`, taskID, c.Token, DreamerDailyPassLimit, int64(DreamerStartDelay/time.Second)).Scan(&c.Revision, &c.Cursor)
+RETURNING s.revision,s.cursor_id`, taskID, c.Token, DreamerDailyPassLimit, int64(DreamerStartDelay/time.Second), int64(DreamerPassInterval/time.Second)).Scan(&c.Revision, &c.Cursor)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -198,7 +214,7 @@ func insertDreamerWritebacks(ctx context.Context, tx *sql.Tx, expID int64, write
 		}
 		priority := int64(5)
 		if wb.Payload["dreamer_kind"] == "blindspot" {
-			priority = 7 // blindspot intents outrank routine dreamer output
+			priority = DreamerBlindspotPriority // leads below planner default 5
 		}
 		var node int64
 		if err := tx.QueryRowContext(ctx, `INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
@@ -331,8 +347,9 @@ func (d *DB) FinishDreamerAttempt(ctx context.Context, c DreamerClaim, code stri
 	res, err := d.ExecContext(ctx, `UPDATE task_dreamer_state SET input_tokens=input_tokens+$2,output_tokens=output_tokens+$3,
 lease_until=CASE WHEN lease_token=$4 THEN NULL ELSE lease_until END,
 last_error=CASE WHEN lease_token=$4 THEN $5 ELSE last_error END,
+next_at=CASE WHEN lease_token=$4 AND $5<>'commit_unknown' THEN now()+($6::bigint * interval '1 second') ELSE next_at END,
 lease_token=CASE WHEN lease_token=$4 THEN '' ELSE lease_token END
-WHERE task_id=$1 AND ($5<>'commit_unknown' OR lease_token=$4)`, c.TaskID, max(c.InputTokens, 0), max(c.OutputTokens, 0), c.Token, code)
+WHERE task_id=$1 AND ($5<>'commit_unknown' OR lease_token=$4)`, c.TaskID, max(c.InputTokens, 0), max(c.OutputTokens, 0), c.Token, code, int64(DreamerFailureBackoff/time.Second))
 	if err != nil {
 		return err
 	}
@@ -397,7 +414,10 @@ func insertDreamerAdviceLessons(ctx context.Context, tx *sql.Tx, taskID, batchID
 	if json.Unmarshal(payload, &batch) != nil {
 		return errors.New("invalid Dreamer candidate batch")
 	}
-	const cue = "task records are incomplete, duplicated or conflicting (dreamer review)"
+	// Advice that reaches publication passed the meta filter, so it describes
+	// a target evidence/triage gap (e.g. a claimed exploit lacking proof), not
+	// record-integrity noise. Use a cue that matches that meaning.
+	const cue = "a target claim lacks recorded evidence or triage review (dreamer review)"
 	for _, proposal := range batch.Proposals {
 		if proposal.Kind != "advice" {
 			continue

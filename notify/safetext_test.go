@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // SafeText/SafeText-nested-fence cases mirror ARTEX's chatbridge outbound
@@ -399,5 +400,27 @@ func TestOutboundMasksCfgSecretValue(t *testing.T) {
 	m := Message{Items: []Item{{Severity: "high", Name: "note", Summary: "deployed with plainheaderclaim99 today"}}}
 	if _, err := (webhookChannel{}).Send(context.Background(), cfg, m); err != nil {
 		t.Fatalf("webhook send: %v", err)
+	}
+}
+
+func TestSafeExcerptPreservesCodeAndMasksSecrets(t *testing.T) {
+	in := "request:\n```http\nPOST /api/partner/v1/export HTTP/1.1\nAuthorization: Bearer secret-token-123\n```\nnext line s3cr3t"
+	got := SafeExcerpt(in, []string{"secret-token-123", "s3cr3t"}, 400)
+	if !strings.Contains(got, "POST /api/partner/v1/export HTTP/1.1") {
+		t.Fatalf("SafeExcerpt dropped HTTP request evidence: %q", got)
+	}
+	if strings.Contains(got, "secret-token-123") || strings.Contains(got, "s3cr3t") {
+		t.Fatalf("SafeExcerpt leaked a secret: %q", got)
+	}
+	if !strings.Contains(got, "Authorization: "+Redacted) || !strings.Contains(got, "next line "+Redacted) {
+		t.Fatalf("SafeExcerpt did not redact secret values: %q", got)
+	}
+	// SafeText still drops fenced code for human-facing notifications.
+	if strings.Contains(SafeText(in, nil, 0), "POST /api/partner/v1/export") {
+		t.Fatalf("SafeText behavior changed: code should still be omitted")
+	}
+	long := SafeExcerpt(strings.Repeat("a", 50), nil, 10)
+	if utf8.RuneCountInString(long) != 10 || !strings.HasSuffix(long, "…") {
+		t.Fatalf("SafeExcerpt cap = %q", long)
 	}
 }

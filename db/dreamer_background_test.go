@@ -409,8 +409,8 @@ func TestDreamerDefaultOnClaimsWithoutSettingsSave(t *testing.T) {
 	}
 }
 
-// Blindspot writebacks publish as priority-7 intents (above the routine
-// dreamer priority 5) so the planner reaches them before defaults.
+// Blindspot writebacks publish below the planner default (priority 5) as
+// leads for the planner to weigh, never above observed target work.
 func TestDreamerBlindspotWritebackPriority(t *testing.T) {
 	d, task := dreamerTestTask(t)
 	ctx := context.Background()
@@ -429,7 +429,7 @@ func TestDreamerBlindspotWritebackPriority(t *testing.T) {
 		t.Fatal("blindspot publication", ok, err)
 	}
 	var priority int
-	if err := d.QueryRow(`SELECT priority FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND origin='dreamer'`, task.ExplorationID).Scan(&priority); err != nil || priority != 7 {
-		t.Fatalf("blindspot priority=%d err=%v want 7", priority, err)
+	if err := d.QueryRow(`SELECT priority FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND origin='dreamer'`, task.ExplorationID).Scan(&priority); err != nil || priority != DreamerBlindspotPriority {
+		t.Fatalf("blindspot priority=%d err=%v want %d", priority, err, DreamerBlindspotPriority)
 	}
 }

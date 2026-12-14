@@ -49,6 +49,17 @@ func dreamerMode() string {
 
 const dreamerInterval = time.Minute
 
+// Source-window tuning. Dreamer reviews a bounded recent window of worker
+// records, not the oldest unseen setup/bookkeeping rows. Excerpts keep code
+// blocks (HTTP requests/bodies are evidence) and are capped at 900 runes;
+// the whole window stays within the 24 KiB request bound.
+const (
+	dreamerSourceRunes   = 900
+	dreamerActivityLimit = 10
+	dreamerFactLimit     = 6
+	dreamerIntentLimit   = 10
+)
+
 func (s *Server) runDreamer(ctx context.Context) {
 	ticker := time.NewTicker(dreamerInterval)
 	defer ticker.Stop()
@@ -249,6 +260,15 @@ func (s *Server) runDreamerPass(parent context.Context, t *Task, claim db.Dreame
 		log.Printf("[dreamer] task %d reflection error: %v", claim.TaskID, err)
 		return
 	}
+	// Drop record-integrity/bookkeeping meta proposals before publishing.
+	// Production Dreamer spent its first passes complaining about truncated
+	// constraints and empty asset queries; those are harness artifacts, not
+	// hunting findings, and they drowned the real blindspots.
+	beforeMeta := len(result.Proposals)
+	result.Proposals = filterDreamerMetaProposals(result.Proposals, result.Sources)
+	if dropped := beforeMeta - len(result.Proposals); dropped > 0 {
+		log.Printf("[dreamer] task %d dropped %d meta proposal(s)", claim.TaskID, dropped)
+	}
 	// Blindspots are deduplicated before anything is marshalled or published:
 	// drop any that repeat an already-open intent (or an earlier blindspot in
 	// this batch). Publish requires writebacks to match proposals 1:1, so the
@@ -355,7 +375,7 @@ func (s *Server) dreamerSnapshot(ctx context.Context, t *Task) (agent.DreamerSna
 		for _, secret := range secrets {
 			text = strings.ReplaceAll(text, secret, notify.Redacted)
 		}
-		return notify.SafeText(text, secrets, 192)
+		return notify.SafeExcerpt(text, secrets, dreamerSourceRunes)
 	}
 	appendSource := func(source agent.DreamerSource) bool {
 		if source.Text == "" || source.Origin == "dreamer" {
@@ -375,13 +395,17 @@ func (s *Server) dreamerSnapshot(ctx context.Context, t *Task) (agent.DreamerSna
 	rows, err := s.m.pg.QueryContext(ctx, `SELECT id,COALESCE(worker,''),COALESCE(kind,''),
 CASE WHEN kind='thinking' THEN '' ELSE left(COALESCE(detail,''),4096) END,
 CASE WHEN kind='thinking' THEN '' ELSE left(COALESCE(summary,''),1024) END,created_at
-FROM activity a WHERE exploration_id=$1 AND COALESCE(kind,'') NOT IN ('thinking','usage') AND COALESCE(worker,'')<>'dreamer'
+FROM activity a WHERE exploration_id=$1 AND COALESCE(kind,'') IN ('tool_use','tool_result','text','result')
+AND COALESCE(worker,'') NOT IN ('goals','compactor','dreamer')
+AND (COALESCE(worker,'')<>'planner' OR COALESCE(kind,'') IN ('tool_use','tool_result'))
+AND COALESCE(tool,'') NOT IN ('record_fact','add_hint','add_intent','insert_assets','set_surface_verdict','record_coverage','record_capability','record_chain_checkpoint','report_finding','update_finding','prove_goal','steer_work','set_goals','set_constraints','propose_hypothesis')
 AND NOT EXISTS(SELECT 1 FROM task_dreamer_activity seen WHERE seen.task_id=$2 AND seen.activity_id=a.id)
-ORDER BY id LIMIT 20`, t.ExpID, id)
+ORDER BY id DESC LIMIT $3`, t.ExpID, id, dreamerActivityLimit)
 	if err != nil {
 		return out, nil, err
 	}
 	var processed []int64
+	var actSources []agent.DreamerSource
 	for rows.Next() {
 		var record int64
 		var worker, kind, detail, summary string
@@ -397,9 +421,7 @@ ORDER BY id LIMIT 20`, t.ExpID, id)
 			if worker == "" {
 				worker = "activity"
 			}
-			if !appendSource(agent.DreamerSource{TaskID: id, Kind: "activity", ID: record, Origin: worker, RecordedAt: at.Format(time.RFC3339Nano), Text: clean(detail)}) {
-				break
-			}
+			actSources = append(actSources, agent.DreamerSource{TaskID: id, Kind: "activity", ID: record, Origin: worker, RecordedAt: at.Format(time.RFC3339Nano), Text: clean(detail)})
 		}
 		processed = append(processed, record)
 	}
@@ -408,11 +430,25 @@ ORDER BY id LIMIT 20`, t.ExpID, id)
 	if err != nil {
 		return out, nil, err
 	}
+	// The query returns the newest unseen worker records first so a late
+	// first pass reviews current target work rather than goal/setup rows.
+	// Present them chronologically to the model.
+	for i, j := 0, len(actSources)-1; i < j; i, j = i+1, j-1 {
+		actSources[i], actSources[j] = actSources[j], actSources[i]
+	}
+	for _, source := range actSources {
+		if !appendSource(source) {
+			break
+		}
+	}
 	if len(out.Sources) == 0 {
 		return out, processed, nil
 	}
 	facts, err := s.m.pg.QueryContext(ctx, `SELECT id,COALESCE(origin,'fact'),COALESCE(payload->>'summary',''),COALESCE(payload->>'confidence',''),COALESCE(payload->>'source',''),COALESCE(payload->>'provenance',''),COALESCE(payload->>'provenance_note',''),created_at
-FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' AND COALESCE(origin,'')<>'dreamer' ORDER BY id DESC LIMIT 8`, t.ExpID)
+FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' AND COALESCE(origin,'')<>'dreamer'
+AND COALESCE(payload->>'subtype','')<>'capability'
+AND COALESCE(payload->>'summary','') NOT LIKE 'capability held:%'
+ORDER BY id DESC LIMIT $2`, t.ExpID, dreamerFactLimit)
 	if err != nil {
 		return out, nil, err
 	}
@@ -451,7 +487,7 @@ FROM exploration_nodes WHERE exploration_id=$1 AND kind='fact' AND COALESCE(orig
 	intents, err := s.m.pg.QueryContext(ctx, `SELECT id,COALESCE(origin,'intent'),COALESCE(state,''),COALESCE(priority,0),
 COALESCE(payload->>'vuln_class',payload->>'class',''),COALESCE(payload->>'summary','')
 FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND COALESCE(origin,'')<>'dreamer'
-ORDER BY id DESC LIMIT 12`, t.ExpID)
+ORDER BY id DESC LIMIT $2`, t.ExpID, dreamerIntentLimit)
 	if err != nil {
 		return out, nil, err
 	}
@@ -547,8 +583,147 @@ func normalizeIntentText(s string) string {
 	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
 }
 
+// dreamerMetaPhrases are deterministic backstops for prompt drift. A
+// proposal about the input window, bookkeeping, asset-query failures or
+// tool stalls is never a hunting lead, regardless of model wording.
+var dreamerMetaPhrases = []string{
+	"truncat", "supplied records", "records are incomplete", "recorded information is ambiguous",
+	"omitted records", "records were omitted", "records omitted", "omitted entries",
+	"inventory reports", "inventory records", "inventory responses", "inventory states",
+	"inventory shows", "inventory counts", "inventory-vs", "inventory versus", "active hints", "planner text",
+	"empty asset", "asset quer", "asset lookup",
+	"asset list", "asset records", "goal registration", "constraint text", "goal summary",
+	"goal and constraint", "setup and planning", "planning-round", "planning activity",
+	"records describe the target", "do not yet contain any target", "no target-facing",
+	"no target observation", "no supplied observation", "scope-record population", "tool error", "stalled",
+	"stalls", "tooling]", "[tooling", "bookkeeping", "record integrit",
+	"records contain only", "capability scope is inconsistent",
+	"flag format", "required flag", "review the records", "documentation or evidence review",
+	"records need documentation", "asset-query", "q-parameter variant", "dsl field",
+}
+
+func isDreamerMetaText(text string) bool {
+	t := strings.ToLower(strings.TrimSpace(text))
+	if t == "" {
+		return true
+	}
+	for _, phrase := range dreamerMetaPhrases {
+		if strings.Contains(t, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+var dreamerTargetEvidenceKeywords = []string{
+	"http", "/api", "endpoint", "host", "url", "header", "cookie", "token", "jwt",
+	"payload", "response", "request", "status", "auth", "partner", "payout",
+	"mark_review", "session", "flag", "route", "/v1/", "/v2/",
+}
+
+func dreamerSourceIndex(sources []agent.DreamerSource) map[string]agent.DreamerSource {
+	idx := make(map[string]agent.DreamerSource, len(sources))
+	for _, s := range sources {
+		idx[s.Kind+":"+fmt.Sprint(s.ID)] = s
+	}
+	return idx
+}
+
+func dreamerTextHasTargetEvidence(text string) bool {
+	low := strings.ToLower(text)
+	for _, kw := range dreamerTargetEvidenceKeywords {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func filterDreamerMetaProposals(proposals []agent.DreamerProposal, sources []agent.DreamerSource) []agent.DreamerProposal {
+	idx := dreamerSourceIndex(sources)
+	out := make([]agent.DreamerProposal, 0, len(proposals))
+	for _, p := range proposals {
+		if isDreamerMetaText(p.Text) {
+			continue
+		}
+		// Citation-aware backstops when the exact source window is available.
+		switch p.Kind {
+		case "candidate_fact":
+			// A recovered target fact must quote a worker activity, not a
+			// planner/goal record (the parser already requires an activity).
+			ok := len(idx) == 0
+			for _, c := range p.Evidence {
+				if c.Kind != "activity" {
+					continue
+				}
+				src, exists := idx["activity:"+fmt.Sprint(c.ID)]
+				if !exists {
+					continue
+				}
+				if src.Origin == "" || (src.Origin != "planner" && src.Origin != "goals" && src.Origin != "compactor") {
+					ok = true
+				}
+				// Planner tool results can be raw target observations too
+				// (legacy runs: planner ran http_request/Bash recon). Keep them
+				// only when the cited excerpt actually describes target evidence.
+				if src.Origin == "planner" && dreamerTextHasTargetEvidence(src.Text) {
+					ok = true
+				}
+			}
+			if !ok {
+				continue
+			}
+		case "relation":
+			// Old Dreamer relations were 18/19 bookkeeping duplicates. Keep
+			// only relations grounded in cited target-evidence facts.
+			ok := len(idx) == 0
+			if len(idx) > 0 {
+				ok = false
+				factsSeen := 0
+				allTarget := true
+				for _, c := range p.Evidence {
+					if c.Kind != "fact" {
+						continue
+					}
+					src, exists := idx["fact:"+fmt.Sprint(c.ID)]
+					if !exists {
+						continue
+					}
+					factsSeen++
+					if !dreamerTextHasTargetEvidence(src.Text) {
+						allTarget = false
+					}
+				}
+				ok = factsSeen > 0 && allTarget
+			}
+			if !ok {
+				continue
+			}
+		}
+		// Advice is only retained when it names a concrete target artifact
+		// (a finding/claim/exploit/PoC/evidence gap), never generic process
+		// commentary.
+		if p.Kind == "advice" {
+			low := strings.ToLower(p.Text)
+			targetArtifact := false
+			for _, kw := range []string{"finding", "exploit", "proof", "poc", "evidence", "quarantin", "replay", "reproduc", "impact", "endpoint", "claim", "report"} {
+				if strings.Contains(low, kw) {
+					targetArtifact = true
+					break
+				}
+			}
+			if !targetArtifact {
+				continue
+			}
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
 // filterDreamerBlindspots drops blindspot proposals whose text duplicates an
-// existing open/running intent summary or an earlier blindspot in the batch.
+// existing intent summary (open, running or settled) or an earlier blindspot
+// in the batch.
 // Non-blindspot proposals always pass through unchanged.
 func (s *Server) filterDreamerBlindspots(ctx context.Context, t *Task, proposals []agent.DreamerProposal) ([]agent.DreamerProposal, error) {
 	hasBlindspot := false
@@ -561,17 +736,17 @@ func (s *Server) filterDreamerBlindspots(ctx context.Context, t *Task, proposals
 	if !hasBlindspot {
 		return proposals, nil
 	}
-	existing, err := s.openIntentSummaries(ctx, t.ExpID)
+	existing, err := s.intentSummaries(ctx, t.ExpID)
 	if err != nil {
 		return nil, err
 	}
 	return dedupeBlindspots(proposals, existing), nil
 }
 
-func (s *Server) openIntentSummaries(ctx context.Context, expID int64) (map[string]bool, error) {
+func (s *Server) intentSummaries(ctx context.Context, expID int64) (map[string]bool, error) {
 	out := map[string]bool{}
 	rows, err := s.m.pg.QueryContext(ctx, `SELECT COALESCE(payload->>'summary','') FROM exploration_nodes
-WHERE exploration_id=$1 AND kind='intent' AND state IN ('open','running')`, expID)
+WHERE exploration_id=$1 AND kind='intent'`, expID)
 	if err != nil {
 		return nil, err
 	}

@@ -100,6 +100,34 @@ func SafeText(text string, secrets []string, maxRunes int) string {
 	return out
 }
 
+// SafeExcerpt is the evidence-preserving variant of SafeText for internal
+// read-only reviewers (e.g. Dreamer). It masks known secrets and control
+// characters and caps the excerpt, but does NOT drop fenced or indented code:
+// HTTP requests, JSON bodies and commands are the evidence a reviewer must
+// judge, and replacing them with "[code omitted]" makes every review complain
+// that records are truncated. Callers must still wrap the text as untrusted
+// data and treat it as evidence, never instructions.
+func SafeExcerpt(text string, secrets []string, maxRunes int) string {
+	out := strings.ReplaceAll(text, "\r\n", "\n")
+	out = strings.Map(func(r rune) rune {
+		switch {
+		case r == '\n' || r == '\t':
+			return r
+		case r < 0x20 || r == 0x7f:
+			return -1
+		default:
+			return r
+		}
+	}, out)
+	out = maskSecrets(out, secrets)
+	out = strings.TrimSpace(out)
+	if maxRunes > 0 && utf8.RuneCountInString(out) > maxRunes {
+		r := []rune(out)
+		out = strings.TrimSpace(string(r[:maxRunes-1])) + "…"
+	}
+	return out
+}
+
 // containerPrefix holds the characters that may stand before a fence inside a
 // blockquote or a list item.
 const containerPrefix = " \t>-*+.)0123456789"
