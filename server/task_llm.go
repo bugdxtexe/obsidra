@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -88,6 +90,26 @@ func isQuotaExhaustedError(err error) bool {
 	return err != nil && agent.IsQuotaExhaustedMessage(err.Error())
 }
 
+// seatLockMarkers identify a gateway seat lock (HTTP 409 machine_locked /
+// "seat is in use"): the upstream seat is held by another machine, so the same
+// profile is guaranteed to fail again until the seat is released. The lock is
+// profile-scoped rather than request-shaped, so the task chain fails over to
+// the next profile instead of treating it like a deterministic request error.
+var seatLockMarkers = []string{"machine_locked", "seat is in use"}
+
+func isSeatLockedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := strings.ToLower(err.Error())
+	for _, marker := range seatLockMarkers {
+		if strings.Contains(s, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 type taskLLMSelection struct {
 	task      *Task
 	profileID int64
@@ -99,8 +121,13 @@ type taskLLMSelection struct {
 }
 
 type taskLLMStreamHooks struct {
-	current    func() (taskLLMSelection, error)
-	exhaust    func(taskLLMSelection, error) (db.TaskLLMTransition, error)
+	current func() (taskLLMSelection, error)
+	exhaust func(taskLLMSelection, error) (db.TaskLLMTransition, error)
+	// failover advances the task chain cursor past a profile that failed for a
+	// transient, profile-scoped reason (a gateway seat lock) without marking it
+	// quota exhausted, so the same logical call can retry on the next profile and
+	// subsequent calls start there.
+	failover   func(taskLLMSelection, error) (db.TaskLLMTransition, error)
 	transition func(taskLLMSelection, db.TaskLLMTransition, error)
 }
 
@@ -146,6 +173,15 @@ func (r *taskLLMRuntime) current() (taskLLMSelection, error) {
 }
 
 func (r *taskLLMRuntime) currentForContext(ctx context.Context) (taskLLMSelection, error) {
+	return r.currentForContextExcluding(ctx, nil)
+}
+
+// currentForContextExcluding is currentForContext with a per-logical-call set of
+// profiles that already returned a seat lock. Preference routing must not send a
+// retry straight back to a profile this call just found locked, or a scout call
+// could bounce on the same preferred fast profile instead of reaching the next
+// ready one. Production hooks populate excluded; nil is the normal path.
+func (r *taskLLMRuntime) currentForContextExcluding(ctx context.Context, excluded map[int64]bool) (taskLLMSelection, error) {
 	taskNum, err := parseTaskID(r.taskID)
 	if err != nil {
 		return taskLLMSelection{}, err
@@ -175,6 +211,9 @@ func (r *taskLLMRuntime) currentForContext(ctx context.Context) (taskLLMSelectio
 				if id == pickedID {
 					break // profiles earlier in the ordered chain were already exhausted
 				}
+				exhausted[id] = true
+			}
+			for id := range excluded {
 				exhausted[id] = true
 			}
 			if r.s.llmHealth != nil {
@@ -259,13 +298,41 @@ func parseTaskID(id string) (int64, error) {
 
 // streamHooks builds the failover/exhaustion callbacks shared by Stream and
 // Complete: how to read the current profile selection, how to mark it quota
+// exhausted, how to advance past a transient seat lock without marking it
 // exhausted, and how to emit a failover transition.
 func (r *taskLLMRuntime) streamHooks(ctx context.Context) taskLLMStreamHooks {
+	// seatLocked tracks profiles that returned a gateway seat lock during this
+	// logical call. The preference selector skips them, and the cursor-advance
+	// helper does not hand the call back to them when the active cursor itself was
+	// one of them.
+	var seatLocked map[int64]bool
 	return taskLLMStreamHooks{
-		current: func() (taskLLMSelection, error) { return r.currentForContext(ctx) },
+		current: func() (taskLLMSelection, error) { return r.currentForContextExcluding(ctx, seatLocked) },
 		exhaust: func(selection taskLLMSelection, cause error) (db.TaskLLMTransition, error) {
 			taskNum, _ := parseTaskID(r.taskID)
 			transition, err := r.s.m.pg.MarkTaskLLMProfileQuotaExhaustedAtRevision(taskNum, selection.profileID, selection.revision, cause.Error())
+			if err != nil {
+				return transition, err
+			}
+			if pt, getErr := r.s.m.pg.GetTask(taskNum); getErr == nil && pt != nil {
+				r.s.syncTaskLLMState(pt)
+			}
+			return transition, nil
+		},
+		failover: func(selection taskLLMSelection, cause error) (db.TaskLLMTransition, error) {
+			if seatLocked == nil {
+				seatLocked = map[int64]bool{}
+			}
+			seatLocked[selection.profileID] = true
+			// Feed the same process-wide breaker the LLM pool uses: a seat-locked
+			// profile is transiently unhealthy, so preference routing and pool
+			// failover skip it while it keeps failing instead of every call paying
+			// the 409 again.
+			if r.s.llmHealth != nil {
+				r.s.llmHealth.Trip(selection.profileID, cause.Error(), false)
+			}
+			taskNum, _ := parseTaskID(r.taskID)
+			transition, err := r.s.advanceTaskLLMProfileForSeatLock(taskNum, selection.profileID, selection.revision, seatLocked)
 			if err != nil {
 				return transition, err
 			}
@@ -296,6 +363,7 @@ func (r *taskLLMRuntime) Complete(ctx context.Context, req llm.CompletionRequest
 }
 
 func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest, hooks taskLLMStreamHooks) (llm.Message, string, llm.Usage, error) {
+	seatLockFailovers := 0
 	for {
 		selection, err := hooks.current()
 		if err != nil {
@@ -313,7 +381,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		for attempt := 0; ; attempt++ {
 			msg, sr, usage, callErr = selection.provider.Complete(ctx, req)
 			if callErr != nil && ctx.Err() == nil &&
-				attempt < retries && isRetryableStreamError(callErr) {
+				attempt < retries && isRetryableTaskStreamError(callErr) {
 				backoff := backoffOf(attempt)
 				log.Printf("[task-llm] task %s non-streaming call failed, retrying the same provider after %v (%d/%d): %v",
 					taskID, backoff, attempt+1, retries, callErr)
@@ -327,19 +395,53 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 		if callErr == nil {
 			return msg, sr, usage, nil
 		}
-		// profileID=0: the explicit chain has been cleared; non-quota error: pass it through. Neither touches the task failover state.
-		if selection.profileID == 0 || !isQuotaExhaustedError(callErr) {
+		// profileID=0: the explicit chain has been cleared; agent/global fallback
+		// errors keep their legacy pass-through behavior and never touch task
+		// failover state. A non-failover error is passed through unchanged.
+		if selection.profileID == 0 {
 			return llm.Message{}, "", llm.Usage{}, callErr
 		}
-		transition, markErr := hooks.exhaust(selection, callErr)
-		if markErr != nil {
-			return llm.Message{}, "", llm.Usage{}, fmt.Errorf("mark profile quota exhausted after %v: %w", callErr, markErr)
+		quotaError := isQuotaExhaustedError(callErr)
+		seatLocked := !quotaError && isSeatLockedError(callErr)
+		if !quotaError && !seatLocked {
+			return llm.Message{}, "", llm.Usage{}, callErr
 		}
-		if transition.Advanced && !transition.Stale && hooks.transition != nil {
+		var (
+			transition db.TaskLLMTransition
+			markErr    error
+		)
+		if seatLocked {
+			if hooks.failover == nil {
+				// Legacy callers/tests without a chain-advance hook: surface the
+				// error unchanged instead of guessing a next profile.
+				return llm.Message{}, "", llm.Usage{}, callErr
+			}
+			if seatLockFailovers++; seatLockFailovers > maxSeatLockFailovers {
+				return llm.Message{}, "", llm.Usage{}, &taskLLMError{
+					taskID:         taskID,
+					chainExhausted: true,
+					cause:          fmt.Errorf("seat-lock failover limit (%d) reached: %w", maxSeatLockFailovers, callErr),
+				}
+			}
+			transition, markErr = hooks.failover(selection, callErr)
+			if markErr != nil {
+				return llm.Message{}, "", llm.Usage{}, fmt.Errorf("advance LLM profile after seat lock: %w", markErr)
+			}
+		} else {
+			transition, markErr = hooks.exhaust(selection, callErr)
+			if markErr != nil {
+				return llm.Message{}, "", llm.Usage{}, fmt.Errorf("mark profile quota exhausted after %v: %w", callErr, markErr)
+			}
+		}
+		if !transition.Stale && hooks.transition != nil && (transition.Advanced || (seatLocked && transition.ChainExhausted)) {
 			hooks.transition(selection, transition, callErr)
 		}
 		if !transition.Stale && transition.NextProfileID == nil {
-			return llm.Message{}, "", llm.Usage{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: callErr}
+			chainExhausted := transition.ChainExhausted
+			if seatLocked {
+				chainExhausted = true
+			}
+			return llm.Message{}, "", llm.Usage{}, &taskLLMError{taskID: taskID, chainExhausted: chainExhausted, cause: callErr}
 		}
 		// No output was delivered to the caller, so replaying the same logical request on the next profile is safe.
 	}
@@ -347,6 +449,7 @@ func completeTaskLLM(ctx context.Context, taskID string, req llm.CompletionReque
 
 func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest, hooks taskLLMStreamHooks) iter.Seq2[llm.StreamEvent, error] {
 	return func(yield func(llm.StreamEvent, error) bool) {
+		seatLockFailovers := 0
 		for {
 			selection, err := hooks.current()
 			if err != nil {
@@ -387,7 +490,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 					}
 				}
 				if streamErr != nil && !committed && ctx.Err() == nil &&
-					attempt < retries && isRetryableStreamError(streamErr) {
+					attempt < retries && isRetryableTaskStreamError(streamErr) {
 					backoff := backoffOf(attempt)
 					log.Printf("[task-llm] task %s pre-commit stream failed, retrying the same provider after %v (%d/%d): %v",
 						taskID, backoff, attempt+1, retries, streamErr)
@@ -409,7 +512,7 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 			// profileID=0 means the explicit chain was cleared while this stable task
 			// bundle was still in use. Agent/global fallback errors follow the legacy
 			// behavior and never mutate task failover state.
-			if selection.profileID == 0 || !isQuotaExhaustedError(streamErr) {
+			if selection.profileID == 0 {
 				for _, buffered := range pending {
 					if !yield(buffered, nil) {
 						return
@@ -418,24 +521,76 @@ func streamTaskLLM(ctx context.Context, taskID string, req llm.CompletionRequest
 				yield(llm.StreamEvent{}, streamErr)
 				return
 			}
-			transition, markErr := hooks.exhaust(selection, streamErr)
-			if markErr != nil {
-				cause := fmt.Errorf("mark profile quota exhausted after %v: %w", streamErr, markErr)
-				if committed {
-					// Output may already have driven tool execution. Report the persistence
-					// failure, but classify it as router-handled so the worker does not
-					// replay the entire intent and duplicate those side effects.
-					yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, cause: cause})
-				} else {
-					yield(llm.StreamEvent{}, cause)
+			quotaError := isQuotaExhaustedError(streamErr)
+			seatLocked := !quotaError && isSeatLockedError(streamErr)
+			if !quotaError && !seatLocked {
+				for _, buffered := range pending {
+					if !yield(buffered, nil) {
+						return
+					}
 				}
+				yield(llm.StreamEvent{}, streamErr)
 				return
 			}
-			if transition.Advanced && !transition.Stale && hooks.transition != nil {
+			var (
+				transition db.TaskLLMTransition
+				markErr    error
+			)
+			if seatLocked {
+				if hooks.failover == nil {
+					for _, buffered := range pending {
+						if !yield(buffered, nil) {
+							return
+						}
+					}
+					yield(llm.StreamEvent{}, streamErr)
+					return
+				}
+				if seatLockFailovers++; seatLockFailovers > maxSeatLockFailovers {
+					yield(llm.StreamEvent{}, &taskLLMError{
+						taskID:         taskID,
+						chainExhausted: true,
+						cause:          fmt.Errorf("seat-lock failover limit (%d) reached: %w", maxSeatLockFailovers, streamErr),
+					})
+					return
+				}
+				transition, markErr = hooks.failover(selection, streamErr)
+				if markErr != nil {
+					cause := fmt.Errorf("advance LLM profile after seat lock: %w", markErr)
+					if committed {
+						// Output may already have driven tool execution. Report the
+						// failure, but classify it as router-handled so the worker does
+						// not replay the entire intent and duplicate those side effects.
+						yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, cause: cause})
+					} else {
+						yield(llm.StreamEvent{}, cause)
+					}
+					return
+				}
+			} else {
+				transition, markErr = hooks.exhaust(selection, streamErr)
+				if markErr != nil {
+					cause := fmt.Errorf("mark profile quota exhausted after %v: %w", streamErr, markErr)
+					if committed {
+						// Output may already have driven tool execution. Report the persistence
+						// failure, but classify it as router-handled so the worker does not
+						// replay the entire intent and duplicate those side effects.
+						yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, cause: cause})
+					} else {
+						yield(llm.StreamEvent{}, cause)
+					}
+					return
+				}
+			}
+			if !transition.Stale && hooks.transition != nil && (transition.Advanced || (seatLocked && transition.ChainExhausted)) {
 				hooks.transition(selection, transition, streamErr)
 			}
 			if committed || (!transition.Stale && transition.NextProfileID == nil) {
-				yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, chainExhausted: transition.ChainExhausted, cause: streamErr})
+				chainExhausted := transition.ChainExhausted
+				if seatLocked && !transition.Stale && transition.NextProfileID == nil {
+					chainExhausted = true
+				}
+				yield(llm.StreamEvent{}, &taskLLMError{taskID: taskID, chainExhausted: chainExhausted, cause: streamErr})
 				return
 			}
 			// No event reached the caller, so replaying the same logical request on
@@ -462,6 +617,14 @@ func streamEventCommitsOutput(event llm.StreamEvent) bool {
 // keeping such jitter from forcing a full re-run of the intent. It can be overridden by the LLM profile's retry settings / the global retry policy.
 const sameProviderStreamRetries = 2
 
+// maxSeatLockFailovers is a safety bound on how many profile advances one
+// logical call may make while every profile it reaches returns a gateway seat
+// lock. A finite chain stops at its number of ready profiles because the
+// failover hook reports ChainExhausted when no later ready entry exists; this
+// cap only guards against a misbehaving or continuously replaced chain looping
+// forever. It is deliberately larger than any realistic task chain.
+const maxSeatLockFailovers = 32
+
 // sameProviderRetryBackoff is the [default] backoff before the attempt-th retry (0.5s, 1s, ... capped at 4s),
 // in the same style as the SDK's exponential ladder but with a lower cap, so the worker's wrap-up/cancel response is not held up.
 // Exposed as a variable so tests can zero the backoff.
@@ -484,16 +647,30 @@ func sameProviderRetryPolicy(r agent.RetryConfig) (retries int, backoff func(int
 	return retries, backoff
 }
 
+// sdkRetriedStatusRe matches the SDK's request-establishment error shape
+// ("<prefix>: status <code>: <body>") for the statuses doStream already retries
+// (third_party/obsidra-sdk/llm/retry.go: 408/429/500/502/503/504). Once the SDK
+// returns that error its retry ladder is already exhausted, so replaying the
+// same request again at the task layer only multiplies attempts. In-stream
+// failures (an error event after a 200, transport reset after 200) never carry
+// this shape and keep the task-layer safety-window retry.
+var sdkRetriedStatusRe = regexp.MustCompile(`status (?:408|429|500|502|503|504):`)
+
 // isRetryableStreamError decides whether a "pre-commit stream failure" is worth replaying on the same provider.
-// Transient transport breaks / provider overload / rate limiting recover by themselves and are safe to retry; these three classes are not retried:
+// Transient transport breaks / provider overload / in-stream rate limiting recover by themselves and are safe to retry; these classes are not retried:
 //   - quota exhausted: handled by profile failover, do not burn retries here
+//   - gateway seat lock (409 machine_locked / "seat is in use"): profile-scoped and transient, handled by chain failover on the next profile
+//   - a provider pool that already walked and exhausted its whole chain: replaying would retry every member again
 //   - context too long: replaying the same request will not help, let the harness's reactive compaction handle it
 //   - deterministic 4xx rejections (400/401/403/404/422): they fail the same way on any provider
+//
+// This is the generic transient classifier; the task LLM layer additionally
+// excludes statuses the SDK already retried (see isRetryableTaskStreamError).
 func isRetryableStreamError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if isQuotaExhaustedError(err) {
+	if isQuotaExhaustedError(err) || isSeatLockedError(err) || errors.Is(err, llmpool.ErrExhausted) {
 		return false
 	}
 	s := strings.ToLower(err.Error())
@@ -507,9 +684,117 @@ func isRetryableStreamError(err error) bool {
 			return false
 		}
 	}
-	// Everything else (transport reset/EOF/timeout, 408/429/5xx, in-stream error events such as anthropic's
-	// overloaded_error) is treated as transient and retryable.
+	// Everything else (transport reset/EOF/timeout after a 200, in-stream error events such as anthropic's
+	// overloaded_error, gateway 5xx without the SDK establishment shape) is treated as transient and retryable.
 	return true
+}
+
+// isRetryableTaskStreamError narrows isRetryableStreamError for the task LLM
+// layer: for a request-establishment error ("status 408/429/500/502/503/504")
+// the SDK has already spent its retry ladder, so replaying the same request at
+// the task layer multiplies attempts (up to 72 per logical call). Other callers
+// of isRetryableStreamError (program insights' one retry against a raw provider
+// call) keep treating those statuses as transient.
+func isRetryableTaskStreamError(err error) bool {
+	if !isRetryableStreamError(err) {
+		return false
+	}
+	return !sdkRetriedStatusRe.MatchString(strings.ToLower(err.Error()))
+}
+
+// advanceTaskLLMProfileForSeatLock moves the task's LLM cursor past the profile
+// that returned a seat lock (or past an already seat-locked cursor owner when a
+// preference picked a later profile) without marking any profile quota
+// exhausted: a gateway seat lock is transient and profile-scoped, so every entry
+// keeps its status and exhausted_at untouched. Only later entries with
+// status='ready' are considered, and profiles already seat-locked during this
+// logical call are skipped so a retry never lands back on a known-locked profile.
+//
+// The cursor write is guarded by the same chain-revision check as the quota
+// path: a chain edit that raced this call returns Stale so the caller re-resolves
+// the replacement chain. When no later eligible ready entry exists, the cursor
+// stays at the current (last valid ready) entry and ChainExhausted is reported
+// for this call.
+func (s *Server) advanceTaskLLMProfileForSeatLock(taskID, profileID, revision int64, excluded map[int64]bool) (db.TaskLLMTransition, error) {
+	var out db.TaskLLMTransition
+	out.PreviousProfileID = profileID
+	if s.m == nil || s.m.pg == nil {
+		return out, errors.New("task LLM store unavailable")
+	}
+	tx, err := s.m.pg.Begin()
+	if err != nil {
+		return out, err
+	}
+	defer tx.Rollback()
+	var (
+		active          sql.NullInt64
+		currentRevision int64
+	)
+	if err := tx.QueryRow(`SELECT active_llm_profile_id, llm_chain_revision FROM tasks WHERE id=$1 FOR UPDATE`, taskID).Scan(&active, &currentRevision); err != nil {
+		return out, err
+	}
+	if revision != currentRevision {
+		out.Stale = true
+		return out, tx.Commit()
+	}
+	if !active.Valid {
+		out.ChainExhausted = true
+		return out, tx.Commit()
+	}
+	baseID := active.Int64
+	if baseID != profileID && !excluded[baseID] {
+		// The cursor already points at another ready profile (a preference picked a
+		// later profile, or another call advanced it). Hand the retry to the current
+		// owner rather than moving the cursor or writing anything off.
+		next := baseID
+		out.NextProfileID = &next
+		return out, tx.Commit()
+	}
+	out.PreviousProfileID = baseID
+	var basePosition int
+	if err := tx.QueryRow(`SELECT position FROM task_llm_profiles WHERE task_id=$1 AND profile_id=$2`, taskID, baseID).Scan(&basePosition); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			// The chain was replaced between selection and this failure; let the
+			// caller re-resolve instead of advancing a chain we no longer know.
+			out.Stale = true
+			return out, tx.Commit()
+		}
+		return out, err
+	}
+	excludedIDs := make([]int64, 0, len(excluded))
+	for id, locked := range excluded {
+		if locked && id > 0 {
+			excludedIDs = append(excludedIDs, id)
+		}
+	}
+	query := `SELECT profile_id FROM task_llm_profiles
+WHERE task_id=$1 AND position>$2 AND status='ready'`
+	args := []any{taskID, basePosition}
+	if len(excludedIDs) > 0 {
+		query += ` AND NOT (profile_id = ANY($3::bigint[]))`
+		args = append(args, excludedIDs)
+	}
+	query += ` ORDER BY position LIMIT 1`
+	var next int64
+	err = tx.QueryRow(query, args...).Scan(&next)
+	if errors.Is(err, sql.ErrNoRows) {
+		// No later ready profile is eligible: leave the cursor at the current/last
+		// valid ready entry (no quota mark, no cursor clear) and let this call fail
+		// with a clear chain-exhausted error.
+		out.ChainExhausted = true
+		return out, tx.Commit()
+	}
+	if err != nil {
+		return out, err
+	}
+	if _, err := tx.Exec(`UPDATE tasks
+SET active_llm_profile_id=$2, llm_profile_id=$2, llm_chain_revision=llm_chain_revision+1
+WHERE id=$1`, taskID, next); err != nil {
+		return out, err
+	}
+	out.Advanced = true
+	out.NextProfileID = &next
+	return out, tx.Commit()
 }
 
 // CompactionWindow mirrors current()'s precedence so the context window always
@@ -799,6 +1084,10 @@ func (s *Server) emitTaskLLMTransition(t *Task, transition db.TaskLLMTransition,
 	if t == nil {
 		return
 	}
+	reason := "quota exhausted"
+	if cause != nil && !isQuotaExhaustedError(cause) && isSeatLockedError(cause) {
+		reason = "seat locked"
+	}
 	previous := s.llmAuditProfile(transition.PreviousProfileID)
 	var next *llmAuditProfile
 	if transition.NextProfileID != nil {
@@ -806,7 +1095,7 @@ func (s *Server) emitTaskLLMTransition(t *Task, transition db.TaskLLMTransition,
 	}
 	mode := "automatic"
 	kind := "llm_switch"
-	summary := fmt.Sprintf("%s quota exhausted", llmAuditProfileLabel(previous))
+	summary := fmt.Sprintf("%s %s", llmAuditProfileLabel(previous), reason)
 	if transition.NextProfileID != nil {
 		summary += fmt.Sprintf(", subsequent calls switched to %s", llmAuditProfileLabel(next))
 	} else {
