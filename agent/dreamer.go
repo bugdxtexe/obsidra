@@ -287,52 +287,69 @@ func parseDreamerReview(text string, sources map[dreamerSourceKey]string) ([]Dre
 	if len(*body.Proposals) > 6 {
 		*body.Proposals = (*body.Proposals)[:6]
 	}
+	// Per-proposal filtering: one malformed or uncitable item drops alone
+	// instead of voiding the whole pass (observed live: a candidate_fact
+	// citing a fact instead of an activity discarded five valid items).
+	// Citation validation remains exact per item; a review where every
+	// item fails still errors so the pass records reflection_failed.
 	blindspots := 0
+	valid := make([]DreamerProposal, 0, len(*body.Proposals))
 	for _, proposal := range *body.Proposals {
-		if !dreamerText(proposal.Text, 1024) || len(proposal.Evidence) < 1 || len(proposal.Evidence) > 4 {
-			return nil, errors.New("dreamer: expected concise text and 1 to 4 citations")
+		if err := validateDreamerProposal(proposal, sources); err != nil {
+			continue
 		}
 		if proposal.Kind == "blindspot" {
 			blindspots++
 			if blindspots > 2 {
-				return nil, errors.New("dreamer: at most 2 blindspot proposals per review")
+				continue
 			}
 		}
-		cited := make(map[dreamerSourceKey]bool)
-		hasActivity := false
-		for _, citation := range proposal.Evidence {
-			key := dreamerSourceKey{citation.Kind, citation.ID}
-			source, exists := sources[key]
-			if !exists || !dreamerText(citation.Quote, 512) || !strings.Contains(source, citation.Quote) {
-				return nil, errors.New("dreamer: citation does not match the supplied source")
-			}
-			cited[key] = true
-			hasActivity = hasActivity || citation.Kind == "activity"
-		}
-		if proposal.Kind != "relation" && (proposal.Relation != "" || proposal.FromFactID != 0 || proposal.ToFactID != 0) {
-			return nil, errors.New("dreamer: unexpected relation fields")
-		}
-		switch proposal.Kind {
-		case "candidate_fact":
-			if !hasActivity {
-				return nil, errors.New("dreamer: recovered facts must cite an activity")
-			}
-		case "advice", "blindspot":
-			// Any supplied record may establish the gap; citations were
-			// already verified verbatim above.
-		case "relation":
-			if proposal.FromFactID == proposal.ToFactID ||
-				!cited[dreamerSourceKey{"fact", proposal.FromFactID}] || !cited[dreamerSourceKey{"fact", proposal.ToFactID}] {
-				return nil, errors.New("dreamer: a relation must cite two distinct supplied facts")
-			}
-			switch proposal.Relation {
-			case "supports", "contradicts", "duplicates", "supersedes":
-			default:
-				return nil, errors.New("dreamer: unsupported relation")
-			}
-		default:
-			return nil, errors.New("dreamer: unsupported proposal kind")
-		}
+		valid = append(valid, proposal)
 	}
-	return *body.Proposals, nil
+	if len(*body.Proposals) > 0 && len(valid) == 0 {
+		return nil, errors.New("dreamer: no valid proposals in review")
+	}
+	return valid, nil
+}
+
+func validateDreamerProposal(proposal DreamerProposal, sources map[dreamerSourceKey]string) error {
+	if !dreamerText(proposal.Text, 1024) || len(proposal.Evidence) < 1 || len(proposal.Evidence) > 4 {
+		return errors.New("dreamer: expected concise text and 1 to 4 citations")
+	}
+	cited := make(map[dreamerSourceKey]bool)
+	hasActivity := false
+	for _, citation := range proposal.Evidence {
+		key := dreamerSourceKey{citation.Kind, citation.ID}
+		source, exists := sources[key]
+		if !exists || !dreamerText(citation.Quote, 512) || !strings.Contains(source, citation.Quote) {
+			return errors.New("dreamer: citation does not match the supplied source")
+		}
+		cited[key] = true
+		hasActivity = hasActivity || citation.Kind == "activity"
+	}
+	if proposal.Kind != "relation" && (proposal.Relation != "" || proposal.FromFactID != 0 || proposal.ToFactID != 0) {
+		return errors.New("dreamer: unexpected relation fields")
+	}
+	switch proposal.Kind {
+	case "candidate_fact":
+		if !hasActivity {
+			return errors.New("dreamer: recovered facts must cite an activity")
+		}
+	case "advice", "blindspot":
+		// Any supplied record may establish the gap; citations were
+		// already verified verbatim above.
+	case "relation":
+		if proposal.FromFactID == proposal.ToFactID ||
+			!cited[dreamerSourceKey{"fact", proposal.FromFactID}] || !cited[dreamerSourceKey{"fact", proposal.ToFactID}] {
+			return errors.New("dreamer: a relation must cite two distinct supplied facts")
+		}
+		switch proposal.Relation {
+		case "supports", "contradicts", "duplicates", "supersedes":
+		default:
+			return errors.New("dreamer: unsupported relation")
+		}
+	default:
+		return errors.New("dreamer: unsupported proposal kind")
+	}
+	return nil
 }

@@ -151,32 +151,35 @@ func TestDreamerRejectsInvalidSourceWindowBeforeCallingProvider(t *testing.T) {
 }
 
 func TestDreamerRejectsUnusableCompletion(t *testing.T) {
-	for _, tc := range []struct{ name, body, stop string }{
-		{"missing proposals", `{}`, "end_turn"},
-		{"null proposals", `{"proposals":null}`, "end_turn"},
-		{"no citations", `{"proposals":[{"kind":"advice","text":"Review the reports","evidence":[]}]}`, "end_turn"},
-		{"fact without activity", `{"proposals":[{"kind":"candidate_fact","text":"Review the reports","evidence":[{"kind":"fact","id":11,"quote":"Earlier report omitted 3 records"}]}]}`, "end_turn"},
-		{"relation missing citation", `{"proposals":[{"kind":"relation","text":"Review the reports","relation":"contradicts","from_fact_id":11,"to_fact_id":12,"evidence":[{"kind":"fact","id":11,"quote":"Earlier report omitted 3 records"}]}]}`, "end_turn"},
-		{"extra document", `{"proposals":[]} {}`, "end_turn"},
-		{"unknown field", `{"proposals":[],"execute":"command"}`, "end_turn"},
-		{"malformed", `{"proposals":[`, "end_turn"},
-		{"truncated valid JSON", `{"proposals":[]}`, "max_tokens"},
-		{"length", `{"proposals":[]}`, "length"},
-		{"tool stop", `{"proposals":[]}`, "tool_use"},
-		{"unknown stop", `{"proposals":[]}`, ""},
-		{"fabricated id", strings.Replace(dreamerValidResponse, `"id":11`, `"id":999`, 1), "end_turn"},
-		{"invented quote", strings.Replace(dreamerValidResponse, `3 records were omitted`, `no records were omitted`, 1), "end_turn"},
-		{"blank quote", strings.Replace(dreamerValidResponse, `3 records were omitted`, ` `, 1), "end_turn"},
-		{"wrong source kind", strings.Replace(dreamerValidResponse, `"kind":"activity"`, `"kind":"fact"`, 1), "end_turn"},
-		{"self relation", strings.Replace(dreamerValidResponse, `"from_fact_id":12`, `"from_fact_id":11`, 1), "end_turn"},
-		{"absent fact", strings.Replace(dreamerValidResponse, `"from_fact_id":12`, `"from_fact_id":999`, 1), "end_turn"},
-		{"uncited endpoint", strings.Replace(dreamerValidResponse, `"id":12`, `"id":11`, 1), "end_turn"},
-		{"unsupported relation", strings.Replace(dreamerValidResponse, `"relation":"supersedes"`, `"relation":"execute"`, 1), "end_turn"},
-		{"unsupported kind", strings.Replace(dreamerValidResponse, `"kind":"advice"`, `"kind":"intent"`, 1), "end_turn"},
-		{"extra item field", strings.Replace(dreamerValidResponse, `"kind":"advice"`, `"kind":"advice","execute":true`, 1), "end_turn"},
-		{"relation fields on advice", strings.Replace(dreamerValidResponse, `"kind":"advice"`, `"kind":"advice","from_fact_id":11`, 1), "end_turn"},
-		{"oversized output", strings.Repeat("a", 32*1024+1), "end_turn"},
-		{"oversized text", strings.Replace(dreamerValidResponse, "The log records three omitted entries.", strings.Repeat("a", 1025), 1), "end_turn"},
+	for _, tc := range []struct {
+		name, body, stop string
+		wantKept         int // >0: per-proposal filtering keeps this many (err must be nil)
+	}{
+		{"missing proposals", `{}`, "end_turn", 0},
+		{"null proposals", `{"proposals":null}`, "end_turn", 0},
+		{"no citations", `{"proposals":[{"kind":"advice","text":"Review the reports","evidence":[]}]}`, "end_turn", 0},
+		{"fact without activity", `{"proposals":[{"kind":"candidate_fact","text":"Review the reports","evidence":[{"kind":"fact","id":11,"quote":"Earlier report omitted 3 records"}]}]}`, "end_turn", 0},
+		{"relation missing citation", `{"proposals":[{"kind":"relation","text":"Review the reports","relation":"contradicts","from_fact_id":11,"to_fact_id":12,"evidence":[{"kind":"fact","id":11,"quote":"Earlier report omitted 3 records"}]}]}`, "end_turn", 0},
+		{"extra document", `{"proposals":[]} {}`, "end_turn", 0},
+		{"unknown field", `{"proposals":[],"execute":"command"}`, "end_turn", 0},
+		{"malformed", `{"proposals":[`, "end_turn", 0},
+		{"truncated valid JSON", `{"proposals":[]}`, "max_tokens", 0},
+		{"length", `{"proposals":[]}`, "length", 0},
+		{"tool stop", `{"proposals":[]}`, "tool_use", 0},
+		{"unknown stop", `{"proposals":[]}`, "", 0},
+		{"fabricated id", strings.Replace(dreamerValidResponse, `"id":11`, `"id":999`, 1), "end_turn", 2},
+		{"invented quote", strings.Replace(dreamerValidResponse, `3 records were omitted`, `no records were omitted`, 1), "end_turn", 2},
+		{"blank quote", strings.Replace(dreamerValidResponse, `3 records were omitted`, ` `, 1), "end_turn", 2},
+		{"wrong source kind", strings.Replace(dreamerValidResponse, `"kind":"activity"`, `"kind":"fact"`, 1), "end_turn", 2},
+		{"self relation", strings.Replace(dreamerValidResponse, `"from_fact_id":12`, `"from_fact_id":11`, 1), "end_turn", 2},
+		{"absent fact", strings.Replace(dreamerValidResponse, `"from_fact_id":12`, `"from_fact_id":999`, 1), "end_turn", 2},
+		{"uncited endpoint", strings.Replace(dreamerValidResponse, `"id":12`, `"id":11`, 1), "end_turn", 2},
+		{"unsupported relation", strings.Replace(dreamerValidResponse, `"relation":"supersedes"`, `"relation":"execute"`, 1), "end_turn", 2},
+		{"unsupported kind", strings.Replace(dreamerValidResponse, `"kind":"advice"`, `"kind":"intent"`, 1), "end_turn", 2},
+		{"extra item field", strings.Replace(dreamerValidResponse, `"kind":"advice"`, `"kind":"advice","execute":true`, 1), "end_turn", 0},
+		{"relation fields on advice", strings.Replace(dreamerValidResponse, `"kind":"advice"`, `"kind":"advice","from_fact_id":11`, 1), "end_turn", 2},
+		{"oversized output", strings.Repeat("a", 32*1024+1), "end_turn", 0},
+		{"oversized text", strings.Replace(dreamerValidResponse, "The log records three omitted entries.", strings.Repeat("a", 1025), 1), "end_turn", 2},
 		// "too many proposals" is no longer a rejection: overflow is trimmed
 		// to 6 and still citation-validated (TestDreamerParseToleratesFencesAndTrimsOverflow).
 	} {
@@ -187,6 +190,12 @@ func TestDreamerRejectsUnusableCompletion(t *testing.T) {
 				return dreamerMessage(tc.body), tc.stop, llm.Usage{OutputTokens: 17}, nil
 			}}}
 			got, usage, err := d.Reflect(context.Background(), dreamerSnapshot())
+			if tc.wantKept > 0 {
+				if err != nil || got == nil || len(got.Proposals) != tc.wantKept || usage.OutputTokens != 17 || calls != 1 {
+					t.Fatalf("filtered result=%+v usage=%+v calls=%d error=%v wantKept=%d", got, usage, calls, err, tc.wantKept)
+				}
+				return
+			}
 			if err == nil || got != nil || usage.OutputTokens != 17 || calls != 1 {
 				t.Fatalf("result=%+v usage=%+v calls=%d error=%v", got, usage, calls, err)
 			}
@@ -295,7 +304,7 @@ func TestDreamerBlindspotProposalAcceptedAndCapped(t *testing.T) {
 	if err != nil || got == nil || len(got.Proposals) != 2 {
 		t.Fatalf("blindspots rejected: %+v err=%v", got, err)
 	}
-	// Three blindspots in one review must fail the whole parse (cap = 2).
+	// The third blindspot drops (cap = 2); the valid two still publish.
 	resp3 := `{"proposals":[` +
 		blind("A missed.", "Report generated") + "," +
 		blind("B missed.", "3 records were omitted") + "," +
@@ -303,8 +312,8 @@ func TestDreamerBlindspotProposalAcceptedAndCapped(t *testing.T) {
 	d2 := Dreamer{Enabled: true, Provider: dreamerProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 		return dreamerMessage(resp3), "end_turn", llm.Usage{}, nil
 	}}}
-	if got, _, err := d2.Reflect(context.Background(), snapshot); err == nil || got != nil {
-		t.Fatalf("3 blindspots must be rejected: got=%+v err=%v", got, err)
+	if got, _, err := d2.Reflect(context.Background(), snapshot); err != nil || got == nil || len(got.Proposals) != 2 {
+		t.Fatalf("third blindspot must drop, first two publish: got=%+v err=%v", got, err)
 	}
 }
 
