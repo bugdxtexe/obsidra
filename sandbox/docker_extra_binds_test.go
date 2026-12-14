@@ -313,7 +313,7 @@ func TestEnsureTaskWorkerBindsDefault(t *testing.T) {
 	if _, err := b.ensureTask(context.Background(), "t1", nil, nil, nil); err != nil {
 		t.Fatalf("ensureTask: %v", err)
 	}
-	want := []string{filepath.Join(wsRoot, "t1") + ":/workspace:rw", filepath.Join(wsRoot, "t1") + ":" + filepath.Join(wsRoot, "t1") + ":rw"}
+	want := []string{filepath.Join(wsRoot, "t1") + ":/workspace:rw"}
 	if !reflect.DeepEqual(workerBinds, want) {
 		t.Fatalf("worker Binds = %#v, want %#v", workerBinds, want)
 	}
@@ -339,7 +339,6 @@ func TestEnsureTaskAppendsExtraBinds(t *testing.T) {
 	}
 	want := []string{
 		filepath.Join(wsRoot, "t1") + ":/workspace:rw",
-		filepath.Join(wsRoot, "t1") + ":" + filepath.Join(wsRoot, "t1") + ":rw",
 		realKB + ":/mnt/extra/kb:ro",
 	}
 	if !reflect.DeepEqual(workerBinds, want) {

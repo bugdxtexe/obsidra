@@ -216,8 +216,7 @@ func TestEnsureTaskStoppedWorkerRestartCannotRedirectExtraBindViaWorkspaceSymlin
 	}
 
 	workspace := filepath.Join(wsRoot, "t1") + ":/workspace:rw"
-	panelBind := filepath.Join(wsRoot, "t1") + ":" + filepath.Join(wsRoot, "t1") + ":rw"
-	wantBinds := []string{workspace, panelBind, realKB + ":/mnt/extra/kb:ro"}
+	wantBinds := []string{workspace, realKB + ":/mnt/extra/kb:ro"}
 	mu.Lock()
 	gotBinds := append([]string(nil), workerBinds...)
 	mu.Unlock()
@@ -242,9 +241,6 @@ func TestEnsureTaskStoppedWorkerRestartCannotRedirectExtraBindViaWorkspaceSymlin
 	// None of the container's extra binds target /workspace, so the symlink in
 	// /workspace cannot redirect any bind mount on restart.
 	for _, bind := range gotBinds[1:] {
-		if bind == panelBind {
-			continue // dual bind of the task dir at its panel path, by design
-		}
 		target := strings.Split(strings.TrimSuffix(bind, ":ro"), ":")[1]
 		if !strings.HasPrefix(target, "/mnt/extra/") {
 			t.Fatalf("extra bind %q targets %q outside /mnt/extra/", bind, target)
@@ -380,7 +376,7 @@ func TestEnsureTaskConcurrentMCPWorkspaceSymlinkCannotRedirectExtraBind(t *testi
 	wg.Wait()
 
 	workspace := taskDir + ":/workspace:rw"
-	wantWorker := []string{workspace, taskDir + ":" + taskDir + ":rw", realKB + ":/mnt/extra/kb:ro"}
+	wantWorker := []string{workspace, realKB + ":/mnt/extra/kb:ro"}
 	mu.Lock()
 	defer mu.Unlock()
 	if len(createdWorkerBinds) != 2 {

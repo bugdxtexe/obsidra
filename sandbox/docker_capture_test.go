@@ -224,8 +224,8 @@ func TestDockerCaptureWithoutUpstreamUnchanged(t *testing.T) {
 	if got := f.networkConnects(); !slices.Equal(got, []string{DefaultEgressNet}) {
 		t.Fatalf("network connects = %v, want the egress network only", got)
 	}
-	if len(workers) != 1 || len(workers[0].Binds) != 2 || workers[0].Labels[labelCaptureCA] != "" {
-		t.Fatalf("worker = %+v, want only the dual workspace binds", workers)
+	if len(workers) != 1 || len(workers[0].Binds) != 1 || workers[0].Labels[labelCaptureCA] != "" {
+		t.Fatalf("worker = %+v, want only the workspace bind", workers)
 	}
 	if b.tasks["t2"].scopeHash != scopeFingerprint(nil, nil, nil) {
 		t.Fatal("fingerprint changed without a capture upstream")
