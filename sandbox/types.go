@@ -10,10 +10,8 @@ import (
 // Pinned environment variables, defaults, limits, and labels, ported from
 // ARTEX's CONTRACT.md. Deliberate deviation for rollout safety: the sandbox
 // mode gate is OBSIDRA_SANDBOX=off|docker with default OFF, where ARTEX
-// defaults to required. Docker mode is opt-in only: its worker containers
-// run as a fixed WorkerUID that cannot traverse the per-task 0700 dirs owned
-// by the host agent sandbox (UID 20000+taskID) unless that ownership is
-// reconciled, so it must not be the default.
+// defaults to required. Agent execution is not routed through the sandbox
+// yet (Part B wiring); the default must stay off until it is.
 const (
 	ModeDocker = "docker"
 	ModeOff    = "off"
@@ -201,16 +199,16 @@ type PanelConfig struct {
 	RunnerToken string
 }
 
-// ModeFromEnv reads OBSIDRA_SANDBOX. Unset/empty defaults to "off".
-// Docker mode is opt-in only (OBSIDRA_SANDBOX=docker + docker-compose.sandbox.yml):
-// its workers run as WorkerUID 10001 while task dirs are owned by the host
-// agent sandbox (UID 20000+taskID, mode 0700), so workers get permission
-// denied on /workspace. Default off keeps agent exec on the host sandbox.
+// ModeFromEnv reads OBSIDRA_SANDBOX. Unset/empty defaults to "docker"
+// (operator directive 2026-12-13, matching ARTEX's required-by-default
+// posture): agent exec runs in per-task containers and task admission
+// refuses to start when the runner is unhealthy. Deployments without the
+// docker-compose.sandbox.yml overlay must set OBSIDSA_SANDBOX=off explicitly.
 func ModeFromEnv() (string, error) {
 	raw := strings.ToLower(strings.TrimSpace(os.Getenv(EnvSandboxMode)))
 	switch raw {
 	case "":
-		return ModeOff, nil
+		return ModeDocker, nil
 	case ModeOff:
 		return ModeOff, nil
 	case ModeDocker:

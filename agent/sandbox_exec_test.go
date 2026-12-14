@@ -184,3 +184,26 @@ func TestSandboxExecUnavailableNotifies(t *testing.T) {
 		t.Fatalf("command failure also notified: %v", notified)
 	}
 }
+
+func resultText(r actool.Result) string {
+	var sb strings.Builder
+	for _, b := range r.Content {
+		sb.WriteString(b.Text)
+	}
+	return sb.String()
+}
+
+func TestSandboxExecResultHints(t *testing.T) {
+	dns := formatSandboxExecResult(sandbox.ExecResponse{ExitCode: 9, Stderr: ";; UDP setup failed: network unreachable.\n;; no servers could be reached\n"}, nil)
+	if !strings.Contains(resultText(dns), "no direct DNS") {
+		t.Fatalf("DNS hint missing: %q", resultText(dns))
+	}
+	cd := formatSandboxExecResult(sandbox.ExecResponse{ExitCode: 1, Stderr: "bash: line 1: cd: /app/data/tasks/67/i22447: No such file or directory\n"}, nil)
+	if !strings.Contains(resultText(cd), "/workspace") {
+		t.Fatalf("cd hint missing: %q", resultText(cd))
+	}
+	ok := formatSandboxExecResult(sandbox.ExecResponse{ExitCode: 0, Stdout: "hello\n"}, nil)
+	if strings.Contains(resultText(ok), "[hint:") {
+		t.Fatalf("success must not carry hints: %q", resultText(ok))
+	}
+}
