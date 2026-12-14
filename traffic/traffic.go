@@ -290,7 +290,7 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 			return nil, err
 		}
 	}
-	for _, d := range []string{filepath.Join(dir, "_index"), filepath.Join(dir, "_blobs"), filepath.Join(dir, "_ca")} {
+	for _, d := range []string{filepath.Join(dir, "_index"), filepath.Join(dir, "_blobs")} {
 		if err := os.Chmod(d, 0o700); err != nil {
 			return nil, err
 		}
@@ -361,6 +361,7 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 		db.Close()
 		return nil, err
 	}
+	relaxCAPerms(dir)
 	// Upstream selection. By default (no global egress proxy set) targets are
 	// dialed DIRECTLY: go-mitmproxy's own default upstream uses
 	// http.ProxyFromEnvironment, so an HTTP_PROXY/HTTPS_PROXY in the environment
@@ -1026,6 +1027,37 @@ func ValidateProxyURL(raw string) (*url.URL, error) {
 // the MITM proxy (go-mitmproxy writes it here on first start).
 func (t *Traffic) CACertPath() string {
 	return filepath.Join(t.dir, "_ca", "mitmproxy-ca-cert.pem")
+}
+
+// relaxCAPerms makes the recording proxy's CA certificate readable by the
+// per-task agent sandbox uids while keeping the private signing key owner-only.
+// Agent Bash runs as uid 20000+taskID and needs SSL_CERT_FILE/CURL_CA_BUNDLE at
+// data/traffic/_ca/mitmproxy-ca-cert.pem, so the traffic root and _ca must be
+// traversable (0711) and the public cert world-readable (0644). Doing this in
+// OpenWithOptions (including secondary jump-proxy opens) prevents a later open
+// from re-tightening _ca to 0700 after HardenDataDirLayout has run.
+func relaxCAPerms(dir string) {
+	_ = os.Chmod(dir, 0o711)
+	caDir := filepath.Join(dir, "_ca")
+	if err := os.Chmod(caDir, 0o711); err != nil {
+		return
+	}
+	entries, err := os.ReadDir(caDir)
+	if err != nil {
+		return
+	}
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		p := filepath.Join(caDir, ent.Name())
+		switch ent.Name() {
+		case "mitmproxy-ca-cert.pem", "mitmproxy-ca-cert.cer":
+			_ = os.Chmod(p, 0o644)
+		case "mitmproxy-ca.pem":
+			_ = os.Chmod(p, 0o600)
+		}
+	}
 }
 
 // Start runs the proxy (blocking); run in a goroutine.

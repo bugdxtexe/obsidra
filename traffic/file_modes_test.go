@@ -31,6 +31,31 @@ func TestOpenCreatesOwnerOnlyTree(t *testing.T) {
 			t.Errorf("%s mode = %o, want 700", sub, got)
 		}
 	}
+	// The CA tree must stay traversable for the per-task agent sandbox uids
+	// (agents fetch SSL_CERT_FILE from it), with only the public cert readable.
+	if info, err := os.Stat(dir); err != nil {
+		t.Fatalf("stat traffic dir: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o711 {
+		t.Errorf("traffic dir mode = %o, want 711", got)
+	}
+	if info, err := os.Stat(filepath.Join(dir, "_ca")); err != nil {
+		t.Fatalf("stat _ca: %v", err)
+	} else if got := info.Mode().Perm(); got != 0o711 {
+		t.Errorf("_ca mode = %o, want 711", got)
+	}
+	for name, want := range map[string]os.FileMode{
+		"mitmproxy-ca-cert.pem": 0o644,
+		"mitmproxy-ca-cert.cer": 0o644,
+		"mitmproxy-ca.pem":      0o600,
+	} {
+		info, err := os.Stat(filepath.Join(dir, "_ca", name))
+		if err != nil {
+			t.Fatalf("stat _ca/%s: %v", name, err)
+		}
+		if got := info.Mode().Perm(); got != want {
+			t.Errorf("_ca/%s mode = %o, want %o", name, got, want)
+		}
+	}
 
 	// A body above the inline cutoff spills to the blob store.
 	body := make([]byte, maxInlineBody+1)
