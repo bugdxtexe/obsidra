@@ -1,0 +1,63 @@
+# Biaz vs Obsidra mobile — diff and steal plan
+
+Source: `https://github.com/bugdxtexe/Biaz` (Baiz, AGPL-3.0, inspected 2026-12-14).
+Biaz = local Android-app + backend-API security workbench (Go binary + React + SQLite, ~92.7k LOC Go).
+Obsidra mobile = `mobile_pentest` agent + `mobileanalysis/` static pipeline + VSPhone cloud fleet
+(REST control plane in `server/mobile_cloud_api.go` + `tools/device-agent`) + external mobile-mcp robot.
+Both AGPL-3.0 (porting compatible with attribution).
+
+## Where Obsidra is equal or ahead (do not regress)
+
+- **Static analysis depth**: Obsidra's `mobileanalysis` (manifest text+binary AXML, secrets grep
+  redacted, endpoints ≤300 w/ vendor split, network_security_config, frameworks, Hermes HBC
+  strings, hybrid JS extraction, iOS plist/entitlements) vs Biaz tier-1 (binary manifest identity/
+  exported counts/deep links) + tier-2 DEX class index + tier-3 hosted jadx queue. Obsidra wins
+  breadth of deterministic extraction; Biaz wins class-level navigation (see P0-2).
+- **Device fleet**: VSPhone cloud provisioning (capability-matched picking, self-healing ADB
+  tunnels, 24h credential refresh, lease hygiene) has no Biaz equivalent (local ADB/emulator only).
+- **Traffic**: Obsidra recorder handles HTTP/2 + FTS search + spill; Biaz MITM is HTTP/1.1-only
+  decrypted surface with honest opaque/diagnostic classification.
+- **Triage/evidence pipeline**: Obsidra triager + POE gates + verbatim quotes vs Biaz evidence
+  IDs + report-time reconciliation (see P1-3 — Biaz's restore mechanism is the steal, not its pipeline).
+- **iOS static**: Obsidra parses .ipa (plist/entitlements); Biaz is Android-only.
+
+## Where Biaz is better (steal candidates, ranked)
+
+### P0 — mobile pentester core gaps
+
+| # | Steal | Biaz source | Obsidra gap |
+|---|---|---|---|
+| 1 | **Frida server lifecycle hardening**: pinned version download (GitHub digest → scrape → hard-pinned fallback), SHA-256 verify BEFORE decompress, on-device sha256sum + exact `--version` match vs host client, random device port 30000–49999 (never touches user's :27042), pidfile-before-exec, kill-by-/proc-exe-identity only | `internal/platform/runtime_frida.go`, `internal/device/frida.go` | Bootstrap pushes a *local cache* binary (arm64 17.30.0) skewed vs pinned client 17.31.1; no on-device hash/version verification; fixed forward port |
+| 2 | **DEX class index (builtin, no JVM)**: stream classes*.dex, validate header (magic/ver/endian/size), walk string/type/class-def tables → `classes.tsv` (≤2M classes, ≤256 dexes) | `internal/platform/reverse_dex_index.go` (~160 LOC) | Zero DEX awareness — agents grep strings or pay full jadx. Class-name search without JVM is the cheapest big win |
+| 3 | **Passive network-observer hook + unpin hooks**: Biaz ships ONE passive observer (URL/OkHttp.Builder → BAIZ_OBSERVE, never upgraded to plaintext in reports) | `internal/platform/defaults/network-observer.js` | Obsidra ships NO hook content at all (skills describe objection generically). Port observer + add OkHttp/TrustManager unpin scripts as repo assets |
+| 4 | **Obsidra-internal quick wins** (found during mapping): 4 skill banners falsely claim adb/frida/objection uninstalled (contradicts Dockerfile pins) — agents self-block Mode D; handoff message still instructs refused `report_finding` path; prompt step 5 manual proxy vs auto-wired reverse; 10/11 mobile skills invisible to worker/auto/pentest | — (Obsidra's own defects) | Fix banners, handoff text, prompt step, seed mobile skills visibility for worker/auto/pentest via `builtinSkillVisibility` |
+
+### P1 — medium
+
+| # | Steal | Notes |
+|---|---|---|
+| 5 | **VPN capture companion** (`android-capture/`: per-app VpnService + vendored HTTPToolkit userspace stack + authenticated loopback relay `BAIZ-TCP`/`BAIZ-EVENT`, heartbeat fail-closed, IPv6/fragment diagnostics) + host DeviceRelay splicing into MITM (`internal/traffic/device.go`) | Captures apps ignoring http_proxy (native/cronet/Flutter). L cost: Java APK build pipeline (build.py, no Gradle), embed + hash-verify bundle. The single biggest capture-parity gap |
+| 6 | **UI automation via companion UiRunner** (AccessibilityService observe/tap/swipe/input with snapshot-fingerprint freshness, nonce-checked one-shot app_process) | Rides on #5's bundle. Obsidra's legacy robot mode uses raw integer coords; MCP mode has element refs but different freshness model |
+| 7 | **Hosted reverse queue** (content-addressed jadx/apktool/dexdump jobs, ≤32-class batch via embedded Java helper on jadx's own jars, memory lanes, manifest-first crash recovery, class-level supplement) | Obsidra agents run jadx ad-hoc via Bash (unbounded, uncached). Lite port: cached single-class decompile tool; full queue is L |
+| 8 | **Evidence-ID restoration at report time** (`reconcileReportPending`: re-attach uniquely-owned refs from source finding/host attempt, disclosed in report, never invented; stale refs stripped-with-note) | Obsidra findings with thin refs currently just stay thin. Port the reconciliation idea into triage/report projection |
+| 9 | **Guard policy sealing** (SHA-256 pinned snapshot per task, re-validated on every evaluation, digest rendered into agent instructions, revision-bumped API updates) | Obsidra intercept rules are unsealed live rows. Seal snapshots per task for tamper-evidence |
+| 10 | **Five-chapter report + DOCX** (host-laid-out, writer cannot add evidence or upgrade candidates; hand-emitted OOXML in `internal/reportdoc/`, no pandoc) | Obsidra report gate exists; DOCX export + confirmed/candidate/blocked/gap arithmetic summary are the steals |
+
+### P2 — strategic / later
+
+| # | Steal | Notes |
+|---|---|---|
+| 11 | **Verified app-store acquisition** (Wandoujia downloader: host allowlists, redirect re-validation, streaming MD5→SHA256 verify, range-resume ×8, APK structure validation) | Pattern steal (verified streaming download), sources generalized (APKPure/APKMirror/Play alternatives vary). Obsidra has no store client |
+| 12 | **Capability research logic** (`internal/research/`: three-valued atoms/bindings/conversions, Kleene logic) | Intellectually interesting; Obsidra capability ledger is operational. No clear port path — skip unless designing hypothesis reasoning |
+| 13 | **Provider compatibility shims** (tool-namespace aliasing, encrypted-reasoning cross-provider rejection, image-as-untrusted-observation, diagnostics ring) | Obsidra SDK already handles much of this; cherry-pick only if gaps appear |
+
+## Explicitly not stealing
+
+- **SQLite-only local store / loopback-only server**: Obsidra's Postgres multi-task fleet is the product; Biaz's single-machine posture is a constraint, not a feature.
+- **Passive-only Frida posture as policy**: Biaz deliberately ships no unpinning (agent shell may author hooks under guard). Obsidra's pentester needs unpinning as a first-class capability — port the lifecycle, exceed the content.
+- **Wandoujia-only sourcing**: single-store dependency; generalize or skip.
+- **HTTP/1.1-only MITM limits**: Obsidra's recorder is ahead; only the honest classification (opaque/diagnostic vs plaintext) is worth mirroring where gaps exist.
+
+## Execution
+
+P0 batch first (frida lifecycle + DEX index + hook scripts + Obsidra quick wins), then P1 by appetite.
