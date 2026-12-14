@@ -168,6 +168,54 @@ func TestEvidenceBindingLifecycle(t *testing.T) {
 	}
 }
 
+// TestRecordFindingRunsWorkedMemoryAndSurfaceHooks: the production report path
+// (evidence.Store.Record -> db.RecordFindingTx) must leave the same post-commit
+// side effects the legacy db.AddFinding path did: hunt_memory "worked" for the
+// touched host/class and verified surface_verdict rows for the proven endpoint.
+// Exactly one row per hook proves the hooks run once per write and not twice.
+func TestRecordFindingRunsWorkedMemoryAndSurfaceHooks(t *testing.T) {
+	s, in, _ := evidenceFixture(t)
+	ctx := context.Background()
+	host := fmt.Sprintf("ev-%d.mem.test", time.Now().UnixNano())
+	assetID, err := s.DB.Assets().UpsertEndpoint(db.UpsertEndpointReq{
+		URL: "https://" + host + "/api/orders", Method: "POST", TaskID: in.TaskID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = s.DB.Exec(`DELETE FROM hunt_memory WHERE scope_host=$1`, host)
+		_, _ = s.DB.Exec(`DELETE FROM surface_verdict WHERE task_id=$1`, in.TaskID)
+		_, _ = s.DB.Exec(`DELETE FROM assets WHERE id=$1`, assetID)
+	})
+	in.VulnClass = "IDOR" // the stored/normalized class and memory must agree
+	in.Name = "Order object id read"
+	in.Summary = "changing the order id returns another tenant's order"
+	in.AssetIDs = []int64{assetID}
+	if _, err := s.Record(ctx, in, nil); err != nil {
+		t.Fatal(err)
+	}
+	class := "idor"
+	got, err := s.DB.SearchHuntMemory(ctx, db.HuntMemoryQuery{Host: host, Class: &class})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("hunt_memory rows = %d, want exactly 1 worked finding memory row", len(got))
+	}
+	m := got[0]
+	if m.Successes != 1 || m.Attempts != 1 || m.LastOutcome != db.HuntWorked || m.Technique != in.Name {
+		t.Fatalf("hunt_memory = %+v, want one worked idor row with the finding title", m)
+	}
+	var verdict string
+	if err := s.DB.QueryRow(`SELECT verdict FROM surface_verdict WHERE task_id=$1 AND surface=$2`, in.TaskID, host+"/api").Scan(&verdict); err != nil {
+		t.Fatalf("surface_verdict not written: %v", err)
+	}
+	if verdict != db.VerdictVerified {
+		t.Fatalf("surface verdict = %q, want %q", verdict, db.VerdictVerified)
+	}
+}
+
 func TestEvidenceAtomicFailuresAndLegacy(t *testing.T) {
 	s, in, dir := evidenceFixture(t)
 	ctx := context.Background()

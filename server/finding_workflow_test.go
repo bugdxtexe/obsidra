@@ -37,16 +37,34 @@ func workflowTool(t *testing.T, tools []actool.CoreTool, name string) actool.Cor
 	return nil
 }
 
+// preserveAgentTrafficBinding captures the stored binding switch (including
+// "absent") and returns a cleanup that restores it exactly. Tests must not leave
+// an operator's shared-database setting flipped to a different value.
+func preserveAgentTrafficBinding(t *testing.T, pg *db.DB) func() {
+	t.Helper()
+	prev, ok, err := pg.GetSetting(settingAgentTrafficBinding)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return func() {
+		if ok {
+			_ = pg.SetSetting(settingAgentTrafficBinding, prev)
+			return
+		}
+		_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, settingAgentTrafficBinding)
+	}
+}
+
 func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	s, initial, request := trafficEvidenceServer(t)
 	pg := s.m.pg
 	ctx := context.Background()
+	t.Cleanup(preserveAgentTrafficBinding(t, pg))
 	if _, err := pg.Exec(`DELETE FROM settings WHERE key=$1`, settingAgentTrafficBinding); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { pg.SetBool(settingAgentTrafficBinding, false) })
-	if s.settingsPayload()[settingAgentTrafficBinding] != false {
-		t.Fatal("missing setting must default off")
+	if s.settingsPayload()[settingAgentTrafficBinding] != true {
+		t.Fatal("missing setting must default on")
 	}
 	seedServerEvidenceFlow(t, s, "handoff-proof", []byte("verified local proof"))
 	seedServerEvidenceFlow(t, s, "handoff-baseline", []byte("local baseline"))
@@ -54,6 +72,13 @@ func TestFindingWorkflowAutoHintToPlannerAndSetting(t *testing.T) {
 	// Manual binding is independent of the Agent switch.
 	if r := request("POST", fmt.Sprintf("/api/exploration/findings/%d/traffic", initial.FindingID), `{"traffic_refs":[{"traffic_id":"handoff-proof"}]}`); r.Code != 200 {
 		t.Fatal(r.Code, r.Body)
+	}
+	// An explicit off still disables the agent-facing bind tool.
+	if r := request("PUT", "/api/settings", `{"agent_traffic_binding":false}`); r.Code != 200 {
+		t.Fatal(r.Code, r.Body)
+	}
+	if pg.GetBool(settingAgentTrafficBinding, true) {
+		t.Fatal("switch off was not persisted")
 	}
 	bind := s.toolBindFindingTraffic()
 	input := map[string]any{"finding_id": initial.FindingID, "traffic_refs": []db.TrafficRef{{TrafficID: "handoff-baseline"}}}
@@ -266,10 +291,14 @@ func TestFindingWorkflowReporterBindsBeforeWritingReport(t *testing.T) {
 	s, f, request := trafficEvidenceServer(t)
 	pg := s.m.pg
 	ctx := context.Background()
+	restoreBinding := preserveAgentTrafficBinding(t, pg)
 	if err := pg.SetBool(settingAgentTrafficBinding, true); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { pg.SetBool(settingAgentTrafficBinding, false); s.m.SetTrafficEnabled(false) })
+	t.Cleanup(func() {
+		restoreBinding()
+		s.m.SetTrafficEnabled(false)
+	})
 	if err := s.m.SetTrafficEnabled(true); err != nil {
 		t.Fatal(err)
 	}

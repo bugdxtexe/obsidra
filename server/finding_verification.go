@@ -397,10 +397,14 @@ WHERE key=$1 AND system AND NOT(COALESCE(schema->'properties','{}'::jsonb) ? $2)
 }
 
 // requiresNegativeControl reports whether a class asserts a differential access boundary
-// and therefore needs a baseline binding before it can verify.
+// and therefore needs a baseline binding before it can verify. Besides IDOR and
+// auth-bypass, tenant-isolation and BFLA make the same cross-boundary claim: a proof
+// that only shows "the request succeeded" cannot rule out a public resource or the
+// caller's own echo without a distinct baseline control. Class names are normalized
+// by db.NormalizeIntentClass (tenant-isolation / bfla are canonical there).
 func requiresNegativeControl(class string) bool {
 	switch class {
-	case "idor", "auth-bypass":
+	case "idor", "auth-bypass", "tenant-isolation", "bfla":
 		return true
 	}
 	return false

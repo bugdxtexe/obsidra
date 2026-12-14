@@ -141,14 +141,40 @@ func (d *DB) AddFinding(taskID, nodeID int64, vulnclass, name, severity, summary
 	).Scan(&id)
 	if err == nil && taskID > 0 {
 		d.LinkFindingCaseIfPossible(id)
-		d.autoVerifyFindingSurfaces(context.Background(), taskID, id, assetIDs)
+	}
+	if err == nil {
+		d.ApplyFindingRecordHooks(context.Background(), id)
+	}
+	return id, err
+}
+
+// ApplyFindingRecordHooks runs the post-commit side effects of a finding write: it
+// closes the surfaces the finding proved and records the winning technique as
+// "worked" cross-task hunt memory. It reads the stored row rather than the caller's
+// arguments so the class/name/hosts are exactly what was committed (RecordFindingTx
+// normalizes the vulnclass and shortens an overlong title). Best-effort: a hook
+// failure must never fail the finding write that already committed.
+func (d *DB) ApplyFindingRecordHooks(ctx context.Context, findingID int64) {
+	if d == nil || findingID <= 0 {
+		return
+	}
+	var (
+		taskID                              int64
+		vulnclass, name, summary, rawAssets string
+	)
+	if err := d.QueryRowContext(ctx, `SELECT COALESCE(task_id,0), COALESCE(vulnclass,''), COALESCE(name,''), COALESCE(summary,''), COALESCE(asset_ids,'[]'::jsonb)::text FROM findings WHERE id=$1`, findingID).
+		Scan(&taskID, &vulnclass, &name, &summary, &rawAssets); err != nil {
+		logDiscarded(fmt.Sprintf("ApplyFindingRecordHooks load finding_id=%d", findingID), err)
+		return
+	}
+	var assetIDs []int64
+	logDiscarded(fmt.Sprintf("ApplyFindingRecordHooks asset_ids finding_id=%d", findingID), json.Unmarshal([]byte(rawAssets), &assetIDs))
+	if taskID > 0 {
+		d.autoVerifyFindingSurfaces(ctx, taskID, findingID, assetIDs)
 	}
 	// Cross-task memory: a confirmed finding is the strongest signal that a technique
 	// works on this host, so it is worth carrying into the next task.
-	if err == nil {
-		d.rememberFinding(context.Background(), taskID, vulnclass, name, summary, assetIDs)
-	}
-	return id, err
+	d.rememberFinding(ctx, taskID, vulnclass, name, summary, assetIDs)
 }
 
 // rememberFinding records a confirmed finding as "worked" memory for the hosts it touched.
@@ -1068,6 +1094,57 @@ duplicate_of=NULLIF($3,0), missing_evidence=$5::jsonb, triage_actor=$6, triage_a
 		}
 	}
 	return n, nil
+}
+
+// ReopenFindingForEvidence resets a finding that was waiting for more proof
+// (needs_evidence / needs_review) back to pending once new evidence is attached, so
+// the triager runs again on the new packet. The transition is guarded by the status
+// read under the row lock: pending, in_progress, confirmed, duplicate, quarantined
+// and every other state are left untouched, which keeps a repetitive binding from
+// re-arming triage in a loop. It returns the status the finding had before the reset
+// and whether this call performed it.
+func (d *DB) ReopenFindingForEvidence(ctx context.Context, findingID int64) (from string, reopened bool, err error) {
+	if findingID <= 0 {
+		return "", false, nil
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return "", false, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	err = tx.QueryRowContext(ctx, `SELECT COALESCE(status,'pending') FROM findings WHERE id=$1 FOR UPDATE`, findingID).Scan(&from)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if from != FindingNeedsEvidence && from != FindingNeedsReview {
+		return from, false, nil
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE findings SET status=$2, acceptance_reason='', missing_evidence='[]'::jsonb,
+triage_actor='system', triage_at=now() WHERE id=$1 AND status=$3`, findingID, FindingPending, from)
+	if err != nil {
+		return from, false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return from, false, err
+	}
+	if n != 1 {
+		return from, false, ErrFindingTransitionConflict
+	}
+	if err := appendFindingEventTx(ctx, tx, FindingEvent{
+		FindingID: findingID, Kind: "status_change", Actor: "system",
+		FromStatus: from, ToStatus: FindingPending,
+		Note: "new evidence attached; re-queued for triage",
+	}); err != nil {
+		return from, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return from, false, err
+	}
+	return from, true, nil
 }
 
 func buildFindingStatusChangeSnapshot(id, taskID int64, vulnClass, name, severity, summary string, assetIDs []int64, fromStatus, toStatus string) (notify.Snapshot, bool) {

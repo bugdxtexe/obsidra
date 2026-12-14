@@ -361,6 +361,10 @@ func (s *Server) toolRecordArtifactReceipt() actool.CoreTool {
 				return actool.Errorf("receipt stored but verification could not be updated: " + err.Error()), nil
 			}
 			auditErr := s.appendVerificationEvent(findingID, id, receipt.ArtifactURL)
+			// A passing receipt is new evidence: put a finding that was waiting for
+			// proof back in triage (no-op unless status is needs_evidence/needs_review,
+			// and a pending finding is never reopened, so repeat calls cannot loop).
+			s.rearmFindingTriageAfterEvidence(ctx, findingID, fmt.Sprintf("receipt#%d", id))
 			result := map[string]any{
 				"receipt_id":      id,
 				"finding_id":      findingID,

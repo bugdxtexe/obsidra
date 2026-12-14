@@ -276,7 +276,7 @@ func seedPrompts(pg *db.DB) {
 // flag and, if kept, wrapped so the model sees the DB-overridden description/schema
 // and default args get injected. MCP/skill/host tools have no row and pass through.
 func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
-	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, false) }
+	agent.FindingTrafficBindingEnabled = func() bool { return pg.GetBool(settingAgentTrafficBinding, true) }
 	// Seed the experiential KB corpus (idempotent by title; agent-written
 	// entries accumulate alongside).
 	if n, err := pg.SeedKBEntries(context.Background(), db.DefaultKBEntries()); err != nil {

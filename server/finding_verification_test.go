@@ -91,6 +91,23 @@ func TestOOBHitMatchesQuoteAndDistinctBaselineControl(t *testing.T) {
 	}
 }
 
+// TestRequiresNegativeControlCoversDifferentialAccessClasses: IDOR, auth-bypass,
+// tenant-isolation and BFLA all claim a broken access boundary, so each needs a
+// distinct baseline binding. NormalizeIntentClass/spellings must map onto the same
+// classes the verifier checks.
+func TestRequiresNegativeControlCoversDifferentialAccessClasses(t *testing.T) {
+	for _, raw := range []string{"idor", "IDOR", "bola", "auth-bypass", "broken-access-control", "tenant-isolation", "tenant isolation", "cross-tenant", "bfla", "BFLA"} {
+		if !requiresNegativeControl(db.NormalizeIntentClass(raw)) {
+			t.Errorf("requiresNegativeControl(NormalizeIntentClass(%q)=%q) = false, want true", raw, db.NormalizeIntentClass(raw))
+		}
+	}
+	for _, raw := range []string{"xss", "ssrf", "sqli", "information-disclosure"} {
+		if requiresNegativeControl(db.NormalizeIntentClass(raw)) {
+			t.Errorf("requiresNegativeControl(NormalizeIntentClass(%q)=%q) = true, want false", raw, db.NormalizeIntentClass(raw))
+		}
+	}
+}
+
 func TestDecodeEvidenceBodySupportsBrotliAndZstd(t *testing.T) {
 	want := "secret_canary_value_for_verification_12345"
 

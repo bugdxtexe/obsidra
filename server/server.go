@@ -3983,7 +3983,7 @@ func (s *Server) settingsPayload() map[string]any {
 	}
 	return map[string]any{
 		"traffic_capture":       s.m.TrafficEnabled(),
-		"agent_traffic_binding": s.m.pg.GetBool(settingAgentTrafficBinding, false),
+		"agent_traffic_binding": s.m.pg.GetBool(settingAgentTrafficBinding, true),
 		"llm_record":            s.m.LLMRecordEnabled(),
 		"account_auto_approve":  s.m.pg.GetBool(settingAccountAutoApprove, false),
 		"browser_auto_approve":  s.m.pg.GetBool(settingBrowserAutoApprove, false),

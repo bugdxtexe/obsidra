@@ -182,7 +182,7 @@ func (s *Server) bindFindingTrafficTool(name string, requireAutoGate bool, descr
 	return wrTool(name, description,
 		objSchema(map[string]any{"finding_id": strParam("standalone finding record ID, read from the finding_id field of list_task_findings / get_task_node_detail"), "traffic_refs": agent.HintTrafficSchema()}, "finding_id", "traffic_refs"),
 		func(ctx context.Context, raw json.RawMessage) (actool.Result, error) {
-			if requireAutoGate && !s.m.pg.GetBool(settingAgentTrafficBinding, false) {
+			if requireAutoGate && !s.m.pg.GetBool(settingAgentTrafficBinding, true) {
 				return actool.Errorf("agent automatic traffic binding is off; enable it in the system settings, or bind manually on the page."), nil
 			}
 			var args struct {
@@ -199,9 +199,19 @@ func (s *Server) bindFindingTrafficTool(name string, requireAutoGate bool, descr
 			if len(args.Refs) == 0 {
 				return actool.Errorf("binding needs at least one verified traffic_ref; do not call this tool when there is no traffic"), nil
 			}
+			beforeVersion := int64(-1)
+			if tr, terr := s.m.pg.GetFindingTraffic(ctx, id); terr == nil && tr != nil {
+				beforeVersion = tr.Version
+			}
 			list, err := s.evidenceStore().Bind(ctx, id, args.Refs)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
+			}
+			// New evidence attached to a finding that was waiting for proof puts it
+			// back in triage. A duplicate bind (same refs, version unchanged) must not
+			// re-arm, and db.ReopenFindingForEvidence leaves pending/confirmed alone.
+			if list != nil && list.Version != beforeVersion {
+				s.rearmFindingTriageAfterEvidence(ctx, id, "bind")
 			}
 			return jsonResult(trafficSummary(list))
 		})

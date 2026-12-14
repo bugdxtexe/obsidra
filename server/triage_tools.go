@@ -194,6 +194,9 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			if a.Status == "needs_evidence" {
 				s.notifyTaskNeedsEvidence(ctx, f, reason, a.MissingEvidence)
 			}
+			if a.Status == "accepted" {
+				s.notifyTaskFindingAccepted(ctx, f, a.EscalationHypothesis)
+			}
 			escalation := ""
 			if a.Status == "accepted" {
 				// AG-1 follow-up: filing-time capability auto-record is
@@ -338,6 +341,160 @@ func buildNeedsEvidenceHint(f *db.DBFinding, reason string, missing []string) st
 		out = out[:1400] + "..."
 	}
 	return out
+}
+
+// buildFindingAcceptedHint renders the triager -> planner handoff for an accepted
+// finding (status confirmed). It names the standalone finding and its exploration
+// node, because the planner's prove_goal takes the finding NODE id as evidence_id.
+func buildFindingAcceptedHint(f *db.DBFinding, hypothesis string) string {
+	title := strings.TrimSpace(f.Name)
+	if title == "" {
+		title = strings.TrimSpace(f.VulnClass)
+	}
+	nodeID := int64(0)
+	if f.NodeID != nil {
+		nodeID = *f.NodeID
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Triager accepted finding #%d [%s] (%s) as confirmed (severity %s); it is deliverable evidence.", f.ID, f.VulnClass, title, f.Severity)
+	if nodeID > 0 {
+		fmt.Fprintf(&b, " Call prove_goal(goal_id=<goal>, evidence_id=%d, reason=<why it proves the goal>) for any open goal it proves; do not wait for more evidence.", nodeID)
+	} else {
+		b.WriteString(" Do not wait for more evidence on this finding.")
+	}
+	if h := strings.TrimSpace(hypothesis); h != "" {
+		if len(h) > 240 {
+			h = h[:240] + "..."
+		}
+		fmt.Fprintf(&b, " Escalation hypothesis for a possible next chain (optional, not needed for prove_goal): %s", h)
+	}
+	return b.String()
+}
+
+// notifyTaskFindingAccepted closes the triager -> planner feedback loop on the
+// accept side: when the triager accepts a finding, emit one deduplicated hint into
+// the owning task's exploration graph and wake its planner. Without this the
+// planner was only woken on needs_evidence and could sit idle while a finding was
+// already deliverable as prove_goal evidence.
+func (s *Server) notifyTaskFindingAccepted(ctx context.Context, f *db.DBFinding, hypothesis string) {
+	if s == nil || s.m == nil || s.m.pg == nil || f == nil || f.TaskID == nil || *f.TaskID <= 0 {
+		return
+	}
+	taskID := *f.TaskID
+	var expID int64
+	if err := s.m.pg.QueryRowContext(ctx, `SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil || expID <= 0 {
+		// Still wake the planner even if the hint cannot be stored: status is
+		// already confirmed in the database.
+		if t, ok := s.m.Task(fmt.Sprintf("%d", taskID)); ok && t != nil {
+			t.Notify()
+		}
+		return
+	}
+	dedup := fmt.Sprintf("triage_accepted|f%d|ev%d", f.ID, f.EvidenceVersion)
+	var existing int
+	if err := s.m.pg.QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing); err != nil {
+		log.Printf("[triage] exploration %d: accepted hint dedup check (%s): %v", expID, dedup, err)
+	}
+	if existing > 0 {
+		return
+	}
+	nodeID := int64(0)
+	if f.NodeID != nil {
+		nodeID = *f.NodeID
+	}
+	text := buildFindingAcceptedHint(f, hypothesis)
+	_, _ = s.m.pg.Exploration(expID).AddNode(db.KindHint, map[string]any{
+		"text":                  text,
+		"dedup_key":             dedup,
+		"finding_id":            f.ID,
+		"finding_node_id":       nodeID,
+		"evidence_version":      f.EvidenceVersion,
+		"triage_status":         "accepted",
+		"severity":              f.Severity,
+		"escalation_hypothesis": strings.TrimSpace(hypothesis),
+	}, 0, "active", "triager", nil)
+	if t, ok := s.m.Task(fmt.Sprintf("%d", taskID)); ok && t != nil {
+		t.Notify()
+	}
+}
+
+// rearmFindingTriageAfterEvidence puts a finding that was waiting for proof back
+// in triage once new evidence is attached: the guarded status transition lives in
+// db.ReopenFindingForEvidence (only needs_evidence/needs_review become pending), so
+// duplicate binds or binds on pending/confirmed findings never loop. The triager
+// run is enqueued through the same trigger queue the report_finding trigger uses.
+// source identifies what was attached ("bind", "receipt"); together with the
+// finding's evidence_version it forms the re-arm dedup key recorded as a graph
+// hint, so repeated fires for the same evidence state are suppressed.
+func (s *Server) rearmFindingTriageAfterEvidence(ctx context.Context, findingID int64, source string) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || findingID <= 0 {
+		return false
+	}
+	f, err := s.m.pg.GetFinding(findingID)
+	if err != nil || f == nil {
+		log.Printf("[triage] finding %d: load for triage re-arm: %v", findingID, err)
+		return false
+	}
+	// Fast path: only a finding waiting for proof can be re-armed. The guarded
+	// transition in ReopenFindingForEvidence repeats this check under the row lock.
+	if f.Status != db.FindingNeedsEvidence && f.Status != db.FindingNeedsReview {
+		return false
+	}
+	nodeID := int64(0)
+	if f.NodeID != nil {
+		nodeID = *f.NodeID
+	}
+	taskID := int64(0)
+	if f.TaskID != nil {
+		taskID = *f.TaskID
+	}
+	dedup := fmt.Sprintf("triage_rearm|f%d|ev%d|%s", f.ID, f.EvidenceVersion, source)
+	var expID int64
+	if taskID > 0 {
+		_ = s.m.pg.QueryRowContext(ctx, `SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, taskID).Scan(&expID)
+	}
+	if expID > 0 {
+		var existing int
+		if err := s.m.pg.QueryRowContext(ctx, `SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='hint' AND payload->>'dedup_key'=$2`, expID, dedup).Scan(&existing); err == nil && existing > 0 {
+			return false
+		}
+	}
+	from, reopened, err := s.m.pg.ReopenFindingForEvidence(ctx, findingID)
+	if err != nil {
+		log.Printf("[triage] finding %d: reopen after new evidence: %v", findingID, err)
+		return false
+	}
+	if !reopened {
+		return false
+	}
+	var taskDesc, taskGoal string
+	if taskID > 0 {
+		if err := s.m.pg.QueryRowContext(ctx, `SELECT COALESCE(description,''), COALESCE(goal,'') FROM tasks WHERE id=$1`, taskID).Scan(&taskDesc, &taskGoal); err != nil {
+			log.Printf("[triage] finding %d: task %d context for re-arm: %v", findingID, taskID, err)
+		}
+	}
+	msg := fmt.Sprintf("[Evidence re-arm: new evidence was just attached to finding #%d after triage marked it %s, so it is back in triage. Re-read its bound evidence and record the verdict now.]\n\n"+
+		"finding_id=%d finding_node_id=%d task_id=%d evidence_version=%d\n\n%s", f.ID, from, f.ID, nodeID, taskID, f.EvidenceVersion, triagerToolCallMessage)
+	title := fmt.Sprintf("triage re-arm · finding#%d ev%d", f.ID, f.EvidenceVersion)
+	if taskID > 0 {
+		title = fmt.Sprintf("triage re-arm · task#%d ev%d", taskID, f.EvidenceVersion)
+	}
+	enqueued := s.StartTriggeredRun("triager", title, msg, taskID, true, taskDesc, taskGoal)
+	if !enqueued {
+		log.Printf("[triage] finding %d reset to pending for triage re-arm, but the triager run was not enqueued (chat agent unavailable or trigger queue full)", findingID)
+		return false
+	}
+	if expID > 0 {
+		_, _ = s.m.pg.Exploration(expID).AddNode(db.KindHint, map[string]any{
+			"text":             fmt.Sprintf("New evidence (evidence_version=%d, source=%s) was attached to finding #%d; triage was re-armed.", f.EvidenceVersion, source, f.ID),
+			"dedup_key":        dedup,
+			"finding_id":       f.ID,
+			"finding_node_id":  nodeID,
+			"evidence_version": f.EvidenceVersion,
+			"rearm_source":     source,
+		}, 0, "active", "system", nil)
+	}
+	return true
 }
 
 // notifyTaskNeedsEvidence closes the triager -> planner feedback loop: when

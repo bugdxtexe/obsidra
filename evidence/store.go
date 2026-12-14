@@ -203,6 +203,12 @@ func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.
 		out, err = db.RecordFindingTx(ctx, tx, in, prepared)
 		return err
 	})
+	if err == nil && out != nil {
+		// Post-commit side effects: close the surfaces the finding proved and record
+		// the winning technique as "worked" hunt memory. Best-effort and outside the
+		// evidence transaction so a hook can never fail the finding write.
+		s.DB.ApplyFindingRecordHooks(context.WithoutCancel(ctx), out.FindingID)
+	}
 	return
 }
 
