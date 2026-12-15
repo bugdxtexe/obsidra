@@ -1,8 +1,9 @@
 // Package mobilevpn defines the pure wire protocol spoken between the
 // Obsidra Android companion's VPN service and a host relay.
 //
-// It is deliberately parser-only: it performs no dialing, TLS, recording, or
-// lifecycle work, so the host relay can be built and tested independently.
+// This file is deliberately parser-only: it performs no dialing, TLS,
+// recording, or lifecycle work; the relay that uses it lives in relay.go and
+// the server-side lifecycle lives in server/mobile_vpn.go.
 //
 // Wire framing (ported from Baiz, AGPL-3.0; see server/mobilecompanion/NOTICE):
 //

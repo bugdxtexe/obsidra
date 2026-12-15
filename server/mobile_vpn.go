@@ -156,8 +156,13 @@ func (s *Server) mobileVPNRuntimeFor() (*mobileVPNRuntime, error) {
 	}
 	m := s.m
 	rt := &mobileVPNRuntime{sessions: map[string]*mobileVPNSession{}, tokens: map[string]string{}}
+	var logf func(string, ...any)
+	if os.Getenv("OBSIDRA_MOBILE_VPN_DEBUG") == "1" {
+		logf = log.Printf
+	}
 	rt.relay = mobilevpn.NewRelay(mobilevpn.Config{
 		ListenAddr: mobileVPNListenAddr(),
+		Logf:       logf,
 		ProxyURL: func() string {
 			if m == nil || m.traffic == nil || !m.TrafficEnabled() {
 				return ""
@@ -440,6 +445,9 @@ func (s *Server) startMobileVPN(ctx context.Context, serial, pkg string, opts mo
 	if mode == "mitm" && !caInstalled {
 		note = "CA not detected in the device system store; HTTPS will fail for apps that do not trust it unless you install it (bootstrap_mitm=true) or unpin"
 	}
+	if pkg == "com.android.shell" {
+		note = cmpNote(note, "com.android.shell shares its UID with adbd: on cloud devices this VPN may route the ADB/VSPhone control connection into the tunnel, dropping adb and the reverse rule. Target the real app package (or a native probe app), not the shell")
+	}
 	devicePort := mobileVPNDevicePort()
 	token, err := mobilevpn.RandomToken()
 	if err != nil {
@@ -681,7 +689,7 @@ func (s *Server) stopMobileVPNForSerial(ctx context.Context, serial string) {
 // toolMobileVPN exposes start/stop/status for per-app VPN capture.
 func (s *Server) toolMobileVPN() actool.CoreTool {
 	return wrTool(mobileVPNToolName,
-		"Per-app VPN capture through the embedded device companion for apps that ignore http_proxy (native, Cronet, Flutter, SDK HTTP stacks). Start targets ONE authorized Android package: the companion VpnService routes only that package's traffic and streams it over an adb-reverse relay to Obsidra's recorder (plain HTTP always recorded; TLS intercepted only when the system CA is installed and MITM is active, otherwise opaque). Call mobile_ensure_device(bootstrap_mitm=true) first for HTTPS; if state=awaiting_consent, approve the system VPN dialog (mobile_ui_observe/action or device UI) and poll action=status until ready. The companion blocks QUIC/non-DNS UDP and IPv6 (reported as dropped events); an empty traffic list is not proof of no API calls. Stop with action=stop or mobile_shutdown_device. mode: auto|mitm|opaque; network=false blocks DNS (rarely useful).",
+		"Per-app VPN capture through the embedded device companion for apps that ignore http_proxy (native, Cronet, Flutter, SDK HTTP stacks). Start targets ONE authorized Android package: the companion VpnService routes only that package's traffic and streams it over an adb-reverse relay to Obsidra's recorder (plain HTTP always recorded; TLS intercepted only when the system CA is installed and MITM is active, otherwise opaque). Call mobile_ensure_device(bootstrap_mitm=true) first for HTTPS; if state=awaiting_consent, approve the system VPN dialog (mobile_ui_observe/action or device UI) and poll action=status until ready. The companion blocks QUIC/non-DNS UDP and IPv6 (reported as dropped events); an empty traffic list is not proof of no API calls. Do NOT target com.android.shell on cloud devices: adbd shares shell's UID, so this VPN can route the ADB/VSPhone control connection into the tunnel and drop adb + the reverse rule (use the app's package or a native probe). Chrome/WebView pages may perform network I/O under other UIDs (WebView provider, isolated/network-service processes) and bypass per-app VPN; verify capture in traffic instead of assuming. Stop with action=stop or mobile_shutdown_device. mode: auto|mitm|opaque; network=false blocks DNS (rarely useful).",
 		objSchema(map[string]any{
 			"action":     map[string]any{"type": "string", "enum": []string{"start", "stop", "status"}, "description": "start/stop/status"},
 			"serial":     strParam("adb serial returned by mobile_ensure_device"),

@@ -431,8 +431,8 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 		companion = map[string]any{
 			"available": true, "package": art.Package, "version": art.Version, "protocol": art.Protocol,
 			"capabilities": art.Capabilities, "sha256": art.SHA256, "bytes": art.Bytes,
-			"tools": []string{MobileUIObserveToolName, MobileUIActionToolName},
-			"note":  "UiRunner tools self-install and hash-verify the companion on first use; the VPN capture service is packaged but not enabled by this build.",
+			"tools": []string{MobileUIObserveToolName, MobileUIActionToolName, mobileVPNToolName},
+			"note":  "UiRunner and mobile_vpn self-install and hash-verify the companion on first use; per-app VPN capture also requires the relay/session lifecycle (mobile_vpn start/stop/status).",
 		}
 	} else {
 		companion["error"] = err.Error()

@@ -57,6 +57,9 @@ Do this now:
    TLS is MITM only when the system CA is installed and mode allows it, otherwise
    opaque (not decrypted). The companion blocks QUIC/non-DNS UDP and IPv6 — an empty
    traffic list is not proof of no API call; never claim traffic you did not record.
+   Do not target com.android.shell on cloud devices: adbd shares shell's UID, so the
+   VPN can cut the ADB/VSPhone tunnel and reverse rule; target the app package. WebView/
+   Chrome pages may network under other UIDs and bypass per-app VPN — verify capture.
    Stop with mobile_vpn action=stop or mobile_shutdown_device.
 4. For every confirmed issue, file a complete brief with
    add_task_hint(task_id=<the task header's id>, hint=<brief>) — vulnclass,
@@ -412,6 +415,7 @@ func (s *Server) seedMobilePentestAgent() {
 	s.upgradeMobilePentestBiazP1()
 	s.upgradeMobilePentestReverseUI()
 	s.upgradeMobilePentestVPN()
+	s.upgradeMobilePentestVPNCaveats()
 	const flag = "mobile_pentest_agent_seed_v1"
 	if v, _, _ := pg.GetSetting(flag); v == "true" {
 		return
@@ -551,6 +555,35 @@ func (s *Server) upgradeMobilePentestVPN() {
 				return
 			}
 			log.Printf("[mobile] upgraded the mobile-pentest prompt with per-app VPN capture")
+		}
+	}
+	_ = pg.SetSetting(flag, "true")
+}
+
+// upgradeMobilePentestVPNCaveats adds the findings from the live VPN capture
+// test to the already-upgraded default prompt: do not target com.android.shell
+// on cloud devices (adbd shares its UID and the VPN can cut ADB), and
+// WebView/Chrome network processes may bypass per-app VPN under other UIDs.
+// Only the untouched previous default is rewritten; operator edits are kept.
+func (s *Server) upgradeMobilePentestVPNCaveats() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "mobile_pentest_vpn_caveats_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	pg := s.m.pg
+	const oldSentence = "The companion blocks QUIC/non-DNS UDP and IPv6, so an empty traffic list is not proof of no API call; never claim traffic you did not record. Stop with mobile_vpn action=stop or mobile_shutdown_device."
+	if a, err := pg.GetAgentByKey(mobilePentestAgentKey); err == nil && a != nil {
+		if cur, err := pg.CurrentPrompt(a.ID); err == nil &&
+			strings.Contains(cur, oldSentence) &&
+			!strings.Contains(cur, "com.android.shell") {
+			if _, err := pg.SavePrompt(a.ID, agent.MobilePentestDefaultPrompt, "mobile lane: VPN caveats (shell/adbd tunnel cut, WebView UIDs, IPv6)", "system"); err != nil {
+				log.Printf("[mobile] upgrading the mobile-pentest prompt for VPN caveats: %v", err)
+				return
+			}
+			log.Printf("[mobile] upgraded the mobile-pentest prompt with VPN caveats")
 		}
 	}
 	_ = pg.SetSetting(flag, "true")

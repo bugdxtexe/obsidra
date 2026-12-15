@@ -47,6 +47,9 @@ type Config struct {
 	// TargetAllowed is the destination policy (default: netguard blocks
 	// loopback/private/link-local/metadata and their hostnames).
 	TargetAllowed func(host string, port int) error
+	// Logf receives low-volume connection diagnostics (never tokens or
+	// payloads). Nil disables logging; set in production only when debugging.
+	Logf func(format string, args ...any)
 	// MaxConnections bounds concurrent companion connections (default 128).
 	MaxConnections int
 	// Dialer is injectable for tests; nil uses a 10s net.Dialer.
@@ -209,10 +212,12 @@ func (r *Relay) handle(c net.Conn) {
 	}
 	h, err := ParseHeaderLine(line)
 	if err != nil {
+		r.logf("reject header: %v", err)
 		return
 	}
 	sess, ok := r.Session(h.Token)
 	if !ok {
+		r.logf("reject unknown session token (kind=%s)", h.Kind)
 		return
 	}
 	if h.Kind == EventPrefix {
@@ -220,12 +225,14 @@ func (r *Relay) handle(c net.Conn) {
 			r.cfg.OnEvent(h.Token, h.Event)
 		}
 		_, _ = c.Write([]byte(OKReply))
+		r.logf("event kind=%v state=%v session=%s", h.Event["kind"], h.Event["state"], sess.Session)
 		return
 	}
 	if h.Kind != TCPPrefix {
 		return
 	}
 	if err := r.targetAllowed(h.IP, h.Port); err != nil {
+		r.logf("refuse target %s:%d: %v", h.IP, h.Port, err)
 		return
 	}
 	_ = c.SetDeadline(time.Time{})
@@ -234,10 +241,18 @@ func (r *Relay) handle(c net.Conn) {
 		return
 	}
 	if first[0] == 0x16 {
+		r.logf("tcp tls session=%s target=%s:%d mitm=%v", sess.Session, h.IP, h.Port, sess.MITM)
 		r.handleTLS(c, br, sess, h.IP, h.Port)
 		return
 	}
+	r.logf("tcp http session=%s target=%s:%d", sess.Session, h.IP, h.Port)
 	r.handleHTTP(c, br, sess, h.IP, h.Port)
+}
+
+func (r *Relay) logf(format string, args ...any) {
+	if r.cfg.Logf != nil {
+		r.cfg.Logf(format, args...)
+	}
 }
 
 func (r *Relay) targetAllowed(host string, port int) error {
@@ -298,6 +313,7 @@ func (r *Relay) dial(ctx context.Context, network, address string) (net.Conn, er
 func (r *Relay) handleHTTP(c net.Conn, br *bufio.Reader, sess Session, ip string, port int) {
 	proxyURL, err := r.recorderURL()
 	if err != nil {
+		r.logf("http: %v", err)
 		return
 	}
 	tr := &http.Transport{
@@ -311,6 +327,7 @@ func (r *Relay) handleHTTP(c net.Conn, br *bufio.Reader, sess Session, ip string
 	for {
 		req, rerr := http.ReadRequest(br)
 		if rerr != nil {
+			r.logf("http read: %v", rerr)
 			return
 		}
 		if req.Method == http.MethodConnect {
@@ -325,7 +342,20 @@ func (r *Relay) handleHTTP(c net.Conn, br *bufio.Reader, sess Session, ip string
 			hostOnly = h
 		}
 		if err := r.targetAllowed(hostOnly, port); err != nil {
+			r.logf("http refuse host=%s: %v", hostOnly, err)
 			return
+		}
+		if req.URL != nil && req.URL.Host != "" {
+			uh := req.URL.Host
+			if h, _, herr := net.SplitHostPort(uh); herr == nil {
+				uh = h
+			}
+			if uh != hostOnly {
+				if err := r.targetAllowed(uh, port); err != nil {
+					r.logf("http refuse url host=%s: %v", uh, err)
+					return
+				}
+			}
 		}
 		if req.URL == nil {
 			req.URL = &url.URL{}
@@ -339,8 +369,10 @@ func (r *Relay) handleHTTP(c net.Conn, br *bufio.Reader, sess Session, ip string
 		req.Header.Del("Proxy-Connection")
 		resp, derr := client.Do(req)
 		if derr != nil {
+			r.logf("http forward %s %s: %v", req.Method, req.URL.String(), derr)
 			return
 		}
+		r.logf("http forwarded %s %s -> %d", req.Method, req.URL.String(), resp.StatusCode)
 		werr := resp.Write(c)
 		_ = resp.Body.Close()
 		if werr != nil || req.Close || resp.Close {
@@ -353,12 +385,22 @@ func (r *Relay) handleHTTP(c net.Conn, br *bufio.Reader, sess Session, ip string
 // handleTLS opens a CONNECT tunnel through the recorder proxy (MITM mode) or
 // dials the target directly (opaque mode), preserving every client byte.
 func (r *Relay) handleTLS(c net.Conn, br *bufio.Reader, sess Session, ip string, port int) {
+	// Always validate the packet's destination IP: SNI may be a public name
+	// while the app connects to a private/link-local IP (opaque mode would dial
+	// that IP directly; MITM mode must not be used to reach it either).
+	if err := r.targetAllowed(ip, port); err != nil {
+		r.logf("tls refuse target ip=%s:%d: %v", ip, port, err)
+		return
+	}
 	host := ip
 	if h, ok := peekClientHelloSNI(br); ok {
 		host = h
 	}
-	if err := r.targetAllowed(host, port); err != nil {
-		return
+	if host != ip {
+		if err := r.targetAllowed(host, port); err != nil {
+			r.logf("tls refuse sni host=%s: %v", host, err)
+			return
+		}
 	}
 	if !sess.MITM {
 		r.opaqueTunnel(c, br, ip, port)
@@ -366,10 +408,12 @@ func (r *Relay) handleTLS(c net.Conn, br *bufio.Reader, sess Session, ip string,
 	}
 	proxyURL, err := r.recorderURL()
 	if err != nil {
+		r.logf("tls: %v", err)
 		return
 	}
 	up, err := r.dial(context.Background(), "tcp", proxyURL.Host)
 	if err != nil {
+		r.logf("tls dial proxy: %v", err)
 		return
 	}
 	defer up.Close()
@@ -388,8 +432,10 @@ func (r *Relay) handleTLS(c net.Conn, br *bufio.Reader, sess Session, ip string,
 	ubr := bufio.NewReader(up)
 	resp, err := http.ReadResponse(ubr, &http.Request{Method: http.MethodConnect, URL: &url.URL{Host: authority}})
 	if err != nil || resp.StatusCode != 200 {
+		r.logf("tls CONNECT %s failed: err=%v status=%v", authority, err, resp)
 		return
 	}
+	r.logf("tls CONNECT %s established", authority)
 	_ = c.SetDeadline(time.Time{})
 	done := make(chan struct{})
 	go func() {

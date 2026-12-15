@@ -184,11 +184,15 @@ are reported rather than silently altered:
   operator flag; only `browser_run_code_unsafe` remains classifier-gated. This
   was an intentional unattended-benchmark tradeoff, but it removes the prior
   IN-9 invariant; restore a classifier gate or a read-only eval classifier.
-- **VPN capture relay/lifecycle is still not implemented** (batch 2 only
-  includes the companion bundle, UiRunner, and pure `BAIZ-TCP`/`BAIZ-EVENT`
-  parser). Apps that ignore `http_proxy` remain uncaptured; prompts/skills state
-  this explicitly. Per-app VPN consent/appop, trust probe, second device-agent
-  relay port and `mobile_ensure_device(vpn_capture)` are next.
+- **VPN capture relay/lifecycle** was not implemented at review time (batch 2
+  only had the companion bundle, UiRunner, and pure `BAIZ-TCP`/`BAIZ-EVENT`
+  parser). It landed as follow-up commit `bf42f81`: `internal/mobilevpn/relay.go`,
+  `server/mobile_vpn.go` (`mobile_vpn`, `mobile_ensure_device(vpn_capture)`,
+  `mobile_doctor.vpn_capture`), device-agent second relay on 9090, compose
+  publication, and a live end-to-end plain-HTTP capture test on a leased cloud
+  pad. Remaining VPN limitations (no live trust probe; HTTPS MITM relies on the
+  system CA; IPv6/QUIC dropped; WebView/Chrome network UIDs may bypass; never
+  target `com.android.shell` on cloud devices) are in `docs/biaz-vpn-capture.md`.
 - **UI request_id dedupe is in-memory only**: a server restart between dispatch
   and retry can replay an action; durable action records are follow-up.
 - **Guard policy**: no audit-chain v2 hash binding, no guard-policy API/reseal

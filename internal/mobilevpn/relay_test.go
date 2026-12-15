@@ -312,3 +312,47 @@ func TestSNIParserRejectsMalformedAndExtractsHost(t *testing.T) {
 		t.Fatal("bad test fixture framing")
 	}
 }
+
+func TestRelayTLSValidatesDestinationIPEvenWithPublicSNI(t *testing.T) {
+	proxyHit := false
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyHit = true
+	}))
+	defer proxy.Close()
+	// Default policy blocks 127.0.0.1. A public SNI must not let opaque mode dial
+	// the loopback destination, nor MITM forward it to the recorder.
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer target.Close()
+	go func() {
+		if c, err := target.Accept(); err == nil {
+			_, _ = io.Copy(c, c)
+			_ = c.Close()
+		}
+	}()
+	r := newTestRelay(t, func() string { return proxy.URL }, nil)
+	for _, mitm := range []bool{false, true} {
+		tok := newRelayToken(t)
+		if err := r.Register(Session{Token: tok, Session: "s", Target: "example.test", MITM: mitm}); err != nil {
+			t.Fatal(err)
+		}
+		c, err := net.Dial("tcp", r.Addr())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = fmt.Fprintf(c, "BAIZ-TCP %s 127.0.0.1 443\n", tok)
+		_, _ = c.Write(minimalClientHello("example.test"))
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		buf := make([]byte, 16)
+		n, _ := c.Read(buf)
+		_ = c.Close()
+		if n != 0 {
+			t.Fatalf("mitm=%v: private destination was forwarded (read %q)", mitm, buf[:n])
+		}
+	}
+	if proxyHit {
+		t.Fatal("recorder proxy was contacted for a private destination")
+	}
+}

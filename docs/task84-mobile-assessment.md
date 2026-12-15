@@ -110,13 +110,14 @@ class index + hooks). This pass adds P1-lite:
 
 ## Not stolen yet (honest gaps)
 
-- **VPN capture companion + UiRunner** (Biaz `android-capture/`, P1-5/6): needed
-  for apps that ignore `http_proxy` (native/Cronet/Flutter) and for companion
-  accessibility automation. This is the biggest remaining capture-parity gap.
-- **Hosted reverse queue** (P1-7): cached class-targeted jadx/apktool/dexdump;
-  agents still run ad-hoc Bash jadx (716 Bash commands touched jadx in task 84).
-- Evidence-ID restoration at report time (P1-8), guard sealing (P1-9), five-chapter
-  report + DOCX (P1-10), verified app-store acquisition (P2-11).
+- **VPN capture companion + UiRunner** (P1-5/6) and **hosted reverse queue**
+  (P1-7): these were open when task 84 was assessed; they landed later in
+  `7754586` (UiRunner, reverse queue, reconciliation, guard sealing + companion
+  bundle) and `bf42f81` (per-app VPN relay/lifecycle). See
+  `docs/biaz-p1-batch2.md` and `docs/biaz-vpn-capture.md`.
+- Evidence-ID restoration at report time (P1-8) and guard sealing (P1-9) also
+  landed in `7754586`; five-chapter report + DOCX (P1-10), verified app-store
+  acquisition (P2-11), and the P2 items remain open.
 - Remote mobile MCP keyring/dbus login inside the container.
 
 ## Deployment and live verification (commit `40b3798`)
