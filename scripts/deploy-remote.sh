@@ -25,7 +25,8 @@ echo "[*] local binary: $BIN ($(stat -f%z "$BIN" 2>/dev/null || stat -c%s "$BIN"
 
 ACTIVE=$(ssh -o ConnectTimeout=20 -o BatchMode=yes "$SSH_HOST" "$PSQL" <<'SQL'
 SELECT COALESCE(string_agg(id::text || ':' || status, ','), '')
-FROM tasks WHERE deleted_at IS NULL AND status NOT IN ('done','failed','timeout');
+FROM tasks WHERE deleted_at IS NULL AND status NOT IN ('done','failed','timeout')
+  AND COALESCE(paused, false) = false;
 SQL
 )
 if [ -n "$ACTIVE" ] && [ "${FORCE:-0}" != "1" ]; then
