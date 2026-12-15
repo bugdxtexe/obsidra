@@ -160,6 +160,10 @@ function fmtBytes(n: number): string {
 // description, so re-uploads append under the same block instead of adding a new header.
 const UPLOAD_MARKER = "[Uploaded files (absolute paths)]";
 
+// Must match server/chatupload.go maxChatUpload; checked client-side so a huge
+// file fails instantly instead of uploading for minutes and then being rejected.
+const MAX_UPLOAD_BYTES = 512 * 1024 * 1024;
+
 // appendUploads folds newly-uploaded files' ABSOLUTE paths into the description as a
 // Read/Bash-friendly manifest — the worker opens them by path. Keeps one marked block:
 // first upload adds the header, later uploads append bullets under it.
@@ -3494,6 +3498,8 @@ function CreateTaskSheet({
   // File upload: stash files in drafts/<draftId>/uploads/ before creating the task, then append their absolute paths to the description.
   const [uploading, setUploading] = React.useState(false);
   const [uploadCount, setUploadCount] = React.useState(0);
+  const [uploadPct, setUploadPct] = React.useState(0);
+  const [linkInput, setLinkInput] = React.useState("");
   const draftIdRef = React.useRef<string>("");
   const fileInputRef = React.useRef<HTMLInputElement>(null);
   const sheetContentRef = React.useRef<HTMLDivElement>(null);
@@ -3518,21 +3524,63 @@ function CreateTaskSheet({
   // absolute paths to the description; the task's agents open them by path via Read/Bash.
   async function pickFiles(files: FileList | null) {
     if (!files || files.length === 0) return;
+    const list = Array.from(files);
+    const total = list.reduce((n, f) => n + f.size, 0);
+    if (total > MAX_UPLOAD_BYTES) {
+      toast.error(
+        `Upload too large (${fmtBytes(total)}); maximum is ${fmtBytes(MAX_UPLOAD_BYTES)}. ` +
+          "Paste a URL or server path instead, or split the files.",
+      );
+      if (fileInputRef.current) fileInputRef.current.value = "";
+      return;
+    }
     // crypto.randomUUID is only available in a secure context (https/localhost); falls back over plain IP+http.
     if (!draftIdRef.current) {
       draftIdRef.current =
         globalThis.crypto?.randomUUID?.() ?? `d${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
     }
     setUploading(true);
+    setUploadPct(0);
     try {
-      const r = await api.chatUpload("staging", draftIdRef.current, Array.from(files));
+      const r = await api.chatUpload("staging", draftIdRef.current, list, (loaded, totalBytes) => {
+        setUploadPct(totalBytes > 0 ? Math.min(100, Math.round((loaded / totalBytes) * 100)) : 0);
+      });
       setDescription((prev) => appendUploads(prev, r.attachments));
       setUploadCount((n) => n + r.attachments.length);
     } catch (e) {
       toast.error("Upload failed: " + (e as Error).message);
     } finally {
       setUploading(false);
+      setUploadPct(0);
       if (fileInputRef.current) fileInputRef.current.value = ""; // allow re-picking the same file
+    }
+  }
+
+  // attachPastedLink stages an artifact from a pasted http(s) URL or an absolute
+  // server path (inside the Obsidra data dir) without a slow browser upload.
+  async function attachPastedLink() {
+    const value = linkInput.trim();
+    if (!value) return;
+    const isURL = /^https?:\/\//i.test(value);
+    if (!isURL && !value.startsWith("/")) {
+      toast.error("Paste an http(s) URL or an absolute server path starting with / (e.g. /app/data/imports/app.apk)");
+      return;
+    }
+    if (!draftIdRef.current) {
+      draftIdRef.current =
+        globalThis.crypto?.randomUUID?.() ?? `d${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+    }
+    setUploading(true);
+    setUploadPct(0);
+    try {
+      const r = await api.chatImport("staging", draftIdRef.current, isURL ? { url: value } : { path: value });
+      setDescription((prev) => appendUploads(prev, r.attachments));
+      setUploadCount((n) => n + r.attachments.length);
+      setLinkInput("");
+    } catch (e) {
+      toast.error("Attach failed: " + (e as Error).message);
+    } finally {
+      setUploading(false);
     }
   }
 
@@ -3786,10 +3834,39 @@ function CreateTaskSheet({
                   Upload files
                 </Button>
                 <span className="text-muted-foreground text-xs">
-                  {uploadCount > 0
-                    ? `Uploaded ${uploadCount} files; absolute paths appended to the end of the description (editable)`
-                    : "Multi-select; absolute paths are appended to the description for the worker to open with Read/Bash"}
+                  {uploading
+                    ? uploadPct > 0
+                      ? `Uploading… ${uploadPct}%`
+                      : "Attaching…"
+                    : uploadCount > 0
+                      ? `Uploaded ${uploadCount} files; absolute paths appended to the end of the description (editable)`
+                      : "Multi-select (max 512 MB); absolute paths are appended to the description for the worker to open with Read/Bash"}
                 </span>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  value={linkInput}
+                  onChange={(e) => setLinkInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void attachPastedLink();
+                    }
+                  }}
+                  placeholder="Or paste an http(s) URL or server path (/app/data/...)"
+                  disabled={uploading}
+                  aria-label="Paste a URL or absolute server path to attach"
+                  className="h-8 min-w-56 flex-1"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() => void attachPastedLink()}
+                  disabled={uploading || !linkInput.trim()}
+                >
+                  Attach link
+                </Button>
               </div>
             </div>
             <div className="grid gap-2">

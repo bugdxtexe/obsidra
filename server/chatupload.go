@@ -1,19 +1,23 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"time"
 
 	"obsidra/db"
 )
 
 // maxChatUpload caps a single chat-attachment upload request (memory + spill).
-const maxChatUpload = 128 << 20 // 128 MiB
+const maxChatUpload = 512 << 20 // 512 MiB (261 MiB APKs are routine for mobile tests)
 
 // safeChatID guards the {id} path segment against traversal — task ids are numeric,
 // session ids are alnum/_/- ; anything with "/" or ".." is rejected.
@@ -79,6 +83,14 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "failed to create directory: "+err.Error())
 		return
 	}
+	// Copy/paste path: the same endpoint also accepts a small JSON body
+	// {"url": "https://..."} or {"path": "/app/data/..."} so an artifact already
+	// reachable by the panel (or on the server) can be attached without a slow
+	// browser upload through a remote tunnel.
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type"))), "application/json") {
+		s.chatImportLink(w, r, dir)
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxChatUpload)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		writeErr(w, 400, "failed to parse the upload or the size limit was exceeded: "+err.Error())
@@ -104,6 +116,158 @@ func (s *Server) chatUpload(w http.ResponseWriter, r *http.Request) {
 		out = append(out, chatAttachment{Name: base, Path: "uploads/" + base, Size: hdr.Size, Abs: dest})
 	}
 	writeJSON(w, 200, map[string]any{"attachments": out})
+}
+
+// chatImportLink stages one attachment from a pasted URL or an absolute server
+// path (inside the Obsidra data dir). It is reached through POST /api/chat/upload
+// with a JSON body, so the browser can attach artifacts that are already
+// reachable on the server without uploading them over the remote tunnel.
+func (s *Server) chatImportLink(w http.ResponseWriter, r *http.Request, uploadDir string) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	var req struct {
+		URL  string `json:"url"`
+		Path string `json:"path"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeErr(w, 400, "invalid JSON body: "+err.Error())
+		return
+	}
+	req.URL = strings.TrimSpace(req.URL)
+	req.Path = strings.TrimSpace(req.Path)
+	if (req.URL == "") == (req.Path == "") {
+		writeErr(w, 400, "provide exactly one of url or path")
+		return
+	}
+	var dest string
+	var size int64
+	var err error
+	if req.URL != "" {
+		dest, size, err = downloadAttachmentFromURL(r.Context(), uploadDir, req.URL, maxChatUpload)
+	} else {
+		dest, size, err = copyAttachmentFromPath(s.m.dir, uploadDir, req.Path, maxChatUpload)
+	}
+	if err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	base := filepath.Base(dest)
+	writeJSON(w, 200, map[string]any{"attachments": []chatAttachment{{
+		Name: base, Path: "uploads/" + base, Size: size, Abs: dest,
+	}}})
+}
+
+// uploadBaseName validates a filename derived from a URL or server path.
+func uploadBaseName(raw string) string {
+	name := filepath.Base(raw)
+	if name == "" || name == "." || name == ".." || name == string(filepath.Separator) || strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
+		return ""
+	}
+	return name
+}
+
+// copyAttachmentFromPath copies a regular file inside dataDir into uploadDir.
+func copyAttachmentFromPath(dataDir, uploadDir, rawPath string, limit int64) (string, int64, error) {
+	clean := filepath.Clean(rawPath)
+	if !filepath.IsAbs(clean) {
+		return "", 0, fmt.Errorf("path must be an absolute server path (e.g. /app/data/imports/file.apk)")
+	}
+	rel, err := filepath.Rel(dataDir, clean)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", 0, fmt.Errorf("path must be inside the Obsidra data directory (%s)", dataDir)
+	}
+	fi, err := os.Lstat(clean)
+	if err != nil {
+		return "", 0, fmt.Errorf("cannot read server path: %v", err)
+	}
+	if !fi.Mode().IsRegular() {
+		return "", 0, fmt.Errorf("server path is not a regular file")
+	}
+	if fi.Size() > limit {
+		return "", 0, fmt.Errorf("file is %s; upload limit is %s", humanBytes(fi.Size()), humanBytes(limit))
+	}
+	name := uploadBaseName(clean)
+	if name == "" {
+		return "", 0, fmt.Errorf("server path has no usable filename")
+	}
+	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
+		return "", 0, err
+	}
+	dest := uniqueUploadPath(uploadDir, name)
+	src, err := os.Open(clean)
+	if err != nil {
+		return "", 0, err
+	}
+	defer src.Close()
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return "", 0, err
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(src, limit+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		_ = os.Remove(dest)
+		return "", 0, copyErr
+	}
+	if closeErr != nil {
+		_ = os.Remove(dest)
+		return "", 0, closeErr
+	}
+	if n > limit {
+		_ = os.Remove(dest)
+		return "", 0, fmt.Errorf("file exceeds upload limit of %s", humanBytes(limit))
+	}
+	return dest, n, nil
+}
+
+// downloadAttachmentFromURL fetches an http(s) URL server-side into uploadDir.
+func downloadAttachmentFromURL(ctx context.Context, uploadDir, rawURL string, limit int64) (string, int64, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", 0, fmt.Errorf("URL must start with http:// or https://")
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return "", 0, fmt.Errorf("invalid URL: %v", err)
+	}
+	client := &http.Client{Timeout: 10 * time.Minute}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", 0, fmt.Errorf("download failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", 0, fmt.Errorf("download returned HTTP %d", resp.StatusCode)
+	}
+	name := ""
+	if resp.Request != nil && resp.Request.URL != nil {
+		name = uploadBaseName(resp.Request.URL.Path)
+	}
+	if name == "" {
+		name = "attachment"
+	}
+	if err := os.MkdirAll(uploadDir, 0o755); err != nil {
+		return "", 0, err
+	}
+	dest := uniqueUploadPath(uploadDir, name)
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return "", 0, err
+	}
+	n, copyErr := io.Copy(out, io.LimitReader(resp.Body, limit+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		_ = os.Remove(dest)
+		return "", 0, fmt.Errorf("download failed: %v", copyErr)
+	}
+	if closeErr != nil {
+		_ = os.Remove(dest)
+		return "", 0, closeErr
+	}
+	if n > limit {
+		_ = os.Remove(dest)
+		return "", 0, fmt.Errorf("file exceeds upload limit of %s", humanBytes(limit))
+	}
+	return dest, n, nil
 }
 
 // uniqueUploadPath returns dir/name, or dir/name-1, dir/name-2… when it already exists,

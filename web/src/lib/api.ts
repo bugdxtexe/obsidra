@@ -1247,7 +1247,12 @@ export const api = {
     post<{ reply: string; mode: string }>(`/chat${tq(task)}`, { message, attachments, seg }),
   chatStatus: (taskId: string) => get<{ running: boolean }>(`/tasks/${taskId}/chat/status`),
   // Option 1 file upload: lands in uploads/ under the session/task working directory and returns a relative path the agent can Read.
-  chatUpload: async (scope: "task" | "session" | "staging", id: string, files: File[]) => {
+  chatUpload: async (
+    scope: "task" | "session" | "staging",
+    id: string,
+    files: File[],
+    onProgress?: (loaded: number, total: number) => void,
+  ) => {
     if (MOCK)
       return {
         attachments: files.map((f) => ({
@@ -1260,13 +1265,78 @@ export const api = {
     const fd = new FormData();
     for (const f of files) fd.append("file", f);
     const token = getToken();
-    const r = await fetch(`/api/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`, {
+    const url = `/api/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`;
+    if (onProgress) {
+      return await new Promise<{ attachments: ChatAttachment[] }>((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", url);
+        if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+        xhr.upload.onprogress = (ev) => {
+          if (ev.lengthComputable) onProgress(ev.loaded, ev.total);
+        };
+        xhr.onload = () => {
+          if (xhr.status === 401) handleUnauthorized();
+          if (xhr.status < 200 || xhr.status >= 300) {
+            let message = `Upload failed: ${xhr.status}`;
+            try {
+              const payload = JSON.parse(xhr.responseText) as { error?: unknown };
+              if (typeof payload.error === "string" && payload.error.trim()) message = payload.error.trim();
+            } catch {
+              // non-JSON error body
+            }
+            reject(new Error(message));
+            return;
+          }
+          try {
+            resolve(JSON.parse(xhr.responseText) as { attachments: ChatAttachment[] });
+          } catch {
+            reject(new Error("invalid upload response"));
+          }
+        };
+        xhr.onerror = () => reject(new Error("network error during upload"));
+        xhr.onabort = () => reject(new Error("upload canceled"));
+        xhr.send(fd);
+      });
+    }
+    const r = await fetch(url, {
       method: "POST",
       headers: { ...(token ? { Authorization: `Bearer ${token}` } : {}) },
       body: fd,
     });
     if (r.status === 401) handleUnauthorized();
     if (!r.ok) throw new Error(await extractErrorMessage(r, `Upload failed: ${r.status}`));
+    return r.json() as Promise<{ attachments: ChatAttachment[] }>;
+  },
+  // Attach an artifact already reachable server-side: a pasted http(s) URL or an
+  // absolute path under the Obsidra data dir (avoids slow browser uploads over a tunnel).
+  chatImport: async (
+    scope: "task" | "session" | "staging",
+    id: string,
+    input: { url?: string; path?: string },
+  ) => {
+    if (MOCK) {
+      return {
+        attachments: [
+          {
+            name: input.url || input.path || "attachment",
+            path: "uploads/attachment",
+            size: 0,
+            abs: `/mock/${input.url || input.path || "attachment"}`,
+          },
+        ],
+      };
+    }
+    const token = getToken();
+    const r = await fetch(`/api/chat/upload?scope=${scope}&id=${encodeURIComponent(id)}`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify(input),
+    });
+    if (r.status === 401) handleUnauthorized();
+    if (!r.ok) throw new Error(await extractErrorMessage(r, `Attach failed: ${r.status}`));
     return r.json() as Promise<{ attachments: ChatAttachment[] }>;
   },
   stopChat: (taskId: string) => post<{ status: string }>(`/tasks/${taskId}/chat/stop`, {}),
