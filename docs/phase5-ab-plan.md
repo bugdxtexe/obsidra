@@ -110,3 +110,30 @@ Compare `hard-off-r1` (task 81) vs `hard-on-r1`:
   record any setting changed.
 - If the A/B run fails for infrastructure reasons, record it, restore the
   prior binary, and do not compare an invalid run as an outcome.
+
+## Actual execution log (2026-12-15 UTC)
+
+- 03:13:19 — task 81 terminal `timeout` (budget); baseline bench
+  `run_summary` at 02:29:42: solved 1/4, submissions 1, wall 11,849s,
+  grace used.
+- 03:14:57 — final task 81 retro exported before deploy (25,525 activity /
+  2 findings / 4,774 llm_usage; 478.13M input, $11.56, 96.0% cache, target
+  touch 23.4%/27.1%, 1 confirmed).
+- 03:16:27 — deployed `f3452da` linux/amd64 sha
+  `60fdffb9e5ae7b7de06598a247fccb7981b0f0013298da2f8444ef1ad459c218` via
+  `scripts/deploy-remote.sh`; schema-only backup
+  `/home/research/obsidra-incoming/schema-before-20261215T031627Z.sql`; binary
+  backup `/home/research/obsidra-incoming/obsidra.backup-20261215T031627Z`;
+  healthy 200; running sha matched.
+- 03:17:27 — schema **59** applied; `working_controls`, `expires_at`,
+  cold/receipt tables verified; 5,973 existing hints have expiry; task 81 row
+  unchanged (`timeout`, `budget`).
+- 03:21:50 — baseline Tarnbuckle instance had expired at 02:42:30; fresh
+  instance `2315a2f587d37a38fdd7` started for the A/B run.
+- 03:23:17 — A/B task **82** (`hard-on-r1`) created on
+  `https://2315a2f587d37a38fdd7.ctfbox.net/`; DB status `running` at
+  03:23:29 (`first_run_at` set). Bench file:
+  `bench/results/blackboxarena-hard-on-r1-20261215T032317Z.jsonl`.
+  A local SSH tunnel (`-L 127.0.0.1:9087:127.0.0.1:9087 research`) is required
+  for the driver; it died after the container restart and was re-opened before
+  the task was created.
