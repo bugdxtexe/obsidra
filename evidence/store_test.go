@@ -226,16 +226,27 @@ func TestEvidenceAtomicFailuresAndLegacy(t *testing.T) {
 		s.DB.QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='finding'`, in.ExplorationID).Scan(&nodes)
 		return
 	}
-	for _, kind := range []string{"missing_id", "missing_body", "disk_failure", "database_failure"} {
+	for _, kind := range []string{"missing_id", "missing_body", "length_mismatch", "disk_failure", "database_failure"} {
 		t.Run(kind, func(t *testing.T) {
 			input := in
 			refs := []db.TrafficRef{{TrafficID: "valid"}, {TrafficID: "absent"}}
 			local := *s
 			switch kind {
 			case "missing_body":
+				// Exchange row exists but its exchange_bodies row is absent: this
+				// exercises ReadEvidence's SQL-ErrNoRows -> friendly "no stored body"
+				// branch, distinct from a present-but-truncated body.
 				seedExchange(t, s, "broken", []byte("more than preview"), false)
-				s.Traffic.DB().Exec(`UPDATE exchange_bodies SET resp_body=? WHERE id='broken'`, []byte("x"))
+				if _, derr := s.Traffic.DB().Exec(`DELETE FROM exchange_bodies WHERE id='broken'`); derr != nil {
+					t.Fatalf("delete exchange_bodies row: %v", derr)
+				}
 				refs = []db.TrafficRef{{TrafficID: "valid"}, {TrafficID: "broken"}}
+			case "length_mismatch":
+				// Body row exists but is shorter than the recorded length: this
+				// must fail in evidence.writeBody, not in the absent-row branch.
+				seedExchange(t, s, "truncated", []byte("more than preview"), false)
+				s.Traffic.DB().Exec(`UPDATE exchange_bodies SET resp_body=? WHERE id='truncated'`, []byte("x"))
+				refs = []db.TrafficRef{{TrafficID: "valid"}, {TrafficID: "truncated"}}
 			case "disk_failure":
 				local.Dir = filepath.Join(dir, "file-not-dir")
 				if err := os.WriteFile(local.Dir, []byte("x"), 0o600); err != nil {
@@ -265,6 +276,16 @@ func TestEvidenceAtomicFailuresAndLegacy(t *testing.T) {
 			case "missing_body":
 				if strings.Contains(msg, "sql: no rows") {
 					t.Fatalf("raw SQL error leaked to caller: %v", err)
+				}
+				if !strings.Contains(msg, "no stored request/response body") {
+					t.Fatalf("missing_body error = %q, want absent-row guidance", msg)
+				}
+			case "length_mismatch":
+				if strings.Contains(msg, "sql: no rows") {
+					t.Fatalf("raw SQL error leaked to caller: %v", err)
+				}
+				if !strings.Contains(msg, "incomplete body") {
+					t.Fatalf("length_mismatch error = %q, want incomplete body", msg)
 				}
 			}
 			if f, n := counts(); f != 0 || n != 0 {

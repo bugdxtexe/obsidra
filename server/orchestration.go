@@ -141,6 +141,10 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolMobileShutdownDevice(),
 		s.toolMobilePipeline(),
 		s.toolMobileDoctor(),
+		s.toolMobileDeeplinkProbe(),
+		s.toolMobileReverse(),
+		s.ToolMobileUIObserve(),
+		s.ToolMobileUIAction(),
 		s.toolRequestOperatorOTP(),
 		s.toolMobileSMSRead(),
 		s.toolDeclareDependencyScope(),
@@ -777,13 +781,57 @@ func (s *Server) reseedGoalsPrompt() {
 	log.Printf("[prompts] appended a new default version of the goals prompt (adds the extract-constraints step, one-shot)")
 }
 
+// promptMatchesOldSeededDefault reports whether a persisted prompt still carries
+// the wording of the old built-in default (all oldMarkers present) and has not
+// already been upgraded (no newMarkers present). Prompt upgrades use this
+// marker gate like the triager upgrade: an operator-customized prompt that
+// dropped or rewrote the old wording is left alone instead of being reset to
+// the code default.
+func promptMatchesOldSeededDefault(cur string, oldMarkers, newMarkers []string) bool {
+	if strings.TrimSpace(cur) == "" {
+		return false
+	}
+	for _, marker := range oldMarkers {
+		if marker == "" || !strings.Contains(cur, marker) {
+			return false
+		}
+	}
+	for _, marker := range newMarkers {
+		if marker != "" && strings.Contains(cur, marker) {
+			return false
+		}
+	}
+	return true
+}
+
+// promptCurrentVersionOperatorEdited reports whether the agent's CURRENT prompt
+// version was saved by a non-system actor (the web UI/API records "ui"; seeds
+// and built-in upgrades record "system"). An operator edit makes automatic
+// reset-to-default unsafe even when old-default marker phrases happen to
+// survive; a later system upgrade re-records "system" and the marker gate still
+// applies.
+func (s *Server) promptCurrentVersionOperatorEdited(agentID int64) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || agentID <= 0 {
+		return true // fail closed: cannot prove the prompt is untouched
+	}
+	var by string
+	if err := s.m.pg.QueryRow(`SELECT COALESCE(p.updated_by,'') FROM agents a
+JOIN agent_prompts p ON p.id = a.current_prompt_id WHERE a.id=$1`, agentID).Scan(&by); err != nil {
+		log.Printf("[prompts] checking current prompt actor for agent %d: %v", agentID, err)
+		return true
+	}
+	by = strings.ToLower(strings.TrimSpace(by))
+	return by != "" && by != "system"
+}
+
 // reseedMainAgentPrompt refreshes the mainagent prompt to the [current code default] -- the default body now
 // defaults to action on safe in-scope goals (register the inferred goal with set_goals and dispatch) and asks the
 // human only when the change is destructive or ambiguous. SeedPromptIfEmpty is first-insert only, so an existing
 // version in an old DB never gets it. Version management [appends a new version] and switches to it
 // (ResetPromptToDefault); older versions stay in history and are recoverable from version records if the user
 // customized them. Guarded by a settings flag -> one-shot. Fresh DBs need nothing (SeedPromptIfEmpty already seeded
-// the latest default). Structurally identical to reseedGoalsPrompt.
+// the latest default). Marker-gated: only the old seeded wording is upgraded; operator-customized prompts are
+// preserved (an operator edit is never overwritten automatically).
 func (s *Server) reseedMainAgentPrompt() {
 	const flag = "mainagent_prompt_default_to_action_v1"
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
@@ -799,7 +847,29 @@ func (s *Server) reseedMainAgentPrompt() {
 		return
 	}
 	// A fresh DB already seeded the latest default via seedPrompts -> the current version equals the code default, so no duplicate version is needed.
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil {
+		log.Printf("[prompts] reading mainagent prompt before upgrade: %v", err)
+		return
+	}
+	if cur == tmpl {
+		return
+	}
+	// Marker gate (same pattern as the triager baseline upgrade): only the old
+	// seeded mainagent wording is upgraded. A custom prompt that dropped or
+	// rewrote the old "ask whether to register it as a formal goal" bullet is
+	// left untouched. A current version saved by an operator (updated_by !=
+	// "system") is also preserved even if old marker phrases survive.
+	oldMarkers := []string{
+		"ask whether to register it as a formal goal",
+		"restate the goal you inferred to the human in one sentence",
+	}
+	newMarkers := []string{
+		"act by default",
+		"register the inferred goal with set_goals, tell the human in one sentence what goal you registered",
+	}
+	if !promptMatchesOldSeededDefault(cur, oldMarkers, newMarkers) || s.promptCurrentVersionOperatorEdited(a.ID) {
+		log.Printf("[prompts] mainagent prompt is customized or already upgraded; preserving it (skipping default reset)")
 		return
 	}
 	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
@@ -846,7 +916,8 @@ func (s *Server) reseedPlannerPrompt() {
 // while tightening the facts array to the rare exception of "fully independent items that cannot be merged", and stating the 3-layer node contract
 // (every gist is a single line of at most 280 runes; the full expansion goes in detail and is fetched via node_detail). The flag below is bumped so existing old DBs refresh once more.
 // SeedPromptIfEmpty is first-insert only, so an existing version in an old DB never gets it; version management [appends a new version] and switches to it; older versions stay recoverable in history.
-// Guarded by a settings flag -> one-shot. Fresh DBs need nothing. Structurally identical to reseedGoalsPrompt.
+// Guarded by a settings flag -> one-shot. Fresh DBs need nothing. Marker-gated like reseedMainAgentPrompt so an
+// operator-customized prompt is preserved; only the old seeded wording is upgraded.
 func (s *Server) reseedWorkerPrompt() {
 	const flag = "worker_prompt_exhaustive_chain_v1" // v4: complete the intent's causal chain, record every verified rung, hand off out-of-scope leads, hunting-decision-logic slug; supersedes worker_prompt_3layer_gist_v3
 	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
@@ -862,7 +933,29 @@ func (s *Server) reseedWorkerPrompt() {
 		return
 	}
 	// A fresh DB already seeded the latest default via seedPrompts -> the current version equals the code default, so no duplicate version is needed.
-	if cur, err := s.m.pg.CurrentPrompt(a.ID); err == nil && cur == tmpl {
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil {
+		log.Printf("[prompts] reading worker prompt before upgrade: %v", err)
+		return
+	}
+	if cur == tmpl {
+		return
+	}
+	// Marker gate: require the old seeded worker wording (three independent
+	// sentences that the 1925475 rewrite replaced) and the absence of the new
+	// wording. A custom prompt that edited any of these regions is preserved.
+	oldMarkers := []string{
+		"Evidence discipline (bb-mindsets)",
+		"Do only the intent you were given, and climb its full 4-rung exploit chain before stopping",
+		"complete that one intent, write the findings back into the knowledge graph, then stop and return",
+	}
+	newMarkers := []string{
+		"Evidence discipline (hunting-decision-logic)",
+		"Complete the intent you were given and its causal chain",
+		"complete that intent AND its causal chain while the chain can still be advanced",
+	}
+	if !promptMatchesOldSeededDefault(cur, oldMarkers, newMarkers) || s.promptCurrentVersionOperatorEdited(a.ID) {
+		log.Printf("[prompts] worker prompt is customized or already upgraded; preserving it (skipping default reset)")
 		return
 	}
 	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {

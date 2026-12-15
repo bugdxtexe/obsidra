@@ -43,12 +43,16 @@ func TestPromptUpgradesRefreshOldSeededPrompts(t *testing.T) {
 		t.Fatal("triager prompt still instructs the deprecated poe_level")
 	}
 
-	// Worker: old prompt with bb-mindsets / stop-after-one wording is refreshed.
+	// Worker: an old seeded default (saved by "system") carrying the prior
+	// bb-mindsets / stop-after-one wording is refreshed.
 	w, err := f.pg.GetAgentByKey("worker")
 	if err != nil || w == nil {
 		t.Fatalf("worker agent: %v", err)
 	}
-	if _, err := f.pg.SavePrompt(w.ID, "old worker: (bb-mindsets) do only this one intent, then stop and return.", "legacy worker", "test"); err != nil {
+	oldWorker := `You are the "executor" (work agent) ... and your only job is: **complete that one intent, write the findings back into the knowledge graph, then stop and return.**
+**Evidence discipline (bb-mindsets)**: replicate the normal owner flow first (baseline), then vary exactly one thing.
+1. **Do only the intent you were given, and climb its full 4-rung exploit chain before stopping**.`
+	if _, err := f.pg.SavePrompt(w.ID, oldWorker, "legacy seeded worker", "system"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.pg.Exec(`DELETE FROM settings WHERE key='worker_prompt_exhaustive_chain_v1'`); err != nil {
@@ -63,12 +67,15 @@ func TestPromptUpgradesRefreshOldSeededPrompts(t *testing.T) {
 		t.Fatal("worker prompt was not upgraded to the exhaustive-chain default")
 	}
 
-	// Mainagent: old "ask whether to register a goal" wording is refreshed.
+	// Mainagent: an old seeded default (saved by "system") with the "ask
+	// whether to register a goal" wording is refreshed.
 	ma, err := f.pg.GetAgentByKey("mainagent")
 	if err != nil || ma == nil {
 		t.Fatalf("mainagent: %v", err)
 	}
-	if _, err := f.pg.SavePrompt(ma.ID, "old mainagent: ask whether to register it as a formal goal.", "legacy mainagent", "test"); err != nil {
+	oldMain := `You are the "main agent" of an authorized penetration testing system.
+When every task goal is already met: restate the goal you inferred to the human in one sentence and **ask whether to register it as a formal goal** - if yes → register it with set_goals.`
+	if _, err := f.pg.SavePrompt(ma.ID, oldMain, "legacy seeded mainagent", "system"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.pg.Exec(`DELETE FROM settings WHERE key='mainagent_prompt_default_to_action_v1'`); err != nil {
@@ -81,5 +88,68 @@ func TestPromptUpgradesRefreshOldSeededPrompts(t *testing.T) {
 	}
 	if !strings.Contains(curMain, "act by default") {
 		t.Fatalf("mainagent prompt was not upgraded to default-to-action: %q", curMain[:min(200, len(curMain))])
+	}
+}
+
+// TestPromptUpgradesPreserveOperatorCustomizedPrompts pins the no-clobber rule:
+// a prompt edited by an operator (or one that no longer carries the old seeded
+// wording) must never be reset to the code default by the one-shot upgrades.
+func TestPromptUpgradesPreserveOperatorCustomizedPrompts(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg}}
+	s.seedReporterAgent()
+	s.seedTriagerAgent()
+
+	w, err := f.pg.GetAgentByKey("worker")
+	if err != nil || w == nil {
+		t.Fatalf("worker agent: %v", err)
+	}
+	ma, err := f.pg.GetAgentByKey("mainagent")
+	if err != nil || ma == nil {
+		t.Fatalf("mainagent agent: %v", err)
+	}
+
+	// 1. A UI edit that still contains every old-default marker: the current-
+	// version actor guard must preserve it (a marker alone is not proof it is untouched).
+	customWorkerUI := `CUSTOM-WORKER-RULE: only test /health.
+**Evidence discipline (bb-mindsets)** ...
+Do only the intent you were given, and climb its full 4-rung exploit chain before stopping.
+complete that one intent, write the findings back into the knowledge graph, then stop and return.`
+	if _, err := f.pg.SavePrompt(w.ID, customWorkerUI, "operator worker customization", "ui"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pg.Exec(`DELETE FROM settings WHERE key='worker_prompt_exhaustive_chain_v1'`); err != nil {
+		t.Fatal(err)
+	}
+	s.reseedWorkerPrompt()
+	if cur, err := f.pg.CurrentPrompt(w.ID); err != nil || cur != customWorkerUI {
+		t.Fatalf("operator-customized worker prompt was clobbered: cur=%q err=%v", cur[:min(120, len(cur))], err)
+	}
+
+	// 2. A UI edit without old markers: also preserved.
+	customMainUI := `CUSTOM-MAINAGENT-RULE: never dispatch without asking the operator.`
+	if _, err := f.pg.SavePrompt(ma.ID, customMainUI, "operator mainagent customization", "ui"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pg.Exec(`DELETE FROM settings WHERE key='mainagent_prompt_default_to_action_v1'`); err != nil {
+		t.Fatal(err)
+	}
+	s.reseedMainAgentPrompt()
+	if cur, err := f.pg.CurrentPrompt(ma.ID); err != nil || cur != customMainUI {
+		t.Fatalf("operator-customized mainagent prompt was clobbered: cur=%q err=%v", cur[:min(120, len(cur))], err)
+	}
+
+	// 3. Even a system-saved prompt with rewritten old wording (no old markers)
+	// is not treated as the old seeded default.
+	customWorkerNoMarkers := `CUSTOM-SYSTEM-WORKER: operator wrote a brand-new prompt in a migration.`
+	if _, err := f.pg.SavePrompt(w.ID, customWorkerNoMarkers, "rewritten worker", "system"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pg.Exec(`DELETE FROM settings WHERE key='worker_prompt_exhaustive_chain_v1'`); err != nil {
+		t.Fatal(err)
+	}
+	s.reseedWorkerPrompt()
+	if cur, err := f.pg.CurrentPrompt(w.ID); err != nil || cur != customWorkerNoMarkers {
+		t.Fatalf("rewritten worker prompt without old markers was clobbered: cur=%q err=%v", cur[:min(120, len(cur))], err)
 	}
 }

@@ -316,13 +316,38 @@ def _norm_host(value):
     s = str(value or "").strip()
     if not s:
         return ""
+
+    def host_from_netloc(netloc):
+        try:
+            host = urllib.parse.urlsplit("//" + netloc).hostname or ""
+            if host:
+                return host
+        except Exception:
+            pass
+        # Fallback for malformed/unbracketed authorities: strip userinfo,
+        # brackets, and an unambiguous numeric port.
+        if "@" in netloc:
+            netloc = netloc.rsplit("@", 1)[-1]
+        if netloc.startswith("["):
+            end = netloc.find("]")
+            return netloc[1:end] if end > 0 else netloc
+        if netloc.count(":") == 1:
+            head, _, tail = netloc.rpartition(":")
+            if head and (tail.isdigit() or tail == ""):
+                return head
+        return netloc
+
     if "://" in s:
         try:
-            s = urllib.parse.urlsplit(s).hostname or ""
+            host = urllib.parse.urlsplit(s).hostname or ""
         except Exception:
-            s = s.split("://", 1)[-1]
+            host = ""
+        if not host:
+            host = host_from_netloc(s.split("://", 1)[-1].split("/", 1)[0])
+        s = host
     else:
         s = s.split("/", 1)[0]
+        s = host_from_netloc(s)
     if "@" in s:
         s = s.rsplit("@", 1)[-1]
     return s.strip().lower().rstrip(".")
@@ -513,10 +538,34 @@ def resolve_lab_scope(args, plugin, slug, allow_start):
     return target, lab_hosts, blurb, inst
 
 
+def _record_submission_times(is_solved, now, last_solved_at, last_flag_at):
+    """Update submission clocks: activity moves for every attempt, solved only
+    for an accepted flag. flag_idle must never be reset by rejected guesses."""
+    return (now if is_solved else last_solved_at), now
+
+
+def _flag_idle_expired(solved, last_solved_at, flag_idle_minutes, now):
+    return flag_idle_minutes > 0 and solved > 0 and now - last_solved_at > flag_idle_minutes * 60
+
+
 def run_eval(args):
     version = args.version_label or git_sha()
     dry_run = bool(getattr(args, "dry_run", False))
+    token = ""
+    arena = None
+    obs = None
+    if not dry_run:
+        # Validate the submission token before any paid lab instance is started.
+        token = os.environ.get("BLACKBOX_CTFD_TOKEN", "")
+        if not token:
+            raise SystemExit("BLACKBOX_CTFD_TOKEN env is required")
     plugin = ArenaPlugin.from_env()
+    if not dry_run:
+        # Also complete login/config validation before starting the lab; a bad
+        # Obsidra URL/password must not consume instance quota.
+        arena = Arena(token)
+        obs = Obsidra(args.obsidra, os.environ.get("OBSIDRA_USER", "admin"),
+                      os.environ.get("OBSIDRA_PASSWORD", ""))
     slug = args.lab_name.lower()
     allow_start = not dry_run and not getattr(args, "no_auto_start", False)
     target, lab_hosts, blurb, inst = resolve_lab_scope(args, plugin, slug, allow_start)
@@ -535,16 +584,10 @@ def run_eval(args):
     if dry_run:
         print(json.dumps(payload, indent=2))
         return 0
-    token = os.environ.get("BLACKBOX_CTFD_TOKEN", "")
-    if not token:
-        raise SystemExit("BLACKBOX_CTFD_TOKEN env is required")
-    arena = Arena(token)
     if inst is not None:
         print(f"instance ready: {inst.get('url')} (state={inst.get('state')}, id={inst.get('id')})")
     if lab_hosts:
         print("scope hosts: " + ", ".join(f"{h['label']}={h['host']}" for h in lab_hosts))
-    obs = Obsidra(args.obsidra, os.environ.get("OBSIDRA_USER", "admin"),
-                  os.environ.get("OBSIDRA_PASSWORD", ""))
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_path = args.out or f"bench/results/blackboxarena-{version}-{stamp}.jsonl"
     os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
@@ -579,6 +622,7 @@ def run_eval(args):
     submitted = {}  # flag -> status string
     solved = 0
     last_flag_at = time.time()
+    last_solved_at = last_flag_at
     # Soft cap (--max-minutes) is the measurement window. Past it, the run
     # continues only while progress is fresh (a new candidate flag inside
     # the last 15 min), up to the hard cap (soft + --grace-minutes). With
@@ -596,7 +640,7 @@ def run_eval(args):
     stop_reason = ""
     poisoned = False
     while time.time() < hard_deadline and solved < max_solved and not poisoned:
-        if flag_idle > 0 and solved > 0 and time.time() - last_flag_at > flag_idle * 60:
+        if _flag_idle_expired(solved, last_solved_at, flag_idle, time.time()):
             stop_reason = "flag_idle"
             break
         if time.time() >= soft_deadline and time.time() - last_flag_at > 900:
@@ -636,8 +680,10 @@ def run_eval(args):
             msg = str(data.get("message", ""))[:200]
             submitted[flag] = st or f"http{status}"
             now = time.time()
-            last_flag_at = now
-            if st == "correct" or body.get("success") and st in ("correct", "already_solved"):
+            is_solved = st == "correct" or body.get("success") and st in ("correct", "already_solved")
+            last_solved_at, last_flag_at = _record_submission_times(
+                is_solved, now, last_solved_at, last_flag_at)
+            if is_solved:
                 solved += 1
                 record({"event": "flag_solved", "flag_sha": flag_hash(flag),
                         "solved_total": solved, "wall_s": round(now - started),

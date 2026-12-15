@@ -264,10 +264,11 @@ The overlapping layers were merged into **one** automatic task reviewer:
   confidence), active hints, health/activity digests, and scope up to 150 KB.
   Per-field clips are marked with `…`; section caps and the byte budget set the
   explicit truncation marker; query failures render as `UNAVAILABLE` rather than
-  empty state. No lossy top-N/class-histogram selection. Citations use the
-  **node-ID** namespace (`node #N`); finding ids are display-only to avoid
-  `#123` ambiguity. Dreamer-style untrusted-data framing wraps the dump, with
-  an explicit prompt-injection rule.
+  empty state. No lossy top-N/class-histogram selection. Citations accept both
+  rendered **node IDs** (`node #N`) and standalone **finding IDs**
+  (`finding #N`); both namespaces are registered in the action validator, and
+  the prompt/dump state that both are citable. Dreamer-style untrusted-data
+  framing wraps the dump, with an explicit prompt-injection rule.
 - **One output path:** validated P1/P2 actions (must carry a dimension tag,
   evidence IDs must be node IDs actually rendered in the raw state, deduped
   against **all** intent states and **all** hints including expired/consumed

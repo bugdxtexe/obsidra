@@ -356,15 +356,44 @@ func stealthLeaseOwner(taskRef string) string {
 	return "stealth-" + taskRef + "-" + hex.EncodeToString(b[:])
 }
 
+// stealthLeaseOwnerBase extracts the exact task ref embedded in one of this
+// server's stealth owners ("stealth-<taskRef>-<hex>"). The task ref can itself
+// contain hyphens, so the generated hex suffix is split from the RIGHT: an
+// owner generated for taskRef "abc-def" yields base "abc-def", never "abc".
+func stealthLeaseOwnerBase(leasedBy string) (string, bool) {
+	const prefix = "stealth-"
+	if !strings.HasPrefix(leasedBy, prefix) {
+		return "", false
+	}
+	rest := leasedBy[len(prefix):]
+	i := strings.LastIndexByte(rest, '-')
+	if i <= 0 || i == len(rest)-1 {
+		return "", false
+	}
+	base, suffix := rest[:i], rest[i+1:]
+	for _, r := range suffix {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f')) {
+			return "", false
+		}
+	}
+	return base, true
+}
+
 // stealthLeaseBelongsToTask matches both a plain task lease owner and the
 // per-run stealth owner "stealth-<taskRef>-<hex>", so a task reuses its own
 // connected pad instead of being refused by the task-scoped conflict check.
+// Matching compares the exact base task ref parsed from the right, so a short
+// task ref "abc" can never match another task's owner "stealth-abc-def-<hex>".
 func stealthLeaseBelongsToTask(leasedBy, taskRef string) bool {
 	leasedBy, taskRef = strings.TrimSpace(leasedBy), strings.TrimSpace(taskRef)
 	if leasedBy == "" || taskRef == "" {
 		return false
 	}
-	return leasedBy == taskRef || strings.HasPrefix(leasedBy, "stealth-"+taskRef+"-")
+	if leasedBy == taskRef {
+		return true
+	}
+	base, ok := stealthLeaseOwnerBase(leasedBy)
+	return ok && base == taskRef
 }
 
 func validateStealthBrowseURL(raw string) (string, error) {

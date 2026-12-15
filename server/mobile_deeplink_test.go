@@ -83,3 +83,21 @@ esac
 		t.Fatalf("component not passed to adb: %q", recorded)
 	}
 }
+
+// Tools must be returned by the runtime host-tool provider (orchestrationTools)
+// or ToolAugment drops them even when seeded/bound in the DB. This caught
+// mobile_deeplink_probe missing from the provider in the previous deploy.
+func TestHostToolsProvidersIncludeMobileTools(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg, dir: t.TempDir()}}
+	tools, _ := s.hostTools()
+	names := map[string]bool{}
+	for _, tool := range tools {
+		names[tool.Name()] = true
+	}
+	for _, want := range []string{mobilePipelineToolName, mobileDoctorToolName, mobileDeeplinkProbeToolName, mobileReverseToolName, MobileUIObserveToolName, MobileUIActionToolName} {
+		if !names[want] {
+			t.Fatalf("hostTools() missing %q (would be dropped despite DB binding); got %v", want, names)
+		}
+	}
+}

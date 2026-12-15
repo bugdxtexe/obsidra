@@ -55,15 +55,68 @@ func TestAnalyzeCapturesRoutePathPatternAndOwner(t *testing.T) {
 	if route.Scheme != "https" || route.Path != "/product/.*" {
 		t.Fatalf("pathPattern route not captured with a probe-usable Path: %+v", route)
 	}
-	if route.Component != "com.example.SplashActivity" || !route.AutoVerify {
+	if route.Component != "com.example.routes/com.example.SplashActivity" || !route.AutoVerify {
 		t.Fatalf("route owner/autoVerify lost: %+v", route)
 	}
-	if prefixRoute.Component != "com.example.SplashActivity" || !prefixRoute.AutoVerify {
+	if prefixRoute.Component != "com.example.routes/com.example.SplashActivity" || !prefixRoute.AutoVerify {
 		t.Fatalf("pathPrefix route owner/autoVerify lost: %+v", prefixRoute)
 	}
 	for _, c := range rep.ExportedComponents {
 		if c.Name == "com.example.InternalDeepLinkActivity" {
 			t.Fatalf("non-exported activity reported as exported: %+v", rep.ExportedComponents)
+		}
+	}
+}
+
+// Manifests almost always declare component names relative to the package
+// (".RelativeActivity"). The static output must qualify them into the flattened
+// "<package>/<class>" form mobile_deeplink_probe and `am start -n` accept;
+// otherwise the probe rejects the route owner handed to it.
+func TestAnalyzeQualifiesRelativeRouteOwnerForProbe(t *testing.T) {
+	manifest := `<?xml version="1.0" encoding="utf-8"?>
+<manifest package="com.example.routes">
+  <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36"/>
+  <application>
+    <activity android:name=".RelativeActivity" android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW"/>
+        <category android:name="android.intent.category.BROWSABLE"/>
+        <data android:scheme="https" android:host="relative.example.com" android:path="/open"/>
+      </intent-filter>
+    </activity>
+    <activity android:name="RelativeNoDot" android:exported="true">
+      <intent-filter>
+        <action android:name="android.intent.action.VIEW"/>
+        <category android:name="android.intent.category.BROWSABLE"/>
+        <data android:scheme="exampleapp" android:host="nodot"/>
+      </intent-filter>
+    </activity>
+  </application>
+</manifest>`
+	apk := buildTestZip(t, map[string][]byte{"AndroidManifest.xml": []byte(manifest)})
+	rep, err := AnalyzeArchive(apk, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]string{
+		"relative.example.com": "com.example.routes/com.example.routes.RelativeActivity",
+		"nodot":                "com.example.routes/com.example.routes.RelativeNoDot",
+	}
+	seen := map[string]bool{}
+	for _, dl := range rep.DeepLinks {
+		if w, ok := want[dl.Host]; ok {
+			if dl.Component != w {
+				t.Fatalf("relative route owner = %q, want qualified %q", dl.Component, w)
+			}
+			seen[dl.Host] = true
+		}
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("relative routes = %+v (seen %v), want both qualified", rep.DeepLinks, seen)
+	}
+	for _, c := range rep.ExportedComponents {
+		if c.Name == ".RelativeActivity" || c.Name == "RelativeNoDot" {
+			t.Fatalf("exported component kept unqualified manifest name: %+v", c)
 		}
 	}
 }

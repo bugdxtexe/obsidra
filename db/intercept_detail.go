@@ -38,6 +38,8 @@ type InterceptAudit struct {
 	RuleName         string                  `json:"rule_name,omitempty"`
 	ConfigDigest     string                  `json:"config_digest,omitempty"`
 	ProfileID        int64                   `json:"profile_id,omitempty"`
+	PolicyRevision   int64                   `json:"policy_revision,omitempty"`
+	PolicyDigest     string                  `json:"policy_digest,omitempty"`
 	ExecutionStatus  string                  `json:"execution_status"`
 	Output           string                  `json:"output,omitempty"`
 	OutputTruncated  bool                    `json:"output_truncated,omitempty"`

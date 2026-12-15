@@ -3221,3 +3221,27 @@ UPDATE exploration_nodes SET expires_at = COALESCE(updated_at, created_at) + int
 WHERE kind = 'hint' AND state = 'active' AND expires_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_exploration_hints_expiry
     ON exploration_nodes(exploration_id, kind, state, expires_at) WHERE kind = 'hint';
+
+-- Evidence reconciliation provenance (Biaz pending-evidence restore): the report
+-- may persist the hint node cited at filing time so a later read-only projection
+-- can recover refs the reporter forgot to copy, without mining prose or unlinked
+-- records. Nullable: pre-existing findings stay unlinked and restore nothing.
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS evidence_hint_node_id BIGINT;
+
+-- Per-task sealed guard policy history (Biaz guard sealing): every revision is
+-- write-once; the guard validates the snapshot digest before evaluating a call,
+-- and the same revision/digest is rendered into agent instructions and recorded
+-- on audit/approval decisions. Global rule edits bump guard_policy_revision and
+-- the next ensure seals a new revision for the task.
+CREATE TABLE IF NOT EXISTS task_guard_policy (
+    task_id         BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    revision        BIGINT NOT NULL,
+    global_revision BIGINT NOT NULL DEFAULT 0,
+    digest          TEXT NOT NULL,
+    snapshot        JSONB NOT NULL,
+    source          TEXT NOT NULL DEFAULT 'system_default',
+    sealed_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (task_id, revision)
+);
+CREATE INDEX IF NOT EXISTS idx_task_guard_policy_latest
+    ON task_guard_policy(task_id, revision DESC);

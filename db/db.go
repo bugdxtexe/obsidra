@@ -469,6 +469,7 @@ ON CONFLICT DO NOTHING`, r.kind, r.pattern, r.note); err != nil {
 			return fmt.Errorf("asset rule %q: %w", r.pattern, err)
 		}
 	}
+	d.bumpGuardPolicyRevision()
 	return d.SetSetting("asset_intercept_default_rules_v1", "done")
 }
 
@@ -830,6 +831,7 @@ ON CONFLICT DO NOTHING`,
 			return fmt.Errorf("rule %q: %w", r.name, err)
 		}
 	}
+	d.bumpGuardPolicyRevision()
 	return d.SetSetting("intercept_default_rules_v1", "done")
 }
 
@@ -879,6 +881,7 @@ ON CONFLICT DO NOTHING`,
 			return fmt.Errorf("rule %q: %w", r.name, err)
 		}
 	}
+	d.bumpGuardPolicyRevision()
 	return d.SetSetting("intercept_default_rules_v2", "done")
 }
 
@@ -922,6 +925,7 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 	); err != nil {
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
+	d.bumpGuardPolicyRevision()
 	return d.SetSetting("intercept_default_rules_v3", "done")
 }
 
@@ -939,6 +943,7 @@ WHERE name = '[builtin] delete-style endpoint path'
   AND pattern = $1`, deleteEndpointPathPatternV1, deleteEndpointPathPattern); err != nil {
 		return fmt.Errorf("update delete-style endpoint rule: %w", err)
 	}
+	d.bumpGuardPolicyRevision()
 	return d.SetSetting("intercept_default_rules_v5", "done")
 }
 
@@ -962,5 +967,6 @@ WHERE name = '[builtin] delete a critical system directory'
   AND pattern = $1`, deleteCriticalSystemDirPatternV1, deleteCriticalSystemDirPattern); err != nil {
 		return fmt.Errorf("update critical system dir rule: %w", err)
 	}
+	d.bumpGuardPolicyRevision()
 	return d.SetSetting("intercept_default_rules_v4", "done")
 }

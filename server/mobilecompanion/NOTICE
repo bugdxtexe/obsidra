@@ -1,0 +1,57 @@
+Third-party notice for the embedded Android device companion
+===========================================================
+
+Files in this directory (except this NOTICE and SOURCE.md) are copied
+verbatim from the Baiz (Biaz) project and are distributed under the GNU
+Affero General Public License v3.0 (AGPL-3.0):
+
+  Upstream:   https://github.com/Seren0721/Biaz
+  Commit:     472aa1fc006512c210073632669f7896a55e3e5f
+  Copyright:  Copyright (C) 2026 Baiz contributors
+  License:    AGPL-3.0 -- see LICENSE in this directory
+
+Copied verbatim (no modifications):
+
+  - baiz-device.apk   prebuilt Android companion APK, package com.baiz.capture
+                      versionCode 8 / versionName 2.3, 643,792 bytes,
+                      sha256 d7dec071be3d64f4404c18dbc03dab2842241d51937a81c633d38ac10e31fc27
+                      (upstream path: internal/companion/baiz-device.apk)
+  - bundle.json       upstream build manifest (protocol 2; capabilities capture/ui/apps;
+                      source_sha256 168fc7c40b64b633dbc5fe051e0742221158bf7e81858c4031f5885c26b57d66)
+  - LICENSE           AGPL-3.0
+  - THIRD_PARTY.md    upstream third-party notice for the vendored HTTP Toolkit stack
+  - source/           complete corresponding source for the prebuilt APK:
+                      source/android-capture/ (Java sources, AndroidManifest.xml,
+                      build.py, res/, vendor/ tech/httptoolkit userspace TCP/IP stack)
+                      source/web/public/brand/baize-cinnabar-c-v1.png (launcher icon
+                      used by build.py)
+
+The APK is the unmodified upstream prebuilt artifact. Its package name and
+user-visible labels still say "Baiz"/"com.baiz.capture"; a later Obsidra
+rebrand/rebuild (package rename, localized UI, any Java changes) must mark
+its modifications here and in the companion UI per AGPL-3.0 section 5.
+
+Vendored HTTP Toolkit stack
+---------------------------
+
+The IPv4 TCP/UDP userspace networking stack under source/android-capture/vendor/
+is derived from HTTP Toolkit for Android:
+
+  https://github.com/httptoolkit/httptoolkit-android
+  Pinned upstream commit: 53d7e356b1872d9ad20716113fc01b9388bdf4c3
+
+HTTP Toolkit is AGPL-3.0 licensed. Original AT&T ARO / ToyShark Apache-2.0
+copyright and license notices are retained in the vendored files. See
+THIRD_PARTY.md and source/android-capture/vendor/tech/httptoolkit/android/vpn/README.md.
+
+Modifications in the upstream Baiz copy (already present in the source tree,
+not made by Obsidra): removed compile-only nullability annotations, replaced
+debug logging with a local no-op logger, added task-authenticated local relay
+routing / selected-app capture; no Sentry, analytics, upstream UI, vendor
+remote service or automatic certificate modification.
+
+Obsidra's use: the host-side Go code embeds baiz-device.apk and bundle.json
+(server/mobile_companion.go) and installs the APK on test devices to run the
+companion VPN service and one-shot UiRunner. Obsidra does not redistribute
+separate source beyond this repository, which carries the complete
+corresponding source under server/mobilecompanion/source/.

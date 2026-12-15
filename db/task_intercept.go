@@ -77,7 +77,11 @@ INSERT INTO task_intercept_rules(task_id, enabled, action, kind, pattern, note)
 VALUES ($1,$2,$3,$4,$5,$6)
 RETURNING `+taskInterceptRuleCols,
 		taskID, enabled, normalizeRuleAction(action), kind, pattern, note)
-	return scanTaskInterceptRule(row)
+	r, err := scanTaskInterceptRule(row)
+	if err == nil {
+		s.db.bumpGuardPolicyRevision()
+	}
+	return r, err
 }
 
 // UpdateTaskInterceptRule replaces the editable fields of a task's rule (scoped
@@ -89,7 +93,11 @@ UPDATE task_intercept_rules
 WHERE id=$1 AND task_id=$2
 RETURNING `+taskInterceptRuleCols,
 		ruleID, taskID, enabled, normalizeRuleAction(action), kind, pattern, note)
-	return scanTaskInterceptRule(row)
+	r, err := scanTaskInterceptRule(row)
+	if err == nil {
+		s.db.bumpGuardPolicyRevision()
+	}
+	return r, err
 }
 
 // DeleteTaskInterceptRule removes a task's rule. Returns false if not found.
@@ -99,12 +107,18 @@ func (s *AssetStore) DeleteTaskInterceptRule(taskID, ruleID int64) (bool, error)
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		s.db.bumpGuardPolicyRevision()
+	}
 	return n > 0, nil
 }
 
 // ToggleTaskInterceptRule flips the enabled state of a task's rule.
 func (s *AssetStore) ToggleTaskInterceptRule(taskID, ruleID int64, enabled bool) error {
 	_, err := s.db.Exec(`UPDATE task_intercept_rules SET enabled=$3 WHERE id=$1 AND task_id=$2`, ruleID, taskID, enabled)
+	if err == nil {
+		s.db.bumpGuardPolicyRevision()
+	}
 	return err
 }
 

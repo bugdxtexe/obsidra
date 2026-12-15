@@ -100,3 +100,75 @@ remaining gap)**, hosted reverse queue (P1-7), evidence reconciliation (P1-8),
 guard sealing (P1-9), five-chapter report + DOCX (P1-10), verified app-store
 acquisition (P2-11), capability-research logic (P2-12), provider shims (P2-13),
 and remote mobile-MCP keyring login.
+
+## Status 2026-12-16 — P1 batch 2 (reverse queue, UiRunner, reconciliation, guard sealing)
+
+This pass implements the remaining P1 items except the VPN relay/lifecycle, plus
+a registration bug found while wiring: `mobile_deeplink_probe` was seeded and
+bound in the DB but missing from `orchestrationTools()`/`hostTools()`, so the
+host tool provider dropped it. It is now registered and covered by
+`TestHostToolsProvidersIncludeMobileTools`.
+
+- **P1-7 hosted reverse queue (`mobile_reverse`)**: new `mobilereverse/`
+  package + `server/mobile_reverse.go` + tests. Actions `index` (JVM-free full
+  DEX class→dex TSV), `decompile` (single class via `jadx --single-class` or
+  explicit `mode:"full"`; no selector defaults to `index`), `apktool`,
+  `manifest` (aapt xmltree), `signatures`, `native_strings`, `status`. Input-
+  addressed cache with SHA-256 verification, heavy/light lanes, 10m/2m bounded
+  jobs with process-group kill, detached execution (caller cancellation does
+  not kill a JVM), OOM/timeout → `partial`, crash recovery/retry attempts, and
+  cross-task single-producer coalescing. Batch Java helper and `dexdump` are
+  intentionally not ported. Registered in `orchestrationTools()`, seeded/bound
+  to `worker` + `mobile_pentest` with one-shot `mobile_reverse_ui_tools_v1`.
+- **P1-6 UiRunner + companion bundle (P1-5 prerequisite)**: `server/mobilecompanion/`
+  vendors the upstream Biaz APK (`com.baiz.capture`, sha256 `d7dec071…`) and
+  its AGPL source tree with NOTICE/SOURCE/provenance test; `server/mobile_ui.go`
+  implements `mobile_ui_observe` / `mobile_ui_action` via one-shot
+  `app_process ... com.baiz.capture.UiRunner`, with nonce/payload/size limits,
+  snapshot + node fingerprints, 60s TTL, 8-snapshot LRU, `request_id` HMAC
+  dedupe (never replay), screenshot/hierarchy evidence under
+  `evidence/device-ui/`, and per-serial locking. Companion install/verify is
+  idempotent and non-destructive. `internal/mobilevpn/` adds the pure
+  `BAIZ-TCP`/`BAIZ-EVENT` parser for the next VPN relay step. **VPN capture
+  relay/listener, VPN consent/appop lifecycle, compose/device-agent relay port
+  and `mobile_ensure_device(vpn_capture)` are NOT implemented in this pass**;
+  apps that ignore `http_proxy` still require the follow-up VPN work. Agent
+  prompt/skill/handoff explicitly say so and direct UI/Frida/logcat evidence.
+- **P1-8 evidence reconciliation**: `findings.evidence_hint_node_id` persists
+  the hint cited at `report_finding`; `db.FindingEvidenceProvenance` reads only
+  explicit provenance (recorded hint node's structured refs + capability facts
+  whose `proving_ids` cite the finding node + existing bindings);
+  `evidence/reconcile.go` deterministically restores only unique,
+  role-consistent refs still present in traffic, strips missing/ambiguous refs
+  with disclosure, and is read-only (no binding, `evidence_version`, POE or
+  verification change). Exposed in `get_finding_traffic` (tool + HTTP) as
+  `reconciliation` (with stale-report and unreadable-bound-snapshot notes).
+  Not yet rendered into deliverable/export markdown or a dedicated triage bind
+  action.
+- **P1-9 guard sealing**: `intercept/policy.go` (+ `policy_build.go`) builds a
+  canonical, SHA-256-pinned `PolicySnapshot` of effective intercept rules,
+  enabled tools, judge config/prompt and asset rules; `db/guard_policy.go` +
+  `task_guard_policy` persist write-once revisions; every official
+  rule/tool/judge/asset/task-rule mutation bumps `guard_policy_revision`.
+  `EnsureTaskGuardPolicy` seals revision 1 lazily, live-follows content
+  changes with `live_update` revisions, and fails closed
+  (`ErrGuardPolicyMismatch`/`ErrGuardPolicyInvalid`) on direct DB tamper or a
+  tampered snapshot. Task guards validate/load the snapshot before evaluating
+  (`taskFromPG` wires the loader), decision audit JSON now carries
+  `policy_revision`/`policy_digest`, block messages carry `guard policy.vN`,
+  and worker/planner prompts render the revision + full digest + rule/judge/
+  asset summary. `guard_policy_revision`-less pre-deploy tasks seal lazily as
+  revision 1. Not in this pass: audit-chain v2 hash binding, a
+  `/guard-policy` API/reseal endpoint, or asset-gate enforcement from the
+  sealed snapshot (asset rules are covered by the digest/prompt only).
+- **Schema version 60**: `findings.evidence_hint_node_id` + `task_guard_policy`.
+- **Attribution**: root `NOTICE`, `skills/android-pentesting/NOTICE`, and
+  `server/mobilecompanion/NOTICE|SOURCE.md` record the Biaz AGPL provenance and
+  modifications.
+
+See `docs/biaz-p1-batch2.md` for the implementation map, test and deployment
+record. Remaining after this pass: VPN capture relay/lifecycle (P1-5), batch
+Java helper + dexdump (P1-7 stretch), reconciliation rendering in exports and
+triager bind action, audit-chain v2/guard-policy API, five-chapter report +
+DOCX (P1-10), verified app-store acquisition (P2-11), capability-research logic
+(P2-12), provider shims (P2-13), and remote mobile-MCP keyring login.

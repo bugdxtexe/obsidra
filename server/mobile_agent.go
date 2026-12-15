@@ -28,15 +28,29 @@ Do this now:
 1. Confirm the app and accounts are inside this task's authorized scope; if the handoff
    names anything out of scope, stop and say why.
 2. Resolve the artifact and the device (mobile_list_available_devices; pass the device
-   id explicitly on every device tool). Call mobile_doctor for capture wiring and the
-   exported Frida hook paths (frida_hooks); request bootstrap_frida=true when you need
-   instrumentation.
+   id explicitly on every device tool). Call mobile_doctor for the capture block
+   ('expected' config vs live 'observed' adb reverse/http_proxy and
+   'agent_reported.proxy_relay') and the exported Frida hook paths (frida_hooks);
+   'expected' alone is configuration, not verification. Request
+   bootstrap_frida=true when you need instrumentation.
 3. Static pass, then runtime confirmation of the objective on the device (frida/objection
    only where the skill calls for it): use mobile_deeplink_probe for a statically found
    route and the exported hook scripts under /app/data/mobile/frida-scripts/ for pinning
-   or observation; verify capture wiring via mobile_doctor.capture (cloud reverse target
-   is the device-agent relay on 9088, forwarding to the host-published recorder at
-   172.17.0.1:9088). Static-only is not confirmed.
+   or observation; verify capture wiring via mobile_doctor.capture: check
+   'observed.devices[<serial>].reverse_ok'/'http_proxy_ok' and
+   'agent_reported.proxy_relay.running' (the cloud reverse target is the
+   device-agent relay at recorder_host_port, default 9088, forwarding to the
+   host-published recorder on the relay's upstream/device-agent gateway — the
+   bridge IP is not hardcoded and may be overridden with
+   OBSIDRA_MOBILE_PROXY_UPSTREAM). Static-only is not confirmed.
+   Prefer mobile_reverse for the static pass (index → targeted decompile, cached; apktool/
+   manifest/signatures/native_strings) instead of ad-hoc jadx. For UI steps use
+   mobile_ui_observe/mobile_ui_action when mobile MCP/uiautomator is unreliable; an
+   uncertain UI outcome is re-observed, never replayed. Every action except
+   launch/open_url needs the latest snapshot_id; observe returns node rows whose 'id'
+   you pass as 'node_id'; the driver does not snapshot-fingerprint-gate back/enter, so
+   re-observe if the screen may have changed. Apps ignoring http_proxy are not
+   covered by VPN capture in this build — do not claim their traffic was captured.
 4. For every confirmed issue, file a complete brief with
    add_task_hint(task_id=<the task header's id>, hint=<brief>) — vulnclass,
    severity, one-line name, real evidence and the exact reproduction. A hint is
@@ -62,6 +76,7 @@ var mobilePentestTools = []string{
 	"list_findings", "list_assets",
 	"list_task_findings", "get_task_graph", "get_task_node_detail",
 	"mobile_deeplink_probe",
+	"mobile_reverse", "mobile_ui_observe", "mobile_ui_action",
 	"request_operator_otp", "mobile_sms_read",
 	"get_task_worker_trace", "list_task_worker_traces", "search_task_worker_traces",
 }
@@ -387,6 +402,7 @@ func (s *Server) seedMobilePentestAgent() {
 	s.upgradeMobilePentestHintBrief()
 	s.upgradeMobilePentestAPI()
 	s.upgradeMobilePentestBiazP1()
+	s.upgradeMobilePentestReverseUI()
 	const flag = "mobile_pentest_agent_seed_v1"
 	if v, _, _ := pg.GetSetting(flag); v == "true" {
 		return
@@ -471,6 +487,34 @@ func (s *Server) upgradeMobilePentestBiazP1() {
 				return
 			}
 			log.Printf("[mobile] upgraded the mobile-pentest prompt with Biaz P1 static-to-dynamic tools")
+		}
+	}
+	_ = pg.SetSetting(flag, "true")
+}
+
+// upgradeMobilePentestReverseUI teaches an already-seeded mobile agent about
+// the Biaz P1 reverse queue and UiRunner tools. Only the untouched default
+// prompt is rewritten; tool bindings are added by seedMobileAnalysisTools'
+// one-shot flag as well, so the tools stay callable even if the prompt was
+// customized by the operator.
+func (s *Server) upgradeMobilePentestReverseUI() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "mobile_pentest_reverse_ui_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	pg := s.m.pg
+	if a, err := pg.GetAgentByKey(mobilePentestAgentKey); err == nil && a != nil {
+		if cur, err := pg.CurrentPrompt(a.ID); err == nil &&
+			strings.Contains(cur, "mobile_deeplink_probe") &&
+			!strings.Contains(cur, "mobile_reverse") {
+			if _, err := pg.SavePrompt(a.ID, agent.MobilePentestDefaultPrompt, "mobile lane: Biaz P1 reverse queue + UiRunner tools (mobile_reverse, mobile_ui_observe/action)", "system"); err != nil {
+				log.Printf("[mobile] upgrading the mobile-pentest prompt for reverse/UI tools: %v", err)
+				return
+			}
+			log.Printf("[mobile] upgraded the mobile-pentest prompt with reverse queue + UiRunner tools")
 		}
 	}
 	_ = pg.SetSetting(flag, "true")

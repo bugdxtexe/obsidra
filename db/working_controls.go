@@ -2,9 +2,11 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"regexp"
 	"strconv"
 	"strings"
@@ -69,6 +71,46 @@ var (
 	workingControlSecretRE = regexp.MustCompile(`(?i)(bbctf\{|flag\{|ctf\{|\b[0-9a-f]{32,}\b|(?:password|passwd|secret|api[_-]?key)\s*[:=]\s*\S|bearer\s+[a-z0-9._-]{8,})`)
 )
 
+// NormalizeWorkingControlHost validates and canonicalizes a working-control host
+// (or the root-domain hint used for recall). Only DNS hostnames and IP literals
+// are accepted: query parameters that reach host-keyed lookups must not be able
+// to smuggle LIKE wildcards (%, _) or path/URL fragments into the memory query.
+func NormalizeWorkingControlHost(raw string) (string, error) {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+	if h == "" || len(h) > 253 {
+		return "", errors.New("working_control: valid host is required")
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return h, nil
+	}
+	if strings.ContainsAny(h, " \t\r\n/\\:@?#%*[]") {
+		return "", fmt.Errorf("working_control: host %q is not a hostname", raw)
+	}
+	labels := strings.Split(h, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return "", fmt.Errorf("working_control: host %q has an invalid label", raw)
+		}
+		if label[0] == '-' || label[len(label)-1] == '-' {
+			return "", fmt.Errorf("working_control: host %q has a hyphen at a label edge", raw)
+		}
+		for i := 0; i < len(label); i++ {
+			ch := label[i]
+			if !(ch >= 'a' && ch <= 'z') && !(ch >= '0' && ch <= '9') && ch != '-' {
+				return "", fmt.Errorf("working_control: host %q contains an invalid hostname character", raw)
+			}
+		}
+	}
+	return h, nil
+}
+
+// escapeWorkingControlLike escapes LIKE metacharacters for literal suffix
+// matching with ESCAPE '\'. Inputs are validated by NormalizeWorkingControlHost
+// first; this is the belt-and-braces layer for legacy rows and future callers.
+func escapeWorkingControlLike(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
 // ParseWorkingControlRef splits a recorded-row pointer ("activity:772062",
 // "finding:270", "node:24000", "receipt:7", "exchange:1700-0001"). Numeric
 // table refs must be positive integers; traffic exchange IDs are opaque
@@ -109,10 +151,11 @@ func ParseWorkingControlRef(ref string) (kind string, id int64, ok bool) {
 // single-line atomic statement, no expected outcome, or no machine-checkable
 // contradiction trigger fails closed.
 func ValidateWorkingControl(c WorkingControl) error {
-	c.Host = strings.ToLower(strings.TrimSpace(c.Host))
-	if c.Host == "" || len(c.Host) > 253 || strings.ContainsAny(c.Host, " \t\r\n/") {
-		return errors.New("working_control: valid host is required")
+	host, err := NormalizeWorkingControlHost(c.Host)
+	if err != nil {
+		return err
 	}
+	c.Host = host
 	if !workingControlNameRE.MatchString(strings.TrimSpace(c.Name)) {
 		return errors.New("working_control: name must match [a-z0-9][a-z0-9_.-]{0,79}")
 	}
@@ -229,34 +272,161 @@ func EvaluateWorkingControlContradiction(c WorkingControl, obs ObservedExchangeS
 	return false, ""
 }
 
+// WorkingControlVerifyScope is the task/host/recipe context carried in the
+// context passed to VerifyWorkingControlRef. Verification fails closed when no
+// scope is attached: an unscoped existence check let an agent cite any row in
+// any task as "evidence" for a working control.
+type WorkingControlVerifyScope struct {
+	TaskID int64
+	Host   string
+	Recipe WorkingControlRecipe
+}
+
+type workingControlVerifyScopeKey struct{}
+
+// WithWorkingControlVerifyScope attaches the current task/host/recipe to ctx
+// for VerifyWorkingControlRef.
+func WithWorkingControlVerifyScope(ctx context.Context, scope WorkingControlVerifyScope) context.Context {
+	return context.WithValue(ctx, workingControlVerifyScopeKey{}, scope)
+}
+
+// WorkingControlVerifyScopeFromContext returns the scope attached by
+// WithWorkingControlVerifyScope.
+func WorkingControlVerifyScopeFromContext(ctx context.Context) (WorkingControlVerifyScope, bool) {
+	scope, ok := ctx.Value(workingControlVerifyScopeKey{}).(WorkingControlVerifyScope)
+	return scope, ok
+}
+
 // VerifyWorkingControlRef confirms that a non-exchange evidence pointer names
-// a recorded row. exchange pointers are verified against the traffic store by
-// the caller (the DB package does not own the traffic SQLite handle).
+// a recorded row belonging to the current task whose content matches the
+// control's host/method/path recipe. exchange pointers are verified against
+// the traffic store by the caller (the DB package does not own the traffic
+// SQLite handle). Callers MUST pass a context from
+// WithWorkingControlVerifyScope; without a task id the check fails closed.
 func (d *DB) VerifyWorkingControlRef(ctx context.Context, ref string) (bool, error) {
+	scope, ok := WorkingControlVerifyScopeFromContext(ctx)
+	if !ok || scope.TaskID <= 0 {
+		return false, nil
+	}
+	return d.verifyWorkingControlRefScoped(ctx, scope, ref)
+}
+
+func (d *DB) verifyWorkingControlRefScoped(ctx context.Context, scope WorkingControlVerifyScope, ref string) (bool, error) {
 	kind, id, ok := ParseWorkingControlRef(ref)
 	if !ok {
 		return false, nil
 	}
-	var query string
-	switch kind {
-	case "activity":
-		query = `SELECT EXISTS(SELECT 1 FROM activity WHERE id=$1)`
-	case "finding":
-		query = `SELECT EXISTS(SELECT 1 FROM findings WHERE id=$1)`
-	case "node":
-		query = `SELECT EXISTS(SELECT 1 FROM exploration_nodes WHERE id=$1)`
-	case "receipt":
-		query = `SELECT EXISTS(SELECT 1 FROM finding_receipts WHERE id=$1)`
-	case "exchange":
-		return false, nil // traffic store verifier owns this scheme
-	default:
-		return false, nil
+	if kind == "exchange" {
+		return false, nil // traffic store verifier + URL scope owns this scheme
 	}
-	var exists bool
-	if err := d.QueryRowContext(ctx, query, id).Scan(&exists); err != nil {
+	text, found, err := d.workingControlRefText(ctx, scope.TaskID, kind, id)
+	if err != nil || !found {
 		return false, err
 	}
-	return exists, nil
+	host, err := NormalizeWorkingControlHost(scope.Host)
+	if err != nil {
+		return false, nil
+	}
+	return WorkingControlEvidenceMatches(host, scope.Recipe, text), nil
+}
+
+// workingControlRefText loads the searchable content of one evidence row, but
+// only when the row belongs to taskID. Activities are limited to observation
+// rows (tool_use/tool_result/text/result): usage/thinking/generating/round
+// bookkeeping can never be control evidence.
+func (d *DB) workingControlRefText(ctx context.Context, taskID int64, kind string, id int64) (string, bool, error) {
+	var (
+		text string
+		err  error
+	)
+	switch kind {
+	case "activity":
+		err = d.QueryRowContext(ctx, `
+SELECT COALESCE(a.tool,'') || E'\n' || COALESCE(a.summary,'') || E'\n' || COALESCE(a.detail,'')
+FROM activity a
+JOIN tasks t ON t.exploration_id = a.exploration_id
+WHERE a.id=$1 AND t.id=$2 AND t.deleted_at IS NULL
+  AND COALESCE(a.kind,'') IN ('tool_use','tool_result','text','result')`, id, taskID).Scan(&text)
+	case "finding":
+		err = d.QueryRowContext(ctx, `
+SELECT COALESCE(vulnclass,'') || E'\n' || COALESCE(name,'') || E'\n' || COALESCE(summary,'') || E'\n' ||
+       COALESCE(evidence,'') || E'\n' || COALESCE(description,'') || E'\n' || COALESCE(report,'')
+FROM findings WHERE id=$1 AND task_id=$2`, id, taskID).Scan(&text)
+	case "node":
+		err = d.QueryRowContext(ctx, `
+SELECT COALESCE(en.payload::text,'')
+FROM exploration_nodes en
+JOIN tasks t ON t.exploration_id = en.exploration_id
+WHERE en.id=$1 AND t.id=$2 AND t.deleted_at IS NULL
+  AND COALESCE(en.kind,'') IN ('fact','finding')`, id, taskID).Scan(&text)
+	case "receipt":
+		err = d.QueryRowContext(ctx, `
+SELECT COALESCE(r.artifact_url,'') || E'\n' || COALESCE(r.command,'') || E'\n' ||
+       COALESCE(r.expected,'') || E'\n' || COALESCE(r.output_excerpt,'')
+FROM finding_receipts r
+JOIN findings f ON f.id = r.finding_id
+WHERE r.id=$1 AND f.task_id=$2`, id, taskID).Scan(&text)
+	default:
+		return "", false, nil
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return text, true, nil
+}
+
+// WorkingControlEvidenceMatches checks the evidence content against the
+// control's declared host/method/path recipe (each only when present). The host
+// is matched as a DNS token so "example.com" cannot match inside
+// "notexample.com" or "example.com.evil"; a subdomain prefix is allowed because
+// controls stored for a root domain also apply to its subtree.
+func WorkingControlEvidenceMatches(host string, r WorkingControlRecipe, text string) bool {
+	host, err := NormalizeWorkingControlHost(host)
+	if err != nil || text == "" {
+		return false
+	}
+	low := strings.ToLower(text)
+	if !workingControlHostTokenPresent(low, host) {
+		return false
+	}
+	if method := strings.ToUpper(strings.TrimSpace(r.Method)); method != "" {
+		if !strings.Contains(strings.ToUpper(text), method) {
+			return false
+		}
+	}
+	if path := strings.TrimSpace(r.PathPrefix); path != "" && !strings.Contains(text, path) {
+		return false
+	}
+	return true
+}
+
+func workingControlHostTokenPresent(lowText, host string) bool {
+	isHostChar := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+	}
+	start := 0
+	for {
+		i := strings.Index(lowText[start:], host)
+		if i < 0 {
+			return false
+		}
+		i += start
+		beforeOK := i == 0 || !isHostChar(lowText[i-1])
+		after := i + len(host)
+		afterOK := after >= len(lowText) || !isHostChar(lowText[after])
+		// Reject a hostname suffix ("example.com.evil") while allowing a
+		// subdomain prefix ("api.example.com").
+		if afterOK && after < len(lowText) && lowText[after] == '.' {
+			afterOK = false
+		}
+		if beforeOK && afterOK {
+			return true
+		}
+		start = i + 1
+	}
 }
 
 // UpsertWorkingControl records (or re-confirms) a working control. A repeat
@@ -267,7 +437,7 @@ func (d *DB) UpsertWorkingControl(ctx context.Context, c WorkingControl) (Workin
 	if err := ValidateWorkingControl(c); err != nil {
 		return WorkingControl{}, err
 	}
-	c.Host = strings.ToLower(strings.TrimSpace(c.Host))
+	c.Host, _ = NormalizeWorkingControlHost(c.Host)
 	c.Name = strings.ToLower(strings.TrimSpace(c.Name))
 	c.Line = strings.TrimSpace(c.Line)
 	c.Recipe.Action = strings.TrimSpace(c.Recipe.Action)
@@ -355,8 +525,20 @@ func scanWorkingControl(scanner interface{ Scan(...any) error }) (WorkingControl
 // host may match rows stored for that exact host or subdomains of it; root
 // additionally matches sibling hosts under the same root domain.
 func (d *DB) ListActiveWorkingControls(ctx context.Context, host, root string, limit int) ([]WorkingControl, error) {
-	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	root = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(root), "."))
+	if host != "" {
+		h, err := NormalizeWorkingControlHost(host)
+		if err != nil {
+			return nil, fmt.Errorf("working_controls: host: %w", err)
+		}
+		host = h
+	}
+	if root != "" {
+		r, err := NormalizeWorkingControlHost(root)
+		if err != nil {
+			return nil, fmt.Errorf("working_controls: root domain: %w", err)
+		}
+		root = r
+	}
 	if host == "" && root == "" {
 		return nil, errors.New("working_controls: host or root domain is required")
 	}
@@ -366,10 +548,10 @@ func (d *DB) ListActiveWorkingControls(ctx context.Context, host, root string, l
 	rows, err := d.QueryContext(ctx, `
 SELECT `+workingControlCols+` FROM working_controls
 WHERE status='active' AND expires_at > now()
-  AND (($1<>'' AND (host=$1 OR host LIKE '%.'||$1))
-    OR ($2<>'' AND (host=$2 OR host LIKE '%.'||$2)))
+  AND (($1<>'' AND (host=$1 OR host LIKE '%.'||$3 ESCAPE '\'))
+    OR ($2<>'' AND (host=$2 OR host LIKE '%.'||$4 ESCAPE '\')))
 ORDER BY CASE WHEN host=$1 THEN 0 ELSE 1 END, last_confirmed_at DESC, id DESC
-LIMIT $3`, host, root, limit)
+LIMIT $5`, host, root, escapeWorkingControlLike(host), escapeWorkingControlLike(root), limit)
 	if err != nil {
 		return nil, err
 	}

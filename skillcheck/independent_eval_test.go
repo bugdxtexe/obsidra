@@ -12,30 +12,29 @@ import (
 // frontmatter. They are deliberately kept out of the routing-probe table: if the
 // library only routes to description-derived phrasings, this set shows it.
 //
-// They cover the retained post-prune corpus (methodology, recon, prioritization,
-// evidence and platform-tool skills). The removed per-class playbooks (idor, xss,
-// ssrf, …) are intentionally no longer targets: e7599cd replaced them with the
-// methodology/router surface, so class-specific lookup is expected to return the
-// relevant methodology/evidence skill instead.
+// They cover retained post-prune skills that are NOT already targets of the
+// routing-probe table, with wording a hunter would use rather than frontmatter
+// keywords. The removed per-class playbooks (idor, xss, ssrf, …) are intentionally
+// no longer targets: e7599cd replaced them with the methodology/router surface.
 var independentTasks = []struct {
 	task string
 	want string
 }{
-	{"an old API version still answers; is it drifting from the current one?", "retired-endpoint-drift"},
-	{"how do I turn a recorded request into a replayable client for fuzzing?", "traffic-to-client"},
-	{"command injection is blind and the response is empty; how do I prove it fired?", "blind-evidence-and-exfil"},
-	{"the CDN hides the real server; how do I find the origin IP?", "origin-ip-discovery"},
-	{"drive a logged-in browser and save screenshots as evidence", "browser-session"},
-	{"I need a throwaway inbox to receive a signup verification link", "obsidra-test-account"},
-	{"what evidence actually proves this vulnerability class?", "class-evidence-gate"},
-	{"review the authorization predicate for default-state bypasses", "authorization-semantics-review"},
-	{"a proxy and backend disagree on request framing; can I poison the response queue?", "http-desync-and-cache"},
-	{"bypass a voice OTP by intercepting the voicemail", "voice-otp-bypass"},
-	{"turn this public writeup into a test for my target", "disclosure-to-technique"},
-	{"which asset should I spend my remaining time on?", "asset-prioritization"},
-	{"pull an Android APK apart and find its hidden endpoints", "mobile-app-reversing"},
-	{"map the AI feature surface of this SaaS app before testing", "ai-saas"},
-	{"the tool my AI agent calls has more authority than the caller", "agent-tool-abuse"},
+	{"prove an exposed MCP server grants tools or data beyond the caller's intent", "mcp-misconfig"},
+	{"the API verifies an HMAC over every request; can I replay or tamper with a signed call?", "request-signing-replay"},
+	{"the UI hides the admin button, but does the backend enforce the same authorization gate?", "frontend-backend-parity"},
+	{"can a workflow jump straight from draft to approved by editing its state field?", "state-machine-traversal"},
+	{"both simultaneous withdrawals pass the balance check - is there a race on the ledger?", "race-conditions-methodology"},
+	{"derive conservation and monotonicity invariants from the source ledger code and probe mutating endpoints", "invariant-extraction"},
+	{"a vendor patched an auth check; diff pre- and post-fix builds and sweep sibling deployments for the same gap", "differential-archaeology"},
+	{"find publicly readable S3, GCS and Azure buckets owned by this company", "recon-cloud-storage"},
+	{"search GitHub, GitLab and pastes for leaked secrets and internal hostnames", "recon-code-leaks"},
+	{"probe virtual hosts with Host and SNI variants against a baseline to find hidden vhosts", "recon-vhost-fuzzing"},
+	{"check whether the login endpoint actually has rate limiting and audit logging", "negative-testing"},
+	{"after a long hunt, what did we miss across coverage, identity and evidence quality?", "what-did-imiss"},
+	{"quantify the business impact of this access-control bug for the report", "proof-of-impact"},
+	{"draft the report for this finding using the YesWeHack description, discovery, PoC, exploitation and impact shape", "finding-report-writing"},
+	{"turn this public writeup into root cause, preconditions, payload, control and the unproven boundary", "report-deconstruction"},
 }
 
 // TestIndependentRoutingEval measures discovery on language the library did not author.
@@ -88,5 +87,20 @@ func TestIndependentRoutingEval(t *testing.T) {
 	}
 	if top1*100 < len(independentTasks)*40 {
 		t.Errorf("independent top-1 recall %d/%d is below the 40 percent floor", top1, len(independentTasks))
+	}
+}
+
+// The independent set only measures transfer to language/skills outside the
+// routing-probe table; reusing a routing target would make the two tests
+// depend on the same evidence and hide routing regressions.
+func TestIndependentEvalTargetsStayOutsideRoutingProbes(t *testing.T) {
+	routed := map[string]bool{}
+	for _, probe := range routingProbes {
+		routed[probe.want] = true
+	}
+	for _, task := range independentTasks {
+		if routed[task.want] {
+			t.Errorf("independent task %q reuses routing-probe target %q", task.task, task.want)
+		}
 	}
 }

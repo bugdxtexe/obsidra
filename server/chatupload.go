@@ -14,10 +14,21 @@ import (
 	"time"
 
 	"obsidra/db"
+	"obsidra/netguard"
 )
 
 // maxChatUpload caps a single chat-attachment upload request (memory + spill).
 const maxChatUpload = 512 << 20 // 512 MiB (261 MiB APKs are routine for mobile tests)
+
+// chatUploadCheckURL and chatUploadDialContext are package seams around netguard
+// (overridden by tests that need to reach an httptest loopback server). Production
+// uses the deterministic egress guard: URL checks before the request, again for
+// every redirect hop, and a validating dialer that closes the DNS-rebinding gap.
+var (
+	chatUploadCheckURL     = netguard.CheckURL
+	chatUploadDialContext  = netguard.ValidatingDialContext(nil)
+	chatUploadRedirectHops = 5
+)
 
 // safeChatID guards the {id} path segment against traversal — task ids are numeric,
 // session ids are alnum/_/- ; anything with "/" or ".." is rejected.
@@ -165,27 +176,61 @@ func uploadBaseName(raw string) string {
 	return name
 }
 
-// copyAttachmentFromPath copies a regular file inside dataDir into uploadDir.
-func copyAttachmentFromPath(dataDir, uploadDir, rawPath string, limit int64) (string, int64, error) {
-	clean := filepath.Clean(rawPath)
+// chatImportRoot is the only server-side subtree copyAttachmentFromPath may read.
+// Keeping imports separate from the rest of the data dir means .keys, transcripts,
+// task/session workdirs, traffic, evidence and data/protected are never reachable
+// through the attachment-import endpoint even if the caller has a valid session.
+func chatImportRoot(dataDir string) string {
+	return filepath.Join(dataDir, "imports")
+}
+
+// resolveChatImportPath resolves a pasted absolute server path with symlinks
+// resolved, rejects anything whose real target is outside <dataDir>/imports, and
+// requires the real target itself to be a regular file.
+func resolveChatImportPath(dataDir, rawPath string) (string, error) {
+	clean := filepath.Clean(strings.TrimSpace(rawPath))
 	if !filepath.IsAbs(clean) {
-		return "", 0, fmt.Errorf("path must be an absolute server path (e.g. /app/data/imports/file.apk)")
+		return "", fmt.Errorf("path must be an absolute server path inside the Obsidra import directory (%s)", chatImportRoot(dataDir))
 	}
-	rel, err := filepath.Rel(dataDir, clean)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", 0, fmt.Errorf("path must be inside the Obsidra data directory (%s)", dataDir)
-	}
-	fi, err := os.Lstat(clean)
+	root, err := filepath.EvalSymlinks(chatImportRoot(dataDir))
 	if err != nil {
-		return "", 0, fmt.Errorf("cannot read server path: %v", err)
+		return "", fmt.Errorf("import directory %s is unavailable: %v", chatImportRoot(dataDir), err)
+	}
+	resolved, err := filepath.EvalSymlinks(clean)
+	if err != nil {
+		return "", fmt.Errorf("cannot read server path: %v", err)
+	}
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path must be inside the Obsidra import directory (%s)", chatImportRoot(dataDir))
+	}
+	if rel == "." {
+		return "", fmt.Errorf("server path is not a regular file")
+	}
+	fi, err := os.Lstat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("cannot read server path: %v", err)
 	}
 	if !fi.Mode().IsRegular() {
-		return "", 0, fmt.Errorf("server path is not a regular file")
+		return "", fmt.Errorf("server path is not a regular file")
+	}
+	return resolved, nil
+}
+
+// copyAttachmentFromPath copies a regular file inside <dataDir>/imports into uploadDir.
+func copyAttachmentFromPath(dataDir, uploadDir, rawPath string, limit int64) (string, int64, error) {
+	resolved, err := resolveChatImportPath(dataDir, rawPath)
+	if err != nil {
+		return "", 0, err
+	}
+	fi, err := os.Lstat(resolved)
+	if err != nil {
+		return "", 0, fmt.Errorf("cannot read server path: %v", err)
 	}
 	if fi.Size() > limit {
 		return "", 0, fmt.Errorf("file is %s; upload limit is %s", humanBytes(fi.Size()), humanBytes(limit))
 	}
-	name := uploadBaseName(clean)
+	name := uploadBaseName(resolved)
 	if name == "" {
 		return "", 0, fmt.Errorf("server path has no usable filename")
 	}
@@ -193,7 +238,7 @@ func copyAttachmentFromPath(dataDir, uploadDir, rawPath string, limit int64) (st
 		return "", 0, err
 	}
 	dest := uniqueUploadPath(uploadDir, name)
-	src, err := os.Open(clean)
+	src, err := os.Open(resolved)
 	if err != nil {
 		return "", 0, err
 	}
@@ -220,16 +265,40 @@ func copyAttachmentFromPath(dataDir, uploadDir, rawPath string, limit int64) (st
 }
 
 // downloadAttachmentFromURL fetches an http(s) URL server-side into uploadDir.
+// Egress is guarded by netguard: blocked hosts/IPs (loopback, private, link-local,
+// metadata) are refused before the request, every redirect hop is re-validated,
+// and the dialer validates the resolved address so DNS rebinding cannot reach an
+// internal target. Size is streamed-capped and the whole request is time-bounded.
 func downloadAttachmentFromURL(ctx context.Context, uploadDir, rawURL string, limit int64) (string, int64, error) {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return "", 0, fmt.Errorf("URL must start with http:// or https://")
 	}
+	if err := chatUploadCheckURL(rawURL); err != nil {
+		return "", 0, err
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", 0, fmt.Errorf("invalid URL: %v", err)
 	}
-	client := &http.Client{Timeout: 10 * time.Minute}
+	transport := &http.Transport{
+		// Do not honor HTTP(S)_PROXY here: a proxy dial would bypass the
+		// validating dialer, so this fetch always dials directly through netguard.
+		Proxy:                 nil,
+		DialContext:           chatUploadDialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
+	}
+	client := &http.Client{
+		Timeout:   10 * time.Minute,
+		Transport: transport,
+		CheckRedirect: func(next *http.Request, via []*http.Request) error {
+			if len(via) >= chatUploadRedirectHops {
+				return fmt.Errorf("too many redirects")
+			}
+			return chatUploadCheckURL(next.URL.String())
+		},
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", 0, fmt.Errorf("download failed: %v", err)

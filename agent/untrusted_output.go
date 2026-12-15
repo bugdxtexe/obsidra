@@ -43,12 +43,41 @@ var promptInjectionPatterns = []injectionPattern{
 // untrustedTargetTools lists tools whose text output comes directly from hostile
 // target-controlled content and should be fenced inside <UNTRUSTED_TARGET_DATA>.
 // Structured internal DB/graph tools are intentionally excluded so JSON parsing
-// and structured contracts stay untouched.
+// and structured contracts stay untouched. Raw oversized body reads and raw JS
+// snippets are included alongside whole-response reads: traffic_blob pages
+// arbitrary captured response bytes, and js_search returns target JS snippets.
 var untrustedTargetTools = map[string]bool{
-	"WebFetch":    true,
-	"traffic_get": true,
-	"js_read":     true,
-	"web_search":  true,
+	"WebFetch":     true,
+	"traffic_get":  true,
+	"traffic_blob": true,
+	"js_read":      true,
+	"js_search":    true,
+	"web_search":   true,
+}
+
+// untrustedPlatformErrorTools are untrusted tools whose error results have been
+// reviewed and contain only platform/tool messages (missing id, bad range, DB or
+// parameter errors), never target/provider content. Every other untrusted tool
+// (WebFetch, web_search) can embed target- or provider-controlled text in its
+// errors, so its errors are fenced and injection-scanned like success output.
+var untrustedPlatformErrorTools = map[string]bool{
+	"traffic_get":  true,
+	"traffic_blob": true,
+	"js_read":      true,
+	"js_search":    true,
+}
+
+// shouldFenceUntrustedResult reports whether a singlePageTool result must be
+// wrapped in the untrusted-target boundary. Only error results from tools whose
+// error paths are proven platform-only are left readable as plain tool errors.
+func shouldFenceUntrustedResult(toolName string, isErr bool) bool {
+	if !untrustedTargetTools[toolName] {
+		return false
+	}
+	if !isErr {
+		return true
+	}
+	return !untrustedPlatformErrorTools[toolName]
 }
 
 // DetectPromptInjection scans raw target text for prompt-injection signatures

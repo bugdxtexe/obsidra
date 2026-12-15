@@ -1033,6 +1033,9 @@ func (m *Manager) RequeueInterruptedIntents(ctx context.Context) (int64, error) 
 
 func (m *Manager) Close() error {
 	m.CloseJumps()
+	// Stop hosted reverse jobs first: their workers are detached from tool calls
+	// and a JVM/goroutine must not write cache or job manifests after shutdown.
+	closeMobileReverseQueueForDir(m.dir)
 	// Stop enrichment first: its workers probe through the recording proxy and
 	// write to the database, and Close waits for in-flight probes, so nothing
 	// writes assets after the traffic store and PostgreSQL are closed.
@@ -1092,6 +1095,11 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 	if pg != nil {
 		if mode, ok, err := pg.GetSetting(egressScopeModeSetting); err == nil && ok {
 			g.SetScopeMode(mode)
+		}
+		if ic != nil {
+			g.SetPolicyLoader(func(ctx context.Context) (intercept.PolicySnapshot, error) {
+				return ic.EnsureTaskGuardPolicy(ctx, strconv.FormatInt(pt.ID, 10))
+			})
 		}
 	}
 	// The RoE scope gate lives here: a declared task scope is default-deny for URL

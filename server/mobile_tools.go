@@ -297,7 +297,7 @@ func (s *Server) toolMobileDoctor() actool.CoreTool {
 func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 	// 1. Static & instrumentation binaries
 	bins := map[string]bool{}
-	for _, b := range []string{"adb", "apktool", "jadx", "frida", "objection", "aapt2", "apksigner", "mcp-server-mobile"} {
+	for _, b := range []string{"adb", "apktool", "jadx", "frida", "objection", "aapt2", "aapt", "apksigner", "java", "strings", "mcp-server-mobile"} {
 		_, err := exec.LookPath(b)
 		bins[b] = err == nil
 	}
@@ -406,6 +406,15 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 		"ssh_available":         sshAvailable,
 		"vsphone_auto_refresh":  vsAutoRefresh,
 	}
+	// Surface the device-agent's own relay/health fields (/health.proxy_relay)
+	// instead of dropping them: the capture diagnosis references relay state and
+	// agents cannot probe :8799 directly under the platform self-probe guard.
+	for _, key := range []string{"proxy_relay", "cloud_online_count"} {
+		if v, ok := agentHealth[key]; ok {
+			agentSummary[key] = v
+		}
+	}
+	observedCapture := observeMobileCapture(ctx, bins["adb"], adbDevices)
 	if agentAuthErr != "" {
 		agentSummary["auth_error"] = agentAuthErr
 	}
@@ -417,6 +426,28 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 		blocking = append(blocking, agentAuthErr)
 	}
 
+	companion := map[string]any{"available": false}
+	if art, err := MobileCompanionBundle(); err == nil {
+		companion = map[string]any{
+			"available": true, "package": art.Package, "version": art.Version, "protocol": art.Protocol,
+			"capabilities": art.Capabilities, "sha256": art.SHA256, "bytes": art.Bytes,
+			"tools": []string{MobileUIObserveToolName, MobileUIActionToolName},
+			"note":  "UiRunner tools self-install and hash-verify the companion on first use; the VPN capture service is packaged but not enabled by this build.",
+		}
+	} else {
+		companion["error"] = err.Error()
+	}
+	reverse := map[string]any{
+		"tool":     mobileReverseToolName,
+		"actions":  []string{"index", "decompile", "apktool", "manifest", "signatures", "native_strings", "status"},
+		"binaries": map[string]bool{"jadx": bins["jadx"], "apktool": bins["apktool"], "java": bins["java"], "aapt": bins["aapt"], "apksigner": bins["apksigner"], "strings": bins["strings"]},
+		"note":     "index is JVM-free and returns classes_tsv; decompile defaults to index without a selector, accepts one class (or explicit mode:full), caches under data/mobile/reverse-cache, and runs detached from the tool call deadline.",
+	}
+	uiRunner := map[string]any{
+		"tools":                []string{MobileUIObserveToolName, MobileUIActionToolName},
+		"snapshot_ttl_seconds": 60,
+		"note":                 "one-shot UiAutomation driver; no AccessibilityService setup; action requires latest snapshot_id and a unique request_id; uncertain outcomes must be re-observed, never replayed.",
+	}
 	return map[string]any{
 		"recommended_runtime": recommended,
 		"device_preference":   pref,
@@ -427,7 +458,10 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 			"devices":   adbDevices,
 		},
 		"host_device_agent":   agentSummary,
-		"capture":             mobileCaptureDoctor(),
+		"capture":             mobileCaptureDoctor(agentHealth, observedCapture),
+		"companion":           companion,
+		"reverse":             reverse,
+		"ui_runner":           uiRunner,
 		"mobile_mcp_notes":    "In legacy robot mode, click/tap tools require integer x,y coordinates from mobile_list_elements_on_screen (do not pass element ref). On cloud devices proxy is auto-routed via adb reverse to 127.0.0.1:8788 (never use 10.0.2.2), and Frida connects from the container via `frida -H host.docker.internal:<port>`.",
 		"frida_server_cached": fridaCached,
 		"frida_hooks":         s.mobileFridaHooksBlock(),
@@ -789,7 +823,7 @@ func (s *Server) seedMobileAnalysisTools() {
 	}
 	pg := s.m.pg
 	agents := json.RawMessage(`["worker","mobile_pentest"]`)
-	for _, tool := range []actool.CoreTool{s.toolMobilePipeline(), s.toolMobileDoctor(), s.toolRequestOperatorOTP(), s.toolMobileSMSRead(), s.toolMobileDeeplinkProbe()} {
+	for _, tool := range []actool.CoreTool{s.toolMobilePipeline(), s.toolMobileDoctor(), s.toolRequestOperatorOTP(), s.toolMobileSMSRead(), s.toolMobileDeeplinkProbe(), s.toolMobileReverse(), s.ToolMobileUIObserve(), s.ToolMobileUIAction()} {
 		schema, _ := json.Marshal(tool.InputSchema())
 		if err := pg.SeedTool(tool.Name(), tool.Description(), schema, agents); err != nil {
 			continue
@@ -818,6 +852,19 @@ func (s *Server) seedMobileAnalysisTools() {
 			}
 		}
 		_ = pg.SetSetting(deeplinkFlag, "true")
+	}
+	// Biaz hosted reverse queue + UiRunner: bind to both mobile-capable agents on
+	// databases seeded before these tools existed. New DBs also get them from
+	// mobile_pentest_agent_seed_v1's mobilePentestTools list.
+	const reverseUIFlag = "mobile_reverse_ui_tools_v1"
+	if v, _, _ := pg.GetSetting(reverseUIFlag); v != "true" {
+		bindTools := []string{mobileReverseToolName, MobileUIObserveToolName, MobileUIActionToolName}
+		for _, key := range []string{"worker", mobilePentestAgentKey} {
+			if err := pg.AddAgentToToolBinding(key, bindTools); err != nil {
+				log.Printf("[mobile] binding mobile_reverse/UiRunner tools to %s: %v", key, err)
+			}
+		}
+		_ = pg.SetSetting(reverseUIFlag, "true")
 	}
 }
 

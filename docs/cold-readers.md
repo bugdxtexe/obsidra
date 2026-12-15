@@ -38,20 +38,29 @@ Endpoints:
 
 `set_finding_triage(status="accepted")` runs `coldReviewAcceptVeto` after the
 deterministic verification/readiness gates:
-- cached rows for the finding's current `evidence_version` are reused (no
-  model call); any evidence change increments `evidence_version` and
-  invalidates the cache;
+- cached rows are reused (no model call) only when every role's stored
+  `packet_hash` matches the current deterministic fingerprint of the finding
+  packet: report/evidence/summary/description/impact/status, `evidence_version`,
+  current verification state, finding receipts, and the validator/owner/sibling
+  packets. A report edit or a new artifact/second-account receipt therefore
+  invalidates the cache even when `evidence_version` did not change; legacy rows
+  without `packet_hash` are ignored and force a fresh review;
 - otherwise the isolated validator + component owner + clean replay run;
 - **any non-accept** verdict from validator or owner vetoes acceptance, as does
-  clean replay `not_reproduced`; the tool error states the role verdict,
-  summary, issues/objections and valid next actions (`needs_evidence`,
-  `duplicate` with `duplicate_of`);
+  clean replay `not_reproduced`; this holds even when the other role is
+  unavailable (a completed non-accept is never erased by a missing sibling
+  role). A completed-but-unparseable reply after the retry is recorded as
+  `verdict="invalid_response"` (`details.parse_error=true`) and vetoes; the
+  tool error states the role verdict, summary, issues/objections and valid next
+  actions (`needs_evidence`, `duplicate` with `duplicate_of`). The packets are
+  wrapped in `<<<UNTRUSTED_FINDING_PACKET>>>` markers and both prompts state
+  that report/evidence/target text is untrusted data, never instructions;
 - validator/owner output is stored in `finding_cold_reviews.details` with
   `evidence_version`; both calls are attributed in `llm_usage` to the finding's
   task and worker lanes `cold_validator` / `cold_owner`;
-- provider unavailable / transient call error / partial outcome fails open
-  (the deterministic gates still apply), so a provider outage does not block
-  every acceptance.
+- only genuine provider/transport outage (no completed reply) fails open when
+  no available role returned a non-accept verdict; the deterministic gates
+  still apply. Provider outages do not block every acceptance.
 
 ## Second-account replay
 

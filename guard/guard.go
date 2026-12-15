@@ -11,10 +11,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -52,6 +54,11 @@ type Guard struct {
 	// in default ScopeModeWarn), explicit program exclusions are ALWAYS hard-blocked.
 	exclusionCheck func(taskID int64, host string) (excluded bool, reason string, err error)
 	scopeMode      string
+	// policyLoader returns the task's sealed guard policy snapshot (Biaz guard
+	// sealing). nil preserves live-intercept behaviour for chat/conversation
+	// guards and bare tests; when set, a load/validation failure blocks the call
+	// before any rule or judge is consulted.
+	policyLoader func(context.Context) (intercept.PolicySnapshot, error)
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -73,6 +80,12 @@ func newGuard(ic *intercept.Interceptor) *Guard {
 // nil disables the check; tests and future wiring use it to narrow the default.
 func (g *Guard) SetPathGuard(pg *pathguard.Guard) {
 	g.pathGuard = pg
+}
+
+// SetPolicyLoader installs the per-task sealed policy loader. nil disables policy
+// sealing for this guard (existing behaviour: evaluate the live interceptor cache).
+func (g *Guard) SetPolicyLoader(fn func(context.Context) (intercept.PolicySnapshot, error)) {
+	g.policyLoader = fn
 }
 
 // Hooks returns the hook registry to attach to an agent session.
@@ -916,30 +929,71 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 	if g.interceptor == nil {
 		return hook.Result{}
 	}
-	if !g.interceptor.IsToolEnabled(ev.ToolName) {
+	var policy *intercept.PolicySnapshot
+	if g.policyLoader != nil && runctx.From(ctx).TaskID > 0 {
+		snap, err := g.policyLoader(ctx)
+		if err != nil {
+			return g.block(ev.ToolName, systemBlockMessage("guard policy unavailable: "+err.Error()), "")
+		}
+		taskID := strconv.FormatInt(runctx.From(ctx).TaskID, 10)
+		if err := snap.Validate(taskID); err != nil {
+			return g.block(ev.ToolName, systemBlockMessage("guard policy invalid: "+err.Error()), "")
+		}
+		policy = &snap
+	}
+	enabled := g.interceptor.IsToolEnabled(ev.ToolName)
+	if policy != nil {
+		enabled = false
+		for _, name := range policy.EnabledTools {
+			if name == ev.ToolName {
+				enabled = true
+				break
+			}
+		}
+	}
+	if !enabled {
 		return hook.Result{}
 	}
 	ctx = intercept.WithCall(ctx, ev.ToolName, ev.Input)
-	dec, matched := g.interceptor.MatchInDir(intercept.WorkingDirFromContext(ctx), ev.ToolName, ev.Input)
+	var dec intercept.Decision
+	var matched bool
+	if policy != nil {
+		var merr error
+		dec, matched, merr = g.interceptor.MatchPolicy(*policy, intercept.WorkingDirFromContext(ctx), ev.ToolName, ev.Input)
+		if merr != nil {
+			return g.block(ev.ToolName, systemBlockMessage("guard policy invalid: "+merr.Error()), "")
+		}
+	} else {
+		dec, matched = g.interceptor.MatchInDir(intercept.WorkingDirFromContext(ctx), ev.ToolName, ev.Input)
+	}
 	if !matched {
 		// No rule matched. Ask the LLM fallback judge (if enabled); when it is off
 		// or unwired, keep current behavior and allow.
-		d, judged := g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
+		var d intercept.Decision
+		var judged bool
+		if policy != nil {
+			d, judged = g.interceptor.JudgePolicy(*policy, ctx, ev.ToolName, ev.Input)
+		} else {
+			d, judged = g.interceptor.Judge(ctx, ev.ToolName, ev.Input)
+		}
 		if !judged {
 			// The ordinary majority case: no rule matched and the judge is off or
 			// unwired. Record it through the same path as an explicit allow, so a
 			// call that ran with no scrutiny is visible in the history and the
 			// audit chain instead of leaving no persisted trace at all.
-			g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), intercept.DefaultAllowDecision(), ev.ToolName, ev.Input, "allowed")
+			dec = intercept.DefaultAllowDecision()
+			stampPolicy(&dec, policy)
+			g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
 			return hook.Result{}
 		}
 		dec = d
 	}
+	stampPolicy(&dec, policy)
 	switch dec.Action {
 	case "deny":
 		// Observed deny: does not block on approval, just logs a denied entry (visible in history / task intercept pages).
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "denied")
-		return g.block(ev.ToolName, systemBlockMessage(dec.Message), "")
+		return g.block(ev.ToolName, systemBlockMessage(policyMessage(dec, dec.Message)), "")
 	case "allow":
 		// Record explicit rule and model approvals so review details remain auditable.
 		g.interceptor.Log(ctx, intercept.ConvIDFromContext(ctx), dec, ev.ToolName, ev.Input, "allowed")
@@ -949,15 +1003,35 @@ func (g *Guard) applyIntercept(ctx context.Context, ev hook.Event) hook.Result {
 		// immediately without creating a pending record — avoids orphaned DB entries
 		// and makes execOne complete fast, reducing the race against drainSynthetic.
 		if ctx.Err() != nil {
-			return g.block(ev.ToolName, systemBlockMessage("work cancelled; platform governance blocked execution"), "")
+			return g.block(ev.ToolName, systemBlockMessage(policyMessage(dec, "work cancelled; platform governance blocked execution")), "")
 		}
 		convID := intercept.ConvIDFromContext(ctx)
 		if !g.interceptor.HandleAsk(ctx, convID, dec, ev.ToolName, ev.Input) {
-			return g.block(ev.ToolName, systemBlockMessage("manual approval not granted (user denied or approval timed out)"), "")
+			return g.block(ev.ToolName, systemBlockMessage(policyMessage(dec, "manual approval not granted (user denied or approval timed out)")), "")
 		}
 		return hook.Result{}
 	}
 	return hook.Result{}
+}
+
+// stampPolicy copies the sealed snapshot identity onto a decision so the
+// intercept history/audit JSON records which policy revision produced it.
+func stampPolicy(dec *intercept.Decision, policy *intercept.PolicySnapshot) {
+	if dec == nil || policy == nil {
+		return
+	}
+	dec.PolicyRevision = policy.Revision
+	dec.PolicyDigest = policy.Digest
+}
+
+// policyMessage appends the effective guard-policy revision to a model-facing
+// block reason. The digest lives in audit history (not the model message) so
+// the model sees a stable, short label and does not mistake it for a target WAF.
+func policyMessage(dec intercept.Decision, reason string) string {
+	if dec.PolicyRevision > 0 {
+		return fmt.Sprintf("%s [guard policy.v%d]", reason, dec.PolicyRevision)
+	}
+	return reason
 }
 
 // systemBlockMessage frames an intercept block as an Obsidra platform-governance

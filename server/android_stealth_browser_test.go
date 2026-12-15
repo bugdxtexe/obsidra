@@ -121,6 +121,41 @@ func TestStealthLeaseOwnerIsolatesFromMobilePentestTaskID(t *testing.T) {
 	}
 }
 
+// TestStealthLeaseBelongsToTaskExactTaskRef covers the hyphenated/prefix
+// collision: task ref "abc" must not match another task's owner
+// "stealth-abc-def-<hex>", while each task still matches its own owner (with or
+// without hyphens) and legacy plain TaskID leases.
+func TestStealthLeaseBelongsToTaskExactTaskRef(t *testing.T) {
+	abcOwner := stealthLeaseOwner("abc")
+	abcDefOwner := stealthLeaseOwner("abc-def")
+	cases := []struct {
+		name     string
+		leasedBy string
+		taskRef  string
+		want     bool
+	}{
+		{"own exact ref", abcOwner, "abc", true},
+		{"own hyphenated ref", abcDefOwner, "abc-def", true},
+		{"short ref must not match hyphenated sibling", abcDefOwner, "abc", false},
+		{"long ref must not match short owner", abcOwner, "abc-def", false},
+		{"different task", stealthLeaseOwner("xyz"), "abc", false},
+		{"legacy plain task lease", "abc", "abc", true},
+		{"plain other task", "abc-def", "abc", false},
+		{"non-hex suffix rejected", "stealth-abc-def-zzzzzz", "abc-def", false},
+		{"missing suffix rejected", "stealth-abc", "abc", false},
+		{"empty task ref rejected", abcOwner, "", false},
+	}
+	for _, tc := range cases {
+		if got := stealthLeaseBelongsToTask(tc.leasedBy, tc.taskRef); got != tc.want {
+			t.Errorf("%s: stealthLeaseBelongsToTask(%q, %q) = %v, want %v", tc.name, tc.leasedBy, tc.taskRef, got, tc.want)
+		}
+	}
+	// The base parser strips only the generated hex suffix from the right.
+	if base, ok := stealthLeaseOwnerBase(abcDefOwner); !ok || base != "abc-def" {
+		t.Fatalf("stealthLeaseOwnerBase(%q) = %q,%v, want abc-def,true", abcDefOwner, base, ok)
+	}
+}
+
 func TestHostSharesOrgRootWithScopeBlocksThirdPartyVendors(t *testing.T) {
 	scope := []string{"plasma.to", "lguplus.co.kr"}
 	for _, allow := range []string{"api.plasma.to", "www.plasma.org", "pay-biz-bff.prod-use1.plasma-one.tech", "groot-gw.account.lguplus.com"} {

@@ -74,6 +74,16 @@ def _token_allowed(provided, expected):
 
 _PAD_ADB_FAILURE_MARKERS = ("padadb", "vs api adb")
 
+# /health is polled by mobile_doctor with a 6s HTTP timeout and by the UI with
+# ~10s; keep a hung adb probe + bounded recovery + one retry under that. The
+# full supervisor-wait path (12 x 0.25s, up to 30s start-server) is reserved for
+# ensure(), which has no such tight caller deadline.
+HEALTH_ADB_PROBE_TIMEOUT = 1.5
+HEALTH_ADB_RETRY_TIMEOUT = 1.5
+HEALTH_ADB_RESTART_WAIT_ATTEMPTS = 2
+HEALTH_ADB_RESTART_CMD_TIMEOUT = 0.8
+HEALTH_ADB_RESTART_VERIFY_TIMEOUT = 0.6
+
 
 def find_tool(name, env_var=None, optional=False):
     base = (os.environ.get(env_var) if env_var else None) or os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT")
@@ -673,6 +683,17 @@ class Provisioner:
         if not os.path.isfile(self.vsphone_acct_path):
             return
         try:
+            # AK/SK may be provisioned directly into this file. Enforce the
+            # documented 0600 mode on load instead of trusting the creator's
+            # umask/editor; _save_vsphone_account only chmods when it writes.
+            try:
+                st = os.stat(self.vsphone_acct_path)
+                if st.st_mode & 0o077:
+                    os.chmod(self.vsphone_acct_path, 0o600)
+                    self.log("tightened vsphone account state permissions to 0600")
+            except OSError as exc:
+                self.log("warning: %s is readable by group/others and chmod 0600 failed: %s"
+                         % (self.vsphone_acct_path, exc))
             with open(self.vsphone_acct_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
@@ -710,7 +731,7 @@ class Provisioner:
             except Exception:
                 pass
 
-    def _restart_adb(self):
+    def _restart_adb(self, wait_attempts=12, command_timeout=30, verify_timeout=2.0):
         """Replace a stuck/loopback-only adb server, preferring the supervisor loop.
 
         The container entrypoint runs `adb -a -P 5037 server nodaemon` in a
@@ -718,16 +739,36 @@ class Provisioner:
         spawning our own `start-server` immediately would fight it for :5037
         and left 127 stuck adb processes on 2026-12-15. Wait for the
         supervisor first and only fall back to starting a daemon when absent.
+
+        On hosts without a readable procfs (macOS/Windows) or when the listener
+        state is unknown, _kill_adb_processes cannot find the daemon and the
+        wildcard probe always reports unknown=healthy. Use the adb client's
+        kill-server then start-server there, and verify the server again.
+
+        Returns True when the restarted server answers `adb devices`.
         """
         self._kill_adb_processes()
-        for _ in range(12):
-            if self._adb_listening_all_interfaces():
-                return
+        state = self._adb_listening_state()
+        if state == "unknown":
+            self.log("adb proc table unavailable; forcing kill-server/start-server recovery")
+            try:
+                self._run([self.adb, "kill-server"], timeout=min(command_timeout, 8))
+            except Exception as exc:
+                self.log("adb kill-server failed: %s" % exc)
+            try:
+                self._run([self.adb, "-a", "-P", "5037", "start-server"], timeout=command_timeout)
+            except Exception as exc:
+                self.log("adb start-server failed: %s" % exc)
+            return self._adb_responding(timeout=verify_timeout)
+        for _ in range(max(1, int(wait_attempts))):
+            if self._adb_listening_state() == "wildcard":
+                return self._adb_responding(timeout=verify_timeout)
             time.sleep(0.25)
         try:
-            subprocess.run([self.adb, "-a", "-P", "5037", "start-server"], capture_output=True, text=True, timeout=30)
+            self._run([self.adb, "-a", "-P", "5037", "start-server"], timeout=command_timeout)
         except Exception as exc:
             self.log("adb start-server failed: %s" % exc)
+        return self._adb_responding(timeout=verify_timeout)
 
     def _adb_responding(self, timeout=5):
         """True when the adb client can talk to the server (a hung server times out)."""
@@ -737,8 +778,8 @@ class Provisioner:
         except Exception:
             return False
 
-    def _adb_listening_all_interfaces(self, tcp_path="/proc/net/tcp", tcp6_path="/proc/net/tcp6"):
-        """True when some adb server listens on a wildcard address.
+    def _adb_listening_state(self, tcp_path="/proc/net/tcp", tcp6_path="/proc/net/tcp6"):
+        """Classify the :5037 listener as wildcard, loopback, none, or unknown.
 
         The published 172.17.0.1:5037 is only usable if the daemon binds 0.0.0.0:
         a loopback-only daemon leaves docker-proxy with no backend, so callers get
@@ -747,8 +788,9 @@ class Provisioner:
         failed on 2026-12-11 — the daemon had been auto-started by a bare `adb` call
         without -a, and nothing re-checked it until the agent restarted.
 
-        Unknown state (unreadable table) counts as healthy: never restart a possibly
-        working daemon on a guess.
+        "unknown" means no proc table could be read. The read-only guard treats it
+        as healthy; the forced recovery path treats it as non-procfs and uses
+        kill-server/start-server instead of trusting that guess.
         """
         wildcards = ("00000000", "00000000000000000000000000000000")
         readable = False
@@ -772,10 +814,19 @@ class Provisioner:
                     continue
                 saw_listener = True
                 if addr.upper() in wildcards:
-                    return True
+                    return "wildcard"
         if not readable:
-            return True  # unknown state: leave the daemon alone
-        return False  # readable, and any listener found is loopback-only
+            return "unknown"
+        return "loopback" if saw_listener else "none"
+
+    def _adb_listening_all_interfaces(self, tcp_path="/proc/net/tcp", tcp6_path="/proc/net/tcp6"):
+        """True when the listener is wildcard, or its state is unreadable.
+
+        Unknown state counts as healthy for read-only callers: never restart a
+        possibly working daemon on a guess. The forced recovery path uses
+        _adb_listening_state directly and does not treat unknown as verified.
+        """
+        return self._adb_listening_state(tcp_path, tcp6_path) in ("wildcard", "unknown")
 
     def _run(self, args, timeout=120, check=False):
         p = subprocess.run(args, capture_output=True, text=True, timeout=timeout)
@@ -1069,7 +1120,7 @@ class Provisioner:
         ak, sk = self._vs_api_credentials()
         if not (ak and sk):
             raise RuntimeError(
-                "official vs CLI is not installed on host and no VS access_key/secret_key is configured in device_agent state or env; cannot mint WebRTC token"
+                "official vs CLI is unavailable or returned no token and no VS access_key/secret_key is configured in device_agent state or env; cannot mint WebRTC token"
             )
         raw = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
         ts = str(int(time.time()))
@@ -1087,6 +1138,14 @@ class Provisioner:
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    @staticmethod
+    def _rtc_token_from_data(data):
+        """Extract the token string from a CLI/V2 stsTokenByPadCode data payload."""
+        if isinstance(data, list) and data:
+            data = data[0]
+        token = (data.get("token") if isinstance(data, dict) else (data if isinstance(data, str) else "")) or ""
+        return token if isinstance(token, str) else str(token)
 
     def get_cloud_rtc_token(self, req):
         """Mint a short-lived single-pad WebRTC SDK token.
@@ -1109,11 +1168,12 @@ class Provisioner:
                 ["api", "sts-token-by-pad-code", "--params", json.dumps({"padCode": pad_code})],
                 timeout=25,
             )
-        data = None
+        token = ""
         if isinstance(res, dict) and res.get("status") == "succeeded":
-            data = res.get("data")
-        else:
-            # CLI absent (Linux container) or failed: use the direct V2 API.
+            token = self._rtc_token_from_data(res.get("data"))
+        if not token:
+            # CLI absent (Linux container), failed, or returned success with no
+            # usable token: use the direct V2 API.
             try:
                 v2 = self._vs_v2_post(
                     "/vsphone/api/padApi/stsTokenByPadCode", {"padCode": pad_code}, timeout=25
@@ -1136,10 +1196,7 @@ class Provisioner:
                     "vs API stsTokenByPadCode failed for %s (code=%s msg=%s)"
                     % (pad_code, code, msg)
                 )
-            data = v2.get("data")
-        if isinstance(data, list) and data:
-            data = data[0]
-        token = (data.get("token") if isinstance(data, dict) else (data if isinstance(data, str) else "")) or ""
+            token = self._rtc_token_from_data(v2.get("data"))
         if not token:
             raise RuntimeError("vs API stsTokenByPadCode returned empty token for %s" % pad_code)
         return {
@@ -1946,7 +2003,7 @@ class Provisioner:
             if not (dev.get("ssh_host") and dev.get("ssh_key")) and not (has_vs_tok and (dev.get("pad_code") or "").strip()):
                 continue
             pending_owner = self.pending_leases.get(dev_id)
-            if pending_owner and (not task_id or pending_owner != task_id):
+            if pending_owner and (not task_id or not self._lease_owner_matches_task(pending_owner, task_id)):
                 continue
             if self._pad_in_cooldown_locked(dev_id):
                 continue
@@ -1957,9 +2014,10 @@ class Provisioner:
                     if l.get("device_id") == dev_id:
                         lease = l
                         break
-            if lease and lease.get("task_id") and (not task_id or lease["task_id"] != task_id):
+            owner = str(lease.get("task_id") or "") if lease else ""
+            if owner and (not task_id or not self._lease_owner_matches_task(owner, task_id)):
                 continue
-            same_task = bool(lease and task_id and lease.get("task_id") == task_id)
+            same_task = bool(owner and task_id and self._lease_owner_matches_task(owner, task_id))
             is_conn = bool(ser and ser in connected and self._tunnel_alive(dev_id))
             has_creds = bool(dev.get("ssh_host") and dev.get("ssh_key"))
             score = (
@@ -2175,15 +2233,33 @@ class Provisioner:
     def health(self):
         # Never hold self.lock across subprocess I/O so /health stays <20ms during 40s APK installs.
         self._reap_expired_leases()
+        adb_ok = True
+        adb_recovery = "not_needed"
+        adb_error = ""
         try:
-            devs = self._devices(timeout=8)
+            devs = self._devices(timeout=HEALTH_ADB_PROBE_TIMEOUT)
         except Exception as exc:
             self.log("health: adb devices failed (%s); restarting adb server" % exc)
-            self._restart_adb()
+            adb_ok = False
+            adb_recovery = "attempted"
+            adb_error = str(exc)[:240]
             try:
-                devs = self._devices(timeout=8)
+                self._restart_adb(
+                    wait_attempts=HEALTH_ADB_RESTART_WAIT_ATTEMPTS,
+                    command_timeout=HEALTH_ADB_RESTART_CMD_TIMEOUT,
+                    verify_timeout=HEALTH_ADB_RESTART_VERIFY_TIMEOUT,
+                )
+            except Exception as rexc:
+                self.log("health: bounded adb restart failed: %s" % rexc)
+            try:
+                devs = self._devices(timeout=HEALTH_ADB_RETRY_TIMEOUT)
+                adb_ok = True
+                adb_recovery = "recovered"
+                adb_error = ""
             except Exception as exc2:
                 self.log("health: adb devices still failing after restart: %s" % exc2)
+                adb_error = str(exc2)[:240]
+                adb_recovery = "failed"
                 devs = []
         connected = set(devs)
         with self.lock:
@@ -2192,6 +2268,13 @@ class Provisioner:
         return {
             "ok": True,
             "service": "obsidra-device-agent",
+            # ok stays true for service liveness (HTTP 200), but adb_ok/degraded
+            # make a failed adb recovery visible instead of looking like an empty
+            # healthy device list.
+            "degraded": not adb_ok,
+            "adb_ok": adb_ok,
+            "adb_recovery": adb_recovery,
+            "adb_error": adb_error,
             "avd": self.avd,
             "adb_devices": devs,
             "cloud_devices": cloud,

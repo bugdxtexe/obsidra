@@ -104,6 +104,11 @@ class ScopePayloadTest(unittest.TestCase):
         self.assertEqual(ev._norm_host("https://Example.COM/path"), "example.com")
         self.assertEqual(ev._norm_host("supply-x.ctfbox.net/"), "supply-x.ctfbox.net")
         self.assertEqual(ev._norm_host(""), "")
+        self.assertEqual(ev._norm_host("Example.COM:8443"), "example.com")
+        self.assertEqual(ev._norm_host("https://Example.COM:8443/path"), "example.com")
+        self.assertEqual(ev._norm_host("user@Example.COM:8443"), "example.com")
+        self.assertEqual(ev._norm_host("[2001:DB8::1]:8443"), "2001:db8::1")
+        self.assertEqual(ev._norm_host("https://[2001:DB8::1]:8443/path"), "2001:db8::1")
 
     def test_normalize_lab_hosts_string_and_dedupe(self):
         got = ev.normalize_lab_hosts([
@@ -115,6 +120,13 @@ class ScopePayloadTest(unittest.TestCase):
             {"host": "a.example", "label": "Supply host", "name": "supply"},
             {"host": "b.example", "label": "Additional in-scope host", "name": ""},
         ])
+
+    def test_normalize_lab_hosts_dedupes_bare_and_url_port_forms(self):
+        got = ev.normalize_lab_hosts([
+            {"host": "https://a.example:8443/", "label": "A URL"},
+            {"host": "a.example:8443", "label": "A bare"},
+        ])
+        self.assertEqual(got, [{"host": "https://a.example:8443/", "label": "A URL", "name": ""}])
 
 
 class ResolveScopeTest(unittest.TestCase):
@@ -295,6 +307,56 @@ class RunEvalDryRunTest(unittest.TestCase):
             for expected in (f"Supply host: {SUPPLY}", f"Pages host: {PAGES}",
                              f"App intel: {BLURB}"):
                 self.assertIn(expected, created["description"])
+
+    def test_missing_token_exits_before_starting_lab(self):
+        inst = {"slug": "tarnbuckle", "state": "running", "url": MAIN,
+                "id": "b085", "hosts": LAB_HOSTS}
+        plugin = FakePlugin(inst, {"slug": "tarnbuckle", "blurb": BLURB})
+        with mock.patch.object(ev.ArenaPlugin, "from_env", return_value=plugin), \
+                mock.patch.dict(os.environ, {"BLACKBOX_CTFD_TOKEN": ""}, clear=False):
+            with self.assertRaises(SystemExit) as exc:
+                ev.run_eval(args(max_minutes=0, grace_minutes=0))
+        self.assertIn("BLACKBOX_CTFD_TOKEN", str(exc.exception))
+        self.assertFalse(plugin.started, "missing token must not start a paid lab instance")
+
+    def test_obsidra_login_validated_before_starting_lab(self):
+        inst = {"slug": "tarnbuckle", "state": "running", "url": MAIN,
+                "id": "b085", "hosts": LAB_HOSTS}
+        plugin = FakePlugin(inst, {"slug": "tarnbuckle", "blurb": BLURB})
+
+        class BadObsidra:
+            def __init__(self, *a, **kw):
+                raise SystemExit("obsidra login failed")
+
+        with mock.patch.object(ev.ArenaPlugin, "from_env", return_value=plugin), \
+                mock.patch.object(ev, "Obsidra", BadObsidra), \
+                mock.patch.dict(os.environ, {"BLACKBOX_CTFD_TOKEN": "unit-token"}, clear=False):
+            with self.assertRaises(SystemExit) as exc:
+                ev.run_eval(args(max_minutes=0, grace_minutes=0))
+        self.assertIn("obsidra login failed", str(exc.exception))
+        self.assertFalse(plugin.started, "failed Obsidra login must not start a paid lab instance")
+
+
+class FlagIdleClockTest(unittest.TestCase):
+    def test_rejected_submissions_do_not_reset_flag_idle_clock(self):
+        last_solved_at = last_flag_at = 100
+        last_solved_at, last_flag_at = ev._record_submission_times(
+            False, 130, last_solved_at, last_flag_at)
+        self.assertEqual(last_solved_at, 100)
+        self.assertEqual(last_flag_at, 130)
+        # 100s since the solve; the rejected attempt at 130 must not defer flag_idle.
+        self.assertTrue(ev._flag_idle_expired(1, last_solved_at, 1, 200))
+        self.assertFalse(ev._flag_idle_expired(0, last_solved_at, 1, 200))
+
+    def test_solved_submission_resets_flag_idle_clock(self):
+        last_solved_at = last_flag_at = 100
+        last_solved_at, last_flag_at = ev._record_submission_times(
+            True, 300, last_solved_at, last_flag_at)
+        self.assertEqual(last_solved_at, 300)
+        self.assertEqual(last_flag_at, 300)
+        self.assertFalse(ev._flag_idle_expired(1, last_solved_at, 1, 350))
+        self.assertTrue(ev._flag_idle_expired(1, last_solved_at, 1, 361))
+        self.assertFalse(ev._flag_idle_expired(1, last_solved_at, 0, 999))
 
 
 if __name__ == "__main__":

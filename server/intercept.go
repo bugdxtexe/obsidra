@@ -20,6 +20,7 @@ import (
 	"obsidra/intercept"
 	"obsidra/llmrec"
 	"obsidra/pathguard"
+	"obsidra/runctx"
 )
 
 // judgeWorkerLane is the usage-ledger "worker" label for intercept fallback-judge
@@ -43,6 +44,15 @@ func (s *Server) chatGuard() *guard.Guard {
 	if s.m != nil && s.m.pg != nil {
 		if mode, ok, err := s.m.pg.GetSetting(egressScopeModeSetting); err == nil && ok {
 			g.SetScopeMode(mode)
+		}
+		if s.m.interceptor != nil {
+			g.SetPolicyLoader(func(ctx context.Context) (intercept.PolicySnapshot, error) {
+				tid := runctx.From(ctx).TaskID
+				if tid <= 0 {
+					return intercept.PolicySnapshot{}, nil
+				}
+				return s.m.interceptor.EnsureTaskGuardPolicy(ctx, strconv.FormatInt(tid, 10))
+			})
 		}
 	}
 	return g

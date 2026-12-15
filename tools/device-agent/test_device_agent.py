@@ -82,6 +82,37 @@ class TestDeviceAgentCloud(unittest.TestCase):
         self.assertIn("vs CLI", str(exc.exception))
         self.assertIn("access_key", str(exc.exception))
 
+    def test_get_cloud_rtc_token_falls_back_when_cli_succeeds_empty(self):
+        p = self._make_prov()
+        p.vs_cli = "/usr/bin/vs"
+        p.vsphone_account = {
+            "token": "web-token",
+            "user_id": "59334283",
+            "access_key": "AK_TEST",
+            "secret_key": "SK_TEST",
+        }
+        p._vs_cli_json = MagicMock(return_value={"status": "succeeded", "data": []})
+        payload = {"code": 200, "msg": "success", "data": {"token": "RTC_FROM_V2"}}
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(payload).encode()
+        resp.__enter__.return_value = resp
+        with patch("urllib.request.urlopen", return_value=resp) as uo:
+            out = p.get_cloud_rtc_token({"pad_code": "ACP67P852EE8ZZUO"})
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["token"], "RTC_FROM_V2")
+        p._vs_cli_json.assert_called_once()
+        uo.assert_called_once()
+
+    def test_vsphone_account_load_tightens_mode_0600(self):
+        p = self._make_prov()
+        with open(p.vsphone_acct_path, "w", encoding="utf-8") as f:
+            json.dump({"token": "T", "user_id": "1", "access_key": "AK", "secret_key": "SK"}, f)
+        os.chmod(p.vsphone_acct_path, 0o644)
+        p.vsphone_account = {}
+        p._load_vsphone_account()
+        self.assertEqual(stat.S_IMODE(os.stat(p.vsphone_acct_path).st_mode), 0o600)
+        self.assertEqual(p.vsphone_account.get("access_key"), "AK")
+
     def test_register_hides_key_and_enforces_0600(self):
         p = self._make_prov()
         secret = "SUPER_SECRET_SSH_CONNECTION_KEY=="
@@ -604,6 +635,24 @@ class TestCloudDeviceHardeningFixes(unittest.TestCase):
         self.assertIn("localhost:45102", p2.leases)
         self.assertEqual(p2.leases["localhost:45102"]["task_id"], "task-persist")
 
+    def test_same_task_stealth_lease_is_reusable_by_candidate_picker(self):
+        p = self._prov()
+        p.register_cloud_device({
+            "id": "pad-stealth",
+            "ssh_command": "ssh s@1.2.3.4 -p 1824 -L 45103:localhost:1 -Nf",
+            "ssh_key": "K",
+        })
+        p.leases["localhost:45103"] = {
+            "task_id": "stealth-84-abcdef",
+            "leased_at": time.time(),
+            "lease_seconds": 7200,
+            "device_id": "pad-stealth",
+        }
+        p.pending_leases["pad-stealth"] = "stealth-84-abcdef"
+        with patch.object(p, "_devices", return_value=["localhost:45103"]):
+            self.assertEqual(p._pick_cloud_candidate_locked("84"), ["pad-stealth"])
+            self.assertEqual(p._pick_cloud_candidate_locked("85"), [])
+
     def test_health_does_not_block_behind_slow_device_ensure(self):
         import threading
         p = self._prov()
@@ -784,6 +833,20 @@ class TestAdbAllInterfacesGuard(unittest.TestCase):
         missing = os.path.join(self.tmp.name, "nope")
         self.assertTrue(p._adb_listening_all_interfaces(missing, missing),
                         "unknown state must not kill a possibly healthy daemon")
+        self.assertEqual(p._adb_listening_state(missing, missing), "unknown")
+
+    def test_listening_state_classifies_wildcard_loopback_and_none(self):
+        p = self._make_prov()
+        empty6 = os.path.join(self.tmp.name, "tcp6-empty")
+        open(empty6, "w").write("header\n")
+        wildcard = self._write_tcp([
+            "   0: 00000000:13AD 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345"])
+        self.assertEqual(p._adb_listening_state(wildcard, empty6), "wildcard")
+        loopback = self._write_tcp([
+            "   0: 0100007F:13AD 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345"])
+        self.assertEqual(p._adb_listening_state(loopback, empty6), "loopback")
+        none = self._write_tcp([])
+        self.assertEqual(p._adb_listening_state(none, empty6), "none")
 
     def test_ensure_repairs_when_server_is_loopback_only(self):
         p = self._make_prov()
@@ -810,14 +873,83 @@ class TestAdbAllInterfacesGuard(unittest.TestCase):
             pass
         self.assertEqual(restarted, [True], "ensure() must restart a hung adb server before use")
 
+    def test_restart_adb_forced_kill_start_when_procfs_unavailable(self):
+        p = self._make_prov()
+        p._kill_adb_processes = MagicMock()
+        p._adb_listening_state = MagicMock(return_value="unknown")
+        calls = []
+
+        def fake_run(args, **kw):
+            calls.append(args)
+            return FakeCompleted()
+
+        p._run = MagicMock(side_effect=fake_run)
+        p._adb_responding = MagicMock(return_value=True)
+        with patch.object(device_agent.time, "sleep") as slept:
+            ok = p._restart_adb()
+        self.assertTrue(ok)
+        self.assertEqual(calls, [
+            ["/usr/bin/adb", "kill-server"],
+            ["/usr/bin/adb", "-a", "-P", "5037", "start-server"],
+        ])
+        p._adb_responding.assert_called_once()
+        slept.assert_not_called()
+
+    def test_restart_adb_forced_path_verifies_and_reports_failure(self):
+        p = self._make_prov()
+        p._kill_adb_processes = MagicMock()
+        p._adb_listening_state = MagicMock(return_value="unknown")
+        p._run = MagicMock(return_value=FakeCompleted())
+        p._adb_responding = MagicMock(return_value=False)
+        self.assertFalse(p._restart_adb())
+        p._adb_responding.assert_called_once()
+
+    def test_restart_adb_waits_for_supervisor_rebind_first(self):
+        p = self._make_prov()
+        p._kill_adb_processes = MagicMock()
+        # initial state, then loopback until the supervisor rebinds on the next tick
+        p._adb_listening_state = MagicMock(side_effect=["loopback", "loopback", "wildcard"])
+        p._run = MagicMock()
+        p._adb_responding = MagicMock(return_value=True)
+        with patch.object(device_agent.time, "sleep") as slept:
+            ok = p._restart_adb()
+        self.assertTrue(ok)
+        p._run.assert_not_called()
+        slept.assert_called_once_with(0.25)
+        p._adb_responding.assert_called_once()
+
+    def test_health_bounded_and_degraded_when_adb_unrecovered(self):
+        p = self._make_prov()
+        p._reap_expired_leases = lambda: None
+        p._devices = MagicMock(side_effect=[RuntimeError("adb devices hung"), RuntimeError("still hung")])
+        p._restart_adb = MagicMock(return_value=False)
+        h = p.health()
+        self.assertTrue(h["ok"])
+        self.assertFalse(h["adb_ok"])
+        self.assertTrue(h["degraded"])
+        self.assertEqual(h["adb_recovery"], "failed")
+        self.assertEqual(h["adb_devices"], [])
+        self.assertIn("still hung", h["adb_error"])
+        self.assertEqual([c.kwargs.get("timeout") for c in p._devices.call_args_list],
+                         [device_agent.HEALTH_ADB_PROBE_TIMEOUT,
+                          device_agent.HEALTH_ADB_RETRY_TIMEOUT])
+        p._restart_adb.assert_called_once_with(
+            wait_attempts=device_agent.HEALTH_ADB_RESTART_WAIT_ATTEMPTS,
+            command_timeout=device_agent.HEALTH_ADB_RESTART_CMD_TIMEOUT,
+            verify_timeout=device_agent.HEALTH_ADB_RESTART_VERIFY_TIMEOUT,
+        )
+
     def test_health_restarts_hung_adb_and_stays_up(self):
         p = self._make_prov()
         p._reap_expired_leases = lambda: None
         restarted = []
-        p._restart_adb = lambda: restarted.append(True)
+        p._restart_adb = MagicMock(side_effect=lambda **kw: (restarted.append(True), True)[1])
         p._devices = MagicMock(side_effect=[RuntimeError("adb devices hung"), []])
         h = p.health()
         self.assertTrue(h["ok"])
+        self.assertTrue(h["adb_ok"])
+        self.assertFalse(h["degraded"])
+        self.assertEqual(h["adb_recovery"], "recovered")
         self.assertEqual(restarted, [True], "health() must restart a hung adb server once")
         self.assertEqual(h["adb_devices"], [])
 

@@ -106,3 +106,79 @@ func TestReportFindingAtomicContract(t *testing.T) {
 		t.Fatal("failed tool triggered reporter")
 	}
 }
+
+// With automatic traffic binding off, report_finding must still validate and
+// persist the cited hint node id so read-only reconciliation can restore the
+// hint's structured traffic_refs later; the referenced traffic itself stays
+// unbound. This exercises the real report_finding path (not a direct
+// RecordFinding call).
+func TestReportFindingPersistsEvidenceHintWhenBindingOff(t *testing.T) {
+	old := CurrentFindingTrafficBindingEnabled()
+	SetFindingTrafficBindingEnabled(func() bool { return false })
+	t.Cleanup(func() { SetFindingTrafficBindingEnabled(old) })
+	d := testDB(t)
+	defer d.Close()
+	task, err := d.CreateTask("hint provenance off", "fixture", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.DeleteTask(task.ID)
+	ts := NewToolSet(nil, "")
+	ts.ts = d.Exploration(task.ExplorationID)
+	ts.taskID = task.ID
+	ts.worker = "fixture"
+	ts.SetFindingRecorder(evidence.New(d, nil, t.TempDir()))
+	notices := 0
+	ts.notifyFinding = func(int64, string) { notices++ }
+	hintPayload := map[string]any{
+		"text":         "handoff hint",
+		"traffic_refs": []db.TrafficRef{{TrafficID: "exchange-1", Role: "proof", Note: "verified proof"}},
+	}
+	hintID, err := ts.ts.AddNode(db.KindHint, hintPayload, 0, "active", "human", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := fmt.Sprintf(`{"vulnclass":"IDOR","severity":"high","summary":"hint provenance off","evidence":"command output proves the finding","evidence_hint_id":%d,"traffic_refs":[{"traffic_id":"exchange-1","role":"proof"}]}`, hintID)
+	res, err := ts.addFinding().Call(t.Context(), json.RawMessage(body), nil)
+	if err != nil || !strings.HasPrefix(res.Flatten(), "finding recorded: ") {
+		t.Fatalf("report_finding with evidence_hint_id failed: %v %s", err, res.Flatten())
+	}
+	var out db.RecordedFinding
+	if err := json.Unmarshal([]byte(strings.SplitN(res.Flatten(), "\n", 2)[1]), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out.FindingID <= 0 || notices != 1 {
+		t.Fatalf("finding not recorded/notified: %+v notices=%d", out, notices)
+	}
+	var stored int64
+	if err := d.QueryRow(`SELECT COALESCE(evidence_hint_node_id,0) FROM findings WHERE id=$1`, out.FindingID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored != hintID {
+		t.Fatalf("evidence_hint_node_id = %d, want persisted hint %d", stored, hintID)
+	}
+	var bindings int
+	if err := d.QueryRow(`SELECT count(*) FROM finding_traffic_bindings WHERE finding_id=$1`, out.FindingID).Scan(&bindings); err != nil {
+		t.Fatal(err)
+	}
+	if bindings != 0 || len(out.Traffic.Bindings) != 0 {
+		t.Fatalf("binding-off report bound traffic: db=%d out=%+v", bindings, out.Traffic.Bindings)
+	}
+	// Hint ownership is still enforced while binding is off: a hint from
+	// another exploration cannot be persisted as provenance.
+	otherExp, err := d.CreateExploration("other-exploration", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = d.Exec(`DELETE FROM exploration_nodes WHERE exploration_id=$1`, otherExp) }()
+	foreign, err := d.Exploration(otherExp).AddNode(db.KindHint, map[string]any{"text": "foreign"}, 0, "active", "human", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := fmt.Sprintf(`{"vulnclass":"IDOR","severity":"low","summary":"foreign hint","evidence":"x","evidence_hint_id":%d}`, foreign)
+	badRes, err := ts.addFinding().Call(t.Context(), json.RawMessage(bad), nil)
+	// addFinding turns validation errors into an actool.Errorf result.
+	if (err == nil || err.Error() == "") && !strings.Contains(badRes.Flatten(), "not a hint node") {
+		t.Fatalf("foreign evidence_hint_id was not rejected: err=%v res=%s", err, badRes.Flatten())
+	}
+}

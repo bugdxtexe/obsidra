@@ -2515,20 +2515,26 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if t.ts == nil {
 			return actool.Errorf("report_finding needs task context; in a platform conversation, hand the vulnerability off to the matching task through add_task_hint, carrying the existing traffic_refs in the hint, and let the task Agent register it. An already registered vulnerability can be bound later with bind_finding_traffic."), nil
 		}
-		// Auto-binding off: ignore the evidence params instead of rejecting the call.
-		// stripTrafficParameters already removes them from the advertised schema, but
-		// models routinely emit fields anyway — failing here would discard a confirmed
-		// finding over a stray parameter. The success path below reports evidence_status
-		// "not_bound" with the "turned off, link manually on the page" note, which is what the caller needs.
-		if !findingTrafficBindingEnabled() {
-			a.TrafficRefs, a.EvidenceHintID = nil, nil
-		}
-		if len(a.EvidenceHintID) > 0 && pid(a.EvidenceHintID) <= 0 {
+		hintID := pid(a.EvidenceHintID)
+		if len(a.EvidenceHintID) > 0 && hintID <= 0 {
 			return actool.Errorf(fmt.Sprintf("evidence_hint_id must be a positive hint NODE id (the numeric id returned by add_hint's ids array or single 'hint added: N' response), got %s; omit it when there is no handoff hint", strings.TrimSpace(string(a.EvidenceHintID)))), nil
 		}
-		refs, err := t.findingRefsFromHint(pid(a.EvidenceHintID), a.TrafficRefs)
+		// Auto-binding off: traffic_refs are ignored instead of rejecting the call
+		// (stripTrafficParameters already removes both params from the advertised
+		// schema, but models routinely emit stray fields). The cited hint node is
+		// still validated and persisted as evidence_hint_node_id so read-only
+		// reconciliation can later restore the hint's structured traffic_refs for
+		// the report projection; the referenced traffic stays unbound here.
+		bindingEnabled := findingTrafficBindingEnabled()
+		if !bindingEnabled {
+			a.TrafficRefs = nil
+		}
+		refs, err := t.findingRefsFromHint(hintID, a.TrafficRefs)
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
+		}
+		if !bindingEnabled {
+			refs = nil
 		}
 		// Capture-off HTTP downgrade (AG-15): with capture disabled no HTTP
 		// proof can ever be recorded or verified, so an unbound HTTP finding
@@ -2568,7 +2574,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			}
 		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs),
-			Description: a.Description, Impact: a.Impact, Remediation: a.Remediation}
+			Description: a.Description, Impact: a.Impact, Remediation: a.Remediation, EvidenceHintNodeID: hintID}
 		// Deterministic duplicate suppression runs BEFORE any write: a reworded
 		// re-verification of the same class on the same endpoint and parameter is a
 		// duplicate, and registering it again buries the canonical finding on the board.
@@ -2818,10 +2824,10 @@ type hintItem struct {
 	TrafficRefs []db.TrafficRef   `json:"traffic_refs"`
 }
 
-// addOneHint attaches one hint node (active/human) to the exploration graph, optionally anchored to assets, and returns the id.
-func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
+// addOneHint attaches one hint node (active/human) to the exploration graph, optionally anchored to assets, and returns the id plus the normalized single-line gist (after the `hint` alias and foldHintGist). Callers must use the returned gist for truncation/notification: the original item may have carried the text only under the `hint` alias or as an over-long/multi-line brief.
+func (t *ToolSet) addOneHint(it hintItem) (int64, string, error) {
 	if len(it.TrafficRefs) > 0 && !findingTrafficBindingEnabled() {
-		return 0, fmt.Errorf("Agent automatic traffic binding is off, so a hint carrying traffic_refs was not saved; enable it in system settings, or hand off text only")
+		return 0, "", fmt.Errorf("Agent automatic traffic binding is off, so a hint carrying traffic_refs was not saved; enable it in system settings, or hand off text only")
 	}
 	if strings.TrimSpace(it.Text) == "" && strings.TrimSpace(it.Hint) != "" {
 		it.Text = it.Hint
@@ -2833,7 +2839,7 @@ func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 	// rejecting the hint; the full original brief is preserved in payload.detail.
 	it.Text, it.Detail = foldHintGist(it.Text, it.Detail)
 	if err := validateGist("text", it.Text); err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	var anchors []int64
 	for _, raw := range it.AssetIDs {
@@ -2843,7 +2849,7 @@ func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 	}
 	refs, err := db.NormalizeTrafficRefs(it.TrafficRefs)
 	if err != nil {
-		return 0, err
+		return 0, "", err
 	}
 	payload := map[string]any{"text": it.Text}
 	if strings.TrimSpace(it.Detail) != "" {
@@ -2852,9 +2858,13 @@ func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 	if len(refs) > 0 {
 		payload["traffic_refs"] = refs
 	}
-	// Waking the planner is not done per entry here - addHint fires it once after the whole batch is written (carrying the hint texts),
+	// Waking the planner is not done per entry here - addHint fires it once after the whole batch is written (carrying the hint gists),
 	// so one add_hint with several hints does not spam the planner's trigger line once per hint.
-	return t.ts.AddNode(db.KindHint, payload, 0, "active", "human", anchors)
+	id, err := t.ts.AddNode(db.KindHint, payload, 0, "active", "human", anchors)
+	if err != nil {
+		return 0, "", err
+	}
+	return id, it.Text, nil
 }
 
 // foldHintGist turns an oversized or multi-line hint text into a valid ≤280
@@ -3140,13 +3150,16 @@ func (t *ToolSet) addHint() actool.CoreTool {
 			errs := map[string]string{}
 			var addedTexts []string
 			for i, it := range items {
-				id, err := t.addOneHint(it)
+				id, gist, err := t.addOneHint(it)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
 				ids[i] = id
-				addedTexts = append(addedTexts, strings.TrimSpace(it.Text))
+				// Use the normalized gist returned by addOneHint: the item's raw
+				// Text is empty when the caller used the `hint` alias or was
+				// folded from a multi-line/over-long brief.
+				addedTexts = append(addedTexts, gist)
 			}
 			if len(addedTexts) > 0 {
 				// Wake the planner (once per batch). Prefer notifyHint: one add_hint records a single "the human added

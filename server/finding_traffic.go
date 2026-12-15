@@ -180,7 +180,13 @@ func (s *Server) getFindingTraffic(w http.ResponseWriter, r *http.Request) {
 		evidenceError(w, err)
 		return
 	}
-	writeJSON(w, 200, trafficSummary(out))
+	resp := findingTrafficWithReconciliation{FindingTraffic: trafficSummary(out)}
+	if recon, rerr := s.reconcileFindingEvidence(r.Context(), id); rerr == nil {
+		resp.Reconciliation = &recon
+	} else {
+		resp.ReconciliationError = rerr.Error()
+	}
+	writeJSON(w, 200, resp)
 }
 
 func (s *Server) bindFindingTraffic(w http.ResponseWriter, r *http.Request) {
@@ -451,7 +457,13 @@ func (s *Server) toolGetFindingTraffic() actool.CoreTool {
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				return jsonResult(trafficSummary(list))
+				resp := findingTrafficWithReconciliation{FindingTraffic: trafficSummary(list)}
+				if recon, rerr := s.reconcileFindingEvidence(ctx, id); rerr == nil {
+					resp.Reconciliation = &recon
+				} else {
+					resp.ReconciliationError = rerr.Error()
+				}
+				return jsonResult(resp)
 			}
 			if a.Side == "" {
 				a.Side = "response"

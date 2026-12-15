@@ -118,6 +118,13 @@ container does not contain the repo source tree, so the platform exports them to
 `bootstrap_frida=true`). Load the exported paths directly. Full guidance:
 `mobileanalysis/frida/README.md`.
 
+Capture wiring is a separate `mobile_doctor.capture` block: `expected` is
+configuration, `observed` is the live `adb reverse --list` /
+`settings get global http_proxy` answer for connected devices, and
+`agent_reported.proxy_relay` is the device-agent's own `/health` report. A hook
+that unpins only makes traffic observable; it does not verify the proxy wiring —
+check the observed fields before claiming traffic reached the recorder.
+
 | Script | Mode | Use it for |
 |---|---|---|
 | `network-observer.js` | **Passive** | Request inventory: logs `OBSIDRA_OBSERVE:` {url, method} for `URL.openConnection()` and OkHttp `Request.Builder.build()` calls. No unpinning, no bodies/headers. |

@@ -53,7 +53,11 @@ INSERT INTO asset_intercept_rules(enabled, kind, pattern, note, builtin)
 VALUES ($1, $2, $3, $4, false)
 RETURNING `+assetInterceptRuleCols,
 		enabled, kind, pattern, note)
-	return scanAssetInterceptRule(row)
+	r, err := scanAssetInterceptRule(row)
+	if err == nil {
+		d.bumpGuardPolicyRevision()
+	}
+	return r, err
 }
 
 // UpdateAssetInterceptRule replaces the editable fields of an existing rule.
@@ -64,17 +68,27 @@ UPDATE asset_intercept_rules
 WHERE id=$1
 RETURNING `+assetInterceptRuleCols,
 		id, enabled, kind, pattern, note)
-	return scanAssetInterceptRule(row)
+	r, err := scanAssetInterceptRule(row)
+	if err == nil {
+		d.bumpGuardPolicyRevision()
+	}
+	return r, err
 }
 
 // DeleteAssetInterceptRule removes a rule (built-in rules are deletable too).
 func (d *DB) DeleteAssetInterceptRule(id int64) error {
 	_, err := d.Exec(`DELETE FROM asset_intercept_rules WHERE id=$1`, id)
+	if err == nil {
+		d.bumpGuardPolicyRevision()
+	}
 	return err
 }
 
 // ToggleAssetInterceptRule flips the enabled state of a rule.
 func (d *DB) ToggleAssetInterceptRule(id int64, enabled bool) error {
 	_, err := d.Exec(`UPDATE asset_intercept_rules SET enabled=$2 WHERE id=$1`, id, enabled)
+	if err == nil {
+		d.bumpGuardPolicyRevision()
+	}
 	return err
 }

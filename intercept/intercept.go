@@ -452,6 +452,9 @@ func (i *Interceptor) SetEnabledTools(tools []string) error {
 	if err := i.db.SetSetting("intercept_enabled_tools", string(b)); err != nil {
 		return err
 	}
+	if _, err := i.db.BumpGuardPolicyGlobalRevision(context.Background()); err != nil {
+		return err
+	}
 	i.Invalidate()
 	return nil
 }
@@ -470,6 +473,10 @@ type Decision struct {
 	TimeoutEnabled   bool
 	TimeoutSeconds   int
 	TimeoutAction    string // "deny" | "allow"
+	// Sealed task guard policy attribution; zero/empty when no policy snapshot
+	// was loaded for this decision (chat/conversation guards).
+	PolicyRevision int64
+	PolicyDigest   string
 }
 
 // --- LLM fallback judge ---
@@ -608,6 +615,9 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 	if err := i.db.SetSetting(settingJudgeAskTimeoutAction, c.AskTimeoutAction); err != nil {
 		return err
 	}
+	if _, err := i.db.BumpGuardPolicyGlobalRevision(context.Background()); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -620,6 +630,13 @@ func (i *Interceptor) SetJudgeConfig(c JudgeConfig) error {
 // timeout so the existing HandleAsk consumes them unchanged.
 func (i *Interceptor) Judge(ctx context.Context, tool string, arguments json.RawMessage) (Decision, bool) {
 	cfg := i.judgeConfig()
+	return i.judgeWithConfig(ctx, cfg, tool, arguments)
+}
+
+// judgeWithConfig executes the fallback judge with an explicit effective
+// configuration. Judge reads live settings; JudgePolicy passes the sealed
+// snapshot's config so enforcement cannot drift from the validated policy.
+func (i *Interceptor) judgeWithConfig(ctx context.Context, cfg JudgeConfig, tool string, arguments json.RawMessage) (Decision, bool) {
 	i.mu.RLock()
 	rv := i.reviewer
 	i.mu.RUnlock()

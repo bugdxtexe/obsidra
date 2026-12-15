@@ -3,9 +3,11 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"iter"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -299,8 +301,14 @@ VALUES($1,$2,'csrf','RAW_FINDING_NAME','high','s','e','work#1','confirmed') RETU
 	if !strings.Contains(pack.text, fmt.Sprintf("finding #%d", findingID)) {
 		t.Errorf("raw pack missing finding id #%d", findingID)
 	}
-	if pack.ids[findingID] {
-		t.Errorf("finding id #%d must not share the node citation namespace", findingID)
+	if !pack.ids[findingID] {
+		t.Errorf("finding id #%d must be citable (prompt says node/finding IDs are accepted)", findingID)
+	}
+	// An action citing the standalone finding id (as printed in the raw state)
+	// must pass validation just like a node-id citation.
+	fidAction := []reviewerAction{{Priority: "P2", Summary: "[evidence] Verify the finding-id citation is accepted by validation", EvidenceIDs: []int64{findingID}}}
+	if create, skipped := validateReviewerActions(fidAction, pack.ids, nil, 2); len(create) != 1 || len(skipped) != 0 {
+		t.Fatalf("finding-id citation was not accepted: create=%+v skipped=%+v", create, skipped)
 	}
 	// Dedupe set covers every intent state and hints, not only open intents.
 	foundExhausted, foundHint := false, false
@@ -511,7 +519,7 @@ func TestReviewerNoProviderRecordsFailureAndCooldownAnchor(t *testing.T) {
 	store := f.pg.Exploration(task.ExplorationID)
 	st := &Task{ID: fmt.Sprint(task.ID), ExpID: task.ExplorationID, Name: "reviewer no provider task", Status: "running", Store: store}
 	s := &Server{m: &Manager{pg: f.pg}}
-	if _, err := s.runReviewerCore(context.Background(), st, "auto"); err != errReviewerNoProvider {
+	if _, err := s.runReviewerCore(context.Background(), st, "manual"); err != errReviewerNoProvider {
 		t.Fatalf("err = %v, want errReviewerNoProvider", err)
 	}
 	if _, hasReview, _, _, _, err := store.MissedReviewState(); err != nil || !hasReview {
@@ -608,4 +616,109 @@ func TestReviewerSweepAutoFiresOnlyForActiveTasks(t *testing.T) {
 	if prov.calls != 1 {
 		t.Fatalf("second sweep re-fired without new nodes: calls=%d", prov.calls)
 	}
+}
+
+// Manual and auto runs share the single run slot and the per-task in-flight
+// state. While a manual review is running, a due auto sweep must not start a
+// second model-backed review; pausing the task while the manual run is active
+// must not let a queued auto review spend either.
+func TestReviewerManualRunBlocksQueuedAutoDoubleSpend(t *testing.T) {
+	f := newAPIFixture(t)
+	task, err := f.pg.CreateTask("reviewer double spend task", "desc", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cleanup := func() {
+		_, _ = f.pg.Exec(`DELETE FROM activity WHERE exploration_id=$1`, task.ExplorationID)
+		_, _ = f.pg.Exec(`DELETE FROM exploration_nodes WHERE exploration_id=$1`, task.ExplorationID)
+		_, _ = f.pg.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID)
+		for _, k := range []string{reviewerIntervalSetting, reviewerMinNodesSetting, reviewerMaxTaskSetting, reviewerMaxDaySetting} {
+			_, _ = f.pg.Exec(`DELETE FROM settings WHERE key=$1`, k)
+		}
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+	store := f.pg.Exploration(task.ExplorationID)
+	factID, err := store.AddNode(pgdb.KindFact, map[string]any{"summary": "DOUBLE_SPEND_FACT", "detail": "detail"}, 0, "confirmed", "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.AppendActivity(pgdb.Activity{Worker: "worker", Kind: "tool_result", Summary: "recent activity"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pg.Exec(`UPDATE activity SET created_at = now() - interval '2 minutes' WHERE exploration_id=$1`, task.ExplorationID); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range map[string]string{reviewerIntervalSetting: "1", reviewerMinNodesSetting: "1"} {
+		if err := f.pg.SetSetting(k, v); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st := &Task{ID: fmt.Sprint(task.ID), ExpID: task.ExplorationID, Name: "reviewer double spend task",
+		Description: "desc", Goal: "goal", Status: "running", Store: store}
+	reply := "Report\n\n```json\n" + `{"verdict":"good","actions":[]}` + "\n```\n"
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var blockOnce sync.Once
+	prov := &reviewerFakeProvider{reply: reply, onCall: func() {
+		blockOnce.Do(func() {
+			close(started)
+			<-release
+		})
+	}}
+	s := &Server{m: &Manager{pg: f.pg, tasks: map[string]*Task{st.ID: st}}, reviewerTestProvider: prov}
+	sc := newScheduler(s)
+	sc.startedAt = time.Now().Add(-5 * time.Minute)
+
+	manualDone := make(chan error, 1)
+	go func() {
+		_, err := s.runReviewerCore(context.Background(), st, "manual")
+		manualDone <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("manual review did not reach the provider")
+	}
+	pool := reviewerPoolFor(s)
+	pool.mu.Lock()
+	manualInFlight := pool.inFlight[st.ID]
+	semBusy := len(pool.sem) >= cap(pool.sem)
+	pool.mu.Unlock()
+	if !manualInFlight || !semBusy {
+		t.Fatalf("manual run did not share in-flight/slot bookkeeping: inFlight=%v busy=%v", manualInFlight, semBusy)
+	}
+	// A due auto sweep while the manual run is active must not start another
+	// model-backed review.
+	sc.reviewerLastCheck = time.Time{}
+	sc.reviewerSweep()
+	// Pause the task while the manual run is still active, then sweep again: a
+	// queued auto review must not spend on a paused task either.
+	st.Paused = true
+	sc.reviewerLastCheck = time.Time{}
+	sc.reviewerSweep()
+	close(release)
+	select {
+	case err := <-manualDone:
+		if err != nil {
+			t.Fatalf("manual review failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("manual review did not finish")
+	}
+	// Give any erroneously queued auto goroutine time to run before counting.
+	time.Sleep(150 * time.Millisecond)
+	if prov.calls != 1 {
+		t.Fatalf("manual + queued auto caused %d provider calls, want 1", prov.calls)
+	}
+	// Direct auto invocation on a paused task must re-check and skip before the
+	// provider call once the run slot is free.
+	before := prov.calls
+	if _, err := s.runReviewerCore(context.Background(), st, "auto"); !errors.Is(err, errReviewerNotDue) {
+		t.Fatalf("paused auto run error = %v, want errReviewerNotDue", err)
+	}
+	if prov.calls != before {
+		t.Fatalf("paused auto run called provider: %d -> %d", before, prov.calls)
+	}
+	_ = factID
 }

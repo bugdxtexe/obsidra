@@ -1,0 +1,45 @@
+Obsidra is licensed under the GNU Affero General Public License v3.0 (see LICENSE).
+
+Third-party and adapted components
+=================================
+
+Baiz (Biaz) — https://github.com/Seren0721/Biaz
+Copyright the Baiz contributors, licensed under GNU AGPL-3.0.
+Source commit used: 472aa1fc006512c210073632669f7896a55e3e5f.
+
+The following Obsidra features are adapted from Baiz and remain under AGPL-3.0:
+
+- server/mobilecompanion/: the embedded device companion bundle
+  (baiz-device.apk, package com.baiz.capture, built upstream) and its vendored
+  source tree. See server/mobilecompanion/NOTICE and SOURCE.md for provenance,
+  license texts (including the vendored HTTP Toolkit/AT&T ARO stack notices)
+  and modifications. The upstream APK is shipped unmodified in this revision,
+  so its package/label and Chinese UI strings are unchanged; a rebrand requires
+  rebuilding from the vendored source and updating MobileCompanionPackage /
+  MobileCompanionClassUiRunner and the com.baiz.capture.* control actions.
+- server/mobile_ui.go and mobile_ui_observe / mobile_ui_action: host-side
+  one-shot UiRunner automation adapted from Biaz's device UI layer to Obsidra's
+  snapshot/freshness/evidence conventions.
+- mobilereverse/ and mobile_reverse: hosted, bounded, cached reverse/decompile
+  queue concepts adapted from Biaz's decompile queue, cache and tool profiles
+  (JVM-free DEX class index, class-targeted jadx, apktool, manifest, signatures,
+  native strings). The batch Java helper and dexdump profile are not included.
+- evidence/reconcile.go, db/finding_reconcile.go and the get_finding_traffic /
+  report wiring: read-only evidence-reference reconciliation adapted from
+  Biaz's report_pending_reconcile discipline (restore only from explicitly
+  recorded provenance; disclose stripped/ambiguous refs; never bind or raise POE).
+- intercept/policy.go, intercept/policy_build.go, db/guard_policy.go and the
+  guard integration: per-task sealed intercept-policy snapshots with
+  revision/digest attribution, prompt rendering, live-follow updates and
+  tamper fail-closed behavior adapted from Biaz's guard policy sealing.
+- internal/mobilevpn/: pure BAIZ-TCP/BAIZ-EVENT protocol parser; the companion's
+  per-app VPN capture relay/lifecycle is not enabled in this revision.
+
+The original Baiz repository is the canonical source for those designs; see
+also skills/android-pentesting/NOTICE.
+
+Other third-party components
+============================
+See go.mod/go.sum for Go module licenses, Dockerfile for installed tool
+versions, and the vendored third-party notices under server/mobilecompanion/
+and skills/ for bundled materials.

@@ -82,7 +82,11 @@ INSERT INTO intercept_rules(name, enabled, priority, match_target, match_type, p
 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 RETURNING `+interceptRuleCols,
 		name, enabled, priority, matchTarget, matchType, pattern, action, message, timeoutEnabled, timeoutSeconds, timeoutAction)
-	return scanInterceptRule(row)
+	r, err := scanInterceptRule(row)
+	if err == nil {
+		d.bumpGuardPolicyRevision()
+	}
+	return r, err
 }
 
 // UpdateInterceptRule replaces all editable fields of an existing rule.
@@ -95,18 +99,28 @@ UPDATE intercept_rules
 WHERE id=$1
 RETURNING `+interceptRuleCols,
 		id, name, enabled, priority, matchTarget, matchType, pattern, action, message, timeoutEnabled, timeoutSeconds, timeoutAction)
-	return scanInterceptRule(row)
+	r, err := scanInterceptRule(row)
+	if err == nil {
+		d.bumpGuardPolicyRevision()
+	}
+	return r, err
 }
 
 // DeleteInterceptRule removes a rule.
 func (d *DB) DeleteInterceptRule(id int64) error {
 	_, err := d.Exec(`DELETE FROM intercept_rules WHERE id=$1`, id)
+	if err == nil {
+		d.bumpGuardPolicyRevision()
+	}
 	return err
 }
 
 // ToggleInterceptRule flips the enabled state of a rule.
 func (d *DB) ToggleInterceptRule(id int64, enabled bool) error {
 	_, err := d.Exec(`UPDATE intercept_rules SET enabled=$2 WHERE id=$1`, id, enabled)
+	if err == nil {
+		d.bumpGuardPolicyRevision()
+	}
 	return err
 }
 

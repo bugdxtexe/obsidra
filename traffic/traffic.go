@@ -205,6 +205,10 @@ type Traffic struct {
 	// stopping() treats as "not closing".
 	closed    chan struct{}
 	closeOnce sync.Once
+	// checkpointWG joins the WAL checkpoint loop on Close after its context is
+	// cancelled, so no long checkpoint outlives the database or races the clean
+	// shutdown marker.
+	checkpointWG sync.WaitGroup
 	// lastWalDeferLog rate-limits the free-space deferral warning below.
 	lastWalDeferLog time.Time
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
@@ -391,6 +395,7 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 	t.logIndexHealth("startup")
 	go t.healthLoop()
 	if !t.ftsPendingOnly {
+		t.checkpointWG.Add(1)
 		go t.walCheckpointLoop()
 	}
 	go t.recorderLoop()
@@ -406,6 +411,20 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 // reader only delays truncation past its read mark, which the periodic
 // logIndexHealth WAL size makes visible.
 func (t *Traffic) walCheckpointLoop() {
+	defer t.checkpointWG.Done()
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+	stopCancel := make(chan struct{})
+	go func() {
+		select {
+		case <-t.closed:
+			lifeCancel()
+		case <-stopCancel:
+		}
+	}()
+	defer func() {
+		close(stopCancel)
+		lifeCancel()
+	}()
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
 	for {
@@ -432,7 +451,7 @@ func (t *Traffic) walCheckpointLoop() {
 			// WAL, so no progress was ever committed and the error repeated every 2m
 			// forever. Give it a real window; the loop is serialized, so a long run
 			// does not overlap the next tick.
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+			ctx, cancel := context.WithTimeout(lifeCtx, 30*time.Minute)
 			if conn, err := t.db.Conn(ctx); err == nil {
 				var busy, logFrames, checkpointed int
 				start := time.Now()
@@ -1115,6 +1134,7 @@ func (t *Traffic) Close() error {
 	if t.recorderDone != nil {
 		<-t.recorderDone
 	}
+	t.checkpointWG.Wait()
 	if t.ftsq != nil {
 		t.ftsq.close()
 	}

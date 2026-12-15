@@ -23,9 +23,10 @@ echo "[*] exporting task $TASK activity/findings/llm_usage from $SSH_HOST to $OU
 
 ssh -o ConnectTimeout=20 -o BatchMode=yes "$SSH_HOST" "$PSQL" > "$OUT/activity.jsonl" <<SQL
 SELECT row_to_json(a) FROM (
-  SELECT id, exploration_id, worker, kind, tool, summary, detail, is_error,
+  SELECT a.id, a.exploration_id, a.worker, a.kind, a.tool, a.summary, a.detail, a.is_error,
          input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, created_at
-  FROM activity WHERE exploration_id = $TASK ORDER BY id
+  FROM activity a JOIN tasks t ON t.exploration_id = a.exploration_id
+  WHERE t.id = $TASK ORDER BY a.id
 ) a;
 SQL
 
@@ -46,7 +47,7 @@ SQL
 echo "[*] activity=$(wc -l < "$OUT/activity.jsonl" | tr -d ' ') findings=$(wc -l < "$OUT/findings.jsonl" | tr -d ' ') llm_usage=$(wc -l < "$OUT/llm_usage.jsonl" | tr -d ' ')"
 
 BIN="${RETRO_BIN:-/tmp/retro-bin}"
-if [ ! -x "$BIN" ]; then
+if [ "${RETRO_SKIP_BUILD:-0}" != "1" ] || [ ! -x "$BIN" ]; then
   echo "[*] building $BIN"
   go build -o "$BIN" ./cmd/retro
 fi

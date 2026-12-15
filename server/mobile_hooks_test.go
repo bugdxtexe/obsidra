@@ -60,3 +60,52 @@ func TestMobileFridaHooksBlockAdvertisesExport(t *testing.T) {
 		t.Fatalf("usage guidance missing: %q", usage)
 	}
 }
+
+// The hook directory lives under the agent-writable data dir: a symlinked hook
+// dir must be refused (it could redirect mobile_doctor's exports at a protected
+// directory), and a pre-planted predictable *.tmp symlink must not be followed.
+func TestEnsureMobileFridaHookScriptsRejectsSymlinkedDirAndPredictableTmp(t *testing.T) {
+	dataDir := t.TempDir()
+	outside := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dataDir, "mobile"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(dataDir, "mobile", mobileFridaHookDirName)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := ensureMobileFridaHookScripts(dataDir); err == nil {
+		t.Fatal("symlinked hook directory was accepted")
+	}
+	entries, _ := os.ReadDir(outside)
+	if len(entries) != 0 {
+		t.Fatalf("hook export wrote through symlinked dir: %v", entries)
+	}
+
+	// Replace the symlinked dir with a real one and plant the old predictable
+	// temp name pointing at an attacker-chosen target; the export must not
+	// follow it.
+	dir := filepath.Join(dataDir, "mobile", mobileFridaHookDirName)
+	if err := os.Remove(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	victim := filepath.Join(outside, "victim.txt")
+	if err := os.WriteFile(victim, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(victim, filepath.Join(dir, "network-observer.js.tmp")); err != nil {
+		t.Fatal(err)
+	}
+	_, scripts, err := ensureMobileFridaHookScripts(dataDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, _ := os.ReadFile(victim); string(body) != "keep" {
+		t.Fatalf("export followed predictable temp symlink: victim=%q", body)
+	}
+	if len(scripts) != 3 {
+		t.Fatalf("scripts = %+v", scripts)
+	}
+}

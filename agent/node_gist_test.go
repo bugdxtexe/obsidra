@@ -68,7 +68,7 @@ func TestAddOneIntentRejectsBadGistBeforeWrite(t *testing.T) {
 // failing the tool call.
 func TestAddOneHintRejectsBadGistBeforeWrite(t *testing.T) {
 	ts := &ToolSet{}
-	if _, err := ts.addOneHint(hintItem{Text: ""}); err == nil {
+	if _, _, err := ts.addOneHint(hintItem{Text: ""}); err == nil {
 		t.Error("empty: addOneHint accepted an empty gist")
 	} else if !strings.Contains(err.Error(), "text") {
 		t.Errorf("empty: error must name the field: %v", err)
@@ -96,6 +96,8 @@ func TestAddOneHintRejectsBadGistBeforeWrite(t *testing.T) {
 // "text cannot be empty"). Accept the natural alias instead of dropping it.
 func TestAddHintAcceptsHintAlias(t *testing.T) {
 	ts, st := addIntentFixture(t)
+	var notified []string
+	ts.SetNotifyHint(func(hints []string) { notified = append(notified, hints...) })
 	res, err := ts.addHint().Call(context.Background(), json.RawMessage(`{"hint":"alias hint gist","detail":"full alias detail","asset_ids":[]}`), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -116,6 +118,32 @@ func TestAddHintAcceptsHintAlias(t *testing.T) {
 	}
 	if payload["text"] != "alias hint gist" || payload["detail"] != "full alias detail" {
 		t.Fatalf("hint payload = %+v, want alias text/detail preserved", payload)
+	}
+	// The alias is normalized inside addOneHint; the planner notification must
+	// carry that normalized gist, not the caller's empty Text field.
+	if len(notified) != 1 || notified[0] != "alias hint gist" {
+		t.Fatalf("notifyHint received %q, want [alias hint gist]", notified)
+	}
+}
+
+// A multi-line/over-long brief folded by addOneHint must notify with the
+// normalized gist (the same single-line text persisted on the node), not the
+// raw multi-line input.
+func TestAddHintNotifyCarriesFoldedGist(t *testing.T) {
+	ts, _ := addIntentFixture(t)
+	var notified []string
+	ts.SetNotifyHint(func(hints []string) { notified = append(notified, hints...) })
+	raw := strings.Repeat("word ", 100)
+	res, err := ts.addHint().Call(context.Background(), json.RawMessage(`{"text":`+strconv.Quote(raw)+`}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("add_hint failed: %v %s", err, res.Flatten())
+	}
+	if len(notified) != 1 {
+		t.Fatalf("notifyHint calls = %q, want one gist", notified)
+	}
+	gist := notified[0]
+	if gist == "" || strings.ContainsAny(gist, "\r\n") || len([]rune(gist)) > gistMaxRunes {
+		t.Fatalf("notified gist is not folded: %q", gist)
 	}
 }
 

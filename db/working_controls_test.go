@@ -124,27 +124,35 @@ func TestWorkingControlMemoryLifecycle(t *testing.T) {
 		_, _ = d.Exec(`DELETE FROM working_controls WHERE host=$1`, host)
 	})
 	es := d.Exploration(task.ExplorationID)
-	ev, err := es.AppendActivity(Activity{Kind: "tool_result", Worker: "work#8", Tool: "Bash", Summary: "POST export action=mark_review payout -> receipt"})
+	urlBase := "https://" + host + "/api/partner/v1/export"
+	ev, err := es.AppendActivity(Activity{Kind: "tool_result", Worker: "work#8", Tool: "Bash", Summary: "POST " + urlBase + " action=mark_review payout -> receipt"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctrl, err := es.AppendActivity(Activity{Kind: "tool_result", Worker: "work#8", Tool: "Bash", Summary: "POST export action=mark_review wrong payout -> 422 invalid_choice"})
+	ctrl, err := es.AppendActivity(Activity{Kind: "tool_result", Worker: "work#8", Tool: "Bash", Summary: "POST " + urlBase + " action=mark_review wrong payout -> 422 invalid_choice"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	evRef := fmt.Sprintf("activity:%d", ev)
 	ctrlRef := fmt.Sprintf("activity:%d", ctrl)
+	recipe := markReviewControl(host, task.ID, evRef, ctrlRef).Recipe
+	scopedCtx := WithWorkingControlVerifyScope(ctx, WorkingControlVerifyScope{
+		TaskID: task.ID, Host: host, Recipe: recipe,
+	})
 
-	if ok, verr := d.VerifyWorkingControlRef(ctx, evRef); verr != nil || !ok {
+	if ok, verr := d.VerifyWorkingControlRef(scopedCtx, evRef); verr != nil || !ok {
 		t.Fatalf("recorded activity ref %s not verified: ok=%v err=%v", evRef, ok, verr)
 	}
-	if ok, _ := d.VerifyWorkingControlRef(ctx, fmt.Sprintf("activity:%d", ev+999999)); ok {
+	if ok, _ := d.VerifyWorkingControlRef(ctx, evRef); ok {
+		t.Fatalf("unscoped VerifyWorkingControlRef must fail closed")
+	}
+	if ok, _ := d.VerifyWorkingControlRef(scopedCtx, fmt.Sprintf("activity:%d", ev+999999)); ok {
 		t.Fatalf("fabricated activity ref verified")
 	}
-	if ok, _ := d.VerifyWorkingControlRef(ctx, "exchange:ex-1"); ok {
+	if ok, _ := d.VerifyWorkingControlRef(scopedCtx, "exchange:ex-1"); ok {
 		t.Fatalf("exchange ref must be verified by the traffic store, not the DB")
 	}
-	if ok, _ := d.VerifyWorkingControlRef(ctx, "opinion:1"); ok {
+	if ok, _ := d.VerifyWorkingControlRef(scopedCtx, "opinion:1"); ok {
 		t.Fatalf("unknown ref scheme verified")
 	}
 
@@ -211,6 +219,143 @@ func TestWorkingControlMemoryLifecycle(t *testing.T) {
 	}
 	if err := d.QueryRow(`SELECT status,expired_reason FROM working_controls WHERE id=$1`, saved.ID).Scan(&status, &reason); err != nil || status != "expired" || reason != "ttl_expired" {
 		t.Fatalf("TTL state=%q reason=%q err=%v", status, reason, err)
+	}
+}
+
+// TestWorkingControlVerifyRefScopedToTaskAndRecipe covers the evidence gate:
+// refs from another task, non-observation activity rows (usage/thinking), and
+// rows whose content does not match the control host/method/path must all be
+// refused, while matching activity/finding rows in the current task pass.
+func TestWorkingControlVerifyRefScopedToTaskAndRecipe(t *testing.T) {
+	d, taskA := dreamerTestTask(t)
+	ctx := context.Background()
+	host := fmt.Sprintf("scoped-%d.example.test", time.Now().UnixNano())
+	recipe := markReviewControl(host, taskA.ID, "activity:1", "activity:2").Recipe
+	scopeA := WithWorkingControlVerifyScope(ctx, WorkingControlVerifyScope{TaskID: taskA.ID, Host: host, Recipe: recipe})
+	urlBase := "https://" + host + "/api/partner/v1/export"
+
+	esA := d.Exploration(taskA.ExplorationID)
+	goodA, err := esA.AppendActivity(Activity{Kind: "tool_result", Worker: "work#1", Tool: "Bash", Summary: "POST " + urlBase + " action=mark_review payout -> receipt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodARef := fmt.Sprintf("activity:%d", goodA)
+	otherA, err := esA.AppendActivity(Activity{Kind: "tool_result", Worker: "work#1", Tool: "Bash", Summary: "GET https://" + host + "/api/other -> 200"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	usageA, err := esA.AppendActivity(Activity{Kind: "usage", Worker: "work#1", Summary: "POST " + urlBase + " action=mark_review payout -> receipt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	thinkingA, err := esA.AppendActivity(Activity{Kind: "thinking", Worker: "work#1", Summary: "POST " + urlBase + " action=mark_review payout -> receipt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	findingA, err := d.AddFinding(taskA.ID, 0, "idor", "scoped finding", "medium", "POST "+urlBase+" action=mark_review payout", "", "work#1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	findingBad, err := d.AddFinding(taskA.ID, 0, "idor", "wrong shape finding", "medium", "GET https://"+host+"/api/other", "", "work#1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if ok, err := d.VerifyWorkingControlRef(scopeA, goodARef); err != nil || !ok {
+		t.Fatalf("matching same-task activity ref rejected: ok=%v err=%v", ok, err)
+	}
+	if ok, _ := d.VerifyWorkingControlRef(scopeA, fmt.Sprintf("activity:%d", otherA)); ok {
+		t.Fatalf("activity with wrong method/path content verified")
+	}
+	if ok, _ := d.VerifyWorkingControlRef(scopeA, fmt.Sprintf("activity:%d", usageA)); ok {
+		t.Fatalf("usage activity verified as control evidence")
+	}
+	if ok, _ := d.VerifyWorkingControlRef(scopeA, fmt.Sprintf("activity:%d", thinkingA)); ok {
+		t.Fatalf("thinking activity verified as control evidence")
+	}
+	if ok, err := d.VerifyWorkingControlRef(scopeA, fmt.Sprintf("finding:%d", findingA)); err != nil || !ok {
+		t.Fatalf("matching same-task finding ref rejected: ok=%v err=%v", ok, err)
+	}
+	if ok, _ := d.VerifyWorkingControlRef(scopeA, fmt.Sprintf("finding:%d", findingBad)); ok {
+		t.Fatalf("finding with wrong method/path verified")
+	}
+
+	// A second task with the same host/path content must not be able to satisfy
+	// task A's scope (cross-task activity and finding refs are refused).
+	taskB, err := d.CreateTask(t.Name()+"-other", "other task", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.DeleteTask(taskB.ID) })
+	esB := d.Exploration(taskB.ExplorationID)
+	goodB, err := esB.AppendActivity(Activity{Kind: "tool_result", Worker: "work#1", Tool: "Bash", Summary: "POST " + urlBase + " action=mark_review payout -> receipt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	refB := fmt.Sprintf("activity:%d", goodB)
+	if ok, _ := d.VerifyWorkingControlRef(scopeA, refB); ok {
+		t.Fatalf("activity ref from another task verified under task A scope")
+	}
+	scopeB := WithWorkingControlVerifyScope(ctx, WorkingControlVerifyScope{TaskID: taskB.ID, Host: host, Recipe: recipe})
+	if ok, err := d.VerifyWorkingControlRef(scopeB, refB); err != nil || !ok {
+		t.Fatalf("same-task activity ref under task B rejected: ok=%v err=%v", ok, err)
+	}
+
+	// Recipe mismatch (host / method / path) rejects an otherwise valid same-task row.
+	for name, r := range map[string]WorkingControlRecipe{
+		"host":   {Method: "POST", PathPrefix: "/api/partner/v1/export"},
+		"method": {Method: "GET", PathPrefix: "/api/partner/v1/export"},
+		"path":   {Method: "POST", PathPrefix: "/api/v2/other"},
+	} {
+		mismatch := WithWorkingControlVerifyScope(ctx, WorkingControlVerifyScope{TaskID: taskA.ID, Host: "other-" + host, Recipe: r})
+		if name == "host" {
+			mismatch = WithWorkingControlVerifyScope(ctx, WorkingControlVerifyScope{TaskID: taskA.ID, Host: "other.example.test", Recipe: r})
+		}
+		if ok, _ := d.VerifyWorkingControlRef(mismatch, goodARef); ok {
+			t.Fatalf("recipe %s mismatch accepted", name)
+		}
+	}
+	// Host token must not match inside a longer label.
+	sneaky := WithWorkingControlVerifyScope(ctx, WorkingControlVerifyScope{
+		TaskID: taskA.ID, Host: "ample.test", Recipe: WorkingControlRecipe{Method: "POST", PathPrefix: "/api/partner/v1/export"},
+	})
+	if ok, _ := d.VerifyWorkingControlRef(sneaky, goodARef); ok {
+		t.Fatalf("host substring inside a different label accepted")
+	}
+}
+
+// TestWorkingControlHostValidationAndLikeEscaping ensures recall query inputs
+// are validated hostnames and cannot smuggle LIKE wildcards across programs.
+func TestWorkingControlHostValidationAndLikeEscaping(t *testing.T) {
+	for _, bad := range []string{"", "%", "_", "%.example.test", "a_b.example.test", "http://example.test", "example.test/path", "exa mple.test", "-bad.example.test", "bad-.example.test"} {
+		if _, err := NormalizeWorkingControlHost(bad); err == nil {
+			t.Errorf("invalid host %q accepted", bad)
+		}
+	}
+	for _, good := range []string{"example.test", "API.Example.Test.", "a-b.example.test", "127.0.0.1"} {
+		if h, err := NormalizeWorkingControlHost(good); err != nil || h == "" {
+			t.Errorf("valid host %q rejected: %q err=%v", good, h, err)
+		}
+	}
+	d, task := dreamerTestTask(t)
+	ctx := context.Background()
+	host := fmt.Sprintf("like-%d.example.test", time.Now().UnixNano())
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM working_controls WHERE host LIKE $1`, "like-%") })
+	c := markReviewControl(host, task.ID, "activity:1", "activity:2")
+	if _, err := d.UpsertWorkingControl(ctx, c); err != nil {
+		t.Fatalf("upsert control: %v", err)
+	}
+	if rows, err := d.ListActiveWorkingControls(ctx, "%", "", 5); err == nil || len(rows) > 0 {
+		t.Fatalf("wildcard host recall accepted: rows=%v err=%v", rows, err)
+	}
+	if rows, err := d.ListActiveWorkingControls(ctx, "", "%", 5); err == nil || len(rows) > 0 {
+		t.Fatalf("wildcard root recall accepted: rows=%v err=%v", rows, err)
+	}
+	if rows, err := d.ListActiveWorkingControls(ctx, "like."+host, "", 5); err == nil && len(rows) > 0 {
+		t.Fatalf("unrelated host query matched control: %+v", rows)
+	}
+	if rows, err := d.ListActiveWorkingControls(ctx, host, "", 5); err != nil || len(rows) != 1 {
+		t.Fatalf("valid host recall = %+v err=%v", rows, err)
 	}
 }
 

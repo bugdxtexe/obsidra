@@ -810,6 +810,26 @@ func parseAndroidManifestXML(raw []byte, source string, rep *MobileReport, a *sc
 		})
 	}
 
+	// qualifyAndroidComponent turns a manifest android:name into the flattened
+	// "<package>/<class>" form `am start -n` and mobile_deeplink_probe require.
+	// Most manifests use relative names (".MainActivity") which are not usable
+	// as a component argument until the manifest package is prepended.
+	qualify := func(name string) string {
+		name = strings.TrimSpace(name)
+		pkg := strings.TrimSpace(m.Package)
+		if name == "" || pkg == "" || strings.Contains(name, "/") {
+			return name
+		}
+		switch {
+		case strings.HasPrefix(name, "."):
+			return pkg + "/" + pkg + name
+		case strings.Contains(name, "."):
+			return pkg + "/" + name
+		default:
+			return pkg + "/" + pkg + "." + name
+		}
+	}
+
 	// Android 12+ (targetSdk >= 31) changed the default for activities,
 	// services and receivers: a component with an intent-filter is NOT
 	// exported unless android:exported="true" is explicit. Providers have
@@ -832,9 +852,10 @@ func parseAndroidManifestXML(raw []byte, source string, rep *MobileReport, a *sc
 			if !isExported {
 				continue
 			}
+			componentName := qualify(c.Name)
 			ec := ExportedComponent{
 				Kind:       kind,
-				Name:       c.Name,
+				Name:       componentName,
 				Permission: c.Permission,
 			}
 			if c.Authorities != "" {
@@ -867,7 +888,7 @@ func parseAndroidManifestXML(raw []byte, source string, rep *MobileReport, a *sc
 							Path:        path,
 							PathPrefix:  d.PathPrefix,
 							PathPattern: d.PathPattern,
-							Component:   c.Name,
+							Component:   componentName,
 							AutoVerify:  autoVerify,
 							Source:      c.Name,
 						})
@@ -878,14 +899,14 @@ func parseAndroidManifestXML(raw []byte, source string, rep *MobileReport, a *sc
 			if c.Permission == "" && (kind == "provider" || kind == "service" || kind == "receiver") {
 				a.addFinding(StaticFinding{
 					Kind: "exported_component_no_permission", Severity: "medium",
-					Title: fmt.Sprintf("Exported Android %s without permission: %s", kind, c.Name), Source: source,
+					Title: fmt.Sprintf("Exported Android %s without permission: %s", kind, componentName), Source: source,
 					Detail: "Any third-party app on the device can invoke or query this exported " + kind + ".",
 				})
 			}
 			if browsable && len(ec.Schemes) > 0 {
 				a.addFinding(StaticFinding{
 					Kind: "browsable_deeplink", Severity: "info",
-					Title: fmt.Sprintf("BROWSABLE deep link handler on %s (%s)", c.Name, strings.Join(ec.Schemes, ",")), Source: source,
+					Title: fmt.Sprintf("BROWSABLE deep link handler on %s (%s)", componentName, strings.Join(ec.Schemes, ",")), Source: source,
 					Detail: "Verify intent/URI validation, OAuth token handling, and WebView URL loading for deep-link hijacking.",
 				})
 			}

@@ -358,6 +358,12 @@ type RecordFindingInput struct {
 	// not collectable. AcceptanceReason documents that decision for the operator.
 	Status           string
 	AcceptanceReason string
+	// EvidenceHintNodeID records the hint node the reporter cited at filing time.
+	// Read-only reconciliation can then project its structured traffic_refs when
+	// they were not bound at filing (auto-binding off, or a hint handoff that was
+	// never expanded); it never writes bindings or changes verification. Zero =
+	// unlinked.
+	EvidenceHintNodeID int64
 }
 
 type RecordedFinding struct {
@@ -436,10 +442,10 @@ ON CONFLICT DO NOTHING`, out.NodeID, asset); err != nil {
 	class := NormalizeIntentClass(in.VulnClass)
 	in.VulnClass = class
 	if err := tx.QueryRow(`INSERT INTO findings(task_id,node_id,vulnclass,name,severity,summary,evidence,worker,asset_ids,
-		description,impact,remediation,status,acceptance_reason)
-VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,COALESCE(NULLIF($13,''),'pending'),$14) RETURNING id`,
+		description,impact,remediation,status,acceptance_reason,evidence_hint_node_id)
+VALUES(NULLIF($1,0),$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,COALESCE(NULLIF($13,''),'pending'),$14,NULLIF($15,0)) RETURNING id`,
 		in.TaskID, out.NodeID, class, in.Name, in.Severity, in.Summary, in.Evidence, in.Worker, string(raw),
-		in.Description, in.Impact, in.Remediation, in.Status, in.AcceptanceReason).Scan(&out.FindingID); err != nil {
+		in.Description, in.Impact, in.Remediation, in.Status, in.AcceptanceReason, in.EvidenceHintNodeID).Scan(&out.FindingID); err != nil {
 		return nil, err
 	}
 	// Records a push event in the **same transaction**: committing guarantees "finding written"
