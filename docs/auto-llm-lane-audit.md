@@ -306,10 +306,15 @@ Tests covering the merge:
 - `TestReviewerAutoPausedDuringCallWritesReportButNoHints`;
 - `TestReviewerHistoryReadsMeteredCallsForBudget`;
 - `TestDreamerRejectsBlindspotProposals`,
-  `TestDreamerAdviceWritebackAndNoBlindspotAuthority`,
+  `TestDreamerWritebackIsMemoryOnlyFact`,
   `TestDreamerModeFlag` (default off), updated meta-proposal tests.
 
-Not changed/deployed live: live binary stays `f3452da`, task 82 stays paused,
-and no new reviewer LLM calls were made during development. Old live setting
-`missed_review_interval_min=0` is legacy and unread by the new reviewer; on
-deploy the reviewer defaults to automatic with the budgets above.
+Not deployed by this change: live `/api/health` verified `version=262eb18` at
+06:32 UTC (another session's upload commit; it still carries the pre-merge
+reviewer lanes). `f3452da` was the A/B binary during the audit. Task 82 stays
+paused. Task 83 (created 06:22 UTC by another operator/session) is active and
+spending (`llm_usage` after 05:32 UTC: 302 calls / $0.5561 at 06:32 UTC); none of
+that is the new reviewer, which is not live. No live reviewer LLM calls were
+made during development. Old live setting `missed_review_interval_min=0` is
+legacy and unread by the new reviewer; on deploy the reviewer defaults to
+automatic with the budgets above.
