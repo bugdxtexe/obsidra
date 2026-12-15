@@ -14,6 +14,9 @@ import (
 type TargetLearningStore interface {
 	AdmitTargetLearning(ctx context.Context, l db.TargetLearning) (db.TargetLearning, error)
 	ListActiveTargetLearnings(ctx context.Context, taskID int64, host, kind string, limit int) ([]db.TargetLearning, error)
+	UpsertWorkingControl(ctx context.Context, c db.WorkingControl) (db.WorkingControl, error)
+	ListActiveWorkingControls(ctx context.Context, host, root string, limit int) ([]db.WorkingControl, error)
+	VerifyWorkingControlRef(ctx context.Context, ref string) (bool, error)
 }
 
 // ExchangeVerifier confirms that a traffic exchange ID actually exists in the
@@ -30,7 +33,7 @@ func (t *ToolSet) targetLearningTools() []actool.CoreTool {
 	if t.learningStore == nil || t.ts == nil {
 		return nil
 	}
-	return []actool.CoreTool{t.admitLearningTool(), t.recallLearningsTool()}
+	return append([]actool.CoreTool{t.admitLearningTool(), t.recallLearningsTool()}, t.workingControlTools()...)
 }
 
 func (t *ToolSet) admitLearningTool() actool.CoreTool {

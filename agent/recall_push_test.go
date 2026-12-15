@@ -10,7 +10,9 @@ import (
 )
 
 type stubRecallLearningStore struct {
-	rows []db.TargetLearning
+	rows     []db.TargetLearning
+	controls []db.WorkingControl
+	refs     map[string]bool
 }
 
 func (f *stubRecallLearningStore) AdmitTargetLearning(_ context.Context, l db.TargetLearning) (db.TargetLearning, error) {
@@ -25,6 +27,24 @@ func (f *stubRecallLearningStore) ListActiveTargetLearnings(_ context.Context, _
 		}
 	}
 	return out, nil
+}
+
+func (f *stubRecallLearningStore) UpsertWorkingControl(_ context.Context, c db.WorkingControl) (db.WorkingControl, error) {
+	return c, nil
+}
+
+func (f *stubRecallLearningStore) ListActiveWorkingControls(_ context.Context, host, _ string, _ int) ([]db.WorkingControl, error) {
+	var out []db.WorkingControl
+	for _, c := range f.controls {
+		if host == "" || strings.EqualFold(c.Host, host) {
+			out = append(out, c)
+		}
+	}
+	return out, nil
+}
+
+func (f *stubRecallLearningStore) VerifyWorkingControlRef(_ context.Context, ref string) (bool, error) {
+	return f.refs[ref], nil
 }
 
 func TestBuildWorkerPreLaunchRecallBlockInjectsLearningsMemoryAndClosedHyps(t *testing.T) {
@@ -48,6 +68,11 @@ func TestBuildWorkerPreLaunchRecallBlockInjectsLearningsMemoryAndClosedHyps(t *t
 		rows: []db.TargetLearning{
 			{ID: 7, Host: "api-us.example.com", Kind: "proven_primitive", Line: "..;/ path normalization bypasses edge 403", EvidenceExchangeID: "ex-991"},
 		},
+		controls: []db.WorkingControl{{
+			ID: 3, Host: "api-us.example.com", Name: "mark_review_payout",
+			Line:      "POST /api/partner/v1/export with action=mark_review requires payout; valid payout returns receipt",
+			RunTaskID: 74, EvidenceRef: "activity:772062", ControlRef: "activity:772063",
+		}},
 	}
 	closed := []db.Hypothesis{
 		{ID: 12, VulnClass: "idor", State: "refuted", ClaimSummary: "GET /v1/profile/{id} enforces owner", CloseReason: "owner check verified with peer token"},
@@ -67,6 +92,9 @@ func TestBuildWorkerPreLaunchRecallBlockInjectsLearningsMemoryAndClosedHyps(t *t
 		"idor/path-id",
 		"owner check verified",
 		"waf_filtered",
+		"[working-control @ api-us.example.com]",
+		"mark_review_payout",
+		"activity:772062",
 	} {
 		if !strings.Contains(block, want) {
 			t.Errorf("recall block missing %q:\n%s", want, block)

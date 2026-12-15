@@ -9,8 +9,8 @@ import (
 // pending-title partial unique index are present in schema.sql, and
 // schemaVersion was bumped 51 -> 52 (later bumped to 53 by the llmpolicy port, then to 54 by the unclaim_token port).
 func TestSchemaV52LegislationContract(t *testing.T) {
-	if schemaVersion != 58 {
-		t.Fatalf("schemaVersion = %d, want 58 (51 kb_entries + 52 legislation_proposals + 53 llmpolicy session-affinity modes + 54 unclaim_token claim fencing + 55 dreamer memory consolidation tables + 56 chat bridges + 57 dreamer enabled-by-default)", schemaVersion)
+	if schemaVersion != 59 {
+		t.Fatalf("schemaVersion = %d, want 59 (51 kb_entries + 52 legislation_proposals + 53 llmpolicy + 54 unclaim_token + 55 dreamer memory + 56 chat bridges + 57 dreamer enabled-by-default + 58 dreamer lease gates + 59 working_controls + hint TTL)", schemaVersion)
 	}
 	for _, s := range []string{
 		"CREATE TABLE IF NOT EXISTS legislation_proposals",

@@ -122,6 +122,34 @@ func BuildWorkerPreLaunchRecallBlock(
 	}
 
 	// 2. Cross-task hunt memory (same host + sibling root domain).
+	if learnStore != nil && len(hosts) > 0 {
+		seenC := map[int64]bool{}
+		controlsAdded := 0
+		for _, h := range hosts {
+			rows, err := learnStore.ListActiveWorkingControls(ctx, h, rootDomainOf(h), 3)
+			if err != nil {
+				continue
+			}
+			for _, c := range rows {
+				if seenC[c.ID] {
+					continue
+				}
+				seenC[c.ID] = true
+				lines = append(lines, fmt.Sprintf("- [working-control @ %s] %s: %s (run=%d evidence=%s control=%s confirmed=%s expires=%s)",
+					c.Host, c.Name, clipChainStr(c.Line, 180), c.RunTaskID, c.EvidenceRef, c.ControlRef,
+					c.LastConfirmedAt.UTC().Format("2006-01-02T15:04Z"), c.ExpiresAt.UTC().Format("2006-01-02T15:04Z")))
+				controlsAdded++
+				if controlsAdded >= 4 {
+					break
+				}
+			}
+			if controlsAdded >= 4 {
+				break
+			}
+		}
+	}
+
+	// 3. Cross-task hunt memory (same host + sibling root domain).
 	if huntMem != nil && len(hosts) > 0 {
 		primary := hosts[0]
 		q := db.HuntMemoryQuery{
@@ -156,7 +184,7 @@ func BuildWorkerPreLaunchRecallBlock(
 		}
 	}
 
-	// 3. Closed hypotheses matching this intent's class (refuted = do not repeat; blocked = why it stalled).
+	// 4. Closed hypotheses matching this intent's class (refuted = do not repeat; blocked = why it stalled).
 	if len(closedHyps) > 0 {
 		added := 0
 		for _, h := range closedHyps {

@@ -3178,3 +3178,46 @@ CREATE TABLE IF NOT EXISTS chat_bridge_approvals (
     UNIQUE (kind, chat_id, pending_id)
 );
 CREATE INDEX IF NOT EXISTS chat_bridge_approvals_open_idx ON chat_bridge_approvals(kind) WHERE closed_at IS NULL;
+
+-- =====================================================================
+-- S59. Evidence-gated working-control memory + deterministic hint TTL (v59)
+-- =====================================================================
+-- A working control is a proven target recipe (e.g. POST ... action=mark_review
+-- with required field payout -> receipt) captured from recorded evidence and a
+-- distinct negative control. Rows are cross-run: run_task_id points at the run
+-- that proved it, evidence_ref/control_ref resolve to recorded rows, and the
+-- recipe's contradiction triggers or the last-confirmed TTL expire it. No raw
+-- secrets/flags or free-form opinions are stored.
+CREATE TABLE IF NOT EXISTS working_controls (
+    id               BIGSERIAL PRIMARY KEY,
+    host             TEXT NOT NULL,
+    name             TEXT NOT NULL,
+    line             TEXT NOT NULL,
+    recipe           JSONB NOT NULL DEFAULT '{}'::jsonb,
+    run_task_id      BIGINT NOT NULL,
+    finding_id       BIGINT,
+    evidence_ref     TEXT NOT NULL,
+    control_ref      TEXT NOT NULL,
+    confirmations    INTEGER NOT NULL DEFAULT 1,
+    last_confirmed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at       TIMESTAMPTZ NOT NULL,
+    status           TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','expired')),
+    expired_reason   TEXT NOT NULL DEFAULT '',
+    expired_by_ref   TEXT NOT NULL DEFAULT '',
+    created_by       TEXT NOT NULL DEFAULT '',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expired_at       TIMESTAMPTZ,
+    UNIQUE (host, name)
+);
+CREATE INDEX IF NOT EXISTS idx_working_controls_host
+    ON working_controls(host, status, expires_at DESC, id DESC);
+
+-- Hints are transient strategic notes, not records: every hint gets a
+-- deterministic expiry. AddNode sets it for new hints; the migration backfills
+-- existing active hints so stale ones die on the first GC pass. The background
+-- GC marks expired hints consumed (state check already allows consumed).
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+UPDATE exploration_nodes SET expires_at = COALESCE(updated_at, created_at) + interval '30 minutes'
+WHERE kind = 'hint' AND state = 'active' AND expires_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_exploration_hints_expiry
+    ON exploration_nodes(exploration_id, kind, state, expires_at) WHERE kind = 'hint';

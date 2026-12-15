@@ -242,9 +242,9 @@ func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority
 	defer tx.Rollback()
 	var id int64
 	if err := tx.QueryRow(`
-INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin, ev_score)
-VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-		s.expID, kind, string(raw), priority, state, origin, evScore).Scan(&id); err != nil {
+INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin, ev_score, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $2='hint' THEN now()+($8::bigint * interval '1 second') ELSE NULL END) RETURNING id`,
+		s.expID, kind, string(raw), priority, state, origin, evScore, int64(DefaultHintTTL/time.Second)).Scan(&id); err != nil {
 		return 0, err
 	}
 	// Anchors are provenance edges, not content: an asset id can be stale (deleted
@@ -1016,8 +1016,15 @@ func (s *ExplorationStore) ListByKind(kind string, limit int) ([]*Node, error) {
 	if limit <= 0 {
 		limit = 500
 	}
-	rows, err := s.db.Query(`SELECT `+nodeCols+` FROM exploration_nodes
-WHERE exploration_id=$1 AND kind=$2 ORDER BY id DESC LIMIT $3`, s.expID, kind, limit)
+	// Hints are transient strategic notes: expired ones are marked consumed by
+	// the hint GC and must never reach planner/worker prompts again.
+	query := `SELECT ` + nodeCols + ` FROM exploration_nodes
+WHERE exploration_id=$1 AND kind=$2`
+	if kind == KindHint {
+		query += ` AND state='active' AND (expires_at IS NULL OR expires_at > now())`
+	}
+	query += ` ORDER BY id DESC LIMIT $3`
+	rows, err := s.db.Query(query, s.expID, kind, limit)
 	if err != nil {
 		return nil, err
 	}

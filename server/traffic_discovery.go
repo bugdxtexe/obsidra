@@ -637,6 +637,11 @@ func (s *Server) expireContradictedTargetLearnings(ctx context.Context, since ti
 		})
 	}
 	totalExpired := 0
+	// Working controls are host-keyed and cross-run; evaluate the new signals
+	// against them once, independent of which task is active on the host.
+	if n, eerr := s.m.pg.ExpireWorkingControlsAgainst(ctx, obs); eerr == nil {
+		totalExpired += n
+	}
 	for taskID := range scopes {
 		if ctx.Err() != nil {
 			break

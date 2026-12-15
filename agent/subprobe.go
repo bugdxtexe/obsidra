@@ -50,7 +50,7 @@ var subprobeAllowedTools = map[string]bool{
 	"expand_digest":  true,
 	"traffic_search": true, "traffic_get": true, "traffic_blob": true,
 	"js_inventory": true,
-	"hunt_memory":  true, "recall_learnings": true, "oob_hits": true,
+	"hunt_memory":  true, "recall_learnings": true, "capture_control": true, "recall_controls": true, "oob_hits": true,
 	"kb_search": true, "kb_show": true,
 }
 

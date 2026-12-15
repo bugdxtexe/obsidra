@@ -91,6 +91,23 @@ func (f *fakeLearningStore) ListActiveTargetLearnings(_ context.Context, _ int64
 	return f.saved, nil
 }
 
+func (f *fakeLearningStore) UpsertWorkingControl(_ context.Context, c db.WorkingControl) (db.WorkingControl, error) {
+	if err := db.ValidateWorkingControl(c); err != nil {
+		return db.WorkingControl{}, err
+	}
+	c.ID = 1
+	c.Status = "active"
+	return c, nil
+}
+
+func (f *fakeLearningStore) ListActiveWorkingControls(_ context.Context, _, _ string, _ int) ([]db.WorkingControl, error) {
+	return nil, nil
+}
+
+func (f *fakeLearningStore) VerifyWorkingControlRef(_ context.Context, _ string) (bool, error) {
+	return false, nil
+}
+
 func TestAdmitLearningRejectsUnverifiedExchangeID(t *testing.T) {
 	store := &fakeLearningStore{}
 	ts := NewToolSet(&db.ExplorationStore{}, "worker")
