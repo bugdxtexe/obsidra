@@ -2812,6 +2812,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 
 type hintItem struct {
 	Text        string            `json:"text"`
+	Hint        string            `json:"hint"` // legacy/alias accepted from live workers: {"hint":"..."} means text
 	Detail      string            `json:"detail"`
 	AssetIDs    []json.RawMessage `json:"asset_ids"`
 	TrafficRefs []db.TrafficRef   `json:"traffic_refs"`
@@ -2821,6 +2822,9 @@ type hintItem struct {
 func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 	if len(it.TrafficRefs) > 0 && !findingTrafficBindingEnabled() {
 		return 0, fmt.Errorf("Agent automatic traffic binding is off, so a hint carrying traffic_refs was not saved; enable it in system settings, or hand off text only")
+	}
+	if strings.TrimSpace(it.Text) == "" && strings.TrimSpace(it.Hint) != "" {
+		it.Text = it.Hint
 	}
 	// 3-layer contract (P3), mirrored from add_intent: the hint text is a
 	// single-line gist of at most 280 runes; longer briefs go in detail.
@@ -3113,8 +3117,9 @@ func (t *ToolSet) addHint() actool.CoreTool {
 	return t.writeExpTool("add_hint", "Attach a strategic hint from the human/main agent to the exploration graph; the Planner reads it the next time it generates intents.\n"+
 		"★Prefer batches: put several hints in the hints array and submit them at once (fewer round trips than calling one by one). Returns an ids array the same length and order as hints (failed items have id=0, details in errors). For a single one, omit hints and give the top-level text directly. A long or multi-line text is folded into detail automatically: the text becomes a ≤280-rune single-line gist and the full original brief is preserved in detail.",
 		obj(map[string]any{
-			"hints":        map[string]any{"type": "array", "description": "[Prefer this] Array of hints to add, processed in order. Each element has the same fields as the top-level fields below (text/detail/asset_ids/traffic_refs). The returned ids have the same length and order as this array.", "items": obj(map[string]any{"text": str("hint gist: single line, at most 280 runes"), "detail": str("optional full hint brief; stored on the payload, fetched via node_detail, never rendered in overviews"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": HintTrafficSchema()})},
+			"hints":        map[string]any{"type": "array", "description": "[Prefer this] Array of hints to add, processed in order. Each element has the same fields as the top-level fields below (text/detail/asset_ids/traffic_refs). The returned ids have the same length and order as this array.", "items": obj(map[string]any{"text": str("hint gist: single line, at most 280 runes"), "hint": str("alias for text"), "detail": str("optional full hint brief; stored on the payload, fetched via node_detail, never rendered in overviews"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": HintTrafficSchema()})},
 			"text":         str("[single] hint gist: one short single-line gist of at most 280 runes, e.g. 'focus on post-authentication endpoints'. Longer briefs go in detail."),
+			"hint":         str("[alias for text] accepted for compatibility; use text"),
 			"detail":       str("[single] Optional full hint brief (evidence, rationale, reproduction). Stored on the hint payload and fetched via node_detail; overviews render only the text gist."),
 			"traffic_refs": HintTrafficSchema(),
 			"asset_ids":    map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "anchored asset ids (optional, 0/1/several)"},

@@ -180,13 +180,17 @@ func (w *singlePageTool) Call(ctx context.Context, input json.RawMessage, tc *ac
 
 	// 2. Single-page ceiling with byte-exact spill-to-disk pointer.
 	if len(raw) <= w.maxBytes {
-		if untrustedTargetTools[w.inner.Name()] {
+		// Only successful target-controlled output belongs inside the untrusted
+		// boundary. A tool-side error (e.g. traffic_get "no captured row") is a
+		// platform message and must stay readable as an error, not look like
+		// fetched target content.
+		if !res.IsError && untrustedTargetTools[w.inner.Name()] {
 			return withText(res, WrapUntrustedTargetData(w.inner.Name(), raw)), nil
 		}
 		return res, nil
 	}
 	spilled := SpillOversizedOutput(raw, w.spillDir, w.inner.Name(), shortHash, w.maxBytes)
-	if untrustedTargetTools[w.inner.Name()] {
+	if !res.IsError && untrustedTargetTools[w.inner.Name()] {
 		spilled = WrapUntrustedTargetData(w.inner.Name(), spilled)
 	}
 	return withText(res, spilled), nil

@@ -473,7 +473,8 @@ func artifactSpec(dir string) string {
 // by the engine (ensureRunDir), so it just writes relative paths there — no manual
 // mkdir, no cross-worker name collisions.
 func workerArtifactSpec(runDir string) string {
-	return "\n\n**Intermediate artifact output rules**: scripts, payloads, captured response bodies, temporary data and every other intermediate artifact **must be written into this intent's dedicated working directory " + runDir + "** (already created for you - just write relative paths here, no need to mkdir) - **do not write /tmp, do not use other absolute paths**."
+	return "\n\n**Intermediate artifact output rules**: scripts, payloads, captured response bodies, temporary data and every other intermediate artifact **must be written into this intent's dedicated working directory " + runDir + "** (already created for you - just write relative paths here, no need to mkdir) - **do not write /tmp, do not use other absolute paths**. " +
+		"Other intents' directories are separate: a Python module written in another intent is NOT importable from this run, and Read is confined to this run's directory; copy a helper/data file you need into this run dir with Bash first (or reference its absolute path from Bash) instead of importing/reading it from a sibling intent."
 }
 
 // ensureRunDir builds and creates an agent's working directory under base:

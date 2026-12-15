@@ -63,6 +63,13 @@ func TestRenderSystemOverrideAndFallback(t *testing.T) {
 	if !strings.Contains(recording, "Intermediate artifact output rules") {
 		t.Fatalf("worker missing artifact tail: %q", recording)
 	}
+	// Task 84: 20/26 Bash tracebacks were ModuleNotFoundError from importing a
+	// helper written in a previous intent's directory, and 6 Read errors tried
+	// to read sibling intent dirs. The artifact tail must state that isolation
+	// and the copy-first workaround explicitly.
+	if !strings.Contains(recording, "Other intents' directories are separate") {
+		t.Fatalf("worker artifact tail must explain cross-intent helper/read isolation: %q", recording)
+	}
 	// Egress proxy set but capture OFF (no CA): the ProxyAddr template branch still
 	// renders, but the trafficTool block must NOT — those tools are not registered.
 	egressOnly := workerSystem("127.0.0.1:8080", "", "/data", "/data")

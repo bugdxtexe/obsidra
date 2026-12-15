@@ -2476,7 +2476,8 @@ func (s *ExplorationStore) MissedReviewState() (lastReview time.Time, hasReview 
 	var first sql.NullTime
 	var lastNode sql.NullTime
 	if err := s.db.QueryRow(`SELECT max(created_at) FROM activity
-WHERE exploration_id=$1 AND worker='reviewer' AND summary LIKE 'Missed-opportunities review%'`, s.expID).Scan(&last); err != nil {
+WHERE exploration_id=$1 AND worker='reviewer' AND summary LIKE 'Missed-opportunities review%'
+  AND COALESCE(metadata, '{}'::jsonb) ? 'trigger'`, s.expID).Scan(&last); err != nil {
 		return time.Time{}, false, time.Time{}, time.Time{}, 0, err
 	}
 	if err := s.db.QueryRow(`SELECT min(created_at) FROM activity WHERE exploration_id=$1`, s.expID).Scan(&first); err != nil {

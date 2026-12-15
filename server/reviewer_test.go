@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"iter"
 	"strings"
@@ -458,6 +459,41 @@ func TestReviewerAutoPausedDuringCallWritesReportButNoHints(t *testing.T) {
 	}
 	if _, hasReview, _, _, _, err := store.MissedReviewState(); err != nil || !hasReview {
 		t.Fatalf("paused-during-call auto review did not store its report activity: has=%v err=%v", hasReview, err)
+	}
+}
+
+// Legacy missed-review rows are stored as reviewer activity with empty
+// metadata ({}), and new autonomous-reviewer rows always carry trigger/verdict
+// metadata. MissedReviewState must ignore legacy rows so they cannot anchor
+// the new reviewer's cadence (the llm_usage budget already filters them).
+func TestMissedReviewStateIgnoresLegacyReviewerActivity(t *testing.T) {
+	f := newAPIFixture(t)
+	task, err := f.pg.CreateTask("reviewer legacy activity task", "desc", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.pg.Exec(`DELETE FROM activity WHERE exploration_id=$1`, task.ExplorationID)
+		_, _ = f.pg.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID)
+	})
+	store := f.pg.Exploration(task.ExplorationID)
+	if _, err := store.AppendActivity(pgdb.Activity{
+		Worker: "reviewer", Kind: "text", Summary: "Missed-opportunities review: incomplete",
+		Metadata: json.RawMessage(`{}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, hasReview, _, _, _, err := store.MissedReviewState(); err != nil || hasReview {
+		t.Fatalf("legacy reviewer activity anchored cadence: has=%v err=%v", hasReview, err)
+	}
+	if _, err := store.AppendActivity(pgdb.Activity{
+		Worker: "reviewer", Kind: "text", Summary: "Missed-opportunities review: incomplete",
+		Metadata: json.RawMessage(`{"trigger":"auto","verdict":"incomplete"}`),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if last, hasReview, _, _, _, err := store.MissedReviewState(); err != nil || !hasReview || last.IsZero() {
+		t.Fatalf("new reviewer activity was not recorded as cadence anchor: last=%v has=%v err=%v", last, hasReview, err)
 	}
 }
 

@@ -20,6 +20,7 @@ and handles:
 import argparse
 import atexit
 import datetime
+import hashlib
 import hmac
 import json
 import os
@@ -381,7 +382,7 @@ class Provisioner:
         self.known_hosts_path = os.path.join(self.data_root, "cloud_known_hosts")
         self.askpass_path = os.path.join(self.data_root, ".obsidra-ssh-askpass")
         self.cloud_devices = {}   # id -> dict (contains ssh_key internally; never returned over HTTP)
-        self.vsphone_account = {} # {"token": str, "user_id": str} (0600 on disk; never returned)
+        self.vsphone_account = {} # {"token","user_id", optional "access_key","secret_key"} (0600 on disk; never returned)
         self.cloud_procs = {}     # id -> subprocess.Popen
         self.leases = {}          # serial -> {"task_id", "leased_at", "lease_seconds", "device_id", ...}
         self.pending_leases = {}  # dev_id -> task_id (in-flight reservation while connecting/installing)
@@ -866,8 +867,58 @@ class Provisioner:
         self._save_cloud_devices()
         self.log("auto-refreshed VSPhone 24h SSH+ADB credentials for %s (port=%d exp=%s)" % (pad_code, local_port, expire_at))
 
+    def _vs_api_credentials(self):
+        """AK/SK for direct V2 VSPhone API auth: env override, else state file.
+
+        The state file is mode 0600 and never returned over HTTP. This is only a
+        fallback for hosts where the official `vs` CLI is not installed (the
+        remote device-agent container is Linux, while VS-AI packages only ship
+        macOS/Windows builds).
+        """
+        ak = (os.environ.get("VS_ACCESS_KEY") or "").strip()
+        sk = (os.environ.get("VS_SECRET_KEY") or "").strip()
+        if not (ak and sk):
+            with self.lock:
+                ak = str(self.vsphone_account.get("access_key") or "").strip()
+                sk = str(self.vsphone_account.get("secret_key") or "").strip()
+        return ak, sk
+
+    def _vs_v2_post(self, path, body, timeout=25):
+        """Call a VSPhone V2 endpoint with X-Access-Key/X-Timestamp/X-Sign.
+
+        V2 signString = SK + timestamp + path + compact JSON body, signed with
+        lower-hex SHA-256 (VSPhone OpenAPI V2 contract). `stsTokenByPadCode` is
+        a regular endpoint (not activation/batch-query), so V2 auth applies.
+        """
+        ak, sk = self._vs_api_credentials()
+        if not (ak and sk):
+            raise RuntimeError(
+                "official vs CLI is not installed on host and no VS access_key/secret_key is configured in device_agent state or env; cannot mint WebRTC token"
+            )
+        raw = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+        ts = str(int(time.time()))
+        sign = hashlib.sha256((sk + ts + path + raw).encode("utf-8")).hexdigest()
+        req = urllib.request.Request(
+            "https://api.vsphone.com" + path,
+            data=raw.encode("utf-8"),
+            headers={
+                "X-Access-Key": ak,
+                "X-Timestamp": ts,
+                "X-Sign": sign,
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
     def get_cloud_rtc_token(self, req):
-        """Mint a short-lived single-pad WebRTC SDK token via permanent AK/SK `vs api sts-token-by-pad-code`."""
+        """Mint a short-lived single-pad WebRTC SDK token.
+
+        Prefer the official `vs api sts-token-by-pad-code` CLI when installed.
+        On hosts without that CLI (the Linux device-agent container), fall back
+        to the same VSPhone endpoint via direct V2 AK/SK auth.
+        """
         pad_code = (req.get("pad_code") or req.get("id") or req.get("device_id") or "").strip()
         if not pad_code:
             raise ValueError("pad_code is required")
@@ -876,17 +927,45 @@ class Provisioner:
             if dev and dev.get("pad_code"):
                 pad_code = dev["pad_code"]
             user_id = (self.vsphone_account.get("user_id") or "").strip()
-        if not self.vs_cli:
-            raise RuntimeError("official vs CLI is not installed on host; cannot mint WebRTC token")
-        res = self._vs_cli_json(["api", "sts-token-by-pad-code", "--params", json.dumps({"padCode": pad_code})], timeout=25)
-        if not isinstance(res, dict) or res.get("status") != "succeeded":
-            raise RuntimeError("vs api sts-token-by-pad-code failed for %s" % pad_code)
-        data = res.get("data")
+        res = None
+        if self.vs_cli:
+            res = self._vs_cli_json(
+                ["api", "sts-token-by-pad-code", "--params", json.dumps({"padCode": pad_code})],
+                timeout=25,
+            )
+        data = None
+        if isinstance(res, dict) and res.get("status") == "succeeded":
+            data = res.get("data")
+        else:
+            # CLI absent (Linux container) or failed: use the direct V2 API.
+            try:
+                v2 = self._vs_v2_post(
+                    "/vsphone/api/padApi/stsTokenByPadCode", {"padCode": pad_code}, timeout=25
+                )
+            except RuntimeError:
+                raise
+            except urllib.error.HTTPError as exc:
+                raise RuntimeError(
+                    "vs API stsTokenByPadCode failed for %s: HTTP %s"
+                    % (pad_code, getattr(exc, "code", "?"))
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    "vs API stsTokenByPadCode failed for %s: %s" % (pad_code, exc)
+                )
+            if not isinstance(v2, dict) or v2.get("code") != 200:
+                code = v2.get("code") if isinstance(v2, dict) else "?"
+                msg = str(v2.get("msg") if isinstance(v2, dict) else v2)[:120]
+                raise RuntimeError(
+                    "vs API stsTokenByPadCode failed for %s (code=%s msg=%s)"
+                    % (pad_code, code, msg)
+                )
+            data = v2.get("data")
         if isinstance(data, list) and data:
             data = data[0]
         token = (data.get("token") if isinstance(data, dict) else (data if isinstance(data, str) else "")) or ""
         if not token:
-            raise RuntimeError("vs api sts-token-by-pad-code returned empty token for %s" % pad_code)
+            raise RuntimeError("vs API stsTokenByPadCode returned empty token for %s" % pad_code)
         return {
             "ok": True,
             "pad_code": pad_code,

@@ -43,6 +43,43 @@ class TestDeviceAgentCloud(unittest.TestCase):
         with self.assertRaises(ValueError):
             device_agent.parse_ssh_command("ssh s@1.2.3.4 -p 1824 -L 80:localhost:1")
 
+    def test_get_cloud_rtc_token_uses_v2_fallback_without_vs_cli(self):
+        p = self._make_prov()
+        p.vsphone_account = {
+            "token": "web-token",
+            "user_id": "59334283",
+            "access_key": "AK_TEST",
+            "secret_key": "SK_TEST",
+        }
+        payload = {"code": 200, "msg": "success", "data": {"token": "RTC_TOKEN_TEST"}}
+        resp = MagicMock()
+        resp.read.return_value = json.dumps(payload).encode()
+        resp.__enter__.return_value = resp
+        with patch("urllib.request.urlopen", return_value=resp) as uo:
+            out = p.get_cloud_rtc_token({"pad_code": "ACP67P852EE8ZZUO"})
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["token"], "RTC_TOKEN_TEST")
+        self.assertEqual(out["pad_code"], "ACP67P852EE8ZZUO")
+        self.assertEqual(out["user_id"], "59334283")
+        req = uo.call_args[0][0]
+        self.assertEqual(req.full_url, "https://api.vsphone.com/vsphone/api/padApi/stsTokenByPadCode")
+        self.assertEqual(req.data, b'{"padCode":"ACP67P852EE8ZZUO"}')
+        self.assertEqual(req.get_header("X-access-key"), "AK_TEST")
+        ts = req.get_header("X-timestamp")
+        sign = req.get_header("X-sign")
+        expected = __import__("hashlib").sha256(
+            ("SK_TEST" + ts + "/vsphone/api/padApi/stsTokenByPadCode" + req.data.decode()).encode()
+        ).hexdigest()
+        self.assertEqual(sign, expected)
+
+    def test_get_cloud_rtc_token_without_cli_or_credentials_fails_clearly(self):
+        p = self._make_prov()
+        p.vsphone_account = {"token": "web-token", "user_id": "1"}
+        with self.assertRaises(RuntimeError) as exc:
+            p.get_cloud_rtc_token({"pad_code": "ACP67P852EE8ZZUO"})
+        self.assertIn("vs CLI", str(exc.exception))
+        self.assertIn("access_key", str(exc.exception))
+
     def test_register_hides_key_and_enforces_0600(self):
         p = self._make_prov()
         secret = "SUPER_SECRET_SSH_CONNECTION_KEY=="

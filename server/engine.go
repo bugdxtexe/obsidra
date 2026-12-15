@@ -835,9 +835,23 @@ var stallExemptReadTools = map[string]bool{
 	"analyze_image": true, "list_assets": true, "list_untested_assets": true,
 	"list_facts": true, "list_findings": true, "list_hypotheses": true, "list_capabilities": true,
 	"get_worker_trace": true, "search_all_worker_traces": true,
+	"get_worker_output": true, "get_task_graph": true, "graph_overview": true, "node_detail": true,
 	"traffic_search": true, "traffic_get": true,
-	"js_search": true, "js_list": true,
+	"js_search": true, "js_list": true, "js_read": true,
 	"SearchExtraTools": true, "Read": true, "LS": true, "Grep": true, "Glob": true,
+	// Background-output reads, waits, and device diagnostics are not target
+	// probes; blocking them on the stall check (task 84: TaskOutput, sleep,
+	// mobile_doctor, js_read) prevented the worker from inspecting results.
+	"TaskOutput": true, "sleep": true, "mobile_doctor": true,
+}
+
+// stallExempt reports whether a tool call is read-only inspection/analysis and
+// therefore must not count toward—or be blocked by—the auto-stall probe check.
+func (h steerHooks) stallExempt(name string, input []byte) bool {
+	if stallExemptReadTools[name] {
+		return true
+	}
+	return name == "Bash" && isLocalReadOnlyBash(input)
 }
 
 // InnerHooks exposes the underlying guard HookRunner without steerHooks' parent
@@ -849,7 +863,7 @@ func (h steerHooks) PreToolUse(ctx context.Context, name string, input []byte) (
 		return true, "[planner live correction] " + msg +
 			"\n(This is the planner's immediate instruction for this intent; the tool call was not executed, so adjust your next step accordingly. If it conflicts with what you were about to do, this wins.)", nil
 	}
-	if !writeTools[name] && !stallExemptReadTools[name] && h.gate != nil && h.gate.wrote != nil && !h.gate.wrote.Load() &&
+	if !writeTools[name] && !h.stallExempt(name, input) && h.gate != nil && h.gate.wrote != nil && !h.gate.wrote.Load() &&
 		h.gate.probeCount != nil && h.gate.stallNudged != nil {
 		hitProbes := h.gate.stallThreshold > 0 && h.gate.probeCount.Load() >= h.gate.stallThreshold
 		hitTime := h.gate.stallAfter > 0 && !h.gate.startedAt.IsZero() && time.Since(h.gate.startedAt) >= h.gate.stallAfter
@@ -869,7 +883,7 @@ func (h steerHooks) PostToolUse(ctx context.Context, name string, input, result 
 			if !isErr {
 				h.gate.wrote.Store(true)
 			}
-		} else if !stallExemptReadTools[name] {
+		} else if !h.stallExempt(name, input) {
 			h.gate.probed.Store(true)
 			if h.gate.probeCount != nil {
 				h.gate.probeCount.Add(1)

@@ -91,6 +91,34 @@ func TestAddOneHintRejectsBadGistBeforeWrite(t *testing.T) {
 	}
 }
 
+// Live workers sometimes send the gist under "hint" instead of "text"
+// (task 84 work#7 854699: add_hint {"hint":"...","asset_ids":[...]} failed with
+// "text cannot be empty"). Accept the natural alias instead of dropping it.
+func TestAddHintAcceptsHintAlias(t *testing.T) {
+	ts, st := addIntentFixture(t)
+	res, err := ts.addHint().Call(context.Background(), json.RawMessage(`{"hint":"alias hint gist","detail":"full alias detail","asset_ids":[]}`), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError {
+		t.Fatalf("add_hint with hint alias failed: %s", res.Flatten())
+	}
+	hints, err := st.ListByKind(db.KindHint, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hints) != 1 {
+		t.Fatalf("hint nodes = %d, want 1", len(hints))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(hints[0].Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload["text"] != "alias hint gist" || payload["detail"] != "full alias detail" {
+		t.Fatalf("hint payload = %+v, want alias text/detail preserved", payload)
+	}
+}
+
 // Overview contract (pure half): compact rendering shows the gist only. A
 // payload detail sentinel must never leak into compactIntents/compactNode.
 func TestCompactRenderingExcludesDetailSentinel(t *testing.T) {
