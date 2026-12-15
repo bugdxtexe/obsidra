@@ -61,6 +61,10 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	if hooks.resolve != nil {
 		out = hooks.resolve(ctx, agentKey, out)
 	}
+	// DB resolve injects domain tools bound to this agent that were absent from
+	// the incoming list. Apply the optional-sidecar gate after it, so an
+	// unconfigured Ghidra is never handed back to a worker by catalog injection.
+	out = dropUnconfiguredGhidraTools(out)
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
 	for i, t := range out {
 		out[i] = guardPanic(t)

@@ -250,6 +250,42 @@ func TestDropUnconfiguredGhidraTools(t *testing.T) {
 	}
 }
 
+func TestAugmentToolsDropsGhidraReinjectedByDBResolve(t *testing.T) {
+	prevAugment := CurrentToolAugment()
+	prevResolve := CurrentToolResolve()
+	t.Cleanup(func() {
+		SetToolAugment(prevAugment)
+		SetToolResolve(prevResolve)
+	})
+	ts := ghidraToolSet(t)
+	SetToolAugment(nil)
+	// Simulate the server resolve hook injecting a DB-bound ghidra tool that the
+	// worker base had dropped (the live task-83 failure).
+	SetToolResolve(func(_ context.Context, _ string, tools []actool.CoreTool) []actool.CoreTool {
+		return append(tools, ts.ghidraStatus())
+	})
+
+	t.Setenv("OBSIDRA_GHIDRA_URL", "")
+	out, _, _ := AugmentTools(context.Background(), "worker", nil)
+	for _, tool := range out {
+		if strings.HasPrefix(tool.Name(), "ghidra_") {
+			t.Fatalf("AugmentTools offered %q while OBSIDRA_GHIDRA_URL is unset", tool.Name())
+		}
+	}
+
+	t.Setenv("OBSIDRA_GHIDRA_URL", "http://127.0.0.1:9090")
+	out, _, _ = AugmentTools(context.Background(), "worker", nil)
+	found := false
+	for _, tool := range out {
+		if tool.Name() == "ghidra_status" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("AugmentTools dropped ghidra_status while OBSIDRA_GHIDRA_URL is configured")
+	}
+}
+
 func TestGhidraJob_WaitsServerSideUntilDone(t *testing.T) {
 	oldInterval := ghidraJobPollInterval
 	ghidraJobPollInterval = 5 * time.Millisecond

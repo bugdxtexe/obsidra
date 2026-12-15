@@ -205,6 +205,8 @@ type Traffic struct {
 	// stopping() treats as "not closing".
 	closed    chan struct{}
 	closeOnce sync.Once
+	// lastWalDeferLog rate-limits the free-space deferral warning below.
+	lastWalDeferLog time.Time
 	// pass is the set of hosts whose MITM interception failed for a proxy/protocol
 	// reason; connections to them are tunneled transparently (fail-open) so the
 	// request still reaches the target — unrecorded — instead of being killed.
@@ -411,14 +413,33 @@ func (t *Traffic) walCheckpointLoop() {
 		case <-t.closed:
 			return
 		case <-ticker.C:
-			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			// A 59GB WAL on a 91%-full disk cannot be checkpointed safely: copying
+			// frames into index.sqlite can need up to the WAL size in free space and
+			// would fill the disk (ENOSPC), breaking capture for every task. Defer
+			// with a clear, rate-limited warning until the operator frees space;
+			// never start a checkpoint that cannot fit.
+			if walBytes, serr := sqliteFileSize(filepath.Join(t.dir, "_index", "index.sqlite-wal")); serr == nil && walBytes > 0 {
+				if free, ferr := diskFreeBytes(filepath.Join(t.dir, "_index")); ferr == nil && free < walBytes {
+					if time.Since(t.lastWalDeferLog) > 5*time.Minute {
+						t.lastWalDeferLog = time.Now()
+						log.Printf("[traffic] wal checkpoint deferred: free=%d MiB < wal=%d MiB; free disk space before the WAL can be checkpointed", free>>20, walBytes>>20)
+					}
+					continue
+				}
+			}
+			// A PASSIVE checkpoint on a multi-GB index can run for minutes. The old
+			// fixed 2m deadline cancelled every attempt on the live 28GB index / 59GB
+			// WAL, so no progress was ever committed and the error repeated every 2m
+			// forever. Give it a real window; the loop is serialized, so a long run
+			// does not overlap the next tick.
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
 			if conn, err := t.db.Conn(ctx); err == nil {
 				var busy, logFrames, checkpointed int
 				start := time.Now()
 				err = conn.QueryRowContext(ctx, `PRAGMA wal_checkpoint(PASSIVE)`).Scan(&busy, &logFrames, &checkpointed)
 				_ = conn.Close()
 				if err != nil {
-					log.Printf("[traffic] wal checkpoint failed: %v", err)
+					log.Printf("[traffic] wal checkpoint failed after %s: %v", time.Since(start).Round(time.Second), err)
 				} else if d := time.Since(start); d > 2*time.Second {
 					log.Printf("[traffic] slow wal checkpoint (%s): busy=%d log=%d checkpointed=%d", d, busy, logFrames, checkpointed)
 				}

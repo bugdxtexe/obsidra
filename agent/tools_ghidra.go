@@ -55,8 +55,13 @@ func (t *ToolSet) ghidraClient() *ghidra.Client { return ghidra.FromEnv() }
 // DropUnconfiguredGhidraTools removes the ghidra_* tools when OBSIDRA_GHIDRA_URL
 // is unset so workers do not carry 7 unusable tool schemas on every turn.
 // WorkerTools() still includes them for DB catalog seeding (toolcatalog.go).
-func (t *ToolSet) DropUnconfiguredGhidraTools(tools []actool.CoreTool) []actool.CoreTool {
-	if t.ghidraClient().Configured() {
+// dropUnconfiguredGhidraTools is the final runtime gate. The server's DB tool
+// resolver re-injects tools bound to an agent that are absent from the incoming
+// list (see server/assembly.go); a worker therefore got ghidra_status back after
+// WorkerTools() had dropped it, wasting calls on "Ghidra is not configured".
+// Apply this after augmentation/resolution as well as before it.
+func dropUnconfiguredGhidraTools(tools []actool.CoreTool) []actool.CoreTool {
+	if ghidra.FromEnv().Configured() {
 		return tools
 	}
 	out := tools[:0:0]
@@ -67,6 +72,10 @@ func (t *ToolSet) DropUnconfiguredGhidraTools(tools []actool.CoreTool) []actool.
 		out = append(out, tool)
 	}
 	return out
+}
+
+func (t *ToolSet) DropUnconfiguredGhidraTools(tools []actool.CoreTool) []actool.CoreTool {
+	return dropUnconfiguredGhidraTools(tools)
 }
 
 func ghidraUnavailable(err error) (actool.Result, error) {

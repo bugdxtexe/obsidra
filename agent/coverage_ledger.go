@@ -31,12 +31,34 @@ func (t *ToolSet) recordCoverage() actool.CoreTool {
 			"outcome=no_issue_found needs evidence; ruled_out/not_applicable need reason. keep surface short (host + path, under 500 chars). "+
 			"Declaring a route space exhausted requires a complete discovery_artifact with all 5 checks (wordlist_run entries_tested>=50 backed by traffic_ids or tool_output_refs from the run, nested_paths, parameters_tested, method_matrix, static_docs_js_reviewed); a shallow 404 on root nouns is not exhaustive.",
 		obj(map[string]any{
-			"surface":            str("what was examined: a URL, endpoint, parameter, host or feature (short: host + path)"),
-			"risk_area":          str("risk class, e.g. sqli, xss, idor"),
-			"outcome":            map[string]any{"type": "string", "enum": []string{db.OutcomeReported, db.OutcomeNoIssueFound, db.OutcomeRuledOut, db.OutcomeNotApplicable, db.OutcomeNeedsFollowUp}, "description": "result for this surface and risk class"},
-			"evidence":           str("required for no_issue_found: a fact id, intent id or traffic id that shows the test"),
-			"reason":             str("required for ruled_out and not_applicable: why"),
-			"discovery_artifact": map[string]any{"type": "object", "description": "required when declaring a route space exhausted: {wordlist_run:{wordlist,entries_tested,discovered,traffic_ids:[real exchange IDs proving the run],tool_output_refs:[ids of the tool outputs behind the count]}, nested_paths:[...], parameters_tested:[...], method_matrix:[...], static_docs_js_reviewed:[...]}"},
+			"surface":   str("what was examined: a URL, endpoint, parameter, host or feature (short: host + path)"),
+			"risk_area": str("risk class, e.g. sqli, xss, idor"),
+			"outcome":   map[string]any{"type": "string", "enum": []string{db.OutcomeReported, db.OutcomeNoIssueFound, db.OutcomeRuledOut, db.OutcomeNotApplicable, db.OutcomeNeedsFollowUp}, "description": "result for this surface and risk class"},
+			"evidence":  str("required for no_issue_found: a fact id, intent id or traffic id that shows the test"),
+			"reason":    str("required for ruled_out and not_applicable: why"),
+			"discovery_artifact": map[string]any{
+				"type":        "object",
+				"description": "required when declaring a route space exhausted. Put ALL fields inside this object; the nested wordlist_run object is mandatory: {wordlist_run:{wordlist:string, entries_tested:integer>=50, discovered:[paths] (or a count), traffic_ids:[real exchange IDs proving the run], tool_output_refs:[ids of tool outputs behind the count]}, nested_paths:[...], parameters_tested:[...], method_matrix:[...], static_docs_js_reviewed:[...]}",
+				"properties": map[string]any{
+					"wordlist_run": map[string]any{
+						"type":        "object",
+						"description": "The wordlist/fuzz run that backs this exhaustion claim. entries_tested and wordlist are required here (not at artifact top level).",
+						"properties": map[string]any{
+							"wordlist":         str("non-empty wordlist name/path"),
+							"entries_tested":   map[string]any{"type": "integer", "minimum": 50, "description": "entries tested (>= 50)"},
+							"discovered":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "paths discovered by the run (an integer count is tolerated)"},
+							"traffic_ids":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "real traffic/exchange IDs proving the run"},
+							"tool_output_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "IDs of tool outputs behind the count"},
+						},
+						"required": []string{"wordlist", "entries_tested"},
+					},
+					"nested_paths":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"parameters_tested":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"method_matrix":           map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"static_docs_js_reviewed": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				},
+				"required": []string{"wordlist_run", "nested_paths", "parameters_tested", "method_matrix", "static_docs_js_reviewed"},
+			},
 		}, "surface", "risk_area", "outcome"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.coverageDisabled {
@@ -61,7 +83,7 @@ func (t *ToolSet) recordCoverage() actool.CoreTool {
 				DiscoveryArtifact *DiscoveryArtifact `json:"discovery_artifact"`
 			}
 			if err := json.Unmarshal(in, &raw); err != nil {
-				return actool.Errorf(err.Error()), nil
+				return actool.Errorf("record_coverage invalid arguments: " + err.Error() + "; discovery_artifact must contain wordlist_run (with wordlist, entries_tested, evidence refs) plus nested_paths, parameters_tested, method_matrix, static_docs_js_reviewed"), nil
 			}
 			e := raw.CoverageEntry
 			e.Outcome = strings.ToLower(strings.TrimSpace(e.Outcome))

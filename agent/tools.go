@@ -2752,10 +2752,29 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				Facts    []factItem `json:"facts"`
-				factItem            // single mode + batch default intent_id
+				Facts    []factItem      `json:"facts"`
+				Fact     json.RawMessage `json:"fact"` // legacy/alias accepted from live workers: {"fact":[{...}]} or {"fact":{...}}
+				factItem                 // single mode + batch default intent_id
 			}
-			_ = json.Unmarshal(in, &a)
+			if uerr := json.Unmarshal(in, &a); uerr != nil {
+				return actool.Errorf("record_fact: invalid JSON: " + uerr.Error()), nil
+			}
+			// Live workers sometimes send the array under the singular key "fact";
+			// unknown keys were ignored silently and the empty single item failed
+			// with the misleading "summary cannot be empty" (task 83 work#2).
+			if len(a.Facts) == 0 && len(a.Fact) > 0 && string(a.Fact) != "null" {
+				var arr []factItem
+				if json.Unmarshal(a.Fact, &arr) == nil {
+					a.Facts = arr
+				} else {
+					var one factItem
+					if json.Unmarshal(a.Fact, &one) == nil {
+						a.Facts = []factItem{one}
+					} else {
+						return actool.Errorf(`record_fact: "fact" must be an object or array of fact objects; use facts:[{...}]`), nil
+					}
+				}
+			}
 			batch := len(a.Facts) > 0
 			items := a.Facts
 			if !batch {
@@ -2776,6 +2795,9 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 
 			if !batch { // single: keep the original return
 				if e, bad := errs["0"]; bad {
+					if strings.Contains(e, "summary cannot be empty") {
+						e += ` (pass top-level "summary" or "facts":[{"summary":...}]; note the array key is "facts", not "fact")`
+					}
 					return actool.Errorf(e), nil
 				}
 				return actool.Text(fmt.Sprintf("fact recorded: %d", ids[0])), nil

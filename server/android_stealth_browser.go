@@ -411,9 +411,22 @@ func waitForAndroidChromeDevToolsSocket(ctx context.Context, serial string) (str
 	if sock := findChromeDevToolsSocket(); sock != "" {
 		return sock, nil
 	}
+	// Fail fast with an actionable diagnosis when the pad lacks Chrome instead of
+	// waiting 45s for a socket that can never appear (live task 83 work#8).
+	pkgOut, pkgErr := runADBOnSerial(ctx, serial, "shell", "pm list packages com.android.chrome")
+	if pkgErr != nil {
+		return "", fmt.Errorf("ADB shell failed on %s while checking Chrome: %v (%s)", serial, pkgErr, missedClip(pkgOut, 160))
+	}
+	if !strings.Contains(pkgOut, "package:com.android.chrome") {
+		return "", fmt.Errorf("Android Chrome (com.android.chrome) is not installed on %s; use another cloud pad, or drive the app through mobile_pentest/ADB instead", serial)
+	}
 	// Ensure Chrome is launched cleanly and wake the screen.
 	_, _ = runADBOnSerial(ctx, serial, "shell", "input keyevent KEYCODE_WAKEUP")
 	_, _ = runADBOnSerial(ctx, serial, "shell", "wm dismiss-keyguard")
+	_, _ = runADBOnSerial(ctx, serial, "shell", "input keyevent 82")
+	// A stale Chrome process can hold a broken command-line/debug state; stop it
+	// once before relaunching with the debuggable command-line flags.
+	_, _ = runADBOnSerial(ctx, serial, "shell", "am force-stop com.android.chrome")
 	// Write chrome-command-line + set-debug-app as separate adb shell calls (never
 	// nested `sh -c`, which adb strips quotes from) for userdebug/older Chrome builds.
 	_, _ = runADBOnSerial(ctx, serial, "shell", `echo "chrome --disable-fre --no-first-run --no-default-browser-check" > /data/local/tmp/chrome-command-line`)
@@ -426,12 +439,12 @@ func waitForAndroidChromeDevToolsSocket(ctx context.Context, serial string) (str
 	// automatically dismiss FRE via uiautomator + input tap so every fresh cloud pad
 	// exposes @chrome_devtools_remote permanently on first use.
 	freAttempts := 0
-	deadline := time.Now().Add(45 * time.Second)
+	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		if sock := findChromeDevToolsSocket(); sock != "" {
 			return sock, nil
 		}
-		if freAttempts < 4 {
+		if freAttempts < 6 {
 			freAttempts++
 			if tapped := dismissAndroidChromeFREStep(ctx, serial); tapped {
 				select {
@@ -448,7 +461,10 @@ func waitForAndroidChromeDevToolsSocket(ctx context.Context, serial string) (str
 		case <-time.After(1 * time.Second):
 		}
 	}
-	return "", errors.New("Android Chrome did not expose @chrome_devtools_remote within 45s (ensure Chrome is installed and unlocked)")
+	focus, _ := runADBOnSerial(ctx, serial, "shell", "dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -2")
+	sockOut, _ := runADBOnSerial(ctx, serial, "shell", "grep -m3 chrome_devtools_remote /proc/net/unix 2>/dev/null || true")
+	return "", fmt.Errorf("Android Chrome did not expose @chrome_devtools_remote within 60s on %s (Chrome is installed; unlock/launch attempted; foreground=%s; socket=%s)",
+		serial, missedClip(focus, 180), missedClip(sockOut, 180))
 }
 
 type uiDumpNode struct {
@@ -585,6 +601,7 @@ type cloudRegionSummary struct {
 	Region    string   `json:"region"`
 	Total     int      `json:"total"`
 	Idle      int      `json:"idle"`
+	Cooling   int      `json:"cooling"`
 	DeviceIDs []string `json:"device_ids"`
 }
 
@@ -614,9 +631,11 @@ func fetchCloudFleetRegions(ctx context.Context, base, token string) ([]cloudReg
 	}
 	var h struct {
 		CloudDevices []struct {
-			ID       string `json:"id"`
-			Region   string `json:"region"`
-			LeasedBy string `json:"leased_by"`
+			ID              string `json:"id"`
+			Region          string `json:"region"`
+			LeasedBy        string `json:"leased_by"`
+			Available       *bool  `json:"available"`
+			CooldownSeconds int    `json:"cooldown_seconds"`
 		} `json:"cloud_devices"`
 	}
 	if json.Unmarshal(raw, &h) != nil {
@@ -637,8 +656,14 @@ func fetchCloudFleetRegions(ctx context.Context, base, token string) ([]cloudReg
 			byReg[r] = cur
 		}
 		cur.Total++
-		if strings.TrimSpace(d.LeasedBy) == "" {
+		available := strings.TrimSpace(d.LeasedBy) == "" && d.CooldownSeconds <= 0
+		if d.Available != nil {
+			available = *d.Available && strings.TrimSpace(d.LeasedBy) == ""
+		}
+		if available {
 			cur.Idle++
+		} else if d.CooldownSeconds > 0 {
+			cur.Cooling++
 		}
 		cur.DeviceIDs = append(cur.DeviceIDs, d.ID)
 	}
@@ -655,9 +680,60 @@ func formatCloudRegionSummary(regs []cloudRegionSummary) string {
 	}
 	parts := make([]string, 0, len(regs))
 	for _, r := range regs {
-		parts = append(parts, fmt.Sprintf("%s (%d/%d idle)", r.Region, r.Idle, r.Total))
+		if r.Cooling > 0 {
+			parts = append(parts, fmt.Sprintf("%s (%d/%d available, %d cooling)", r.Region, r.Idle, r.Total, r.Cooling))
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s (%d/%d available)", r.Region, r.Idle, r.Total))
 	}
 	return strings.Join(parts, ", ")
+}
+
+// stealthEnsureError turns a non-OK cloud ensure response into an accurate
+// error. The old code replaced EVERY failed regional ensure with "no idle cloud
+// phone in region ...", hiding the device agent's real provisioning error
+// (task 83 saw "no idle ... Hong Kong (9/15 idle)" — a contradiction).
+func stealthEnsureError(region string, status int, out mobileDeviceResponse, raw []byte, regs []cloudRegionSummary, regionErr string) error {
+	msg := strings.TrimSpace(out.Error)
+	if msg == "" {
+		msg = strings.TrimSpace(string(raw))
+	}
+	if len([]rune(msg)) > 400 {
+		msg = string([]rune(msg)[:400]) + "…"
+	}
+	if region != "" {
+		fleet := ""
+		if regionErr != "" {
+			fleet = " (fleet inventory unavailable: " + regionErr + ")"
+		} else if len(regs) > 0 {
+			fleet = " (fleet right now: " + formatCloudRegionSummary(regs) + ")"
+		}
+		lower := strings.ToLower(msg)
+		if msg == "" || strings.Contains(lower, "no available cloud device") {
+			return fmt.Errorf("no available cloud phone in region %q%s — pass an available region or omit region", region, fleet)
+		}
+		return fmt.Errorf("cloud phone provisioning failed in region %q (HTTP %d): %s%s", region, status, msg, fleet)
+	}
+	return fmt.Errorf("failed to lease VSPhone cloud device (HTTP %d): %s", status, msg)
+}
+
+// callDeviceAgentEnsureRetry retries once on a transient HTTP 5xx (the live
+// device agent returns 500 while its ADB server restarts or a tunnel heals).
+// A 4xx / explicit conflict is not retried.
+func callDeviceAgentEnsureRetry(ctx context.Context, base, token string, req mobileDeviceRequest) (mobileDeviceResponse, int, []byte, error) {
+	out, status, raw, err := callDeviceAgentEnsure(ctx, base, token, req)
+	if err != nil {
+		return out, status, raw, err
+	}
+	if status < 500 || (status == http.StatusOK && out.OK && strings.TrimSpace(out.Serial) != "") {
+		return out, status, raw, nil
+	}
+	select {
+	case <-ctx.Done():
+		return out, status, raw, nil
+	case <-time.After(750 * time.Millisecond):
+	}
+	return callDeviceAgentEnsure(ctx, base, token, req)
 }
 
 // waitForCDPVersionReady verifies that Chrome's DevTools HTTP endpoint over the
@@ -862,28 +938,21 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 		}
 		var statusCode int
 		var raw []byte
-		out, statusCode, raw, err = callDeviceAgentEnsure(ctx, base, token, devReq)
+		out, statusCode, raw, err = callDeviceAgentEnsureRetry(ctx, base, token, devReq)
 		if err != nil {
 			return nil, err
 		}
-		// If the caller asked for a specific country/region to bypass a geo-block and no
-		// pad matched, NEVER silently fall back to a different country (e.g. Hong Kong) —
-		// report the exact available regions in the fleet so the caller can switch cleanly.
-		if (statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "") &&
-			devReq.Region != "" && devReq.DeviceID == "" {
-			regs, regionErr := fetchCloudFleetRegions(ctx, base, token)
-			if regionErr != "" {
-				return nil, fmt.Errorf("no idle cloud phone in region %q and the fleet inventory could not be read: %s", devReq.Region, regionErr)
-			}
-			return nil, fmt.Errorf("no idle cloud phone in region %q (available cloud fleet regions right now: %s — pass one of these in region= or omit region)",
-				devReq.Region, formatCloudRegionSummary(regs))
-		}
 		if statusCode != http.StatusOK || !out.OK || strings.TrimSpace(out.Serial) == "" {
-			msg := strings.TrimSpace(out.Error)
-			if msg == "" {
-				msg = strings.TrimSpace(string(raw))
+			// If the caller asked for a specific country/region to bypass a geo-block and no
+			// pad matched, NEVER silently fall back to a different country (e.g. Hong Kong).
+			// Keep the device-agent error verbatim; only a true no-candidate answer may be
+			// reported as "no available cloud phone", together with accurate availability.
+			var regs []cloudRegionSummary
+			var regionErr string
+			if devReq.Region != "" && devReq.DeviceID == "" {
+				regs, regionErr = fetchCloudFleetRegions(ctx, base, token)
 			}
-			return nil, fmt.Errorf("failed to lease VSPhone cloud device (HTTP %d): %s", statusCode, msg)
+			return nil, stealthEnsureError(devReq.Region, statusCode, out, raw, regs, regionErr)
 		}
 		serial = strings.TrimSpace(out.Serial)
 		devID = strings.TrimSpace(out.DeviceID)

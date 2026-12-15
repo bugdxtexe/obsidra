@@ -1230,6 +1230,8 @@ class Provisioner:
                     lease = l
                     break
         leased_by = (lease.get("task_id", "") if lease else "") or self.pending_leases.get(dev_id, "")
+        cooldown_until = float(self.pad_cooldown_until.get(dev_id) or 0)
+        cooldown_seconds = max(0, int(cooldown_until - time.time())) if cooldown_until else 0
         return {
             "id": dev_id,
             "provider": dev.get("provider", "vsphone"),
@@ -1252,6 +1254,12 @@ class Provisioner:
             "tunnel_alive": alive,
             "connected": adb_ready,
             "leased_by": leased_by,
+            # Fleet availability: a pad in padAdb cooldown or with a lease/pending
+            # reservation is not idle even though it has no durable lease. /health
+            # consumers used leased_by alone and reported "9/15 idle" while every
+            # candidate was cooling down or failing, masking the real error.
+            "cooldown_seconds": cooldown_seconds,
+            "available": bool(not leased_by and cooldown_seconds == 0),
             "meta": dev.get("meta") or {},
             "last_connected_at": dev.get("last_connected_at", 0),
         }

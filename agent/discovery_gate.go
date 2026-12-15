@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"obsidra/db"
@@ -27,6 +28,60 @@ type DiscoveryWordlistRun struct {
 	ToolOutputRefs []string `json:"tool_output_refs,omitempty"`
 }
 
+// UnmarshalJSON tolerates a numeric count in wordlist_run.discovered. Live
+// workers send {"discovered": 153} (a count) although the field is a list;
+// plain []string decoding failed the whole record_coverage call with
+// `json: cannot unmarshal number into Go struct field ... discovered`.
+// Accept arrays (strings/numbers), a single string, or a numeric count.
+func (r *DiscoveryWordlistRun) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Wordlist       string          `json:"wordlist"`
+		EntriesTested  int             `json:"entries_tested"`
+		Discovered     json.RawMessage `json:"discovered"`
+		TrafficIDs     []string        `json:"traffic_ids"`
+		ToolOutputRefs []string        `json:"tool_output_refs"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	out := DiscoveryWordlistRun{
+		Wordlist: raw.Wordlist, EntriesTested: raw.EntriesTested,
+		TrafficIDs: raw.TrafficIDs, ToolOutputRefs: raw.ToolOutputRefs,
+	}
+	if len(raw.Discovered) > 0 && string(raw.Discovered) != "null" {
+		var arr []any
+		if err := json.Unmarshal(raw.Discovered, &arr); err == nil {
+			for _, v := range arr {
+				switch x := v.(type) {
+				case string:
+					if strings.TrimSpace(x) != "" {
+						out.Discovered = append(out.Discovered, x)
+					}
+				case float64:
+					out.Discovered = append(out.Discovered, strconv.FormatFloat(x, 'f', -1, 64))
+				default:
+					out.Discovered = append(out.Discovered, fmt.Sprint(x))
+				}
+			}
+		} else {
+			var s string
+			if err := json.Unmarshal(raw.Discovered, &s); err == nil {
+				if strings.TrimSpace(s) != "" {
+					out.Discovered = []string{s}
+				}
+			} else {
+				var n float64
+				if err := json.Unmarshal(raw.Discovered, &n); err != nil {
+					return fmt.Errorf("wordlist_run.discovered must be an array of paths or a count, got %s", strings.TrimSpace(string(raw.Discovered)))
+				}
+				out.Discovered = []string{strconv.FormatFloat(n, 'f', -1, 64)}
+			}
+		}
+	}
+	*r = out
+	return nil
+}
+
 // DiscoveryArtifact captures the 5 mandatory quality checks before a route space
 // may be declared exhausted. A shallow 404 on N root nouns is never sufficient.
 type DiscoveryArtifact struct {
@@ -39,9 +94,14 @@ type DiscoveryArtifact struct {
 
 func (a DiscoveryArtifact) MissingChecks() []string {
 	var missing []string
-	if strings.TrimSpace(a.WordlistRun.Wordlist) == "" || a.WordlistRun.EntriesTested < MinDiscoveryWordlistEntries ||
-		(len(nonEmptyTrimmed(a.WordlistRun.TrafficIDs)) == 0 && len(nonEmptyTrimmed(a.WordlistRun.ToolOutputRefs)) == 0) {
-		missing = append(missing, fmt.Sprintf("(a) wordlist_run with non-empty wordlist, entries_tested >= %d, and evidence refs backing the count (traffic_ids or tool_output_refs)", MinDiscoveryWordlistEntries))
+	if strings.TrimSpace(a.WordlistRun.Wordlist) == "" || a.WordlistRun.EntriesTested < MinDiscoveryWordlistEntries {
+		missing = append(missing, fmt.Sprintf("(a) wordlist_run with non-empty wordlist and entries_tested >= %d", MinDiscoveryWordlistEntries))
+	}
+	if len(nonEmptyTrimmed(a.WordlistRun.TrafficIDs)) == 0 && len(nonEmptyTrimmed(a.WordlistRun.ToolOutputRefs)) == 0 {
+		// Live task 83 work#8 supplied entries_tested=165 + wordlist + discovered,
+		// but no traffic_ids/tool_output_refs; the old combined (a) message hid
+		// which piece was missing and the worker could not tell why 165 failed.
+		missing = append(missing, "(a) wordlist_run evidence refs backing entries_tested: traffic_ids or tool_output_refs (note: top-level evidence is not enough)")
 	}
 	if len(nonEmptyTrimmed(a.NestedPaths)) == 0 {
 		missing = append(missing, "(b) nested_paths under discovered routes")

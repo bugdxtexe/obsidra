@@ -105,3 +105,29 @@ func TestRecordCoverageVerifiesCitedTrafficIDs(t *testing.T) {
 		t.Fatalf("real traffic_id must be accepted, got err=%v res=%s", err, res.Flatten())
 	}
 }
+
+// Live task 83 work#8 sent wordlist_run.discovered as a count (153). The old
+// []string decoder rejected the whole call with an unmarshal error. A numeric
+// count (and string) must be tolerated without loosening the five checks.
+func TestRecordCoverageToleratesNumericDiscoveredCount(t *testing.T) {
+	ts, _, _ := discoveryToolSet(t)
+	cov := ts.recordCoverage()
+	payload := `{"surface":"https://store.atom.com.mm/mytmapi/","risk_area":"route_discovery","outcome":"no_issue_found","evidence":"sweep","discovery_artifact":{
+		"wordlist_run":{"wordlist":"APK-derived api_annotations.txt (153 paths)","entries_tested":165,"discovered":153,"traffic_ids":["tx-1","tx-2"]},
+		"nested_paths":["/mytmapi/v1/en/balance-transfer"],
+		"parameters_tested":["msisdn"],
+		"method_matrix":["GET","POST"],
+		"static_docs_js_reviewed":["APK Retrofit annotations"]
+	}}`
+	res, err := cov.Call(context.Background(), json.RawMessage(payload), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("numeric discovered count must be accepted: err=%v res=%s", err, res.Flatten())
+	}
+	var run DiscoveryWordlistRun
+	if err := json.Unmarshal([]byte(`{"wordlist":"w","entries_tested":165,"discovered":153,"traffic_ids":["t"]}`), &run); err != nil {
+		t.Fatalf("numeric discovered unmarshal: %v", err)
+	}
+	if len(run.Discovered) != 1 || run.Discovered[0] != "153" {
+		t.Fatalf("numeric discovered = %v, want [153]", run.Discovered)
+	}
+}

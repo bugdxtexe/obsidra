@@ -170,6 +170,75 @@ func TestNormalizeCloudRegionMapsISOCodesToVSPhoneNames(t *testing.T) {
 	}
 }
 
+func TestStealthEnsureErrorPropagatesRealDeviceAgentFailure(t *testing.T) {
+	regs := []cloudRegionSummary{{Region: "Hong Kong", Total: 15, Idle: 9, Cooling: 4}}
+	out := mobileDeviceResponse{OK: false, Error: "cloud device provisioning failed: ACP1: adb transport broken; ACP2: permission denied"}
+	err := stealthEnsureError("Hong Kong", 500, out, []byte(`{"ok":false}`), regs, "")
+	msg := err.Error()
+	if strings.Contains(msg, "no available cloud phone") {
+		t.Fatalf("provisioning failure was misreported as no idle phone: %q", msg)
+	}
+	if !strings.Contains(msg, "adb transport broken") || !strings.Contains(msg, "Hong Kong (9/15 available, 4 cooling)") {
+		t.Fatalf("real failure/fleet detail missing: %q", msg)
+	}
+
+	noCandidate := mobileDeviceResponse{OK: false, Error: "no available cloud device matching android_version='' region='Hong Kong'"}
+	err = stealthEnsureError("Hong Kong", 500, noCandidate, nil, regs, "")
+	if !strings.Contains(err.Error(), "no available cloud phone") || !strings.Contains(err.Error(), "Hong Kong (9/15 available, 4 cooling)") {
+		t.Fatalf("true no-candidate error = %q", err.Error())
+	}
+}
+
+func TestFetchCloudFleetRegionsCountsAvailableAndCooling(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/health" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ok":true,"cloud_devices":[
+			{"id":"A","region":"Hong Kong","leased_by":"","available":true,"cooldown_seconds":0},
+			{"id":"B","region":"Hong Kong","leased_by":"","available":false,"cooldown_seconds":120},
+			{"id":"C","region":"Hong Kong","leased_by":"task-9","available":false,"cooldown_seconds":0},
+			{"id":"D","region":"South Korea","leased_by":"","cooldown_seconds":0}
+		]}`)
+	}))
+	defer srv.Close()
+	regs, errText := fetchCloudFleetRegions(context.Background(), srv.URL, "test-token")
+	if errText != "" {
+		t.Fatalf("fetch regions: %s", errText)
+	}
+	by := map[string]cloudRegionSummary{}
+	for _, r := range regs {
+		by[r.Region] = r
+	}
+	hk := by["Hong Kong"]
+	if hk.Total != 3 || hk.Idle != 1 || hk.Cooling != 1 {
+		t.Fatalf("Hong Kong summary = %+v, want total=3 available=1 cooling=1", hk)
+	}
+	summary := formatCloudRegionSummary([]cloudRegionSummary{hk})
+	if !strings.Contains(summary, "1/3 available, 1 cooling") {
+		t.Fatalf("summary = %q", summary)
+	}
+}
+
+func TestCallDeviceAgentEnsureRetriesTransient5xx(t *testing.T) {
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, `{"ok":false,"error":"adb server is not listening on all interfaces; restarting it"}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"ok":true,"serial":"localhost:5555","device_id":"ACP1","device_type":"cloud_real"}`)
+	}))
+	defer srv.Close()
+	out, status, _, err := callDeviceAgentEnsureRetry(context.Background(), srv.URL, "tok", mobileDeviceRequest{Prefer: "cloud", Region: "Hong Kong", TaskID: "83"})
+	if err != nil || status != http.StatusOK || !out.OK || out.Serial != "localhost:5555" || calls != 2 {
+		t.Fatalf("retry result out=%+v status=%d err=%v calls=%d", out, status, err, calls)
+	}
+}
+
 func TestWaitForCDPVersionReadyExtractsWSPath(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/json/version" {
