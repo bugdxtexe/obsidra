@@ -225,5 +225,10 @@ are reported rather than silently altered:
 - Python: `tools/device-agent` 51 tests OK; `bench/blackboxarena_eval_test.py`
   23 tests OK; `py_compile` clean.
 - `go build ./...`, `go vet` on affected packages, gofmt clean.
-- Deployment and live checks: see the deployment record appended to
-  `docs/biaz-p1-batch2.md` / final response.
+- Committed as `7754586`, rebuilt (`version 7754586`, binary sha256
+  `87594a95…`), deployed and live-verified: health/version/sha match; schema 60;
+  new tools seeded/bound; prompt upgrade ran; capture relay healthy; changed
+  skills synced; live UiRunner observe on a leased Android 16 cloud pad produced
+  a valid nonce-checked payload (57 nodes + 109,852-byte PNG); real JADX 1.5.5
+  `--single-class` validated in the image; lease released. Full record:
+  `docs/biaz-p1-batch2.md` §6.

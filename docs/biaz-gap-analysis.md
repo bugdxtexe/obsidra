@@ -167,7 +167,10 @@ host tool provider dropped it. It is now registered and covered by
   modifications.
 
 See `docs/biaz-p1-batch2.md` for the implementation map, test and deployment
-record. Remaining after this pass: VPN capture relay/lifecycle (P1-5), batch
+record (code + review fixes committed/deployed as `7754586`, live health
+`7754586`, schema 60, live UiRunner observe verified on a leased Android 16 cloud
+pad; review record in `docs/session-commit-review-2026-12-16.md`). Remaining
+after this pass: VPN capture relay/lifecycle (P1-5), batch
 Java helper + dexdump (P1-7 stretch), reconciliation rendering in exports and
 triager bind action, audit-chain v2/guard-policy API, five-chapter report +
 DOCX (P1-10), verified app-store acquisition (P2-11), capability-research logic

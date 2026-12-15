@@ -229,3 +229,51 @@ input/scroll/swipe remain freshness-gated.
   the vendored source and changing `MobileCompanionPackage`,
   `MobileCompanionClassUiRunner` and the `com.baiz.capture.*` control actions).
 - Verification record: see the deployment/live-verification section below.
+
+## 6. Deployment and live verification (2026-12-16)
+
+- **Commit/deploy**: code + review fixes committed as `7754586`, built clean
+  (`version 7754586`, binary sha256
+  `87594a9544dd935a66f6b61d924663643273ba18db8ffd9e26c3d92ac992340a`), deployed
+  with `scripts/deploy-remote.sh` (no active unpaused tasks; backup
+  `obsidra.backup-20261215T201619Z`). Live health:
+  `{"ok":true,"service":"obsidra","version":"7754586"}`; running binary sha256
+  matches local.
+- **Schema/migration**: `schema_migrations` newest is 60; `findings` has
+  `evidence_hint_node_id`; `task_guard_policy` exists.
+- **Tools and bindings**: `mobile_deeplink_probe`, `mobile_reverse`,
+  `mobile_ui_observe`, `mobile_ui_action` rows exist with `deferred=false`;
+  `tools.agents` includes `worker`/`mobile_pentest` (and `auto` where existing
+  seeding added it). One-shot flags `mobile_reverse_ui_tools_v1` and
+  `mobile_pentest_reverse_ui_v1` are `true`; startup log records
+  `[mobile] upgraded the mobile-pentest prompt with reverse queue + UiRunner tools`
+  and the current prompt contains `mobile_reverse`.
+- **Capture relay**: authenticated device-agent `/health` reports
+  `proxy_relay {"running":true,"listen":"127.0.0.1:9088","upstream":"172.17.0.1:9088"}`;
+  remote compose (and repo `docker-compose.yml`) publish
+  `172.17.0.1:9088:8788` + `127.0.0.1:9088:8788`; no leases before/after tests.
+- **Skills**: `skills/android-pentesting/SKILL.md`, its `NOTICE`, and
+  `skills/mobile-runtime-instrumentation/SKILL.md` copied into
+  `/app/skills` (container bind mount); remote and local sha256 match
+  (`662b60d3…`, `2e4bfaff…`, `438884d3…`).
+- **Live UiRunner on a cloud pad**: leased `localhost:55127` (ACP69Q91DPX2QE6F,
+  Android 16, 25019PNF3C) with no active task; pushed/installed the embedded
+  companion APK (`com.baiz.capture` sha256 `d7dec071…31fc27`, installed path
+  sha256 matches); launched `com.android.settings`; ran the exact one-shot
+  driver command (`CLASSPATH=<base path> app_process /system/bin
+  --nice-name=obsidra-ui-selftest com.baiz.capture.UiRunner <base64url request>`)
+  with a fresh nonce and `observe/screenshot=true`. Output contained exactly one
+  `baiz_payload=` line; nonce matched; `ok=true`, target package
+  `com.android.settings`, 57 nodes, fingerprint
+  `57d43449f2c850d2e4368a17e280c7b26586ecf17b98073fa7b2b8231ad3ddcc`, PNG
+  109,852 bytes. Lease released (`leased 0`), settings force-stopped, staging
+  APK removed. This verifies the hidden `UiAutomation` driver path end-to-end on
+  the VSPhone fleet image; the `mobile_ui_observe` Go host layer is covered by
+  fake-adb tests and shares the same command/payload parser.
+- **Real JADX toolchain**: inside the deployed image `jadx --version` is
+  `1.5.5`; it advertises and executes `--single-class` (`com.baiz.capture.UiRunner`
+  written to `sources/com/baiz/capture/UiRunner.java`, exit 0). `apktool`, `aapt`,
+  `apksigner`, `strings`, `java` are on PATH. `mobilereverse` queue/cache/lane
+  behavior is covered by fake-binary tests; this verifies the real JADX
+  single-class CLI/layout assumption.
+- **Review record**: `docs/session-commit-review-2026-12-16.md`.
