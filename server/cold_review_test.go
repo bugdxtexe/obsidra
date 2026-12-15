@@ -72,6 +72,46 @@ func TestColdReaderZeroToolsAndJSONParsing(t *testing.T) {
 	}
 }
 
+type coldRetryProvider struct {
+	reqs []llm.CompletionRequest
+}
+
+func (p *coldRetryProvider) Complete(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.reqs = append(p.reqs, req)
+	if len(p.reqs) == 1 {
+		// Truncated JSON, mirroring the live 900-token cap failure.
+		return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(`{"verdict":"accept","confidence":"high","summary":"trunc`)}}, "end_turn", llm.Usage{}, nil
+	}
+	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(`{"verdict":"accept","confidence":"high","severity_ok":true,"summary":"complete","issues":[]}`)}}, "end_turn", llm.Usage{}, nil
+}
+
+func (p *coldRetryProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {}
+}
+
+func TestColdReaderRetriesTruncatedJSONWithCompactPrompt(t *testing.T) {
+	prov := &coldRetryProvider{}
+	v, err := callColdReader(context.Background(), prov, coldComponentOwnerSystemPrompt, "finding packet")
+	if err != nil || v == nil || v.Verdict != "accept" || v.Summary != "complete" {
+		t.Fatalf("retry result = %+v err=%v", v, err)
+	}
+	if len(prov.reqs) != 2 {
+		t.Fatalf("call attempts = %d, want 2", len(prov.reqs))
+	}
+	if prov.reqs[0].MaxTokens < 1800 {
+		t.Fatalf("first cold call MaxTokens = %d, want >=1800 (live 900 truncated)", prov.reqs[0].MaxTokens)
+	}
+	if len(prov.reqs[0].Tools) != 0 || len(prov.reqs[1].Tools) != 0 {
+		t.Fatalf("cold retry must still pass zero tools")
+	}
+	if !strings.Contains(strings.Join(prov.reqs[1].System, "\n"), "compact, complete JSON") || !strings.Contains(strings.Join(prov.reqs[1].System, "\n"), "previous reply was not valid JSON") {
+		t.Fatalf("retry system prompt missing compact-JSON instruction: %v", prov.reqs[1].System)
+	}
+	if strings.Contains(strings.Join(prov.reqs[0].System, "\n"), "previous reply") {
+		t.Fatalf("first call must not carry the retry suffix")
+	}
+}
+
 func TestColdReviewRolesAreIsolatedAndPersisted(t *testing.T) {
 	dsn, _, err := db.DSN()
 	if err != nil {

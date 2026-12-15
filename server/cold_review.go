@@ -367,18 +367,39 @@ func coldReviewVetoMessage(out ColdReviewOutcome, f *db.DBFinding) string {
 }
 
 func callColdReader(ctx context.Context, prov llm.Provider, systemPrompt, userPrompt string) (*ColdReviewVerdict, error) {
-	callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	// Zero Tools: cold readers structurally cannot mutate reports or state.
-	msg, _, _, err := prov.Complete(callCtx, llm.CompletionRequest{
-		System:    []string{systemPrompt},
-		Messages:  []llm.Message{llm.UserText(userPrompt)},
-		MaxTokens: 900,
-	})
-	if err != nil {
-		return nil, err
+	// Live A/B found the first 900-token cap truncating the JSON reply (output
+	// tokens exactly 900, parse failure "unexpected end of JSON input"), which
+	// made every cold review fail open. Give the first call room for reasoning
+	// plus JSON, then retry once with a compact-JSON suffix if the reply still
+	// does not parse. Provider/transport errors are returned immediately.
+	type attempt struct {
+		maxTokens int
+		suffix    string
 	}
-	return parseColdReviewJSON(extractLLMMessageText(msg))
+	attempts := []attempt{
+		{maxTokens: 1800},
+		{maxTokens: 1600, suffix: "\n\nYour previous reply was not valid JSON. Return ONLY one compact, complete JSON object on a single line: no markdown fences, no prose, no reasoning outside the JSON."},
+	}
+	var lastErr error
+	for _, a := range attempts {
+		callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		// Zero Tools: cold readers structurally cannot mutate reports or state.
+		msg, _, _, err := prov.Complete(callCtx, llm.CompletionRequest{
+			System:    []string{systemPrompt + a.suffix},
+			Messages:  []llm.Message{llm.UserText(userPrompt)},
+			MaxTokens: a.maxTokens,
+		})
+		cancel()
+		if err != nil {
+			return nil, err
+		}
+		v, perr := parseColdReviewJSON(extractLLMMessageText(msg))
+		if perr == nil {
+			return v, nil
+		}
+		lastErr = perr
+	}
+	return nil, lastErr
 }
 
 func parseColdReviewJSON(raw string) (*ColdReviewVerdict, error) {
