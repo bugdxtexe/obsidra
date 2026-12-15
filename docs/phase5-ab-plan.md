@@ -1,0 +1,93 @@
+# Phase 5 — deploy + A/B after the native baseline
+
+**Hard rule**: do not deploy or restart the live server, migrate the live DB,
+or change live skills/settings while task 81 is running. This plan starts only
+after task 81 reaches a terminal state and the baseline driver has exited.
+
+## Native baseline (already recorded)
+
+| Field | Value |
+|---|---|
+| Challenge | BlackboxArena Hard — Tarnbuckle (lab id 26) |
+| Version label | `hard-off-r1` |
+| Task id | `81` |
+| Start | 2026-12-14 23:12:13 UTC |
+| Window | `--max-minutes 180 --grace-minutes 60` (soft 02:12 UTC / hard 03:12 UTC) |
+| Pin at start | `e7599cd` (Dreamer disabled for this task; live binary `d3a7411`) |
+| Bench file | `bench/results/blackboxarena-hard-off-r1-20261214T231213Z.jsonl` |
+| Retro file | `/tmp/retro-data/task81/` (refresh after completion) |
+
+## Deploy sequence (after baseline terminal)
+
+1. Confirm baseline: task 81 terminal in DB, bench driver exited, bench JSONL
+   final, `docker ps` shows no running task on lab 26.
+2. Refresh retro (raw evidence) from the live DB while it is still on the old
+   build:
+   `OUT=/tmp/retro-data/task81 ./scripts/retro-export.sh 81 <task81-host>`
+   (host from the task description; script exports activity/findings/llm_usage
+   and writes `reports/task81.{md,json}`).
+3. Capture pre-deploy live state: running binary hash, git label/feature
+   markers, task/finding/activity/llm_usage counts, schema version, settings
+   relevant to A/B (Dreamer, traffic capture, insight config, triager
+   trigger), and a schema/list of tables `finding_cold_reviews`,
+   `finding_receipts`, `working_controls`.
+4. Build the release from the committed tree (`ff55879` or later), including
+   frontend assets:
+   `./build.sh --target linux/amd64`
+   Verify `dist/obsidra-linux-amd64/obsidra` exists and record its sha256.
+5. Swap only the server binary and restart the container (remote is
+   x86_64 Docker, `obsidra:local`, `/app/obsidra`; do **not** pull an unrelated
+   image):
+   - copy the new binary to `/home/research/obsidra-incoming/obsidra-<sha>`;
+   - back up `/app/obsidra` inside the container or on the host;
+   - `docker cp ... obsidra-obsidra-1:/app/obsidra && docker restart obsidra-obsidra-1`;
+   - record time, old/new sha256, `/proc` args/env unchanged.
+6. Verify migration + health before any hunting:
+   - health 200 on `http://127.0.0.1:9087/api/health` and remote 8787;
+   - `schema_version` = 59; `working_controls` exists; `exploration_nodes.expires_at`
+     exists; `finding_cold_reviews`/`finding_receipts` still empty until used;
+   - binary markers for new code (`record_second_account_replay`,
+     `cold review veto`, `MarkStuckPendingFindingNeedsReview` string,
+     `insightSeatCooldown` behavior);
+   - Dreamer default on for a new task (schema 57), traffic capture unchanged;
+   - no baseline task 81 data mutated by migration except the intended hint
+     expiry backfill (expected).
+7. Update the A/B version label to the deployed commit (`ff55879`/later), run
+   the A/B task on a **fresh Tarnbuckle instance**, same Hard parameters:
+   `python3 bench/blackboxarena_eval.py run --lab-id <fresh> --lab-name Tarnbuckle \
+      --obsidra http://127.0.0.1:9087 --max-minutes 180 --grace-minutes 60 \
+      --version-label hard-on-r1`
+   The new task must not inherit task 81's captured flags/decoy state.
+8. While the A/B runs, do not change the live binary again; monitor with raw
+   DB reads only. When it ends, run `./scripts/retro-export.sh <ab-task>` and
+   `python3 bench/blackboxarena_eval.py compare <baseline.jsonl> <ab.jsonl>`.
+
+## A/B questions and raw metrics
+
+Compare `hard-off-r1` (task 81) vs `hard-on-r1`:
+
+- **Outcome**: flags captured/proven, confirmed findings, submissions; bench
+  `compare`; raw `prove_goal`/findings rows (do not trust driver extraction alone).
+- **Cost**: total USD, total input/output tokens, cache-read share,
+  cost per confirmed finding, cost per proven flag.
+- **Context**: avg/max context per call, cache-read/write, steps and commands.
+- **Target touch vs analysis/paperwork/wait** from the retro ledger.
+- **New-feature usage/effect**:
+  - `working_controls` rows captured/expired/contradicted; recall injections;
+  - `finding_cold_reviews` rows and `cold_validator`/`cold_owner` LLM lanes,
+    acceptance vetoes vs accepts, accepted findings without cold review;
+  - `finding_receipts` rows from `second_account_replay` and replay verdicts;
+  - `triage` latencies, pending-at-end count, recovery/exhaustion escalations;
+  - duplicate dispositions including cross-class duplicates;
+  - `hunt-board` call/error counts; `capture` drop log line count (expect one
+    aggregated line per 10s instead of per exchange);
+  - task `status='running'` while active and terminal at end.
+
+## Guardrails
+
+- No raw flags, cookies, passwords, or account secrets in reports/commits/tool
+  output; use markers/digests.
+- Keep phase-4 / cold-gate / memory behavior fixed between deploy and A/B run;
+  record any setting changed.
+- If the A/B run fails for infrastructure reasons, record it, restore the
+  prior binary, and do not compare an invalid run as an outcome.
