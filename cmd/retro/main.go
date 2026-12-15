@@ -214,15 +214,16 @@ FROM llm_usage WHERE task_id=$1::text) x`, taskID)
 
 func main() {
 	var (
-		taskID   int64
-		dsn      string
-		activity string
-		findings string
-		llmUsage string
-		label    string
-		format   string
-		out      string
-		hosts    stringsFlag
+		taskID      int64
+		dsn         string
+		activity    string
+		findings    string
+		llmUsage    string
+		label       string
+		format      string
+		out         string
+		comparePath string
+		hosts       stringsFlag
 	)
 	flag.Int64Var(&taskID, "task", 0, "task id (DB mode; optional label in file mode)")
 	flag.StringVar(&dsn, "dsn", "", "PostgreSQL DSN (default: config.PostgresDSN / OBSIDRA_PG_DSN)")
@@ -232,6 +233,7 @@ func main() {
 	flag.StringVar(&label, "label", "", "report label override")
 	flag.StringVar(&format, "format", "md", "output format: md or json")
 	flag.StringVar(&out, "out", "", "output file (default stdout)")
+	flag.StringVar(&comparePath, "compare", "", "optional base report JSON: render a base-vs-new A/B comparison instead of one report")
 	flag.Var(&hosts, "target-host", "target host (repeatable/comma-separated; combined with hosts extracted from task description)")
 	flag.Parse()
 
@@ -295,20 +297,48 @@ func main() {
 
 	r := retro.BuildReport(in)
 	var body []byte
-	switch format {
-	case "md":
-		body = []byte(r.Markdown())
-	case "json":
-		var err error
-		body, err = json.MarshalIndent(r, "", "  ")
+	if comparePath != "" {
+		rawBase, err := os.ReadFile(comparePath)
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "retro:", err)
+			fmt.Fprintln(os.Stderr, "retro: read base report:", err)
 			os.Exit(1)
 		}
-		body = append(body, '\n')
-	default:
-		fmt.Fprintf(os.Stderr, "retro: unknown format %q (want md or json)\n", format)
-		os.Exit(2)
+		var base retro.Report
+		if err := json.Unmarshal(rawBase, &base); err != nil {
+			fmt.Fprintln(os.Stderr, "retro: parse base report:", err)
+			os.Exit(1)
+		}
+		cmp := retro.Compare(base, r)
+		switch format {
+		case "md":
+			body = []byte(cmp.Markdown())
+		case "json":
+			body, err = json.MarshalIndent(cmp, "", "  ")
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "retro:", err)
+				os.Exit(1)
+			}
+			body = append(body, '\n')
+		default:
+			fmt.Fprintf(os.Stderr, "retro: unknown format %q (want md or json)\n", format)
+			os.Exit(2)
+		}
+	} else {
+		switch format {
+		case "md":
+			body = []byte(r.Markdown())
+		case "json":
+			var err error
+			body, err = json.MarshalIndent(r, "", "  ")
+			if err != nil {
+				fmt.Fprintln(os.Stderr, "retro:", err)
+				os.Exit(1)
+			}
+			body = append(body, '\n')
+		default:
+			fmt.Fprintf(os.Stderr, "retro: unknown format %q (want md or json)\n", format)
+			os.Exit(2)
+		}
 	}
 	if out != "" {
 		if err := os.WriteFile(out, body, 0o644); err != nil {

@@ -59,3 +59,10 @@ LABEL="${LABEL:-task $TASK}"
 "$BIN" "${ARGS[@]}" -label "$LABEL" -format json -out "$OUT/reports/task$TASK.json"
 "$BIN" "${ARGS[@]}" -label "$LABEL" -format md -out "$OUT/reports/task$TASK.md"
 echo "[+] reports: $OUT/reports/task$TASK.md and .json"
+
+if [ -n "${COMPARE_BASE:-}" ]; then
+  [ -f "$COMPARE_BASE" ] || { echo "COMPARE_BASE report not found: $COMPARE_BASE" >&2; exit 1; }
+  "$BIN" "${ARGS[@]}" -label "$LABEL" -compare "$COMPARE_BASE" -format json -out "$OUT/reports/ab-task$TASK.json"
+  "$BIN" "${ARGS[@]}" -label "$LABEL" -compare "$COMPARE_BASE" -format md -out "$OUT/reports/ab-task$TASK.md"
+  echo "[+] A/B comparison: $OUT/reports/ab-task$TASK.md and .json (base=$COMPARE_BASE)"
+fi

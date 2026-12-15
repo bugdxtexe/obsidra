@@ -68,6 +68,11 @@ after task 81 reaches a terminal state and the baseline driver has exited.
 8. While the A/B runs, do not change the live binary again; monitor with raw
    DB reads only. When it ends, run `./scripts/retro-export.sh <ab-task>` and
    `python3 bench/blackboxarena_eval.py compare <baseline.jsonl> <ab.jsonl>`.
+   For the retro-ledger A/B table, pass the finished baseline report:
+   `COMPARE_BASE=/tmp/retro-data/task81/reports/task81.json \
+    OUT=/tmp/retro-data/task<ab> ./scripts/retro-export.sh <ab-task> <ab-host>`
+   which writes `reports/ab-task<ab>.{md,json}` with cost, tokens, cache,
+   context, target-touch, findings and per-worker/category deltas.
 
 ## A/B questions and raw metrics
 
