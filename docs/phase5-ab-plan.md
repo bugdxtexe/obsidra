@@ -35,6 +35,13 @@ after task 81 reaches a terminal state and the baseline driver has exited.
    frontend assets:
    `./build.sh --target linux/amd64`
    Verify `dist/obsidra-linux-amd64/obsidra` exists and record its sha256.
+   **Build candidate ready**: `b7f5185` (includes cold acceptance gate
+   `ff55879`, Phase 4 `4a0e61f`, and the `depends_on` cleanup that makes the
+   skill audit pass again); local `dist/obsidra-linux-amd64/obsidra`
+   sha256 `147e56d71f43881a320c96520cc8b654c52e0125765f8c670dbc94028bd112e6`
+   built with `OBSIDRA_SKIP_FRONTEND=1` from the existing
+   `server/webui/dist`. A clean full build (with frontend) should be run before
+   deploy if `web/` changed.
 5. Swap only the server binary and restart the container (remote is
    x86_64 Docker, `obsidra:local`, `/app/obsidra`; do **not** pull an unrelated
    image):
