@@ -34,6 +34,7 @@ var assembledTrafficURLResolver func(id string) (string, bool)
 
 func wireTrafficURLResolver(fn func(id string) (string, bool)) {
 	assembledTrafficURLResolver = fn
+	agent.SetDefaultTrafficURLResolver(fn)
 }
 
 // trafficURLResolverFor adapts the traffic store to the agent seam:

@@ -1661,6 +1661,9 @@ func (m *Manager) StampTaskFirstRun(id string) (int64, error) {
 	m.mu.Lock()
 	if t := m.tasks[id]; t != nil {
 		t.updateLifecycle(func(state *taskLifecycleState) {
+			if !pgdb.IsTerminal(state.Status) {
+				state.Status = "running"
+			}
 			if state.FirstRunAt == 0 {
 				state.FirstRunAt = time.Now().Unix()
 			}

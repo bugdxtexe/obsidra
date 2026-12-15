@@ -290,6 +290,16 @@ func (sc *Scheduler) recoverTriageWindow(window triageRecoveryWindow) {
 		key := strconv.FormatInt(f.FindingID, 10)
 		mark := attempts[key]
 		if mark.Count >= window.MaxAttempts {
+			// Bounded retries must end in a visible terminal state, never a
+			// permanently pending finding. Route exhausted rows to operator
+			// review (needs_review) exactly once; the guarded DB transition
+			// loses safely if the triager verdict arrives first.
+			note := fmt.Sprintf("triage recovery exhausted %d attempt(s) in the %s lane; routed to needs_review for operator decision", mark.Count, window.Name)
+			if ok, eerr := sc.pg.MarkStuckPendingFindingNeedsReview(f.FindingID, note); eerr != nil {
+				log.Printf("[scheduler] triage recovery (%s) escalate finding %d: %v", window.Name, f.FindingID, eerr)
+			} else if ok {
+				log.Printf("[scheduler] triage recovery (%s) moved stuck pending finding %d to needs_review after %d attempts", window.Name, f.FindingID, mark.Count)
+			}
 			continue
 		}
 		// A triage run can take many minutes; re-firing while the previous recovery run

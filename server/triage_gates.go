@@ -9,9 +9,128 @@ import (
 )
 
 var (
-	uuidPatternRe             = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
-	rateLimitOutcomeProofRe   = regexp.MustCompile(`(?i)\b(voucher|coupon|gift.?card|promo.?code|redeemable|valid code|account compromised|account takeover|otp guessed|code guessed|valid credential|bypassed 2fa|bypassed mfa|hijacked)\b`)
+	uuidPatternRe           = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	rateLimitOutcomeProofRe = regexp.MustCompile(`(?i)\b(voucher|coupon|gift.?card|promo.?code|redeemable|valid code|account compromised|account takeover|otp guessed|code guessed|valid credential|bypassed 2fa|bypassed mfa|hijacked)\b`)
+	findingEndpointPathRe   = regexp.MustCompile(`(?i)(?:https?://[^\s"'<>]+|/(?:api|v[0-9]+|auth|oauth2?|admin|partner|graphql|trade|account|export|webhook)[A-Za-z0-9_./{}:-]*|[a-z0-9_-]+\.(?:com|net|org|io|test|example)(?:/[A-Za-z0-9_./{}:-]*)?)`)
+	findingSignatureTokenRe = regexp.MustCompile(`[a-z][a-z0-9_-]{2,}`)
 )
+
+// findingRootCauseSignature extracts deterministic root-cause signals used to
+// decide whether two differently-classed findings describe the same bug:
+// affected endpoint/host paths, asset overlap, and overlapping mechanism
+// tokens from title/summary/evidence (e.g. jwt + hs256 + pem).
+var findingSignatureStopwords = map[string]bool{
+	"the": true, "and": true, "for": true, "with": true, "from": true, "that": true,
+	"this": true, "into": true, "over": true, "under": true, "allows": true, "using": true,
+	"via": true, "http": true, "https": true, "api": true, "v1": true, "v2": true,
+	"target": true, "finding": true, "evidence": true, "report": true, "request": true,
+	"response": true, "endpoint": true, "route": true, "server": true, "client": true,
+	"account": true, "user": true, "users": true, "host": true, "path": true,
+	"observed": true, "confirmed": true, "possible": true, "all": true, "not": true,
+}
+
+func findingSignatureText(f *db.DBFinding) string {
+	if f == nil {
+		return ""
+	}
+	return strings.Join([]string{f.VulnClass, f.Name, f.Summary, f.Evidence, f.Description}, " ")
+}
+
+func findingEndpointSignals(f *db.DBFinding) map[string]bool {
+	out := map[string]bool{}
+	if f == nil {
+		return out
+	}
+	text := findingSignatureText(f)
+	for _, m := range findingEndpointPathRe.FindAllString(text, -1) {
+		m = strings.ToLower(strings.TrimRight(strings.TrimSpace(m), ".,;:)]}"))
+		if i := strings.Index(m, "://"); i >= 0 {
+			hostPath := m[i+3:]
+			if j := strings.IndexByte(hostPath, '/'); j >= 0 {
+				m = strings.TrimRight(hostPath[j:], "/")
+			} else {
+				m = hostPath
+			}
+		} else {
+			m = strings.TrimRight(m, "/")
+		}
+		if len(m) >= 4 {
+			out[m] = true
+		}
+	}
+	return out
+}
+
+func findingMechanismTokens(f *db.DBFinding) map[string]bool {
+	out := map[string]bool{}
+	if f == nil {
+		return out
+	}
+	text := strings.ToLower(findingSignatureText(f))
+	for _, tok := range findingSignatureTokenRe.FindAllString(text, -1) {
+		tok = strings.Trim(tok, "_-")
+		if len(tok) < 3 || findingSignatureStopwords[tok] {
+			continue
+		}
+		out[tok] = true
+	}
+	return out
+}
+
+// validateDuplicateRelationship replaces the old hard same-vulnclass gate.
+// Same-class duplicates always pass (the triager still supplies duplicate_of);
+// a differently-classed duplicate passes only when deterministic root-cause
+// overlap is proven: a shared affected asset, a shared endpoint/host path, or
+// >=2 overlapping mechanism tokens. Unrelated cross-class findings are refused
+// with a specific reason.
+func validateDuplicateRelationship(dup, canonical *db.DBFinding) error {
+	if dup == nil || canonical == nil {
+		return fmt.Errorf("canonical finding not found")
+	}
+	if dup.ID == canonical.ID {
+		return fmt.Errorf("duplicate_of must not be the finding itself")
+	}
+	if strings.EqualFold(strings.TrimSpace(dup.VulnClass), strings.TrimSpace(canonical.VulnClass)) {
+		return nil
+	}
+	sharedAssets := 0
+	for _, a := range dup.AssetIDs {
+		for _, b := range canonical.AssetIDs {
+			if a > 0 && a == b {
+				sharedAssets++
+			}
+		}
+	}
+	sharedEndpoints := 0
+	epsA, epsB := findingEndpointSignals(dup), findingEndpointSignals(canonical)
+	for p := range epsA {
+		if epsB[p] {
+			sharedEndpoints++
+		}
+	}
+	// Generic tokens like "token" alone are not enough to merge different bug
+	// classes; retain distinctive mechanism nouns and require at least two
+	// shared signals, or one strong shared endpoint/asset.
+	genericMech := map[string]bool{
+		"token": true, "tokens": true, "key": true, "keys": true, "data": true,
+		"access": true, "bypass": true, "attack": true, "attacker": true,
+		"bug": true, "class": true, "security": true, "vulnerability": true,
+		"read": true, "write": true, "export": true, "partner": true, "partners": true,
+		"legacy": true, "public": true, "private": true, "default": true, "value": true,
+	}
+	sharedMech := 0
+	toksA, toksB := findingMechanismTokens(dup), findingMechanismTokens(canonical)
+	for tok := range toksA {
+		if toksB[tok] && !genericMech[tok] {
+			sharedMech++
+		}
+	}
+	if sharedAssets > 0 || sharedEndpoints > 0 || sharedMech >= 2 {
+		return nil
+	}
+	return fmt.Errorf("refusing duplicate across different vulnclasses (%q vs %q): no shared asset, shared endpoint, or >=2 overlapping root-cause mechanism tokens; report it separately or fix the class if it is the same root cause",
+		dup.VulnClass, canonical.VulnClass)
+}
 
 func isPureDoSClass(vc string) bool {
 	switch strings.ToLower(strings.TrimSpace(vc)) {

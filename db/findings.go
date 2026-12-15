@@ -1018,6 +1018,9 @@ func (d *DB) SetFindingTriageWithEvidence(id int64, status, reason string, missi
 	if !ValidFindingStatus(status) {
 		return 0, fmt.Errorf("invalid finding status %q", status)
 	}
+	if status == FindingDuplicate && duplicateOf <= 0 {
+		return 0, errors.New("duplicate requires duplicate_of (canonical finding id)")
+	}
 	if duplicateOf == id && duplicateOf != 0 {
 		return 0, ErrDuplicateCycle
 	}

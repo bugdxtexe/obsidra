@@ -1,6 +1,8 @@
 package server
 
 import (
+	"encoding/json"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -39,5 +41,54 @@ func TestTriageRecoveryCoversTheColdBacklog(t *testing.T) {
 	}
 	if stale.StateKey == "" || stale.StateKey == fresh.StateKey {
 		t.Fatalf("lanes must keep separate attempt state: %q vs %q", stale.StateKey, fresh.StateKey)
+	}
+}
+
+func TestTriageRecoveryExhaustionMovesStuckPendingToNeedsReview(t *testing.T) {
+	env := newInsightEnv(t)
+	task, err := env.pg.CreateTask("stuck recovery task", "exhausted triage recovery", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = env.pg.DeleteTask(task.ID) })
+	fid, err := env.pg.AddFinding(task.ID, 0, "idor", "stuck pending finding", "high", "s", "e", "work#1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.pg.Exec(`UPDATE findings SET created_at = now() - interval '4 hours' WHERE id=$1`, fid); err != nil {
+		t.Fatal(err)
+	}
+	state, _ := json.Marshal(map[string]map[string]int64{
+		strconv.FormatInt(fid, 10): {"n": 2, "last": time.Now().Add(-time.Hour).Unix()},
+	})
+	if err := env.pg.SetSchedState(schedKeyTriageStaleRecovery, string(state)); err != nil {
+		t.Fatal(err)
+	}
+	sc := newScheduler(env.s)
+	sc.triageLaneLast = map[string]time.Time{}
+	for _, w := range triageRecoveryWindows() {
+		if w.Name == "stale" {
+			sc.recoverTriageWindow(w)
+		}
+	}
+	var status, actor string
+	if err := env.pg.QueryRow(`SELECT status, COALESCE(triage_actor,'') FROM findings WHERE id=$1`, fid).Scan(&status, &actor); err != nil {
+		t.Fatal(err)
+	}
+	if status != "needs_review" || actor != "scheduler" {
+		t.Fatalf("exhausted pending finding status=%q actor=%q, want needs_review/scheduler", status, actor)
+	}
+	// A second sweep must not re-select or change it.
+	sc.triageLaneLast = map[string]time.Time{}
+	for _, w := range triageRecoveryWindows() {
+		if w.Name == "stale" {
+			sc.recoverTriageWindow(w)
+		}
+	}
+	if err := env.pg.QueryRow(`SELECT status FROM findings WHERE id=$1`, fid).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "needs_review" {
+		t.Fatalf("second sweep changed exhausted finding status to %q", status)
 	}
 }

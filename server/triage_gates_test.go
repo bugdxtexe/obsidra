@@ -289,3 +289,51 @@ func TestSetFindingTriageAndReadinessToolEndToEndLivePG(t *testing.T) {
 		},
 	}, false)
 }
+
+func TestValidateDuplicateRelationshipAcrossClasses(t *testing.T) {
+	// Same vulnclass is always allowed (the triager still supplies duplicate_of).
+	a := &db.DBFinding{ID: 10, VulnClass: "jwt-weakness", Name: "JWT alg confusion /api/partner/v1"}
+	b := &db.DBFinding{ID: 11, VulnClass: "jwt-weakness", Name: "HS256 key confusion on /api/partner/v1"}
+	if err := validateDuplicateRelationship(a, b); err != nil {
+		t.Fatalf("same-class duplicate rejected: %v", err)
+	}
+	// Real benchmark case: #274 auth-bypass and #275 jwt-weakness describe the
+	// same partner-API v1 alg-confusion root cause. The old gate refused this
+	// purely on class and left both alive (one confirmed, one duplicate of a
+	// different task's finding). Shared endpoint/mechanism must allow it.
+	authBypass := &db.DBFinding{
+		ID: 274, VulnClass: "auth-bypass",
+		Name:     "Legacy partner API v1 HS256-with-public-PEM key confusion allows partner token forgery",
+		Summary:  "Forged partner JWT accepted on /api/partner/v1/export",
+		Evidence: "POST /api/partner/v1/export -> 200 with HS256 token signed using the RSA public PEM",
+	}
+	jwtFinding := &db.DBFinding{
+		ID: 275, VulnClass: "jwt-weakness",
+		Name:     "JWT alg-confusion in partner API v1 accepts HS256 signed with RSA public PEM",
+		Summary:  "RS256 -> HS256 confusion at /api/partner/v1/export",
+		Evidence: "GET /api/partner/v1/keys exposes public PEM; /api/partner/v1/export accepts HS256 JWT",
+	}
+	if err := validateDuplicateRelationship(jwtFinding, authBypass); err != nil {
+		t.Fatalf("same-root-cause cross-class duplicate rejected: %v", err)
+	}
+	// Shared asset id is a same-surface signal even if prose is terse.
+	assetDup := &db.DBFinding{ID: 20, VulnClass: "business-logic", Name: "payout field tamper", AssetIDs: []int64{7}}
+	assetCanon := &db.DBFinding{ID: 21, VulnClass: "mass-assignment", Name: "mark_review mass assignment", AssetIDs: []int64{7}}
+	if err := validateDuplicateRelationship(assetDup, assetCanon); err != nil {
+		t.Fatalf("shared-asset cross-class duplicate rejected: %v", err)
+	}
+	// Unrelated cross-class findings stay separate.
+	xss := &db.DBFinding{ID: 30, VulnClass: "xss", Name: "Reflected XSS in /search query", Summary: "q parameter renders raw HTML", Evidence: "GET /search?q=<script>alert(1)</script>"}
+	idor := &db.DBFinding{ID: 31, VulnClass: "idor", Name: "Read another account invoice", Summary: "invoice_id is not ownership checked", Evidence: "GET /api/invoices/42 returns account B invoice"}
+	if err := validateDuplicateRelationship(xss, idor); err == nil {
+		t.Fatal("unrelated cross-class findings were merged")
+	} else if !strings.Contains(err.Error(), "different vulnclasses") || !strings.Contains(err.Error(), "no shared asset") {
+		t.Fatalf("unrelated refusal reason unclear: %v", err)
+	}
+	if err := validateDuplicateRelationship(a, a); err == nil {
+		t.Fatal("self duplicate accepted")
+	}
+	if err := validateDuplicateRelationship(a, nil); err == nil {
+		t.Fatal("nil canonical accepted")
+	}
+}

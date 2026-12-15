@@ -1326,3 +1326,95 @@ func TestInsightEndpointSamples(t *testing.T) {
 	code, raw = env.do("POST", "/api/programs/board/analyze", map[string]any{"days": 7})
 	show("POST /api/programs/board/analyze (no model)", code, raw)
 }
+
+func TestInsightSeatLockPausesQueueDropsAndRecovers(t *testing.T) {
+	env := newInsightEnv(t)
+	id, _ := seedInsightProgram(t, env.pg, defaultSeed("seatlock"))
+	env.skipIfOtherBoardPrograms(7, id)
+	code, raw := env.do("PUT", "/api/programs/insight/config", map[string]any{"max_per_run": 1})
+	env.decode(code, raw, 200, nil)
+
+	seatErr := errors.New(`openai: status 409: {"error":{"message":"All 1 60db Token Factory seat is in use on other machines (104.232.37.9). One seat = one machine at a time: a seat frees after 15 idle minutes.","type":"machine_locked","code":"machine_locked"}}`)
+	env.fake.mu.Lock()
+	env.fake.reply = func(int, llm.CompletionRequest) (string, error) { return "", seatErr }
+	env.fake.mu.Unlock()
+
+	env.svc.afterPollRound("hackerone")
+	env.waitIdle()
+	if got := env.fake.callCount(); got != 1 {
+		t.Fatalf("seat-locked pass made %d calls, want 1 (max_per_run=1)", got)
+	}
+	st := env.svc.status()
+	if !st.Paused || st.CooldownUntil == nil || !strings.Contains(st.LastError, "machine_locked") {
+		t.Fatalf("seat lock did not enter cooldown: %+v", st)
+	}
+
+	// Manual and automatic triggers fail fast during the cooldown without
+	// touching the provider again.
+	code, body := env.doRaw("POST", "/api/programs/board/analyze", "")
+	if code != 429 {
+		t.Fatalf("manual analyze during cooldown = %d %s, want 429", code, body)
+	}
+	code, body = env.doRaw("POST", fmt.Sprintf("/api/programs/%d/insight", id), `{"days":7,"force":true}`)
+	if code != 429 {
+		t.Fatalf("manual generate during cooldown = %d %s, want 429", code, body)
+	}
+	env.advance(10 * time.Minute)
+	env.svc.afterPollRound("hackerone")
+	env.waitIdle()
+	if got := env.fake.callCount(); got != 1 {
+		t.Fatalf("cooldown pass called provider %d times, want 1", got)
+	}
+
+	// After the 15m seat cooldown and 20m auto gap, the next pass calls the
+	// provider again; success clears the cooldown and stores the verdict.
+	env.advance(11 * time.Minute)
+	env.fake.mu.Lock()
+	env.fake.reply = nil // goodInsightReply
+	env.fake.mu.Unlock()
+	env.svc.afterPollRound("hackerone")
+	env.waitIdle()
+	if got := env.fake.callCount(); got != 2 {
+		t.Fatalf("post-cooldown pass calls = %d, want 2", got)
+	}
+	st = env.svc.status()
+	if st.Paused || st.CooldownUntil != nil {
+		t.Fatalf("cooldown not cleared after a successful call: %+v", st)
+	}
+	if env.latestInsight(id, 7) == nil {
+		t.Fatalf("post-cooldown pass stored no verdict")
+	}
+}
+
+func TestInsightSeatLockDropsRemainingQueuedJobs(t *testing.T) {
+	env := newInsightEnv(t)
+	var ids []int64
+	for i := 0; i < 4; i++ {
+		spec := programSeed{slug: fmt.Sprintf("drop%d", i), bounties: true}
+		for j := 0; j <= i; j++ {
+			spec.assets = append(spec.assets, freshAsset(fmt.Sprintf("h%d.drop%d.test", j, i), "high", time.Duration(j+1)*time.Hour))
+		}
+		id, _ := seedInsightProgram(t, env.pg, spec)
+		ids = append(ids, id)
+	}
+	env.skipIfOtherBoardPrograms(7, ids...)
+	code, raw := env.do("PUT", "/api/programs/insight/config", map[string]any{"max_per_run": 4})
+	env.decode(code, raw, 200, nil)
+	env.fake.mu.Lock()
+	env.fake.reply = func(int, llm.CompletionRequest) (string, error) {
+		return "", errors.New("openai: status 409 seat is in use (machine_locked)")
+	}
+	env.fake.mu.Unlock()
+
+	env.svc.afterPollRound("hackerone")
+	env.waitIdle()
+	// At most the two concurrent workers touch the provider; the remaining
+	// queued programs are dropped instead of each hitting the locked seat.
+	if got := env.fake.callCount(); got < 1 || got > insightWorkers {
+		t.Fatalf("seat-locked queue made %d provider calls, want 1..%d", got, insightWorkers)
+	}
+	st := env.svc.status()
+	if !st.Paused || st.Failed < 2 {
+		t.Fatalf("queued jobs were not dropped into failed counter: %+v", st)
+	}
+}

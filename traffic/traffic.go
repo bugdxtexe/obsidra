@@ -170,6 +170,11 @@ type Traffic struct {
 	lastRecordErrorAt atomic.Int64
 	lastRecordAt      atomic.Int64
 	spillDegraded     atomic.Int64
+	// Queue-full drops were logged per exchange (54,646 lines in one long run);
+	// aggregate them into at most one line per recordDropLogInterval.
+	dropLogMu      sync.Mutex
+	dropLogLast    time.Time
+	dropLogPending int64
 	// countCache avoids a full COUNT(*) scan of the (multi-GB) exchange table on
 	// every stats/dashboard poll. The index is append-heavy and a stale-by-seconds
 	// count is fine for the UI; a slow cold scan was blocking task-detail rendering.
@@ -2461,6 +2466,9 @@ func (t *Traffic) record(f *mproxy.Flow) {
 // errRecordQueueFull counts a recording dropped on a full recorder queue.
 var errRecordQueueFull = errors.New("traffic recording dropped: recorder queue full")
 
+// recordDropLogInterval bounds drop-log volume while preserving the drop count.
+const recordDropLogInterval = 10 * time.Second
+
 // recordQueueCap bounds queued exchanges per instance, about 40s of stall at
 // burst rates.
 const recordQueueCap = 2048
@@ -2476,10 +2484,30 @@ func (t *Traffic) enqueueRecord(f *mproxy.Flow) {
 	case t.recordQueue <- f:
 	default:
 		t.noteRecordFailure(errRecordQueueFull)
-		if f != nil && f.Request != nil {
-			log.Printf("[traffic] recording dropped (queue full): %s %s", f.Request.Method, f.Request.URL)
-		}
+		t.noteQueueDropLog(f, time.Now())
 	}
+}
+
+// noteQueueDropLog emits at most one queue-full log per interval, carrying the
+// number of drops since the previous report and the latest method/host/path
+// (query string omitted: it can carry session or flag tokens).
+func (t *Traffic) noteQueueDropLog(f *mproxy.Flow, now time.Time) {
+	t.dropLogMu.Lock()
+	t.dropLogPending++
+	if !t.dropLogLast.IsZero() && now.Sub(t.dropLogLast) < recordDropLogInterval {
+		t.dropLogMu.Unlock()
+		return
+	}
+	n := t.dropLogPending
+	t.dropLogPending = 0
+	t.dropLogLast = now
+	t.dropLogMu.Unlock()
+	if f != nil && f.Request != nil && f.Request.URL != nil {
+		log.Printf("[traffic] recording dropped (queue full): %d exchange(s) since last report; latest: %s %s%s",
+			n, f.Request.Method, f.Request.URL.Hostname(), f.Request.URL.EscapedPath())
+		return
+	}
+	log.Printf("[traffic] recording dropped (queue full): %d exchange(s) since last report", n)
 }
 
 // recorderLoop is the single consumer of recordQueue.

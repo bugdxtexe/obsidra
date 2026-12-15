@@ -123,7 +123,7 @@ func (t *ToolSet) findingRefsFromHint(hintID int64, explicit []db.TrafficRef) ([
 		return nil, err
 	}
 	if n == nil || n.Kind != db.KindHint {
-		return nil, fmt.Errorf("evidence_hint_id=%d must be a hint node of this task (inherited hints cannot be bound directly)", hintID)
+		return nil, fmt.Errorf("evidence_hint_id=%d is not a hint node of this task: use the numeric id returned by add_hint (not an intent/finding/asset id); inherited hints cannot be bound directly", hintID)
 	}
 	var payload struct {
 		Refs []db.TrafficRef `json:"traffic_refs"`

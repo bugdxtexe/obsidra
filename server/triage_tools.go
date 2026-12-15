@@ -20,7 +20,7 @@ import (
 // endpoints.
 func (s *Server) toolFindFindingCandidates() actool.CoreTool {
 	return roTool("find_finding_candidates",
-		"List global findings of the same vulnclass as this finding, newest first. Use it to compare endpoint and root cause; same endpoint + same class + same root cause may be a duplicate, different endpoint is never a duplicate.",
+		"List global findings of the same vulnclass as this finding, newest first. Use it to compare endpoint and root cause; same endpoint + same root cause may be a duplicate even when the two reports were classified differently; different endpoint with no shared root-cause mechanism is never a duplicate.",
 		objSchema(map[string]any{
 			"finding_id": map[string]any{"type": "integer", "description": "standalone finding record id returned by report_finding"},
 			"limit":      map[string]any{"type": "integer", "description": "max candidates, default 50"},
@@ -66,7 +66,7 @@ func (s *Server) toolFindFindingCandidates() actool.CoreTool {
 // apply any keyword classifier.
 func (s *Server) toolSetFindingTriage() actool.CoreTool {
 	return wrTool("set_finding_triage",
-		"Set the triager verdict for a finding. accepted requires a non-empty detailed report (write it with update_finding_report first); duplicate requires duplicate_of; never merge across endpoints.",
+		"Set the triager verdict for a finding. accepted requires a non-empty detailed report (write it with update_finding_report first); duplicate requires duplicate_of (same vulnclass always allowed; different vulnclass needs a shared asset/endpoint or >=2 overlapping root-cause mechanism tokens); never merge unrelated findings.",
 		objSchema(map[string]any{
 			"finding_id":            map[string]any{"type": "integer", "description": "standalone finding record id"},
 			"status":                map[string]any{"type": "string", "enum": []string{"accepted", "quarantined", "needs_evidence", "needs_review", "duplicate"}},
@@ -163,8 +163,8 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 				if err != nil || canonical == nil {
 					return actool.Errorf("canonical finding not found"), nil
 				}
-				if canonical.VulnClass != f.VulnClass {
-					return actool.Errorf("refusing duplicate across different vulnclasses"), nil
+				if err := validateDuplicateRelationship(f, canonical); err != nil {
+					return actool.Errorf(err.Error()), nil
 				}
 				status = db.FindingDuplicate
 				reason += fmt.Sprintf("\n\nDuplicate of finding %d.", a.DuplicateOf)

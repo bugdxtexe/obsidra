@@ -1,10 +1,13 @@
 package traffic
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -146,6 +149,36 @@ func TestSinkEnqueueDropsWhenQueueFull(t *testing.T) {
 	tr.wmu.Unlock()
 	if got := tr.recordFailures.Load(); got == 0 {
 		t.Fatal("queue-full drops must be counted via noteRecordFailure")
+	}
+}
+
+func TestQueueFullDropLogIsAggregatedAndQueryFree(t *testing.T) {
+	tr, _ := openTraffic(t)
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+
+	f := newFlow("example.com", "GET", "/hello?token=SUPER_SECRET_QUERY", nil, []byte("ok"))
+	base := time.Unix(1_700_000_000, 0)
+	tr.noteQueueDropLog(f, base)
+	for i := 1; i <= 5; i++ {
+		tr.noteQueueDropLog(f, base.Add(time.Duration(i)*time.Second))
+	}
+	tr.noteQueueDropLog(f, base.Add(11*time.Second))
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("drop log lines = %d, want 2 aggregated reports:\n%s", len(lines), buf.String())
+	}
+	if !strings.Contains(lines[0], "1 exchange(s)") || !strings.Contains(lines[1], "6 exchange(s)") {
+		t.Fatalf("aggregated counts wrong:\n%s", buf.String())
+	}
+	if strings.Contains(buf.String(), "SUPER_SECRET_QUERY") {
+		t.Fatalf("drop log leaked URL query string:\n%s", buf.String())
+	}
+	if !strings.Contains(lines[0], "example.com/hello") {
+		t.Fatalf("drop log lost host/path:\n%s", buf.String())
 	}
 }
 

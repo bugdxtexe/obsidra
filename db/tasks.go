@@ -619,15 +619,22 @@ UPDATE tasks
 	return n > 0, nil
 }
 
-// StampFirstRun records a task's first-real-run moment and computes its absolute
-// deadline (= now + timeoutSeconds). Idempotent: only stamps when first_run_at is
-// still NULL, so restarts / re-entries keep the original clock. timeoutSeconds<=0
-// leaves deadline_at NULL (no limit). Returns the resulting deadline (nil = no limit / unchanged).
+// StampFirstRun records a task's first-real-run moment, moves a non-terminal
+// task to status='running' (queued/created rows previously stayed 'created' in
+// the DB until a terminal state, so external observers read the wrong status
+// for the whole run), starts active_since, and computes its absolute deadline
+// (= now + timeoutSeconds). Idempotent for the clock: only stamps when
+// first_run_at is still NULL, so restarts / re-entries keep the original
+// clock. A terminal task's status is never regressed. timeoutSeconds<=0 leaves
+// deadline_at NULL (no limit). Returns the resulting deadline (nil = no limit /
+// unchanged).
 func (d *DB) StampFirstRun(id int64, timeoutSeconds int) (*time.Time, error) {
 	var deadline *time.Time
 	err := d.QueryRow(`
 UPDATE tasks
-   SET first_run_at = COALESCE(first_run_at, now()),
+   SET status = CASE WHEN status IN ('done','failed','timeout') THEN status ELSE 'running' END,
+       active_since = CASE WHEN status IN ('done','failed','timeout') THEN active_since ELSE COALESCE(active_since, now()) END,
+       first_run_at = COALESCE(first_run_at, now()),
        deadline_at  = CASE
            WHEN first_run_at IS NOT NULL THEN deadline_at            -- already stamped: leave it alone
            WHEN $2 > 0 THEN now() + make_interval(secs => $2)

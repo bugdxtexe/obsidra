@@ -22,3 +22,25 @@ func TestAuthorizationMetadataNamesCredentialReveal(t *testing.T) {
 		t.Fatalf("plain get metadata must not claim a reveal: %s", plain)
 	}
 }
+
+func TestAccountToolErrorResultKeepsRedactedMessage(t *testing.T) {
+	input := json.RawMessage(`{"action":"register","host":"target.example","role":"buyer"}`)
+	known := map[string]bool{}
+	recordAccountSecrets([]byte(`{"session_cookie":"super-secret-session-value-123","password":"hunter2-password"}`), known)
+	errText := `obsidra_test_account: registration cooldown active for 55s on target.example (cookie=super-secret-session-value-123, password=hunter2-password)`
+	got := accountToolResultCapture(input, errText, true, known)
+	if !strings.Contains(got, "registration cooldown active") || !strings.Contains(got, "target.example") {
+		t.Fatalf("error message lost from account tool capture: %q", got)
+	}
+	if strings.Contains(got, "super-secret-session-value-123") || strings.Contains(got, "hunter2-password") {
+		t.Fatalf("account error capture leaked secret: %q", got)
+	}
+	if strings.Contains(got, `"action":"register"`) && !strings.Contains(got, "cooldown") {
+		t.Fatalf("error capture fell back to input echo: %q", got)
+	}
+	// Successful outputs remain secret-free metadata, never the cookie body.
+	okOut := accountToolResultCapture(input, `{"session_cookie":"super-secret-session-value-123"}`, false, known)
+	if strings.Contains(okOut, "super-secret-session-value-123") || !strings.Contains(okOut, `"action":"register"`) {
+		t.Fatalf("successful account capture wrong: %q", okOut)
+	}
+}

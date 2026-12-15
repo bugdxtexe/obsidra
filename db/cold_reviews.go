@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 )
@@ -120,7 +121,9 @@ FROM finding_cold_reviews WHERE finding_id = $1 ORDER BY id DESC`, findingID)
 			return nil, err
 		}
 		if len(detRaw) > 0 {
-			_ = json.Unmarshal(detRaw, &r.Details)
+			if err := json.Unmarshal(detRaw, &r.Details); err != nil {
+				return nil, fmt.Errorf("cold_review: decode details for id %d: %w", r.ID, err)
+			}
 		}
 		out = append(out, r)
 	}

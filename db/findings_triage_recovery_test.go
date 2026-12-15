@@ -46,3 +46,58 @@ VALUES($1, $2, 'idor', 'recovery probe', 'high', 's', 'e', 'test', $3, now() - i
 		t.Fatalf("task context missing: %+v", got[0])
 	}
 }
+
+func TestMarkStuckPendingFindingNeedsReview(t *testing.T) {
+	d := openSchemaTestDB(t)
+	task, err := d.CreateTask("stuck triage task", "escalation", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID) })
+	fid, err := d.AddFinding(task.ID, 0, "idor", "stuck pending probe", "high", "s", "e", "work#1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Exec(`DELETE FROM findings WHERE id=$1`, fid) })
+
+	ok, err := d.MarkStuckPendingFindingNeedsReview(fid, "recovery attempts exhausted")
+	if err != nil || !ok {
+		t.Fatalf("escalation ok=%v err=%v", ok, err)
+	}
+	var status, actor, reason string
+	var triageAt *time.Time
+	if err := d.QueryRow(`SELECT status,COALESCE(triage_actor,''),COALESCE(acceptance_reason,''),triage_at FROM findings WHERE id=$1`, fid).
+		Scan(&status, &actor, &reason, &triageAt); err != nil {
+		t.Fatal(err)
+	}
+	if status != FindingNeedsReview || actor != "scheduler" || triageAt == nil || reason != "recovery attempts exhausted" {
+		t.Fatalf("escalated finding status=%q actor=%q at=%v reason=%q", status, actor, triageAt, reason)
+	}
+	events, err := d.FindingEvents(fid, 10)
+	if err != nil || len(events) == 0 {
+		t.Fatalf("events = %v err=%v", events, err)
+	}
+	found := false
+	for _, ev := range events {
+		if ev.Kind == "triage" && ev.Actor == "scheduler" && ev.FromStatus == FindingPending && ev.ToStatus == FindingNeedsReview {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("scheduler escalation event missing: %+v", events)
+	}
+	// Second call loses safely: the finding is no longer pending.
+	if ok, err := d.MarkStuckPendingFindingNeedsReview(fid, "again"); err != nil || ok {
+		t.Fatalf("second escalation ok=%v err=%v, want false", ok, err)
+	}
+	// The pending recovery query no longer returns it.
+	if rows, err := d.PendingFindingsForTriageRecovery(time.Minute, 30*24*time.Hour, 50); err != nil {
+		t.Fatal(err)
+	} else {
+		for _, r := range rows {
+			if r.FindingID == fid {
+				t.Fatalf("escalated finding still selectable for pending recovery")
+			}
+		}
+	}
+}

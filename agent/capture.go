@@ -121,7 +121,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			out := blocksText(ev.ToolResult.Content)
 			if toolNames[ev.ToolResult.ToolUseID] == accountToolName {
 				recordAccountSecrets([]byte(out), accountSecrets)
-				out = accountToolCaptureOutput(accountUses[ev.ToolResult.ToolUseID])
+				out = accountToolResultCapture(accountUses[ev.ToolResult.ToolUseID], out, ev.ToolResult.IsError, accountSecrets)
 				delete(accountUses, ev.ToolResult.ToolUseID)
 			}
 			flush()
@@ -270,7 +270,7 @@ func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
 			case llm.BlockToolResult:
 				entry.Kind, entry.ToolUseID, entry.Text, entry.IsError = "tool_result", block.ToolUseID, blocksText(block.Content), block.IsError
 				if accountCalls[block.ToolUseID] {
-					entry.Text = accountToolCaptureOutput(uses[block.ToolUseID])
+					entry.Text = accountToolResultCapture(uses[block.ToolUseID], blocksText(block.Content), block.IsError, known)
 				}
 			default:
 				continue

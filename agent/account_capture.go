@@ -54,6 +54,22 @@ func accountToolCaptureOutput(input json.RawMessage) string {
 	return string(encoded)
 }
 
+// accountToolResultCapture is the activity-capture view of one account tool
+// result. Successful outputs stay secret-free metadata (never the session
+// cookie), but an error result must keep its redacted error message: replacing
+// every failed call with an echo of its input made 22.7% tool errors invisible
+// in the transcript ("{"action":"register","host":"..."}").
+func accountToolResultCapture(input json.RawMessage, rawOut string, isError bool, known map[string]bool) string {
+	if !isError {
+		return accountToolCaptureOutput(input)
+	}
+	out := redactAccountSecrets(rawOut, known)
+	if strings.TrimSpace(out) == "" {
+		return `{"error":"account tool failed without a message"}`
+	}
+	return out
+}
+
 // collectAccountSecrets recognizes credential and verification fields
 // structurally, including nested account/accounts and verification envelopes.
 func collectAccountSecrets(raw []byte) []string {

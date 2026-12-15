@@ -49,6 +49,13 @@ const (
 	insightRetryPause = 2 * time.Second
 	// insightAutoMinGap is the least time between two automatic passes per platform.
 	insightAutoMinGap = 20 * time.Minute
+	// insightSeatCooldown pauses the whole hunt-board insight lane after a
+	// provider seat lock (HTTP 409 machine_locked / "seat is in use"): the
+	// upstream seat is held by another machine for roughly 15 idle minutes, so
+	// queuing more programs only burns attempts. Quota exhaustion uses a
+	// shorter pause.
+	insightSeatCooldown  = 15 * time.Minute
+	insightQuotaCooldown = 5 * time.Minute
 	// insightAutoWindow is the only window analyzed automatically; the others on demand.
 	insightAutoWindow = 7
 	// insightKeepPerWindow is how many verdicts per program and window are kept.
@@ -72,15 +79,17 @@ type insightConfig struct {
 // feature is switched on and a provider can be built; when it is false, last_error
 // says why. The counters belong to the current or most recent run.
 type insightStatus struct {
-	Enabled   bool       `json:"enabled"`
-	Running   bool       `json:"running"`
-	Queued    int        `json:"queued"`
-	Done      int        `json:"done"`
-	Failed    int        `json:"failed"`
-	LastError string     `json:"last_error,omitempty"`
-	Model     string     `json:"model,omitempty"`
-	Profile   string     `json:"profile,omitempty"`
-	LastRunAt *time.Time `json:"last_run_at"`
+	Enabled       bool       `json:"enabled"`
+	Running       bool       `json:"running"`
+	Queued        int        `json:"queued"`
+	Done          int        `json:"done"`
+	Failed        int        `json:"failed"`
+	LastError     string     `json:"last_error,omitempty"`
+	Model         string     `json:"model,omitempty"`
+	Profile       string     `json:"profile,omitempty"`
+	LastRunAt     *time.Time `json:"last_run_at"`
+	Paused        bool       `json:"paused,omitempty"`
+	CooldownUntil *time.Time `json:"cooldown_until,omitempty"`
 }
 
 // insightProvider is a model the insights can call right now.
@@ -146,6 +155,11 @@ type programInsightService struct {
 	failed   int
 	lastErr  string
 	lastAuto map[string]time.Time
+	// Provider cooldown: set after a seat lock/quota error so every remaining
+	// queued job is dropped fast and automatic/manual passes do not hammer a
+	// provider that is known to reject calls until the window passes.
+	cooldownUntil  time.Time
+	cooldownReason string
 }
 
 func newProgramInsightService(s *Server) *programInsightService {
@@ -303,6 +317,7 @@ func (svc *programInsightService) running() bool {
 
 // status is the current run state plus whether a model is available.
 func (svc *programInsightService) status() insightStatus {
+	now := svc.now()
 	svc.mu.Lock()
 	st := insightStatus{
 		Running:   svc.workers > 0 || len(svc.pending) > 0,
@@ -310,6 +325,14 @@ func (svc *programInsightService) status() insightStatus {
 		Done:      svc.done,
 		Failed:    svc.failed,
 		LastError: svc.lastErr,
+	}
+	if now.Before(svc.cooldownUntil) {
+		until := svc.cooldownUntil
+		st.Paused = true
+		st.CooldownUntil = &until
+		if st.LastError == "" {
+			st.LastError = svc.cooldownReason
+		}
 	}
 	svc.mu.Unlock()
 
@@ -464,6 +487,9 @@ func (svc *programInsightService) planInsights(pg *db.DB, rows []boardRowPayload
 // HuntScore, whose model input changed since their last verdict. It returns how many
 // programs were newly queued.
 func (svc *programInsightService) enqueueTop(platform string, days, limit int, force bool) (int, error) {
+	if err := svc.pausedError(svc.now()); err != nil {
+		return 0, err
+	}
 	pg := svc.s.programsDB()
 	if pg == nil {
 		return 0, errors.New("database unavailable")
@@ -547,6 +573,17 @@ func (svc *programInsightService) work() {
 		if err != nil {
 			svc.failed++
 			svc.lastErr = err.Error()
+			if svc.noteProviderCooldownLocked(err, svc.now()) {
+				dropped := len(svc.pending)
+				for _, queued := range svc.pending {
+					delete(svc.active, queued.key)
+				}
+				svc.pending = nil
+				if dropped > 0 {
+					svc.failed += dropped
+					svc.lastErr = fmt.Sprintf("%s (dropped %d queued program(s))", err.Error(), dropped)
+				}
+			}
 		} else {
 			svc.done++
 		}
@@ -575,6 +612,10 @@ func (svc *programInsightService) runJob(job *insightJob) (err error) {
 			err = fmt.Errorf("%s: the analysis crashed: %v", job.name, r)
 		}
 	}()
+	if paused, until, reason := svc.cooldownActive(svc.now()); paused {
+		return fmt.Errorf("%s: insights paused until %s after a provider seat/quota lock (%s)",
+			job.name, until.UTC().Format(time.RFC3339), reason)
+	}
 	prov, err := svc.provider()
 	if err != nil {
 		return fmt.Errorf("%s: %w", job.name, err)
@@ -642,7 +683,11 @@ func (svc *programInsightService) generate(ctx context.Context, prov insightProv
 			messages = append(messages, assistantMessage(echoed), llm.UserText(ask))
 			continue
 		}
-		return svc.store(pg, prov, in, hash, insight)
+		stored, storeErr := svc.store(pg, prov, in, hash, insight)
+		if storeErr == nil {
+			svc.clearCooldown()
+		}
+		return stored, storeErr
 	}
 }
 
@@ -681,6 +726,55 @@ func (svc *programInsightService) pause(ctx context.Context) bool {
 	}
 }
 
+// cooldownActive reports whether provider calls are currently paused and, if so,
+// until when and why.
+func (svc *programInsightService) cooldownActive(now time.Time) (bool, time.Time, string) {
+	svc.mu.Lock()
+	defer svc.mu.Unlock()
+	if now.Before(svc.cooldownUntil) {
+		return true, svc.cooldownUntil, svc.cooldownReason
+	}
+	return false, time.Time{}, ""
+}
+
+// noteProviderCooldownLocked enters (or extends) a cooldown for provider
+// seat-lock or quota errors. Caller holds svc.mu. Returns true when the error
+// is one of those provider-level conflicts.
+func (svc *programInsightService) noteProviderCooldownLocked(err error, now time.Time) bool {
+	d := time.Duration(0)
+	switch {
+	case isSeatLockedError(err):
+		d = insightSeatCooldown
+	case isQuotaExhaustedError(err):
+		d = insightQuotaCooldown
+	default:
+		return false
+	}
+	until := now.Add(d)
+	if until.After(svc.cooldownUntil) {
+		svc.cooldownUntil = until
+	}
+	svc.cooldownReason = err.Error()
+	return true
+}
+
+func (svc *programInsightService) clearCooldown() {
+	svc.mu.Lock()
+	svc.cooldownUntil = time.Time{}
+	svc.cooldownReason = ""
+	svc.mu.Unlock()
+}
+
+// pausedError is the user-facing reason while a cooldown is active.
+func (svc *programInsightService) pausedError(now time.Time) error {
+	paused, until, reason := svc.cooldownActive(now)
+	if !paused {
+		return nil
+	}
+	return fmt.Errorf("hunt-board insights are paused until %s after a provider seat/quota lock: %s",
+		until.UTC().Format(time.RFC3339), reason)
+}
+
 // store persists a validated verdict as the newest one for its input state.
 func (svc *programInsightService) store(pg *db.DB, prov insightProvider, in programs.InsightInput, hash string, insight programs.Insight) (programs.Insight, error) {
 	insight.Model = prov.model
@@ -716,6 +810,9 @@ func assistantMessage(text string) llm.Message {
 // generateNow runs one program's analysis for a request: the model is called unless
 // force is off and a verdict for the same input is already stored.
 func (svc *programInsightService) generateNow(ctx context.Context, prov insightProvider, c insightCandidate, days int, force bool) (programs.Insight, error) {
+	if err := svc.pausedError(svc.now()); err != nil {
+		return programs.Insight{}, err
+	}
 	pg := svc.s.programsDB()
 	if pg == nil {
 		return programs.Insight{}, errors.New("database unavailable")
@@ -765,6 +862,9 @@ func (svc *programInsightService) afterPollRound(platform string) {
 		return
 	}
 	now := svc.now()
+	if paused, _, _ := svc.cooldownActive(now); paused {
+		return
+	}
 	svc.mu.Lock()
 	if last, ok := svc.lastAuto[platform]; ok && now.Sub(last) < insightAutoMinGap {
 		svc.mu.Unlock()
@@ -832,6 +932,10 @@ func (s *Server) programBoardAnalyze(w http.ResponseWriter, r *http.Request) {
 	svc := s.insightService()
 	if _, err := svc.provider(); err != nil {
 		writeErr(w, 409, err.Error())
+		return
+	}
+	if err := svc.pausedError(svc.now()); err != nil {
+		writeErr(w, 429, err.Error())
 		return
 	}
 	limit := req.Limit
@@ -945,6 +1049,10 @@ func (s *Server) programInsightGenerate(w http.ResponseWriter, r *http.Request) 
 	prov, err := svc.provider()
 	if err != nil {
 		writeErr(w, 409, err.Error())
+		return
+	}
+	if perr := svc.pausedError(svc.now()); perr != nil {
+		writeErr(w, 429, perr.Error())
 		return
 	}
 

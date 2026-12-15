@@ -241,7 +241,20 @@ func (w WriteCounts) String() string {
 func (t *ToolSet) Writes() WriteCounts { return t.writes }
 
 func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
-	return &ToolSet{ts: ts, worker: worker}
+	return &ToolSet{ts: ts, worker: worker, trafficURLResolver: defaultTrafficURLResolver}
+}
+
+// defaultTrafficURLResolver is the process-wide traffic-id → URL seam installed
+// by the server at startup. Worker/planner ToolSets used to be built without it
+// (only the separate task registry received SetTrafficURLResolver), so
+// prove_goal failed closed with "traffic capture verification is unavailable"
+// on any finding with bound traffic — 193/212 prove_goal calls in one phase.
+var defaultTrafficURLResolver func(id string) (string, bool)
+
+// SetDefaultTrafficURLResolver installs the resolver used by every ToolSet
+// constructed afterwards (worker, planner, orchestrator). Pass nil to clear.
+func SetDefaultTrafficURLResolver(fn func(id string) (string, bool)) {
+	defaultTrafficURLResolver = fn
 }
 
 // SetVisionAnalyzer wires the image-analysis lane. Without it analyze_image is not offered
@@ -2511,7 +2524,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			a.TrafficRefs, a.EvidenceHintID = nil, nil
 		}
 		if len(a.EvidenceHintID) > 0 && pid(a.EvidenceHintID) <= 0 {
-			return actool.Errorf("evidence_hint_id must be a valid hint node ID; omit it when there is no handoff hint"), nil
+			return actool.Errorf(fmt.Sprintf("evidence_hint_id must be a positive hint NODE id (the numeric id returned by add_hint's ids array or single 'hint added: N' response), got %s; omit it when there is no handoff hint", strings.TrimSpace(string(a.EvidenceHintID)))), nil
 		}
 		refs, err := t.findingRefsFromHint(pid(a.EvidenceHintID), a.TrafficRefs)
 		if err != nil {
@@ -2788,8 +2801,11 @@ func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 		return 0, fmt.Errorf("Agent automatic traffic binding is off, so a hint carrying traffic_refs was not saved; enable it in system settings, or hand off text only")
 	}
 	// 3-layer contract (P3), mirrored from add_intent: the hint text is a
-	// single-line gist of at most 280 runes; longer briefs go in detail
-	// (add_task_hint delegates here, so cross-task handoffs inherit this).
+	// single-line gist of at most 280 runes; longer briefs go in detail.
+	// Models kept sending the whole brief as text (56 failures across four
+	// tasks), so fold the overflow into detail deterministically instead of
+	// rejecting the hint; the full original brief is preserved in payload.detail.
+	it.Text, it.Detail = foldHintGist(it.Text, it.Detail)
 	if err := validateGist("text", it.Text); err != nil {
 		return 0, err
 	}
@@ -2813,6 +2829,31 @@ func (t *ToolSet) addOneHint(it hintItem) (int64, error) {
 	// Waking the planner is not done per entry here - addHint fires it once after the whole batch is written (carrying the hint texts),
 	// so one add_hint with several hints does not spam the planner's trigger line once per hint.
 	return t.ts.AddNode(db.KindHint, payload, 0, "active", "human", anchors)
+}
+
+// foldHintGist turns an oversized or multi-line hint text into a valid ≤280
+// rune single-line gist and preserves the complete original brief in detail.
+// Text that already satisfies the gist contract is returned untouched.
+func foldHintGist(text, detail string) (gist, detailOut string) {
+	raw := strings.TrimSpace(text)
+	if raw == "" {
+		return text, detail
+	}
+	if utf8.RuneCountInString(raw) <= gistMaxRunes && !strings.ContainsAny(raw, "\r\n") {
+		return raw, detail
+	}
+	flat := strings.Join(strings.Fields(raw), " ")
+	runes := []rune(flat)
+	if len(runes) > gistMaxRunes {
+		runes = runes[:gistMaxRunes-1]
+		flat = strings.TrimRight(string(runes), " ") + "…"
+	}
+	if strings.TrimSpace(detail) == "" {
+		detailOut = raw
+	} else {
+		detailOut = raw + "\n\n" + detail
+	}
+	return flat, detailOut
 }
 
 type goalItem struct {
@@ -3048,7 +3089,7 @@ func (t *ToolSet) setConstraints() actool.CoreTool {
 
 func (t *ToolSet) addHint() actool.CoreTool {
 	return t.writeExpTool("add_hint", "Attach a strategic hint from the human/main agent to the exploration graph; the Planner reads it the next time it generates intents.\n"+
-		"★Prefer batches: put several hints in the hints array and submit them at once (fewer round trips than calling one by one). Returns an ids array the same length and order as hints (failed items have id=0, details in errors). For a single one, omit hints and give the top-level text directly.",
+		"★Prefer batches: put several hints in the hints array and submit them at once (fewer round trips than calling one by one). Returns an ids array the same length and order as hints (failed items have id=0, details in errors). For a single one, omit hints and give the top-level text directly. A long or multi-line text is folded into detail automatically: the text becomes a ≤280-rune single-line gist and the full original brief is preserved in detail.",
 		obj(map[string]any{
 			"hints":        map[string]any{"type": "array", "description": "[Prefer this] Array of hints to add, processed in order. Each element has the same fields as the top-level fields below (text/detail/asset_ids/traffic_refs). The returned ids have the same length and order as this array.", "items": obj(map[string]any{"text": str("hint gist: single line, at most 280 runes"), "detail": str("optional full hint brief; stored on the payload, fetched via node_detail, never rendered in overviews"), "asset_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "traffic_refs": HintTrafficSchema()})},
 			"text":         str("[single] hint gist: one short single-line gist of at most 280 runes, e.g. 'focus on post-authentication endpoints'. Longer briefs go in detail."),

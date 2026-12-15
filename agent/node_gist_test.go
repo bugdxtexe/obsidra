@@ -63,20 +63,31 @@ func TestAddOneIntentRejectsBadGistBeforeWrite(t *testing.T) {
 	}
 }
 
-// addOneHint mirrors the same gist contract on its text field (add_task_hint
-// delegates to this path, so it inherits the check).
+// addOneHint still refuses an empty text; over-long or multi-line text is
+// folded into detail by foldHintGist (the full brief is preserved) instead of
+// failing the tool call.
 func TestAddOneHintRejectsBadGistBeforeWrite(t *testing.T) {
 	ts := &ToolSet{}
-	for name, text := range map[string]string{
-		"empty":     "",
-		"too long":  strings.Repeat("a", 281),
-		"multiline": "line one\nline two",
-	} {
-		if _, err := ts.addOneHint(hintItem{Text: text}); err == nil {
-			t.Errorf("%s: addOneHint accepted a bad gist", name)
-		} else if !strings.Contains(err.Error(), "text") {
-			t.Errorf("%s: error must name the field: %v", name, err)
-		}
+	if _, err := ts.addOneHint(hintItem{Text: ""}); err == nil {
+		t.Error("empty: addOneHint accepted an empty gist")
+	} else if !strings.Contains(err.Error(), "text") {
+		t.Errorf("empty: error must name the field: %v", err)
+	}
+	long := strings.Repeat("word ", 100)
+	gist, detail := foldHintGist(long, "")
+	if gist == "" || strings.ContainsAny(gist, "\r\n") || len([]rune(gist)) > gistMaxRunes {
+		t.Fatalf("foldHintGist produced invalid gist (%d runes): %q", len([]rune(gist)), gist)
+	}
+	if !strings.Contains(detail, "word word word") || len(detail) < len(strings.TrimSpace(long)) {
+		t.Fatalf("foldHintGist lost the full brief: %q", detail)
+	}
+	multi := "first line\nsecond line"
+	gist, detail = foldHintGist(multi, "existing detail")
+	if strings.ContainsAny(gist, "\r\n") || !strings.Contains(gist, "first line second line") || !strings.Contains(detail, "first line\nsecond line") || !strings.Contains(detail, "existing detail") {
+		t.Fatalf("foldHintGist multi-line wrong: gist=%q detail=%q", gist, detail)
+	}
+	if g, d := foldHintGist("short gist", "keep"); g != "short gist" || d != "keep" {
+		t.Fatalf("valid short gist changed: %q %q", g, d)
 	}
 }
 
@@ -187,8 +198,9 @@ func TestAddIntentToolDetailFieldAndGistRejection(t *testing.T) {
 	}
 }
 
-// PG-gated: add_hint carries detail onto the payload and rejects a bad gist.
-func TestAddHintToolDetailFieldAndGistRejection(t *testing.T) {
+// PG-gated: add_hint carries detail onto the payload; multi-line and over-long
+// text is folded into detail instead of rejected (the full brief survives).
+func TestAddHintToolDetailFieldAndFolding(t *testing.T) {
 	ts, st := addIntentFixture(t)
 	res, err := ts.addHint().Call(context.Background(), json.RawMessage(
 		`{"text":"focus on post-auth endpoints","detail":"Longer rationale that must not enter the gist line."}`), nil)
@@ -217,10 +229,23 @@ func TestAddHintToolDetailFieldAndGistRejection(t *testing.T) {
 	}
 
 	res, _ = ts.addHint().Call(context.Background(), json.RawMessage(`{"text":"line one\nline two"}`), nil)
-	if !res.IsError && !strings.Contains(res.Flatten(), "single line") {
-		t.Fatalf("multiline hint gist must be a tool error, got: %s", res.Flatten())
+	if res.IsError {
+		t.Fatalf("multiline hint must be folded into detail, not rejected: %s", res.Flatten())
 	}
-	if nodes, lerr := st.ListByKind(db.KindHint, 50); lerr == nil && len(nodes) != 1 {
-		t.Fatalf("rejected hint must not be written: %d hints, want 1", len(nodes))
+	nodes, lerr := st.ListByKind(db.KindHint, 50)
+	if lerr != nil || len(nodes) != 2 {
+		t.Fatalf("folded hint must be written: %d hints, err %v", len(nodes), lerr)
+	}
+	var folded map[string]any
+	for _, n := range nodes {
+		if n.ID != created {
+			_ = json.Unmarshal(n.Payload, &folded)
+		}
+	}
+	if gist, _ := folded["text"].(string); strings.ContainsAny(gist, "\r\n") || len([]rune(gist)) > gistMaxRunes {
+		t.Fatalf("folded hint gist invalid: %q", gist)
+	}
+	if detail, _ := folded["detail"].(string); !strings.Contains(detail, "line one") || !strings.Contains(detail, "line two") {
+		t.Fatalf("folded hint detail lost original text: %v", folded)
 	}
 }
