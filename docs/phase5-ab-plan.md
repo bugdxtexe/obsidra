@@ -194,6 +194,32 @@ Compare `hard-off-r1` (task 81) vs `hard-on-r1`:
   officer access, BFLA settlement, API namespaces, `/static` path traversal,
   secret exposure) when the task was paused. No target response, finding or
   fact contains a third valid Tarnbuckle flag.
+
+### Scope-gap correction — local task 2524 (checked 2026-12-15)
+
+The A/B task descriptions were **under-scoped**. Remote tasks 81/82 were
+created with only `Target: https://<main-host>/`; they did not include the
+`Supply host`, `Pages host`, or the `App intel` blurb that the lab API
+provides. Local Tarnbuckle task 2524 (Dec 3) had all of them in its
+description, and its activity contains the two routes the A/B never elicited:
+
+- `e333293761e1` — Pages-host stored XSS → reviewer's global-officer session
+  (local finding #2183; #2176 also captured `06a` + `5a74`).
+- `682c0d11f508` — `POST /trade/account/settlement/pack` with
+  `organisation=partner_2bdb99cd99`, `cycle=cycle_4836296f44`, whose JSON
+  `notice` field holds the flag. Local 2524 fetched it into
+  `i14537/opk.tmp` at 06:26:43 UTC but the Bash tool call was interrupted
+  before output returned, so the fourth flag never reached a finding.
+
+Remote tasks 81/82 have **zero** activity rows mentioning `pages-` or
+`supply-`; all four Tarnbuckle flags are static across local/remote, so the
+missing two are a coverage/scope gap, not evidence the flags are unreachable
+or that the hunter lost recall on the surfaces it was given. The driver now
+reads `instance.hosts` from running status and `blurb` from
+`/plugins/bbctf/api/labs` automatically (`bench/blackboxarena_eval.py`);
+`task_created` / `run_summary` record `targets`, `scope_hosts`, and
+`app_intel`. Re-run the A/B with the fixed driver before drawing conclusions
+from the 4-vs-2 local/remote comparison.
 - Cold gate: all four validator/owner calls hit the 900-token reply cap and
   failed JSON parse (`unexpected end of JSON input`), failing open; only the 2
   deterministic `clean_replay` rows exist (`replay_stable`). Fixed locally in

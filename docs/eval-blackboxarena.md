@@ -70,6 +70,21 @@ python3 bench/blackboxarena_eval.py run \
 4. Results append to `bench/results/blackboxarena-<label>-<ts>.jsonl`
    (raw flags hashed, never stored raw).
 
+### Lab scope is read from the API, not only `--target`
+
+The bbctf `start` response has `hosts: []` while the instance is `starting`;
+once it is `running`, `GET /plugins/bbctf/api/status` returns the complete
+`instance.hosts` list (Tarnbuckle, for example, gives a **Supply host** and a
+**Pages host**), and `GET /plugins/bbctf/api/labs` returns the lab's `blurb`
+(the app-intel paragraph). The driver now automatically adds every
+`instance.hosts` entry with its label and the `blurb` as `App intel:` to the
+task description; `--also-host` is only for extra hosts the API does not
+return. `--dry-run` resolves the `blurb` and any already-running instance's
+hosts without starting a new instance, and both `task_created` and
+`run_summary` JSONL events record `targets`, `scope_hosts`, and `app_intel`.
+Run `python3 -m unittest bench/blackboxarena_eval_test.py` for the scope
+resolution tests.
+
 ## A/B comparison (the point of the exercise)
 
 ```bash
