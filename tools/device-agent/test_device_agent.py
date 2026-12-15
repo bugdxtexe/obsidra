@@ -658,7 +658,7 @@ class TestAdbAllInterfacesGuard(unittest.TestCase):
 
     def test_loopback_only_is_detected_as_broken(self):
         p = self._make_prov()
-        path = self._write_tcp(["   0: 0100007F:139D 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345"])
+        path = self._write_tcp(["   0: 0100007F:13AD 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345"])
         empty6 = os.path.join(self.tmp.name, "tcp6")
         open(empty6, "w").write("header\n")
         self.assertFalse(p._adb_listening_all_interfaces(path, empty6),
@@ -666,7 +666,7 @@ class TestAdbAllInterfacesGuard(unittest.TestCase):
 
     def test_wildcard_bind_is_accepted(self):
         p = self._make_prov()
-        path = self._write_tcp(["   0: 00000000:139D 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345"])
+        path = self._write_tcp(["   0: 00000000:13AD 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 12345"])
         empty6 = os.path.join(self.tmp.name, "tcp6")
         open(empty6, "w").write("header\n")
         self.assertTrue(p._adb_listening_all_interfaces(path, empty6))
@@ -688,6 +688,30 @@ class TestAdbAllInterfacesGuard(unittest.TestCase):
         except Exception:
             pass  # downstream device provisioning is irrelevant here
         self.assertEqual(repaired, [True], "ensure() must repair a loopback-only adb server before use")
+
+    def test_ensure_restarts_when_adb_server_is_unresponsive(self):
+        p = self._make_prov()
+        p._adb_listening_all_interfaces = lambda *a, **kw: True
+        p._adb_responding = lambda *a, **kw: False
+        restarted = []
+        p._restart_adb = lambda: restarted.append(True)
+        p._reap_expired_leases = lambda: None
+        try:
+            p.ensure({"prefer": "local", "avd": "test-avd"})
+        except Exception:
+            pass
+        self.assertEqual(restarted, [True], "ensure() must restart a hung adb server before use")
+
+    def test_health_restarts_hung_adb_and_stays_up(self):
+        p = self._make_prov()
+        p._reap_expired_leases = lambda: None
+        restarted = []
+        p._restart_adb = lambda: restarted.append(True)
+        p._devices = MagicMock(side_effect=[RuntimeError("adb devices hung"), []])
+        h = p.health()
+        self.assertTrue(h["ok"])
+        self.assertEqual(restarted, [True], "health() must restart a hung adb server once")
+        self.assertEqual(h["adb_devices"], [])
 
 
 class TestSMSInbox(unittest.TestCase):

@@ -512,8 +512,53 @@ class Provisioner:
         os.replace(tmp, self.vsphone_acct_path)
 
     def _ensure_adb_all_interfaces(self):
-        subprocess.run([self.adb, "kill-server"], capture_output=True, text=True, timeout=15)
-        subprocess.run([self.adb, "-a", "-P", "5037", "start-server"], capture_output=True, text=True, timeout=30)
+        if self._adb_listening_all_interfaces():
+            return
+        self._restart_adb()
+
+    def _kill_adb_processes(self):
+        """Force-kill wedged adb clients/server so a fresh daemon can bind :5037."""
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return  # non-Linux host (macOS) has no procfs; start-server fallback handles it
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            try:
+                with open("/proc/%s/comm" % entry, "r", encoding="utf-8") as f:
+                    comm = f.read().strip()
+                if comm == "adb":
+                    os.kill(int(entry), signal.SIGKILL)
+            except Exception:
+                pass
+
+    def _restart_adb(self):
+        """Replace a stuck/loopback-only adb server, preferring the supervisor loop.
+
+        The container entrypoint runs `adb -a -P 5037 server nodaemon` in a
+        restart loop. Killing adb processes lets that loop rebind wildcard;
+        spawning our own `start-server` immediately would fight it for :5037
+        and left 127 stuck adb processes on 2026-12-15. Wait for the
+        supervisor first and only fall back to starting a daemon when absent.
+        """
+        self._kill_adb_processes()
+        for _ in range(12):
+            if self._adb_listening_all_interfaces():
+                return
+            time.sleep(0.25)
+        try:
+            subprocess.run([self.adb, "-a", "-P", "5037", "start-server"], capture_output=True, text=True, timeout=30)
+        except Exception as exc:
+            self.log("adb start-server failed: %s" % exc)
+
+    def _adb_responding(self, timeout=5):
+        """True when the adb client can talk to the server (a hung server times out)."""
+        try:
+            self._run([self.adb, "devices"], timeout=timeout)
+            return True
+        except Exception:
+            return False
 
     def _adb_listening_all_interfaces(self, tcp_path="/proc/net/tcp", tcp6_path="/proc/net/tcp6"):
         """True when some adb server listens on a wildcard address.
@@ -546,7 +591,7 @@ class Provisioner:
                 if state != "0A":  # LISTEN
                     continue
                 addr, _, port = local.partition(":")
-                if port.upper() != "139D":  # 5037
+                if port.upper() != "13AD":  # 5037 (0x13AD; 0x139D is 5021)
                     continue
                 saw_listener = True
                 if addr.upper() in wildcards:
@@ -561,8 +606,8 @@ class Provisioner:
             raise RuntimeError("%s failed: %s" % (" ".join(args), (p.stderr or p.stdout).strip()))
         return p
 
-    def _devices(self):
-        out = self._run([self.adb, "devices"]).stdout
+    def _devices(self, timeout=30):
+        out = self._run([self.adb, "devices"], timeout=timeout).stdout
         rows = []
         for line in out.splitlines()[1:]:
             parts = line.split()
@@ -1769,6 +1814,9 @@ class Provisioner:
         if not self._adb_listening_all_interfaces():
             self.log("adb server is not listening on all interfaces; restarting it")
             self._ensure_adb_all_interfaces()
+        elif not self._adb_responding():
+            self.log("adb server is not responding; restarting it")
+            self._restart_adb()
         avd = (req.get("avd") or "").strip() or self.avd
         prefer = (req.get("prefer") or "auto").strip().lower()
         if prefer not in ("auto", "cloud", "local"):
@@ -1867,7 +1915,16 @@ class Provisioner:
     def health(self):
         # Never hold self.lock across subprocess I/O so /health stays <20ms during 40s APK installs.
         self._reap_expired_leases()
-        devs = self._devices()
+        try:
+            devs = self._devices(timeout=8)
+        except Exception as exc:
+            self.log("health: adb devices failed (%s); restarting adb server" % exc)
+            self._restart_adb()
+            try:
+                devs = self._devices(timeout=8)
+            except Exception as exc2:
+                self.log("health: adb devices still failing after restart: %s" % exc2)
+                devs = []
         connected = set(devs)
         with self.lock:
             cloud = [self._sanitize_cloud_record(k, v, connected) for k, v in sorted(self.cloud_devices.items())]
