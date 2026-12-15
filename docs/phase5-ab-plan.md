@@ -44,11 +44,12 @@ after task 81 reaches a terminal state and the baseline driver has exited.
    deploy if `web/` changed.
 5. Swap only the server binary and restart the container (remote is
    x86_64 Docker, `obsidra:local`, `/app/obsidra`; do **not** pull an unrelated
-   image):
-   - copy the new binary to `/home/research/obsidra-incoming/obsidra-<sha>`;
-   - back up `/app/obsidra` inside the container or on the host;
-   - `docker cp ... obsidra-obsidra-1:/app/obsidra && docker restart obsidra-obsidra-1`;
-   - record time, old/new sha256, `/proc` args/env unchanged.
+   image). `scripts/deploy-remote.sh` does this with a non-terminal-task guard,
+   host backup, health wait and running-sha verification:
+   `./scripts/deploy-remote.sh dist/obsidra-linux-amd64/obsidra`
+   (the script refuses while any non-terminal task exists; override only with
+   FORCE=1). Record time, old/new sha256, backup path, and that `/proc` args/env
+   stayed the same.
 6. Verify migration + health before any hunting:
    - health 200 on `http://127.0.0.1:9087/api/health` and remote 8787;
    - `schema_version` = 59; `working_controls` exists; `exploration_nodes.expires_at`
