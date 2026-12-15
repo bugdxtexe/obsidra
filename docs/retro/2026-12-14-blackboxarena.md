@@ -122,6 +122,40 @@ the same retro will show whether confirmed findings hold.
   03:23:17 UTC; DB status **`running`** immediately (phase-4 task-status fix).
   Results are added below when task 82 and its bench driver finish.
 
+### A/B partial result — task 82 (paused 04:12:36 UTC)
+
+Task 82 was paused after **49m** (not a completed 180m+60m run); the driver was
+stopped with no `run_summary`. Raw audit (`scripts/ab-flag-audit.py`, no raw
+flags printed):
+
+- **Exactly 2 Tarnbuckle target flags** ever appeared in target output:
+  `06a238999071` (first 03:27:30) and `5a74bd966a46` (first 03:27:42). Both
+  are in finding **#281** (CSRF, confirmed) and both were submitted at
+  03:29:12/03:29:21; finding **#282** (mass assignment, confirmed 03:33:39)
+  repeats `5a74bd966a46`.
+- Two other flag-like values in activity (`742919234023`, `e9cb0432723f`) are
+  **stale Ferrymoor task-80 `hunt_memory`** (host `c1199837608bb909d9af`,
+  `last_task_id=80`), not target output; never submitted.
+- Task 81 raw audit: the same **2** target flags appeared
+  (`06a238999071` from 23:24:38; `5a74bd966a46` from 23:24:53), but only
+  `5a74bd966a46` reached finding #280; #279 (CSRF) was `needs_evidence` with
+  no flag. Baseline therefore submitted 1 of the 2 observable Tarnbuckle
+  flags; A/B submitted 2 of 2.
+- **Spend:** up to the second flag 160 calls / 10.96M input / **$0.2477**;
+  after the second flag until pause **1,201 calls / 132.72M / $2.9217**
+  (no new flag); total at pause **1,361 calls / 143.68M / $3.1694**, 2,110
+  tools / 105 errors.
+- **Partial retro comparison (baseline → A/B, different durations):**
+  cost $11.56 → $3.17; input 478.13M → 143.61M; calls 4,774 → 1,361;
+  confirmed findings 1 → 2; cost/confirmed $11.56 → $1.58; input/confirmed
+  478.13M → 71.80M; avg context 106.3k → 106.8k; max 231.9k → 243.7k;
+  cache read 96.0% → 96.3%; target touch 23.4%/27.1% → 37.2%/46.8%.
+  Because the A/B was paused at 49m and stopped early, this is descriptive
+  and not a full-run causal comparison.
+- A/B cold-review gate calls all hit the 900-token cap and failed open
+  (`47deb7f` fix local, not deployed); the 2 `clean_replay` rows are
+  deterministic `replay_stable`.
+
 ## Notes and limits
 
 - Confirmed findings are counted by `findings.status = 'confirmed'`; this is

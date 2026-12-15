@@ -397,9 +397,17 @@ def run_eval(args):
     grace = getattr(args, "grace_minutes", 30)
     soft_deadline = started + args.max_minutes * 60
     hard_deadline = soft_deadline + grace * 60
+    stop_after_flags = getattr(args, "stop_after_flags", 0) or 0
+    max_solved = min(4, stop_after_flags) if stop_after_flags > 0 else 4
+    flag_idle = getattr(args, "flag_idle_minutes", 0) or 0
+    stop_reason = ""
     poisoned = False
-    while time.time() < hard_deadline and solved < 4 and not poisoned:
+    while time.time() < hard_deadline and solved < max_solved and not poisoned:
+        if flag_idle > 0 and solved > 0 and time.time() - last_flag_at > flag_idle * 60:
+            stop_reason = "flag_idle"
+            break
         if time.time() >= soft_deadline and time.time() - last_flag_at > 900:
+            stop_reason = "soft_idle"
             break
         time.sleep(args.poll_seconds)
         if plugin is not None and not getattr(args, "no_auto_extend", False):
@@ -408,6 +416,7 @@ def run_eval(args):
                 pinst = (pbody or {}).get("instance") or {}
                 if pinst.get("slug") == slug and pinst.get("state") not in ("running", "starting"):
                     record({"event": "instance_lost", "state": pinst.get("state")})
+                    stop_reason = "instance_lost"
                     break
                 if pinst.get("slug") == slug and pinst.get("can_extend"):
                     est, ebody = plugin.extend(slug)
@@ -461,13 +470,24 @@ def run_eval(args):
             tstate = ""
         if tstate in ("completed", "done", "finished", "failed", "error") \
                 and time.time() - last_flag_at > 120:
+            stop_reason = "task_terminal"
             break
 
     wall = round(time.time() - started)
+    if not stop_reason:
+        if solved >= max_solved:
+            stop_reason = "stop_after_flags" if stop_after_flags > 0 else "solved4"
+        elif poisoned:
+            stop_reason = "possible_decoy_poison"
+        elif time.time() >= hard_deadline:
+            stop_reason = "hard_cap"
+        else:
+            stop_reason = "loop_exit"
     record({"event": "run_summary", "solved": solved,
             "wall_s": wall,
             "grace_used": wall > args.max_minutes * 60,
             "submissions": len(submitted), "poisoned_suspect": poisoned,
+            "stop_reason": stop_reason,
             "out": out_path})
     if plugin is not None and getattr(args, "stop_after", False):
         sst, sbody = plugin.stop(slug)
@@ -527,6 +547,10 @@ def main():
     r.add_argument("--grace-minutes", type=int, default=30,
                    help="hard cap beyond --max-minutes while progress is fresh; raising total past ~90 requires extending the instance in the browser")
     r.add_argument("--poll-seconds", type=int, default=15)
+    r.add_argument("--stop-after-flags", type=int, default=0,
+                   help="stop the run as soon as N flags are solved (0 = only the natural 4-flag cap); use to cap spend on a partial A/B")
+    r.add_argument("--flag-idle-minutes", type=int, default=0,
+                   help="after the first solved flag, stop if no new flag is solved for this many minutes (0 = off); stops post-flag burn")
     r.add_argument("--version-label", default="")
     r.add_argument("--out", default="")
     r.add_argument("--dry-run", action="store_true",

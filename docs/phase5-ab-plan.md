@@ -137,3 +137,74 @@ Compare `hard-off-r1` (task 81) vs `hard-on-r1`:
   A local SSH tunnel (`-L 127.0.0.1:9087:127.0.0.1:9087 research`) is required
   for the driver; it died after the container restart and was re-opened before
   the task was created.
+- 03:29:12 / 03:29:21 — task 82 solved flags `5a74bd966a46` and
+  `06a238999071` (wall 355s / 364s), both submitted from finding **#281**
+  (CSRF report contained both values). Finding #282 (mass assignment,
+  03:33:39) repeated only `5a74bd966a46`. At that point: 160 LLM calls,
+  10.96M input, $0.2477.
+- 04:12:36 — task 82 **paused** (`[task] #82 paused` in server log); latest
+  `llm_usage.ts` = 04:12:36.658; no LLM rows after. Between the second flag and
+  the pause: **1,201 calls, 132.72M input, $2.9217** with no new flag.
+  Totals at pause: **1,361 calls, 143.68M input, $3.1694, 2,110 tools /
+  105 errors, 2 findings (#281/#282 confirmed), 2 flags**.
+- **A/B is partial, not a completed comparison.** Bench file has 3 events
+  (`task_created`, 2× `flag_solved`) and no `run_summary`; the driver was
+  killed when the task was paused. Partial retro comparison
+  (`retro -compare` task 81 → task 82): cost $11.56 → $3.17, input 478.13M →
+  143.61M, calls 4,774 → 1,361, confirmed 1 → 2, cost/confirmed $11.56 →
+  $1.58, input/confirmed 478.13M → 71.80M, avg context 106.3k → 106.8k, max
+  231.9k → 243.7k, cache 96.0% → 96.3%, target touch 23.4%/27.1% →
+  37.2%/46.8%. Duration differs (197m vs 49m) and the A/B was paused, so these
+  are descriptive, not causal estimates.
+
+### Postmortem — why the run "only got 2" and why it kept burning
+
+- Raw audit (`scripts/ab-flag-audit.py`): task 82 target output contained
+  **exactly 2 distinct well-formed Tarnbuckle flags** (`06a238999071`,
+  `5a74bd966a46`), both in finding #281 and both submitted; #282 repeated
+  `5a74bd966a46`. Two other flag-like values in activity (`742919234023`,
+  `e9cb0432723f`) are **stale Ferrymoor task-80 hunt_memory** (host
+  `c1199837…`, `last_task_id=80`), not target output; an agent thinking trace
+  mislabelled them "Task 81 prior".
+- Task 81 raw audit: target output also had **2** Tarnbuckle flags
+  (`06a238999071` from 23:24:38 and `5a74bd966a46` from 23:24:53), but only
+  `5a74bd966a46` reached a finding (#280); #279 CSRF was `needs_evidence` with
+  no flag, so the driver submitted only 1. A/B #281 finally reported the CSRF
+  flag too and the driver submitted both. The bench driver submits **only
+  flags found in `GET /api/exploration/findings?task=`**, never raw activity.
+- Remaining 2 of 4 flags were never elicited from target output: after the
+  second flag the agent spent 43m / 1,201 calls / $2.92 across 18 intents
+  (CSRF variants, SSTI, SQLi, SSRF, info-disclosure, path traversal, officer
+  invitation/BFLA) with no new flag; 6 intents were still open (invitation/
+  officer access, BFLA settlement, API namespaces, `/static` path traversal,
+  secret exposure) when the task was paused. No target response, finding or
+  fact contains a third valid Tarnbuckle flag.
+- Cold gate: all four validator/owner calls hit the 900-token reply cap and
+  failed JSON parse (`unexpected end of JSON input`), failing open; only the 2
+  deterministic `clean_replay` rows exist (`replay_stable`). Fixed locally in
+  `47deb7f` (1800 tokens + compact-JSON retry), not deployed.
+- **My process failure:** I ran the driver in the background and only polled
+  task status/cost; I did not read findings or count target flags, set any
+  stop-after-flags/budget rule, or detect that no new flag appeared after
+  03:29. The user paused task 82 at 04:12:36; my subsequent pause API attempt
+  returned 409 "already paused". The $2.92 post-flag spend and the 43-minute
+  unattended window were preventable.
+
+### Run policy (do not repeat the 04:12 burn)
+
+1. Never leave the bench driver unattended. Run it in the foreground or watch
+   it with an explicit stop condition:
+   - `--stop-after-flags N` exits immediately after the Nth `flag_solved`
+     (e.g. `2` caps a partial A/B at ~$0.25 instead of $3.17);
+   - `--flag-idle-minutes 10` exits if no new flag is solved for 10 minutes
+     after the first flag;
+   - `run_summary` now records `stop_reason`.
+2. At every checkpoint (≤10 min or after any flag) run
+   `./scripts/ab-flag-audit.py --task <id> --bench <jsonl>` and read the exact
+   target-derived count, missing-findings/submitted lists, and spend after the
+   last flag. If `spend_after_last_flag` is growing with no new target flag,
+   pause the task via `POST /api/tasks/<id>/control {"action":"pause"}`
+   immediately — do not wait for the driver's soft cap.
+3. Stop-on-flag/audit is manual authority: the driver only polls findings; it
+   cannot tell stale hunt-memory flags from target output, so never trust its
+   `solved` count alone.
