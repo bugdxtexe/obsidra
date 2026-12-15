@@ -118,3 +118,29 @@ class index + hooks). This pass adds P1-lite:
 - Evidence-ID restoration at report time (P1-8), guard sealing (P1-9), five-chapter
   report + DOCX (P1-10), verified app-store acquisition (P2-11).
 - Remote mobile MCP keyring/dbus login inside the container.
+
+## Deployment and live verification (commit `40b3798`)
+
+- Built `40b3798` (`43341a76abbca73014c5ec474f596ebe87e7b5664adf1c6cbf3dd972f22c9f9e`),
+  deployed to `/app/obsidra`; live `/api/health` reports version `40b3798`, running
+  sha256 matches the local build.
+- Remote compose was backed up and patched to add
+  `172.17.0.1:9088:8788` alongside `127.0.0.1:9088:8788`; the Obsidra container
+  was recreated to apply the mapping and the new binary copied/restarted through
+  `scripts/deploy-remote.sh` (the image's baked binary is older; a recreate needs
+  the binary copy again). Updated mobile skills were synced through the
+  root-owned `/app/skills` bind mount and verified by sha256.
+- Live checks after deploy: version `40b3798`; `mobile_pentest_biaz_p1_v1=true`,
+  `mobile_deeplink_probe_tool_v1=true`, tool `mobile_deeplink_probe` bound to
+  `worker`/`mobile_pentest`; mobile prompt migrated (contains
+  `mobile_deeplink_probe`); hooks at `/app/data/mobile/frida-scripts/` with
+  sha256 (`network-observer` `a2d0b558…`, `okhttp-unpin` `7441bf05…`,
+  `trustmanager-unpin` `3dcd6115…`); device-agent health reports
+  `proxy_relay {running: true, listen: 127.0.0.1:9088, upstream: 172.17.0.1:9088}`;
+  RTC still `ok:true` (44-char token); leases 0; `active_unpaused=0`; task 85
+  still paused; `/` 141G free.
+- Capture self-test was run with a leased cloud pad (`localhost:55127`,
+  ACP69Q91DPX2QE6F): rule `tcp:8788 tcp:9088`, `http_proxy=127.0.0.1:8788`,
+  device `curl` through the proxy returned HTTP 404 from example.com, and the
+  exchange landed in the traffic index as `1797359014091183332-1`. The lease was
+  released afterwards (0 leases, no adb devices).

@@ -93,7 +93,9 @@ and is recorded in `docs/task84-mobile-assessment.md`:
   mobile-pentest prompt/handoff now use the exported hooks, the runtime probe,
   and the capture diagnosis instead of pre-P0 repo paths.
 
-Still open from P1/P2: **VPN capture companion + UiRunner (P1-5/6, biggest
+Implemented in commit `40b3798` (pushed/deployed, live health `40b3798`,
+running sha256 `43341a76…`; see `docs/task84-mobile-assessment.md` for the
+deployment and capture self-test record). Still open from P1/P2: **VPN capture companion + UiRunner (P1-5/6, biggest
 remaining gap)**, hosted reverse queue (P1-7), evidence reconciliation (P1-8),
 guard sealing (P1-9), five-chapter report + DOCX (P1-10), verified app-store
 acquisition (P2-11), capability-research logic (P2-12), provider shims (P2-13),
