@@ -23,8 +23,8 @@ path; then reconcile against the live Postgres ledger.
 - `missed_review_interval_min = 0` (auto-fire off).
 - `programs.insights.auto = false` (hunt-board auto passes off).
 - `task_dreamer_state.enabled` true count = **0** (all Dreamer passes off).
-- After 04:30:25 UTC the only new LLM rows are 12 `goals` calls
-  ($0.0030, `POST /api/tasks/goals/preview`, 05:29–05:30). Those are
+- After 04:30:25 UTC the only new LLM rows are 18 `goals` calls
+  ($0.0042, `POST /api/tasks/goals/preview`, 05:29–05:32:51). Those are
   human/UI goal previews, not a background lane. No agent/reviewer/compactor/
   dreamer/blindspot row has appeared since cleanup.
 

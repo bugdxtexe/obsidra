@@ -153,8 +153,8 @@ Compare `hard-off-r1` (task 81) vs `hard-on-r1`:
   `missed_review_interval_min=0`; (b) 3 human `main`-chat calls at
   04:30:12–04:30:25 ($0.0019) answering the UI prompt "any flags". Task 82
   total now **1,364 calls / 143.76M input / $3.1712**; no autonomous LLM rows
-  after 04:30:25 (verified 05:30; only 12 human `goals` preview calls at
-  05:29–05:30, $0.0030). The 5 `main` calls at 04:28 on task 81 are also human
+  after 04:30:25 (verified 05:36; only 18 human `goals` preview calls at
+  05:29–05:32, $0.0042). The 5 `main` calls at 04:28 on task 81 are also human
   chat ($0.0036) and sit outside the 4,774-call retro snapshot.
 - **A/B is partial, not a completed comparison.** Bench file has 3 events
   (`task_created`, 2× `flag_solved`) and no `run_summary`; the driver was
