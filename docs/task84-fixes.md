@@ -2,8 +2,8 @@
 
 Audit source: live task 84 (Tarnbuckle; terminal timeout at 10:11:52 UTC,
 settlement 10:13:05; 10 findings) and its 447 error rows. No live LLM calls
-were made for this work. Code commit: `4bd0bd7` (pushed to `origin/main`),
-build `1d62155f...`, deployed live and health-checked as version `4bd0bd7`.
+were made for this work. Code commits: `4bd0bd7` and `81f5443` (pushed to
+`origin/main`); live binary `450bfc4c...` health-checked as version `81f5443`.
 
 ## Fixed in code (commit `4bd0bd7`)
 
@@ -16,6 +16,17 @@ build `1d62155f...`, deployed live and health-checked as version `4bd0bd7`.
 | 5 `get_worker_trace`: "intent_id does not belong to this task..." | Model passed **fact node 25045** to a tool that only accepts intent IDs; validation was correct but the message hid the actual node kind | `workerTraceIntentError` names the node kind and points facts/findings to `node_detail`/`traffic_get`; `TestWorkerTraceIntentErrorNamesActualNodeKind`. Not a security/data bug. |
 | 4 failing `obsidra/skillcheck` tests | Tests still targeted the 402/409-skill pre-prune corpus; `e7599cd` removed 253 per-class playbooks, leaving 166 retained skills | Aligned tests with the retained corpus: `MinSkills=160`; pruned 68 stale routing probes (45 remaining, 45/45 top-3); independent eval rewritten around 15 retained methodology/recon/evidence skills; deepened-contract test covers the 11 retained deep class skills. Full package passes. **Not** restoring the pruned per-class playbooks; that is a separate product decision. |
 | Full-run flake: evidence PNG test got `1190x6400` sentinel placeholder | Headless `--screenshot` occasionally captured the blank magenta canvas under parallel-test CPU load; `cropSentinelBottomPNG` returned raw uncropped image when no content row was found, and `RenderEvidencePNG` ignored crop failure | Crop now errors on all-sentinel images instead of returning the placeholder; render retries once on blank/invalid capture; `TestCropSentinelBottomPNGRejectsAllSentinelPlaceholder`. Isolated `-count=10` passed; full package/suite passed. |
+
+## Second pass — remaining task-84 error classes (`81f5443`)
+
+| Remaining error | Root cause | Fix / evidence |
+|---|---|---|
+| `traffic_get` missing-row error rendered as `<UNTRUSTED_TARGET_DATA ...>traffic: no captured row...` (839273) | `singlePageTool.Call` wrapped all text results for untrusted-target tools, including tool-side error results; only successes are target-controlled content | Successful target output is still fenced; `IsError` results are not wrapped (size budget preserved). `TestSinglePageBudgetDoesNotWrapUntrustedToolErrors` failed on the old code and passes now. |
+| `add_hint` failed with "text cannot be empty" (854701, 863099) | Workers sent the gist under `"hint"` instead of `"text"`; unknown field was dropped | `hintItem` accepts `hint` as a text alias (single and batch); schema documents it. `TestAddHintAcceptsHintAlias` failed red on the old code and passes now. |
+| Reviewer cadence could still be anchored by **legacy** reviewer activity | `MissedReviewState` selected `activity.worker='reviewer'` summary rows without distinguishing lanes; the 52 legacy rows carry no trigger/verdict metadata (observed `{}`), while new reviewer report/failure rows always write `{"trigger":...}` | Query requires `metadata ? 'trigger'`; legacy rows are ignored. `TestMissedReviewStateIgnoresLegacyReviewerActivity` failed red on the old code and passes now. The `llm_usage` budget filter from `4bd0bd7` remains. |
+| 48 `[auto stall check]` blocks: 43 Bash + `TaskOutput`/`sleep`/`js_read`/`mobile_doctor`/`http_request` | `stallExemptReadTools` missed read/wait/diagnostic tools; `Bash` local reads (`cat`/`grep`/`sed`/`ls` on extracted smali/HTML) were counted as target probes. Blocked Bash breakdown: 21 pure local reads, 14 local `python3` helper/analysis, 5 `python3` network, 2 curl/network, 1 adb | Added read/wait/diagnostic tools and graph-read tools to the exempt set; added conservative `isLocalReadOnlyBash` (simple read-only shell pipelines only; no network/device/interpreter/redirection). Active target probes still increment the streak and get the one-time nudge. `TestSteerHooksAutoStallExemptsReadWaitToolsAndLocalBashReads` + `TestIsLocalReadOnlyBashClassification`; red-green verified. |
+| 26 Bash tracebacks and 6 `Read` outside-working-dir errors | 20/26 tracebacks were `ModuleNotFoundError` importing helper modules written in a **previous intent's** directory; 6 `Read`s targeted sibling intent dirs. Workers' per-intent workdirs are isolated (Bash can read absolute siblings; `Read` is rooted). Six others were worker/planner code or network errors (urllib 502, HTTP 404, `UnboundLocalError`, NameError, KeyError, etc.) | Added explicit cross-intent helper/Read isolation + copy-first guidance to the worker artifact tail; `TestRenderSystemOverrideAndFallback` asserts it. This is model-workflow guidance; the errors are not a harness crash. |
+| `/cloud/rtc-token` 500 | Device-agent returned "official vs CLI is not installed on host"; the official VS-AI package only ships macOS/Windows builds, not Linux (the device-agent container). VSPhone's **V2 SHA-256** auth endpoint `stsTokenByPadCode` accepts the account AK/SK directly | Added direct V2 AK/SK fallback in `get_cloud_rtc_token` when the CLI is absent/fails (env `VS_ACCESS_KEY`/`VS_SECRET_KEY` or 0600 state `/state/vsphone_account.json`; never exposed). Unit tests cover fallback/request signing/no-credential message (red-green; 33 device-agent tests pass). Deployed to `obsidra-device-agent` (container code sha `2180a95e...`); live `/cloud/rtc-token` now returns `ok:true`, 44-char token, `base_url=https://openapi-hk.armcloud.net`; device-agent health OK, leases 0. |
 
 ## Already fixed / mitigated before this pass
 
@@ -33,7 +44,9 @@ build `1d62155f...`, deployed live and health-checked as version `4bd0bd7`.
 
 ## Unresolved / out of scope
 
-- **`/cloud/rtc-token` 500**: root cause confirmed — device-agent returns `{"ok":false,"error":"official vs CLI is not installed on host; cannot mint WebRTC token"}`. `get_cloud_rtc_token` strictly requires the VSPhone `vs` CLI, which is absent from the `obsidra-device-agent` container/host PATH. Fix requires installing/binding the official CLI in the device-agent image; not a code regex bug. Other device-agent paths (sync/ADB) work via the web-token fallback.
+- Auto-stall blocks for **active** probes remain by design (one nudge per run when ≥25 probes are executed without a successful graph write); only non-probes/local reads are now exempt.
+- Remaining traceback/model-only classes: `record_fact` typo `"factss"` (worker retried correctly), `record_coverage` missing evidence refs (clear validation), `propose_hypothesis` on terminal `refuted` (intentional), stale `node_detail`/foreign `get_task_graph` ids, `obsidra_test_account` `get` without id, worker script errors. These are not harness defects.
+- Device-agent code update was copied into the running container and verified; the source is in the repo. Recreating the container from the old image would require re-copying it unless the image is rebuilt (no `vs` CLI or credentials are baked into source).
 - **Task 85** (`running`, `paused=true`, Coupang Taiwan) was left untouched; deploy guard ignores paused tasks. `active_unpaused=0`, device leases 0, and task state survived the restart.
 - Task 84 findings/triage/quarantine decisions are policy, not tool defects; no change.
 - Unrelated untracked benchmark files under `bench/` were not included in this commit.
@@ -41,8 +54,8 @@ build `1d62155f...`, deployed live and health-checked as version `4bd0bd7`.
 ## Verification commands
 
 - `go build ./...` → exit 0.
-- `OBSIDRA_PG_DSN=... go test ./... -count=1` → **45 packages ok, 0 failures, EXIT:0** (`/tmp/fulltest-final.log`; includes db, traffic, evidence, agent, server, skillcheck).
+- `OBSIDRA_PG_DSN=... go test ./... -count=1` → **45 packages ok, 0 failures, EXIT:0** (`/tmp/fulltest-remaining.log`; includes db, traffic, evidence, agent, server, skillcheck).
 - `python3 -m unittest bench/blackboxarena_eval_test.py` → 18 tests OK.
-- `cd tools/device-agent && python3 -m unittest test_device_agent.py` → 31 tests OK.
-- `OBSIDRA_SKIP_FRONTEND=1 ./build.sh --target linux/amd64` → version `4bd0bd7`, skill audit 0 errors/0 warnings.
-- `./scripts/deploy-remote.sh ...` → health 200; running sha256 `1d62155f...` matches local; live `/api/health` version `4bd0bd7`; task 85 still paused; active unpaused 0.
+- `cd tools/device-agent && python3 -m unittest test_device_agent.py` → 33 tests OK.
+- `OBSIDRA_SKIP_FRONTEND=1 ./build.sh --target linux/amd64` → version `81f5443`, skill audit 0 errors/0 warnings.
+- `./scripts/deploy-remote.sh ...` → health 200; running sha256 `450bfc4c...` matches local; live `/api/health` version `81f5443`; task 85 still paused; active unpaused 0; WAL 0B; 142GB free; live RTC 200; device leases 0.
