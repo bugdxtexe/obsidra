@@ -1,7 +1,7 @@
 ---
 name: what-did-imiss
 category: methodology
-description: Independent post-hunt review that answers "what did we miss?" across seven dimensions — coverage, classes, identity, evidence quality, tooling/cost, triage quality, goal risk — emitting only evidence-cited P1/P2 follow-ups. Invoke periodically during long hunts, at wind-down/plateau, or whenever the operator asks for a missed-opportunities review; backs Obsidra's automatic reviewer.
+description: Independent review that answers "what did we miss?" across seven dimensions — coverage, classes, identity, evidence quality, tooling/cost, triage quality, goal risk — emitting only evidence-cited P1/P2 follow-ups. Obsidra's single autonomous task reviewer runs this automatically; invoke it for a manual force-run/debug review.
 depends_on: [coverage-and-stops, program-intelligence]
 ---
 
@@ -12,12 +12,13 @@ question from the evidence: **what did we miss?** Do not re-report the hunt.
 Do not re-test anything. Challenge the hunt's assumptions; do not blindly
 trust earlier agents' conclusions.
 
-This is the periodic/end-of-hunt counterpart of the planner's mid-hunt
-blindspot audit: blindspot nudges during planning from aggregates; this
-review judges the record from artifacts, independently, across seven
-dimensions. In Obsidra it runs automatically every
-`missed_review_interval_min` minutes (default 60) on running tasks via the
-scheduler, and on demand via `POST /api/tasks/{id}/missed-review`.
+This is Obsidra's single autonomous task reviewer: there is no separate
+planner blindspot script or Dreamer blindspot lane; this review judges the
+raw task record independently across seven dimensions. In Obsidra the
+scheduler runs it automatically every `reviewer_interval_min` minutes
+(default 20) on active, unpaused tasks with enough new nodes and budget
+available, and an operator can force a run via
+`POST /api/tasks/{id}/review` (alias: `/missed-review`).
 
 ## The seven dimensions
 
@@ -123,10 +124,16 @@ Dimensions 4–6 observations worth another look (IDs).
 
 ## Automated mode (Obsidra reviewer)
 
-The scheduler runs this review every `missed_review_interval_min` minutes
-(default 60, 0 = off) on each running task that has ≥5 new graph nodes
-since the last review, plus on demand via the endpoint. The endpoint
-builds the same evidence pack server-side, validates every action's
-evidence IDs, de-dupes against open intents/hints, writes P1/P2 back as
-hint nodes, and stores the report as a `reviewer` activity — the timestamp
-anchors the next auto-fire, so manual and automatic runs share one clock.
+The scheduler runs this review on active, unpaused, non-queued tasks:
+`reviewer_interval_min` (default 20; 0 = off), `reviewer_min_new_nodes`
+(default 20), `reviewer_max_per_task` (default 6), `reviewer_max_per_day`
+(default 12), `reviewer_max_actions` (default 2), and
+`reviewer_auto_enabled` (default true). It skips paused/queued/terminal
+tasks and tasks with no recent graph activity. The shared core dumps the
+raw task state (full findings/evidence, all intent states, facts, hints,
+digests, scope), validates every action's node evidence IDs, de-dupes
+against all intents and all hints (including expired/prior reviewer
+actions), writes P1/P2 back as `source=reviewer` hint nodes, and stores the
+report as a `reviewer` activity — the timestamp anchors the next auto-fire,
+so manual and automatic runs share one clock and the metered reviewer rows
+enforce the budget.

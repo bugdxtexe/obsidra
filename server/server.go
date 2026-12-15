@@ -50,6 +50,12 @@ type Server struct {
 	m             *Manager
 	engine        *Engine
 	ctx           context.Context
+	// reviewerTestProvider is a test seam for the single autonomous reviewer;
+	// production leaves it nil and resolves the task/global provider normally.
+	reviewerTestProvider llm.Provider
+	// reviewerRunMu serializes reviewer runs (auto + manual) so two calls for a
+	// task cannot both validate against the same pre-call dedupe snapshot.
+	reviewerRunMu sync.Mutex
 
 	skillDir string       // root directory for skill subdirectories
 	jwtKey   []byte       // HS256 signing key loaded from / generated into dataDir/jwt.key
@@ -915,7 +921,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/task-archives/delete/batch", s.deleteTaskArchivesBatch)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage", s.taskCoverage)
 	mux.HandleFunc("GET /api/tasks/{id}/evidence-health", s.taskEvidenceHealth)
-	mux.HandleFunc("POST /api/tasks/{id}/missed-review", s.missedReview)
+	// Single task reviewer: /review is the canonical force-run; /missed-review
+	// remains as an alias for existing scripts and callers.
+	mux.HandleFunc("POST /api/tasks/{id}/review", s.reviewerForce)
+	mux.HandleFunc("POST /api/tasks/{id}/missed-review", s.reviewerForce)
 	mux.HandleFunc("GET /api/tasks/{id}/canonical-surface", s.taskCanonicalSurface)
 	mux.HandleFunc("GET /api/tasks/{id}/coverage-graph", s.taskCoverageGraph)
 	mux.HandleFunc("GET /api/tasks/{id}/asset-refs", s.taskAssetRefs)

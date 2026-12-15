@@ -82,31 +82,15 @@ type Planner struct {
 	// planner's multi-step plan survives across wake-ups — each Plan() is a fresh
 	// session, but the shared store lets it record a serial exploit chain once and
 	// dispatch it step-by-step over rounds instead of front-loading it in parallel.
-	todoMu      sync.Mutex
-	todos       map[int64]*actool.TodoStore
-	roundCounts map[int64]int
-
-	// blindLastLLM is the Tier-1 blindspot cooldown state: last planner round
-	// per exploration at which LLM synthesis ran (blindspot_llm.go).
-	blindMu      sync.Mutex
-	blindLastLLM map[int64]int
+	todoMu sync.Mutex
+	todos  map[int64]*actool.TodoStore
 }
 
 // SetLessonsBlock attaches the code-owned RSI lesson block to the planner system prompt.
 func (p *Planner) SetLessonsBlock(block string) { p.lessonsBlock = block }
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
-	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}, roundCounts: map[int64]int{}, blindLastLLM: map[int64]int{}}
-}
-
-func (p *Planner) nextRound(expID int64) int {
-	p.todoMu.Lock()
-	defer p.todoMu.Unlock()
-	if p.roundCounts == nil {
-		p.roundCounts = map[int64]int{}
-	}
-	p.roundCounts[expID]++
-	return p.roundCounts[expID]
+	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}}
 }
 
 func (p *Planner) SetCompactionWindowResolver(fn func() int) {
@@ -235,8 +219,7 @@ func (p *Planner) todoFor(expID int64, ts ...*db.ExplorationStore) *actool.TodoS
 	defer p.todoMu.Unlock()
 	if p.todos == nil {
 		// Zero-value Planner (struct-literal factories): assignment to a nil
-		// map panics process-wide from a planner goroutine. Lazy-init like
-		// nextRound/blindspot already do.
+		// map panics process-wide from a planner goroutine. Lazy-init.
 		p.todos = map[int64]*actool.TodoStore{}
 	}
 	s := p.todos[expID]
@@ -802,27 +785,6 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		overview = tsx.graphOverviewData()
 	}
 	situational := renderTriggers(ts, triggers) + renderGraphOverview(overview) + renderPlannerHandoff(handoff)
-	round := p.nextRound(expID)
-	if sig := computeBlindspot(overview, round); sig.text != "" {
-		auditText := sig.text
-		// Tier 1: trigger-gated, evidence-cited LLM directives ("" on any
-		// failure — the deterministic audit above stands alone).
-		auditText += p.blindspotLLMSection(ctx, expID, round, sig)
-		situational += auditText
-		// Firing log: blindspot effectiveness was previously unmeasurable
-		// (injected prompt text is not recorded). One activity per firing,
-		// tagged with triggers, makes frequency + planner response auditable.
-		if ts != nil {
-			meta, _ := json.Marshal(map[string]any{"blindspot_triggers": sig.triggers})
-			_, _ = ts.AppendActivity(db.Activity{
-				Worker:   "planner",
-				Kind:     "text",
-				Summary:  "Blindspot audit fired: " + strings.Join(sig.triggers, ","),
-				Detail:   clipChainStr(auditText, 2000),
-				Metadata: meta,
-			})
-		}
-	}
 	// Task-level deadline / endgame mode (injected through ctx, see taskclock.go). In the endgame round, the task-timeout
 	// planner wrap-up prompt is concatenated into this round's user input as [this round's operating instruction] (along with situational), so it only makes the final
 	// goal judgment and produces no new intents.

@@ -994,7 +994,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	}
 	out["finding_list"] = findingList
 	// finding_health / activity_health: triage-pile and worker-failure digests
-	// for the blindspot audit. finding_list above is a newest-10 window that
+	// for planner overview/review context. finding_list above is a newest-10 window that
 	// skips quarantined rows; these blocks aggregate the whole pile (status
 	// counts, oldest unresolved age, stuck high/critical findings) and the
 	// exploration's stall-block / tool-error totals. Errors degrade silently:

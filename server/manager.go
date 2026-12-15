@@ -2036,8 +2036,9 @@ func (m *Manager) Task(id string) (*Task, bool) {
 	return t, ok
 }
 
-// RunningTasks snapshots non-terminal tasks for periodic sweeps (missed-review
-// auto-fire). Terminal = done/failed/timeout per isTerminalStatus.
+// RunningTasks snapshots non-terminal tasks for periodic sweeps (the reviewer
+// auto-fire filters paused/queued tasks itself). Terminal = done/failed/timeout
+// per isTerminalStatus.
 func (m *Manager) RunningTasks() []*Task {
 	m.mu.RLock()
 	defer m.mu.RUnlock()

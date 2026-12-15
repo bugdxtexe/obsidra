@@ -51,13 +51,13 @@ type Scheduler struct {
 	// triageLaneLast throttles each recovery lane (the sweep scans findings and can
 	// start expensive agent runs, so it must not run every 5s tick).
 	triageLaneLast map[string]time.Time
-	// missed-review auto-fire state: sweep throttle + in-flight guard so a
-	// slow reviewer run is never started twice for the same task.
-	missedMu        sync.Mutex
-	missedLastCheck time.Time
-	missedInFlight  map[string]bool
-	missedSem       chan struct{}
-	startedAt       time.Time
+	// reviewer auto-fire state: sweep throttle + in-flight guard so a slow
+	// review is never started twice for the same task.
+	reviewerMu        sync.Mutex
+	reviewerLastCheck time.Time
+	reviewerInFlight  map[string]bool
+	reviewerSem       chan struct{}
+	startedAt         time.Time
 }
 
 const (
@@ -196,9 +196,9 @@ func (sc *Scheduler) step() {
 	// Recovery runs before the trigger checks: a finding whose triage run died with
 	// the backend restart has no trigger row to re-fire it.
 	sc.recoverTriage()
-	// Missed-opportunities auto-review runs independently of agent triggers
-	// (it must fire even when no custom-agent triggers exist).
-	sc.missedReviewSweep()
+	// The single task reviewer auto-runs independently of agent triggers (it
+	// must fire even when no custom-agent triggers exist).
+	sc.reviewerSweep()
 	triggers, err := sc.pg.ListEnabledTriggers()
 	if err != nil {
 		log.Printf("[scheduler] list enabled triggers: %v", err)

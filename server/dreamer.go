@@ -25,11 +25,11 @@ import (
 // Dreamer background consolidation (P1-16 port from ARTEX), gated by
 // OBSIDRA_DREAMER following the OBSIDRA_RSI_LESSONS flag style:
 //
-//	on (default)   claim and reflect; publish the batch, promote candidates
+//	off (default)  no passes are claimed; opt in explicitly with on/shadow
+//	on             claim and reflect; publish the batch, promote candidates
 //	               into the task graph and admit advice as RSI lessons
 //	shadow         claim and reflect; store the candidate batch only —
 //	               no graph writebacks, no lesson admission
-//	off            no passes are claimed
 //
 // The loop mirrors runHuntMemoryGC: a fixed cadence on the server context,
 // started next to it in New. The database lease (ClaimDreamerPass) fences
@@ -37,14 +37,14 @@ import (
 // within the process.
 func dreamerMode() string {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("OBSIDRA_DREAMER"))) {
-	case "off":
+	case "off", "":
 		return "off"
 	case "shadow":
 		return "shadow"
-	case "on", "":
+	case "on":
 		return "on"
 	default:
-		return "on"
+		return "off"
 	}
 }
 
@@ -278,16 +278,6 @@ func (s *Server) runDreamerPass(parent context.Context, t *Task, claim db.Dreame
 	if dropped := beforeMeta - len(result.Proposals); dropped > 0 {
 		log.Printf("[dreamer] task %d dropped %d meta proposal(s)", claim.TaskID, dropped)
 	}
-	// Blindspots are deduplicated before anything is marshalled or published:
-	// drop any that repeat an already-open intent (or an earlier blindspot in
-	// this batch). Publish requires writebacks to match proposals 1:1, so the
-	// filter must run on the proposals themselves.
-	if kept, ferr := s.filterDreamerBlindspots(ctx, t, result.Proposals); ferr != nil {
-		code = "reflection_failed"
-		return
-	} else {
-		result.Proposals = kept
-	}
 	payload, err := json.Marshal(result)
 	if err != nil {
 		code = "reflection_failed"
@@ -316,30 +306,12 @@ func dreamerWritebacks(review *agent.DreamerReview) []db.DreamerWriteback {
 	return out
 }
 
-// dreamerWriteback mirrors the record_fact and add_intent contracts: facts
-// carry the evidence and keep the conservative inferred/unverified labels,
-// because a recovered candidate proves what was recorded, not that a claim
-// is true. Intent summaries trace to the origin fact at publication.
+// dreamerWriteback mirrors the record_fact contract: Dreamer is memory-only and
+// never opens intents/hints or planner work (the task reviewer owns follow-up
+// actions). Facts carry the evidence and keep conservative inferred/unverified
+// labels because a recovered candidate proves what was recorded, not that a
+// claim is true.
 func dreamerWriteback(proposal agent.DreamerProposal) db.DreamerWriteback {
-	// Intent write-backs carry the class derived from their text when one is
-	// recognisable: the worker prompt and EV estimate key off vuln_class, and a
-	// classless blindspot intent left the worker with no class guidance at all.
-	intentPayload := func() map[string]any {
-		p := map[string]any{"summary": proposal.Text}
-		if cls := db.IntentClassFromSummary(proposal.Text); cls != "" {
-			p["vuln_class"] = cls
-			p["vuln_class_source"] = "derived-from-summary"
-		}
-		return p
-	}
-	if proposal.Kind == "advice" {
-		return db.DreamerWriteback{Kind: db.KindIntent, Payload: intentPayload()}
-	}
-	if proposal.Kind == "blindspot" {
-		p := intentPayload()
-		p["dreamer_kind"] = "blindspot"
-		return db.DreamerWriteback{Kind: db.KindIntent, Payload: p}
-	}
 	quotes := make([]string, 0, len(proposal.Evidence))
 	for _, citation := range proposal.Evidence {
 		quotes = append(quotes, citation.Quote)
@@ -490,7 +462,7 @@ ORDER BY id DESC LIMIT $2`, t.ExpID, dreamerFactLimit)
 	}
 	facts.Close()
 
-	// Intent records let blindspot judgment see what was already dispatched
+	// Intent records let Dreamer see what was already dispatched
 	// (and skipped), not just the newest activity window. Appended last so
 	// the 24 KiB window budget prefers fresh activity/facts.
 	intents, err := s.m.pg.QueryContext(ctx, `SELECT id,COALESCE(origin,'intent'),COALESCE(state,''),COALESCE(priority,0),
@@ -584,12 +556,6 @@ FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' GROUP BY c ORDE
 		b.WriteString(fmt.Sprintf("; linked assets=%d", assetCount))
 	}
 	return b.String()
-}
-
-// normalizeIntentText folds case/whitespace so a blindspot repeating an open
-// intent's summary (or an earlier blindspot) is caught despite cosmetic edits.
-func normalizeIntentText(s string) string {
-	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
 }
 
 // dreamerMetaPhrases are deterministic backstops for prompt drift. A
@@ -724,64 +690,6 @@ func filterDreamerMetaProposals(proposals []agent.DreamerProposal, sources []age
 			if !targetArtifact {
 				continue
 			}
-		}
-		out = append(out, p)
-	}
-	return out
-}
-
-// filterDreamerBlindspots drops blindspot proposals whose text duplicates an
-// existing intent summary (open, running or settled) or an earlier blindspot
-// in the batch.
-// Non-blindspot proposals always pass through unchanged.
-func (s *Server) filterDreamerBlindspots(ctx context.Context, t *Task, proposals []agent.DreamerProposal) ([]agent.DreamerProposal, error) {
-	hasBlindspot := false
-	for _, p := range proposals {
-		if p.Kind == "blindspot" {
-			hasBlindspot = true
-			break
-		}
-	}
-	if !hasBlindspot {
-		return proposals, nil
-	}
-	existing, err := s.intentSummaries(ctx, t.ExpID)
-	if err != nil {
-		return nil, err
-	}
-	return dedupeBlindspots(proposals, existing), nil
-}
-
-func (s *Server) intentSummaries(ctx context.Context, expID int64) (map[string]bool, error) {
-	out := map[string]bool{}
-	rows, err := s.m.pg.QueryContext(ctx, `SELECT COALESCE(payload->>'summary','') FROM exploration_nodes
-WHERE exploration_id=$1 AND kind='intent'`, expID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var summary string
-		if err := rows.Scan(&summary); err != nil {
-			return nil, err
-		}
-		if n := normalizeIntentText(summary); n != "" {
-			out[n] = true
-		}
-	}
-	return out, rows.Err()
-}
-
-func dedupeBlindspots(proposals []agent.DreamerProposal, existing map[string]bool) []agent.DreamerProposal {
-	seen := map[string]bool{}
-	out := make([]agent.DreamerProposal, 0, len(proposals))
-	for _, p := range proposals {
-		if p.Kind == "blindspot" {
-			n := normalizeIntentText(p.Text)
-			if existing[n] || seen[n] {
-				continue
-			}
-			seen[n] = true
 		}
 		out = append(out, p)
 	}

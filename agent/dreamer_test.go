@@ -286,34 +286,18 @@ func TestDreamerEmptyReviewAndProviderFailure(t *testing.T) {
 	}
 }
 
-func TestDreamerBlindspotProposalAcceptedAndCapped(t *testing.T) {
+func TestDreamerRejectsBlindspotProposals(t *testing.T) {
 	snapshot := dreamerSnapshot()
-	blind := func(text, quote string) string {
-		return `{"kind":"blindspot","text":"` + text + `","evidence":[{"kind":"activity","id":11,"quote":"` + quote + `"}]}`
-	}
-	resp := `{"proposals":[` +
-		blind("Upload endpoint never tested for traversal.", "Report generated") + "," +
-		blind("Report export path never reviewed.", "3 records were omitted") + `]}`
+	resp := `{"proposals":[{"kind":"blindspot","text":"Upload endpoint never tested for traversal.","evidence":[{"kind":"activity","id":11,"quote":"Report generated"}]}]}`
 	d := Dreamer{Enabled: true, Provider: dreamerProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-		if !strings.Contains(strings.Join(req.System, "\n"), "seven dimensions") {
-			t.Fatalf("dreamer prompt must carry the what-did-imiss dimensions: %v", req.System)
+		if strings.Contains(strings.Join(req.System, "\n"), "- blindspot:") {
+			t.Fatalf("dreamer prompt still advertises blindspot proposals: %v", req.System)
 		}
 		return dreamerMessage(resp), "end_turn", llm.Usage{}, nil
 	}}}
 	got, _, err := d.Reflect(context.Background(), snapshot)
-	if err != nil || got == nil || len(got.Proposals) != 2 {
-		t.Fatalf("blindspots rejected: %+v err=%v", got, err)
-	}
-	// The third blindspot drops (cap = 2); the valid two still publish.
-	resp3 := `{"proposals":[` +
-		blind("A missed.", "Report generated") + "," +
-		blind("B missed.", "3 records were omitted") + "," +
-		blind("C missed.", "Report generated") + `]}`
-	d2 := Dreamer{Enabled: true, Provider: dreamerProvider{complete: func(context.Context, llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
-		return dreamerMessage(resp3), "end_turn", llm.Usage{}, nil
-	}}}
-	if got, _, err := d2.Reflect(context.Background(), snapshot); err != nil || got == nil || len(got.Proposals) != 2 {
-		t.Fatalf("third blindspot must drop, first two publish: got=%+v err=%v", got, err)
+	if err == nil || got != nil {
+		t.Fatalf("blindspot proposal must be rejected (reviewer owns blindspots): %+v err=%v", got, err)
 	}
 }
 
@@ -393,8 +377,8 @@ func TestDreamerParseToleratesFencesAndTrimsOverflow(t *testing.T) {
 func TestDreamerIntentSourceCitations(t *testing.T) {
 	snapshot := dreamerSnapshot()
 	snapshot.Sources = append(snapshot.Sources, DreamerSource{TaskID: 7, Kind: "intent", ID: 55, Origin: "planner", Text: "intent #55 [ssrf] Probe PDF renderer (state=open, priority=5)"})
-	// Blindspot may cite an intent record establishing the gap.
-	resp := `{"proposals":[{"kind":"blindspot","text":"PDF renderer intent open but auth boundary on export never dispatched.","evidence":[{"kind":"intent","id":55,"quote":"Probe PDF renderer"}]}]}`
+	// Target-specific advice may cite an intent record establishing the gap.
+	resp := `{"proposals":[{"kind":"advice","text":"PDF renderer intent open but auth boundary on export never dispatched.","evidence":[{"kind":"intent","id":55,"quote":"Probe PDF renderer"}]}]}`
 	d := Dreamer{Enabled: true, Provider: dreamerProvider{complete: func(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 		if !strings.Contains(req.Messages[0].Text(), "intent #55") {
 			t.Fatalf("intent source missing from window: %s", req.Messages[0].Text())
@@ -402,8 +386,8 @@ func TestDreamerIntentSourceCitations(t *testing.T) {
 		return dreamerMessage(resp), "end_turn", llm.Usage{}, nil
 	}}}
 	got, _, err := d.Reflect(context.Background(), snapshot)
-	if err != nil || got == nil || len(got.Proposals) != 1 || got.Proposals[0].Kind != "blindspot" {
-		t.Fatalf("blindspot citing intent: %+v err=%v", got, err)
+	if err != nil || got == nil || len(got.Proposals) != 1 || got.Proposals[0].Kind != "advice" {
+		t.Fatalf("advice citing intent: %+v err=%v", got, err)
 	}
 	// candidate_fact citing ONLY an intent (no activity) still rejected.
 	resp2 := `{"proposals":[{"kind":"candidate_fact","text":"PDF renderer probed.","evidence":[{"kind":"intent","id":55,"quote":"Probe PDF renderer"}]}]}`

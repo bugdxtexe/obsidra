@@ -10,15 +10,15 @@ import (
 
 func TestDreamerModeFlag(t *testing.T) {
 	for _, tc := range []struct{ env, want string }{
-		{"", "on"}, // default on (operator directive 2026-12-13)
+		{"", "off"}, // opt-in only: background reflection off by default
 		{"off", "off"},
 		{"shadow", "shadow"},
 		{"SHADOW", "shadow"},
 		{" on ", "on"},
 		{"ON", "on"},
-		{"inject", "on"}, // unknown spellings fall back to the on default
-		{"banana", "on"}, // ditto
-		{"OFF", "off"},   // explicit off (any case) still disables
+		{"inject", "off"}, // unknown spellings fall back to off
+		{"banana", "off"}, // ditto
+		{"OFF", "off"},    // explicit off (any case) still disables
 	} {
 		t.Run(tc.env, func(t *testing.T) {
 			t.Setenv("OBSIDRA_DREAMER", tc.env)
@@ -29,25 +29,19 @@ func TestDreamerModeFlag(t *testing.T) {
 	}
 }
 
-func TestDreamerBlindspotWritebackAndDedupe(t *testing.T) {
-	wb := dreamerWriteback(agent.DreamerProposal{Kind: "blindspot", Text: "Upload endpoint never tested."})
-	if wb.Kind != db.KindIntent || wb.Payload["dreamer_kind"] != "blindspot" || wb.Payload["summary"] != "Upload endpoint never tested." {
-		t.Fatalf("blindspot writeback = %+v", wb)
-	}
+func TestDreamerWritebackIsMemoryOnlyFact(t *testing.T) {
 	adv := dreamerWriteback(agent.DreamerProposal{Kind: "advice", Text: "note"})
+	if adv.Kind != db.KindFact || adv.Payload["summary"] != "note" {
+		t.Fatalf("advice must be stored as an inferred fact, not work: %+v", adv)
+	}
 	if _, marked := adv.Payload["dreamer_kind"]; marked {
-		t.Fatalf("advice must not carry blindspot marker: %+v", adv.Payload)
+		t.Fatalf("Dreamer must not carry blindspot markers: %+v", adv.Payload)
 	}
-	props := []agent.DreamerProposal{
-		{Kind: "blindspot", Text: "Upload endpoint never tested."},
-		{Kind: "blindspot", Text: "  upload ENDPOINT never   tested. "},
-		{Kind: "blindspot", Text: "Export path never reviewed."},
-		{Kind: "advice", Text: "keep me"},
-	}
-	existing := map[string]bool{normalizeIntentText("Export path never reviewed."): true}
-	got := dedupeBlindspots(props, existing)
-	if len(got) != 2 || got[0].Kind != "blindspot" || got[1].Kind != "advice" {
-		t.Fatalf("dedupe = %+v", got)
+	blind := dreamerWriteback(agent.DreamerProposal{Kind: "blindspot", Text: "x"})
+	if blind.Kind != db.KindFact || blind.Payload["dreamer_kind"] != nil {
+		// A blindspot proposal is rejected before writeback; direct callers must
+		// not gain intent/hint authority either.
+		t.Fatalf("unexpected writeback for blindspot: %+v", blind)
 	}
 }
 
@@ -55,11 +49,11 @@ func TestDreamerMetaProposalsAreFiltered(t *testing.T) {
 	props := []agent.DreamerProposal{
 		{Kind: "advice", Text: "Several supplied records are visibly truncated—including constraint text, proof requirements, and the goal summary—so the full authorization boundary is unclear."},
 		{Kind: "advice", Text: "The records describe the target and required flag format but do not yet contain any target observation, HTTP evidence, or flag-recovery status."},
-		{Kind: "blindspot", Text: "[tooling] Scope-record population for this task stalled: the asset query using a dsl field returned an empty asset list, while the inventory reports linked assets=7."},
-		{Kind: "blindspot", Text: "[evidence] Fact 23375 records a verified attacker code_execution capability, but no supplied observation describes a code-execution path."},
+		{Kind: "advice", Text: "[tooling] Scope-record population for this task stalled: the asset query using a dsl field returned an empty asset list, while the inventory reports linked assets=7."},
+		{Kind: "advice", Text: "[evidence] Fact 23375 records a verified attacker code_execution capability, but no supplied observation describes a code-execution path."},
 		{Kind: "advice", Text: "Review the records and check for duplicates before updating the notes."},
-		// Kept: target-specific blindspot and target-evidence advice.
-		{Kind: "blindspot", Text: "[prioritization] The seeded partner settlement payout was observed, but the finance-only mark_review export action was never tested with the payout reference while lower-value v2 routes were probed."},
+		// Kept: target-specific evidence/triage advice.
+		{Kind: "advice", Text: "Finding 271 reports the seeded partner settlement payout, but the finance-only mark_review export action was never tested with the payout reference."},
 		{Kind: "advice", Text: "Finding 271 reports JWT algorithm confusion but carries no second-account replay proving cross-tenant reach."},
 	}
 	got := filterDreamerMetaProposals(props, nil)

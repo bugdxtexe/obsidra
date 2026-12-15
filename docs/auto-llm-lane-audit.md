@@ -5,6 +5,12 @@ Scope: every autonomous or background LLM/agent path in the Go codebase, with
 live `llm_usage`, `task_dreamer_state`, `conversations`, and scheduler evidence.
 No live LLM calls were made for this audit; task 82 stays paused.
 
+> **Status:** the inventory and duplicate findings below describe the **deployed
+> binary** (`f3452da`) that was audited. The overlapping blindspot/missed-review/
+> Dreamer lanes have since been merged into one automatic reviewer — see
+> "Merged single autonomous reviewer (implemented)" at the end. The deployed
+> binary was not changed; task 82 remains paused and no reviewer is running live.
+
 ## Why this exists
 
 The A/B postmortem found that task 82 kept spending after its second flag and
@@ -214,3 +220,96 @@ partial, paused run and cannot be presented as a full-duration causal result.
    approval.
 5. Put recon_hunter/mobile_pentest auto-dispatch behind explicit per-task
    opt-in or a budget, given they duplicate part of planner/worker coverage.
+
+## Merged single autonomous reviewer (implemented, not deployed)
+
+The overlapping layers were merged into **one** automatic task reviewer:
+
+- **One lane, one code path:** `server/reviewer.go` (`reviewerSweep` in the
+  scheduler + `runReviewerCore`). `POST /api/tasks/{id}/review` is the canonical
+  force-run; `POST /api/tasks/{id}/missed-review` remains an alias. Manual is
+  only a force-run/debug path; the normal path is automatic.
+- **Removed independent blindspot/missed features:**
+  - deleted deterministic planner blindspot `agent/blindspot.go`;
+  - deleted planner Tier-1 blindspot LLM `agent/blindspot_llm.go`;
+  - removed the planner injection/log block from `agent/planner.go`;
+  - stripped blindspot proposals from Dreamer (`agent/dreamer.go`,
+    `server/dreamer.go`): proposal kind `blindspot` is rejected; no blindspot
+    filters remain. Dreamer writes facts/lessons only (advice is an inferred
+    fact, never an intent/hint/planner action), default **off**
+    (`OBSIDRA_DREAMER` must be `on`/`shadow`; metered/attributed when on);
+  - replaced the old 60m `missedReviewSweep`/pack with the unified reviewer.
+- **Automatic trigger (budgeted, not deterministic blindspot logic):**
+  `reviewerSweep` runs at most once/minute for active non-terminal tasks only.
+  It skips paused/queued/deleting/engine-paused tasks. Deterministic gating
+  only decides **when** to spend; it never selects blindspots or curates the
+  evidence. It also skips dormant tasks (no node in 15m) and applies a
+  boot-grace anchor (first review waits one interval after process boot) so a
+  restart cannot trigger a review burst. Defaults (settings keys):
+  - `reviewer_auto_enabled` = true;
+  - `reviewer_interval_min` = 20 (0 disables);
+  - `reviewer_min_new_nodes` = 20;
+  - `reviewer_max_per_task` = 6;
+  - `reviewer_max_per_day` = 12 (global);
+  - `reviewer_max_actions` = 2.
+  Budget counts come from metered `llm_usage` rows with `worker='reviewer'` and
+  the task id. Every failure path (no provider, provider error, empty,
+  unparseable after one compact retry) records a `Missed-opportunities review
+  failed` activity, which anchors cooldown so a broken provider cannot retry
+  every sweep; metered calls count budget.
+- **Raw evidence, not a deterministic pack:** `buildReviewerPack` dumps task
+  text/deadline, every finding's raw fields (including structured
+  `{"by","poc"}` evidence via `missedPayloadText`, worker/class/severity and
+  standalone finding id), every intent state, facts (detail/evidence/
+  confidence), active hints, health/activity digests, and scope up to 150 KB.
+  Per-field clips are marked with `…`; section caps and the byte budget set the
+  explicit truncation marker; query failures render as `UNAVAILABLE` rather than
+  empty state. No lossy top-N/class-histogram selection. Citations use the
+  **node-ID** namespace (`node #N`); finding ids are display-only to avoid
+  `#123` ambiguity. Dreamer-style untrusted-data framing wraps the dump, with
+  an explicit prompt-injection rule.
+- **One output path:** validated P1/P2 actions (must carry a dimension tag,
+  evidence IDs must be node IDs actually rendered in the raw state, deduped
+  against **all** intent states and **all** hints including expired/consumed
+  ones and prior reviewer actions read straight from the DB, capped by
+  `reviewer_max_actions`) become `source="reviewer"` hint nodes; the report is
+  stored as one `worker="reviewer"` activity. Every call is tagged
+  `worker=reviewer` + task id via `llmrec`, uses the task's model provider, and
+  sends the raw state inside an explicit untrusted-data envelope with a prompt-
+  injection rule.
+- **Pause safety:** automatic reviews never fire on paused/queued/terminal/
+  engine-not-started tasks; eligibility is rechecked immediately before the
+  provider call, and if a task becomes paused/terminal mid-call, the report is
+  stored but no automatic hints are written. This closes the 04:24/04:26
+  post-pause burn on task 82.
+- **Dedupe now covers all states and expiry:** the old missed-review deduped
+  only active hints + open intents; the unified reviewer reads dedupe material
+  directly from the DB (all intent states, all hint rows regardless of TTL,
+  reviewer hints unwrapped to their action summaries), so it cannot re-propose
+  finished work or repeat actions after the 30m hint TTL expires. Short exact
+  repeats dedupe; containment applies only to non-trivial summaries (>=24
+  runes) so short generic intents do not permanently block new actions.
+
+Tests covering the merge:
+
+- `TestReviewerSettingsAutonomousDefaultsAndOffSwitch` (auto on by default; off
+  switches work);
+- `TestReviewerDueGate` (paused/inactive, cooldown, min new nodes, task/day
+  budgets);
+- `TestReviewerSweepAutoFiresOnlyForActiveTasks` (sweep does not fire on a
+  paused task, auto-fires once on an unpaused due task, attributes the call,
+  writes one hint + review activity);
+- `TestBuildReviewerPackIncludesRawState` (full report/evidence, all-state
+  intent, facts, hints, IDs, dedupe set);
+- `TestReviewerCoreWritesValidatedHintsAndAttributes` (validation, dedupe,
+  action budget, attribution, hint source);
+- `TestReviewerAutoPausedDuringCallWritesReportButNoHints`;
+- `TestReviewerHistoryReadsMeteredCallsForBudget`;
+- `TestDreamerRejectsBlindspotProposals`,
+  `TestDreamerAdviceWritebackAndNoBlindspotAuthority`,
+  `TestDreamerModeFlag` (default off), updated meta-proposal tests.
+
+Not changed/deployed live: live binary stays `f3452da`, task 82 stays paused,
+and no new reviewer LLM calls were made during development. Old live setting
+`missed_review_interval_min=0` is legacy and unread by the new reviewer; on
+deploy the reviewer defaults to automatic with the budgets above.
