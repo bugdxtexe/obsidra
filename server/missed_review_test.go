@@ -124,3 +124,18 @@ func TestMissedReviewDue(t *testing.T) {
 		t.Fatal("active old task should fire once boot grace has elapsed")
 	}
 }
+
+func TestMissedReviewTaskInactiveSkipsAutoFire(t *testing.T) {
+	if !missedReviewTaskInactive(nil) {
+		t.Fatal("nil task must be treated as paused/ineligible")
+	}
+	if missedReviewTaskInactive(&Task{ID: "82"}) {
+		t.Fatal("running unpaused task should be eligible")
+	}
+	if !missedReviewTaskInactive(&Task{ID: "82", Paused: true}) {
+		t.Fatal("paused task must not receive missed-review auto-fire")
+	}
+	if !missedReviewTaskInactive(&Task{ID: "82", Queued: true}) {
+		t.Fatal("queued task must not receive missed-review auto-fire")
+	}
+}

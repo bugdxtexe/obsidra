@@ -36,6 +36,8 @@ JOIN tasks t ON t.id = f.task_id
 WHERE f.status = 'pending'
   AND f.task_id IS NOT NULL
   AND t.deleted_at IS NULL
+  AND COALESCE(t.paused, false) = false
+  AND COALESCE(t.queued, false) = false
   AND f.created_at < now() - $1::interval
   AND f.created_at > now() - $2::interval
 ORDER BY f.created_at ASC

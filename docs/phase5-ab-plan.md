@@ -142,20 +142,35 @@ Compare `hard-off-r1` (task 81) vs `hard-on-r1`:
   (CSRF report contained both values). Finding #282 (mass assignment,
   03:33:39) repeated only `5a74bd966a46`. At that point: 160 LLM calls,
   10.96M input, $0.2477.
-- 04:12:36 — task 82 **paused** (`[task] #82 paused` in server log); latest
-  `llm_usage.ts` = 04:12:36.658; no LLM rows after. Between the second flag and
-  the pause: **1,201 calls, 132.72M input, $2.9217** with no new flag.
-  Totals at pause: **1,361 calls, 143.68M input, $3.1694, 2,110 tools /
-  105 errors, 2 findings (#281/#282 confirmed), 2 flags**.
+- 04:12:36 — task 82 **paused** (`[task] #82 paused` in server log); last agent
+  `llm_usage.ts` = 04:12:36.658. Between the second flag and the pause:
+  **1,201 calls, 132.72M input, $2.9217** with no new flag. Totals at that
+  moment: **1,361 calls, 143.68M input, $3.1694, 2,110 tools / 105 errors,
+  2 findings (#281/#282 confirmed), 2 flags**.
+- Post-pause: no agent/worker/planner call ran, but two other spend sources
+  appeared: (a) 3 `reviewer` calls from **missed-review auto-fire** for task 82
+  at 04:24:10–04:26:04 ($0.0125, `task_id` null), disabled by setting
+  `missed_review_interval_min=0`; (b) 3 human `main`-chat calls at
+  04:30:12–04:30:25 ($0.0019) answering the UI prompt "any flags". Task 82
+  total now **1,364 calls / 143.76M input / $3.1712**; no autonomous LLM rows
+  after 04:30:25 (verified 05:30; only 12 human `goals` preview calls at
+  05:29–05:30, $0.0030). The 5 `main` calls at 04:28 on task 81 are also human
+  chat ($0.0036) and sit outside the 4,774-call retro snapshot.
 - **A/B is partial, not a completed comparison.** Bench file has 3 events
   (`task_created`, 2× `flag_solved`) and no `run_summary`; the driver was
   killed when the task was paused. Partial retro comparison
-  (`retro -compare` task 81 → task 82): cost $11.56 → $3.17, input 478.13M →
+  (`retro -compare` task 81 → task 82, **recorded ledger only**): cost $11.56 → $3.17, input 478.13M →
   143.61M, calls 4,774 → 1,361, confirmed 1 → 2, cost/confirmed $11.56 →
   $1.58, input/confirmed 478.13M → 71.80M, avg context 106.3k → 106.8k, max
   231.9k → 243.7k, cache 96.0% → 96.3%, target touch 23.4%/27.1% →
   37.2%/46.8%. Duration differs (197m vs 49m) and the A/B was paused, so these
   are descriptive, not causal estimates.
+- **Ledger correction (`docs/auto-llm-lane-audit.md`):** `llm_usage` omitted
+  trigger conversations and Dreamer. Task 82 true cost is **≥ $3.4015 +
+  unrecorded Dreamer** (triager convs $0.2178, missed-review $0.0125, Dreamer
+  10,927/15,448 tokens), input ~152.7M; task 81 true cost is **~$11.7588**
+  (triager $0.1607, missed-review $0.0393, human $0.0036). Corrected
+  cost/confirmed is ≥$1.70 vs ~$11.76, input/confirmed ~76M vs ~484M.
 
 ### Postmortem — why the run "only got 2" and why it kept burning
 

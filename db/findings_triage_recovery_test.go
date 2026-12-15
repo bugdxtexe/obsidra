@@ -20,19 +20,37 @@ func TestPendingFindingsForTriageRecoverySelectsOrphans(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	insert := func(status string, age time.Duration) int64 {
+	pausedTask, err := d.CreateTask("triage recovery paused task", "recover paused", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetPaused(pausedTask.ID, true); err != nil {
+		t.Fatal(err)
+	}
+	pausedNode, err := d.Exploration(pausedTask.ExplorationID).AddNode(KindFact, map[string]any{"summary": "paused recovery probe"}, 0, "confirmed", "test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		d.Exec(`DELETE FROM findings WHERE task_id IN ($1,$2)`, task.ID, pausedTask.ID)
+		d.Exec(`DELETE FROM tasks WHERE id=$1`, pausedTask.ID)
+	})
+	insert := func(taskID, node int64, status string, age time.Duration) int64 {
 		t.Helper()
 		var id int64
 		q := fmt.Sprintf(`INSERT INTO findings(task_id, node_id, vulnclass, name, severity, summary, evidence, worker, status, created_at)
 VALUES($1, $2, 'idor', 'recovery probe', 'high', 's', 'e', 'test', $3, now() - interval '%d seconds') RETURNING id`, int(age.Seconds()))
-		if err := d.QueryRow(q, task.ID, nodeID, status).Scan(&id); err != nil {
+		if err := d.QueryRow(q, taskID, node, status).Scan(&id); err != nil {
 			t.Fatalf("insert finding: %v", err)
 		}
 		return id
 	}
-	inWindow := insert("pending", 20*time.Minute)
-	insert("confirmed", 20*time.Minute)
-	insert("pending", 5*time.Hour)
+	inWindow := insert(task.ID, nodeID, "pending", 20*time.Minute)
+	insert(task.ID, nodeID, "confirmed", 20*time.Minute)
+	insert(task.ID, nodeID, "pending", 5*time.Hour)
+	// A user-paused task must not get a new automatic triage run (it cannot
+	// act on the verdict and the spend is pure background burn).
+	insert(pausedTask.ID, pausedNode, "pending", 20*time.Minute)
 	t.Cleanup(func() { d.Exec(`DELETE FROM findings WHERE task_id=$1`, task.ID) })
 
 	got, err := d.PendingFindingsForTriageRecovery(15*time.Minute, 3*time.Hour, 10)

@@ -1,10 +1,14 @@
 package agent
 
 import (
+	"context"
+	"iter"
 	"strings"
 	"testing"
 
+	"obsidra-sdk/llm"
 	"obsidra/db"
+	"obsidra/llmrec"
 )
 
 func TestBuildPlannerBlindspotAuditDetectsClassMonocultureAndBlockedHypotheses(t *testing.T) {
@@ -159,5 +163,40 @@ func TestValidateBlindspotLLM(t *testing.T) {
 	}
 	if _, ok := validateBlindspotLLM("- #2231 "+strings.Repeat("x", blindspotLLMMaxRunes), ids); ok {
 		t.Fatal("overlong output must be rejected")
+	}
+}
+
+type blindspotAttributionProvider struct {
+	worker string
+	taskID string
+	calls  int
+}
+
+func (p *blindspotAttributionProvider) Complete(ctx context.Context, _ llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.calls++
+	p.worker = llmrec.WorkerFrom(ctx)
+	p.taskID = llmrec.TaskIDFrom(ctx)
+	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock("- Re-test blocked route #1 with a different class")}}, "end_turn", llm.Usage{}, nil
+}
+
+func (p *blindspotAttributionProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {}
+}
+
+func TestBlindspotLLMAttributesWorkerAndTask(t *testing.T) {
+	prov := &blindspotAttributionProvider{}
+	p := &Planner{prov: prov}
+	ctx := WithRunInfo(context.Background(), RunInfo{TaskID: 82, ExplorationID: 82})
+	sig := blindspotSignals{
+		text:     "audit",
+		triggers: []string{"stall_storm"},
+		evidence: "1: blocked route",
+		ids:      map[int64]bool{1: true},
+	}
+	if out := p.blindspotLLMSection(ctx, 82, 1, sig); !strings.Contains(out, "Re-test blocked route #1") {
+		t.Fatalf("blindspot LLM output missing: %q", out)
+	}
+	if prov.calls != 1 || prov.worker != "blindspot_llm" || prov.taskID != "82" {
+		t.Fatalf("attribution calls=%d worker=%q task=%q; want 1, blindspot_llm, 82", prov.calls, prov.worker, prov.taskID)
 	}
 }

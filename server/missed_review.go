@@ -356,6 +356,7 @@ func (s *Server) runMissedReviewCore(ctx context.Context, t *Task) (missedReview
 	}
 	ctx = transcript.WithSessionID(ctx, "missed-review-"+transcript.NewSessionID())
 	ctx = llmrec.WithWorker(ctx, "reviewer")
+	ctx = llmrec.WithTaskID(ctx, strconv.FormatInt(taskID, 10))
 
 	pack := s.buildMissedReviewPack(t, taskID)
 	text := completeJSON(ctx, prov, missedReviewSystemPrompt, "Evidence pack:\n"+pack.text)
@@ -478,6 +479,19 @@ func missedReviewDue(now time.Time, running bool, intervalMin int, lastReview ti
 	return nodesSince >= 5
 }
 
+// missedReviewTaskInactive reports whether auto-fire must skip t because the
+// operator paused or queued it. RunningTasks() returns every non-terminal task
+// and includes user-paused/queued tasks; without this check a paused hunt kept
+// receiving auto "what did we miss?" LLM reviews while it could not act on
+// their hints (observed live: task 82 paused 04:12:36, reviews fired 04:24/04:26).
+func missedReviewTaskInactive(t *Task) bool {
+	if t == nil {
+		return true
+	}
+	st := t.lifecycleSnapshot()
+	return st.Paused || st.Queued
+}
+
 // missedReviewSweep is the scheduler's periodic auto-fire evaluation. It runs
 // at most once a minute (the scheduler tick is 5s), considers only
 // non-terminal tasks, and launches due reviews asynchronously so a slow
@@ -500,6 +514,9 @@ func (sc *Scheduler) missedReviewSweep() {
 	}
 	for _, t := range sc.s.m.RunningTasks() {
 		if t == nil || t.Store == nil {
+			continue
+		}
+		if missedReviewTaskInactive(t) || (sc.s.engine != nil && sc.s.engine.IsPaused(t.ID)) {
 			continue
 		}
 		last, hasReview, first, lastNodeAt, nodesSince, err := t.Store.MissedReviewState()

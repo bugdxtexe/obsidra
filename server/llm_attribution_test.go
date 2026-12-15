@@ -29,3 +29,27 @@ func TestAnalysisLLMContextCarriesTaskAndWorker(t *testing.T) {
 		t.Fatalf("WorkerFrom = %q, want cold_owner", got)
 	}
 }
+
+func TestConversationLLMContextCarriesWorkerAndTask(t *testing.T) {
+	ctx := conversationLLMContext(context.Background(), "triager", 82)
+	if got := llmrec.WorkerFrom(ctx); got != "triager" {
+		t.Fatalf("WorkerFrom = %q, want triager", got)
+	}
+	if got := llmrec.TaskIDFrom(ctx); got != "82" {
+		t.Fatalf("TaskIDFrom = %q, want 82", got)
+	}
+	// runConversationTurn re-tags worker with taskID=0; it must not erase the
+	// task id already attached by runConversationSyncWithTask.
+	ctx = conversationLLMContext(ctx, "triager", 0)
+	if got := llmrec.TaskIDFrom(ctx); got != "82" {
+		t.Fatalf("TaskIDFrom after turn re-tag = %q, want 82", got)
+	}
+	// Manual chat has no task: worker label only.
+	manual := conversationLLMContext(context.Background(), "mainagent", 0)
+	if got := llmrec.WorkerFrom(manual); got != "mainagent" {
+		t.Fatalf("manual WorkerFrom = %q, want mainagent", got)
+	}
+	if got := llmrec.TaskIDFrom(manual); got != "" {
+		t.Fatalf("manual TaskIDFrom = %q, want empty", got)
+	}
+}

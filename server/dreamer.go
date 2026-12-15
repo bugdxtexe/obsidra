@@ -18,6 +18,7 @@ import (
 
 	"obsidra/agent"
 	"obsidra/db"
+	"obsidra/llmrec"
 	"obsidra/notify"
 )
 
@@ -236,11 +237,17 @@ func (s *Server) runDreamerPass(parent context.Context, t *Task, claim db.Dreame
 	}
 	provider := override
 	if provider == nil {
-		provider, err = cfg.NewProvider()
+		raw, err := cfg.NewProvider()
 		if err != nil {
 			code = "model_unavailable"
 			return
 		}
+		// Dreamer's direct Complete path bypasses the session loop and the
+		// cached provider wrapper. Without wrapping here its usage never
+		// reached llm_usage (verified live: task 82 had 2 passes / 10,927 in /
+		// 15,448 out in task_dreamer_state but zero llm_usage rows and no
+		// "dreamer" worker). Wrap so background spend is metered and attributed.
+		provider = llmrec.Wrap(raw, s.m.PG(), cfg.Model, profile.Name, cfg.ThinkingType, cfg.ReasoningEffort, s.m.LLMRecordEnabled)
 	}
 	if ctx.Err() != nil || !valid() {
 		return
@@ -250,6 +257,8 @@ func (s *Server) runDreamerPass(parent context.Context, t *Task, claim db.Dreame
 	// pool path sends: the quota transport reads it from context, and a
 	// direct Complete call bypasses the session loop that normally sets it.
 	reflectCtx := transcript.WithSessionID(ctx, "dreamer-"+transcript.NewSessionID())
+	reflectCtx = llmrec.WithWorker(reflectCtx, "dreamer")
+	reflectCtx = llmrec.WithTaskID(reflectCtx, strconv.FormatInt(claim.TaskID, 10))
 	result, used, err := (agent.Dreamer{Enabled: true, Provider: provider}).Reflect(reflectCtx, snapshot)
 	claim.InputTokens, claim.OutputTokens = used.InputTokens, used.OutputTokens
 	if ctx.Err() != nil || !valid() {

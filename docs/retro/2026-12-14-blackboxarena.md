@@ -145,13 +145,19 @@ flags printed):
   after the second flag until pause **1,201 calls / 132.72M / $2.9217**
   (no new flag); total at pause **1,361 calls / 143.68M / $3.1694**, 2,110
   tools / 105 errors.
-- **Partial retro comparison (baseline → A/B, different durations):**
+- **Partial retro comparison (baseline → A/B, different durations; recorded
+  `llm_usage` only):**
   cost $11.56 → $3.17; input 478.13M → 143.61M; calls 4,774 → 1,361;
   confirmed findings 1 → 2; cost/confirmed $11.56 → $1.58; input/confirmed
   478.13M → 71.80M; avg context 106.3k → 106.8k; max 231.9k → 243.7k;
   cache read 96.0% → 96.3%; target touch 23.4%/27.1% → 37.2%/46.8%.
   Because the A/B was paused at 49m and stopped early, this is descriptive
   and not a full-run causal comparison.
+- **Ledger correction (`docs/auto-llm-lane-audit.md`):** trigger conversations
+  and Dreamer were outside `llm_usage`. True A/B cost **≥$3.4015 + unrecorded
+  Dreamer** (triager $0.2178, missed-review $0.0125); baseline true cost
+  **~$11.7588** (triager $0.1607, missed-review $0.0393, human $0.0036).
+  Corrected cost/confirmed ≥$1.70 vs ~$11.76, input/confirmed ~76M vs ~484M.
 - A/B cold-review gate calls all hit the 900-token cap and failed open
   (`47deb7f` fix local, not deployed); the 2 `clean_replay` rows are
   deterministic `replay_stable`.

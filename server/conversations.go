@@ -16,6 +16,7 @@ import (
 	"obsidra/db"
 	"obsidra/egress"
 	"obsidra/intercept"
+	"obsidra/llmrec"
 	"obsidra/runctx"
 	"obsidra/sidequestion"
 )
@@ -519,6 +520,7 @@ func (s *Server) runConversationSyncWithTask(c *db.Conversation, msg, busyKey st
 		}
 		ctx = agent.WithRunInfo(ctx, agent.RunInfo{TaskID: taskID, ExplorationID: expID})
 		ctx = runctx.With(ctx, runctx.Info{TaskID: taskID})
+		ctx = conversationLLMContext(ctx, c.AgentKey, taskID)
 		taskCancelKey = fmt.Sprintf("task:%d:%s", taskID, busyKey)
 		s.chatMu.Lock()
 		s.chatCancel[taskCancelKey] = cancel
@@ -545,6 +547,12 @@ func (s *Server) conversationRunContext(id int64, busyKey string) (context.Conte
 }
 
 func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelCauseFunc, c *db.Conversation, msg, busyKey string) {
+	// Conversation sessions are "conv-<id>", which llmrec.parseSession does
+	// not parse; without explicit tagging every triager/recon/mobile trigger
+	// conversation landed in the unattributed empty-worker/null-task bucket.
+	if c != nil {
+		ctx = conversationLLMContext(ctx, c.AgentKey, 0)
+	}
 	defer func() {
 		cancel(agent.AbortChatTurnFinished)
 		s.chatMu.Lock()
@@ -621,6 +629,20 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 		finishStatus, finishReason = "completed", ""
 	}
 	_ = pg.TouchConversation(c.ID)
+}
+
+// conversationLLMContext attaches the conversation agent lane and, when known,
+// the owning task id. Task-trigger conversations run under "conv-<id>" sessions
+// that llmrec.parseSession cannot parse, so this is the only attribution path.
+// A zero taskID leaves any outer task attribution intact.
+func conversationLLMContext(ctx context.Context, agentKey string, taskID int64) context.Context {
+	if agentKey != "" {
+		ctx = llmrec.WithWorker(ctx, agentKey)
+	}
+	if taskID > 0 {
+		ctx = llmrec.WithTaskID(ctx, strconv.FormatInt(taskID, 10))
+	}
+	return ctx
 }
 
 // triggerBehavior is an agent's cached P3 trigger post-processing policy (see the
