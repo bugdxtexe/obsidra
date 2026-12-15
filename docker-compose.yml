@@ -136,6 +136,9 @@ services:
       # Order matters for OrbStack's *.orb.local name: it routes the bare hostname to the
       # LAST published port here, and with 8787 last that name reaches the console instead of
       # the capture proxy (which only answers "proxy server, cannot send requests directly").
+      # 9088 is the host port the mobile capture reverse target expects (cloud devices:
+      # adb reverse tcp:8788 -> device-agent relay :9088 -> host-published recorder).
+      - "127.0.0.1:9088:8788"
       - "127.0.0.1:8788:8788"
       - "127.0.0.1:8787:8787"
       # Out-of-band DNS collaborator, opt-in: uncomment together with

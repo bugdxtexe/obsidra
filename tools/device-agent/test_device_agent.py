@@ -1,8 +1,10 @@
 import json
 import os
+import socket
 import stat
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import MagicMock, patch
@@ -133,7 +135,8 @@ class TestDeviceAgentCloud(unittest.TestCase):
         self.assertEqual(out["device_type"], "cloud_real")
         self.assertEqual(out["proxy_mode"], "adb_reverse")
         self.assertEqual(out["device_proxy"], "127.0.0.1:8788")
-        self.assertTrue(any(c[-3:] == ["reverse", "tcp:8788", "tcp:8788"] for c in adb_calls))
+        self.assertEqual(out["proxy_reverse_port"], 9088)
+        self.assertTrue(any(c[-3:] == ["reverse", "tcp:8788", "tcp:9088"] for c in adb_calls))
         self.assertTrue(any(c[-3:] == ["global", "http_proxy", "127.0.0.1:8788"] for c in adb_calls))
 
         # A second task in auto mode must NOT steal the leased cloud phone; it falls back to local emulator-5554
@@ -147,6 +150,74 @@ class TestDeviceAgentCloud(unittest.TestCase):
         self.assertEqual(out2["device_type"], "local_emulator")
         self.assertEqual(out2["proxy_mode"], "emulator_loopback")
         self.assertEqual(out2["device_proxy"], "10.0.2.2:8788")
+
+    def test_cloud_proxy_reverse_uses_explicit_or_env_host_port(self):
+        self.assertEqual(device_agent.parse_proxy_reverse_port(9123), 9123)
+        with patch.dict(os.environ, {"OBSIDRA_MOBILE_PROXY_HOST_PORT": "9200"}):
+            self.assertEqual(device_agent.parse_proxy_reverse_port(None), 9200)
+            self.assertEqual(device_agent.parse_proxy_reverse_port(9123), 9123)
+        with patch.dict(os.environ, {"OBSIDRA_MOBILE_PROXY_HOST_PORT": "not-a-port"}):
+            self.assertEqual(device_agent.parse_proxy_reverse_port(None), 9088)
+
+        p = self._make_prov()
+        p.register_cloud_device({
+            "id": "vs-1",
+            "ssh_command": "ssh s@129.227.134.130 -p 1824 -L 63831:localhost:1 -Nf",
+            "ssh_key": "KEY1",
+        })
+        adb_calls = []
+
+        def fake_run(args, timeout=120, check=False):
+            adb_calls.append(args)
+            return FakeCompleted("Success\n" if "install" in args else "package:com.paylite.uat\n")
+
+        with patch.object(p, "_connect_cloud_locked", return_value=("localhost:63831", {"abi": "arm64-v8a", "android_version": "16", "model": "PKR110", "rooted": False})), \
+             patch.object(p, "_devices", return_value=["localhost:63831"]), \
+             patch.object(p, "_booted", return_value=True), \
+             patch.object(p, "_run", side_effect=fake_run):
+            out = p.ensure({"package": "com.paylite.uat", "proxy": "10.0.2.2:8788", "proxy_port": 8788,
+                            "proxy_reverse_port": 9123, "task_id": "2533", "prefer": "auto"})
+        self.assertTrue(out["ok"])
+        self.assertEqual(out["proxy_reverse_port"], 9123)
+        self.assertTrue(any(c[-3:] == ["reverse", "tcp:8788", "tcp:9123"] for c in adb_calls))
+
+    def test_proxy_relay_config_and_tcp_forwarding(self):
+        with patch.dict(os.environ, {"OBSIDRA_MOBILE_PROXY_UPSTREAM": "10.0.0.5:9999",
+                                     "OBSIDRA_MOBILE_PROXY_RELAY_PORT": "9011"}, clear=False):
+            self.assertEqual(device_agent.proxy_relay_config(), ("127.0.0.1", 9011, "10.0.0.5", 9999))
+
+        # In-process echo server stands in for the Obsidra recorder.
+        echo = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        echo.bind(("127.0.0.1", 0))
+        echo.listen(5)
+        echo_port = echo.getsockname()[1]
+        stop = threading.Event()
+
+        def echo_loop():
+            while not stop.is_set():
+                try:
+                    conn, _ = echo.accept()
+                except OSError:
+                    return
+                data = conn.recv(4096)
+                if data:
+                    conn.sendall(b"echo:" + data)
+                conn.close()
+
+        threading.Thread(target=echo_loop, daemon=True).start()
+        relay = device_agent.ProxyRelay("127.0.0.1", 0, "127.0.0.1", echo_port)
+        self.assertTrue(relay.start())
+        self.assertTrue(relay.running)
+        try:
+            c = socket.create_connection(("127.0.0.1", relay.listen_port), timeout=5)
+            c.sendall(b"proxy-path-ok")
+            self.assertEqual(c.recv(64), b"echo:proxy-path-ok")
+            c.close()
+        finally:
+            relay.stop()
+            stop.set()
+            echo.close()
+        self.assertFalse(relay.running)
 
     def test_release_cloud_is_non_destructive(self):
         p = self._make_prov()

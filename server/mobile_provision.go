@@ -23,12 +23,12 @@ import (
 var mobileProvisionCheckURL = netguard.CheckURL
 
 const (
-	settingMobileDeviceAgentURL    = "mobile_device_agent_url"
-	settingMobileDeviceAgentToken  = "mobile_device_agent_token"
-	settingMobileDevicePreference  = "mobile_device_preference"
-	settingMobileVSPhoneToken      = "mobile_vsphone_token"
-	settingMobileVSPhoneUserID     = "mobile_vsphone_user_id"
-	mobileProvisionTimeout         = 7 * time.Minute
+	settingMobileDeviceAgentURL   = "mobile_device_agent_url"
+	settingMobileDeviceAgentToken = "mobile_device_agent_token"
+	settingMobileDevicePreference = "mobile_device_preference"
+	settingMobileVSPhoneToken     = "mobile_vsphone_token"
+	settingMobileVSPhoneUserID    = "mobile_vsphone_user_id"
+	mobileProvisionTimeout        = 7 * time.Minute
 )
 
 // provisionedMobileDevice is what the host device agent returns: a ready, booted adb
@@ -46,16 +46,20 @@ type provisionedMobileDevice struct {
 }
 
 type mobileDeviceRequest struct {
-	APK            string `json:"apk,omitempty"`
-	Package        string `json:"package,omitempty"`
-	AVD            string `json:"avd,omitempty"`
-	Proxy          string `json:"proxy,omitempty"`
-	ProxyPort      int    `json:"proxy_port,omitempty"`
-	Prefer         string `json:"prefer,omitempty"`
-	DeviceID       string `json:"device_id,omitempty"`
-	AndroidVersion string `json:"android_version,omitempty"`
-	Region         string `json:"region,omitempty"`
-	TaskID         string `json:"task_id,omitempty"`
+	APK       string `json:"apk,omitempty"`
+	Package   string `json:"package,omitempty"`
+	AVD       string `json:"avd,omitempty"`
+	Proxy     string `json:"proxy,omitempty"`
+	ProxyPort int    `json:"proxy_port,omitempty"`
+	// ProxyReversePort is the host TCP port adb reverse forwards to. The
+	// device-side proxy port stays ProxyPort (8788); the host published port is
+	// usually 9088, not 8788 (see mobile_capture.go).
+	ProxyReversePort int    `json:"proxy_reverse_port,omitempty"`
+	Prefer           string `json:"prefer,omitempty"`
+	DeviceID         string `json:"device_id,omitempty"`
+	AndroidVersion   string `json:"android_version,omitempty"`
+	Region           string `json:"region,omitempty"`
+	TaskID           string `json:"task_id,omitempty"`
 }
 
 type mobileEnsureOptions struct {
@@ -171,11 +175,14 @@ func (s *Server) ensureMobileDeviceWithCapability(ctx context.Context, appRef, t
 		req.Package = ref
 	}
 	// Wire the device's HTTP proxy to Obsidra's recording proxy when capture is enabled:
-	// device_agent automatically translates proxy_port=8788 to `adb reverse tcp:8788` +
-	// `127.0.0.1:8788` on cloud devices, and `10.0.2.2:8788` on local emulators.
+	// device_agent automatically translates proxy_port=8788 to
+	// `adb reverse tcp:8788 tcp:<proxy_reverse_port>` + `127.0.0.1:8788` on cloud
+	// devices, and `10.0.2.2:8788` on local emulators. The reverse target is the
+	// host port published for the container recorder (9088 in compose), not 8788.
 	if s.m != nil && s.m.TrafficEnabled() {
 		req.Proxy = "10.0.2.2:8788"
-		req.ProxyPort = 8788
+		req.ProxyPort = mobileProxyDevicePort
+		req.ProxyReversePort = mobileRecorderHostPort()
 	}
 
 	out, statusCode, raw, err := callDeviceAgentEnsure(ctx, base, token, req)
@@ -241,7 +248,7 @@ func (s *Server) maybeRunMobileBootstrap(ctx context.Context, dev *provisionedMo
 	abi, _ := dev.Meta["abi"].(string)
 	revPort := 0
 	if dev.ProxyMode == "adb_reverse" || (dev.DeviceType == "cloud_real" && s.m != nil && s.m.TrafficEnabled()) {
-		revPort = 8788
+		revPort = mobileProxyDevicePort
 	}
 	dev.Bootstrap = s.bootstrapMobileMITMAndFrida(ctx, dev.Serial, abi, opts.BootstrapMITM, opts.BootstrapFrida, revPort)
 	if dev.Bootstrap != nil && dev.Bootstrap.Rooted {

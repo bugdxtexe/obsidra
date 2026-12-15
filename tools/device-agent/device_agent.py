@@ -12,7 +12,8 @@ and handles:
   - Self-healing SSH-to-ADB tunnels using SSH_ASKPASS (zero secret leakage in argv/logs),
     loopback-only forwarding, conflict-free local ports, keepalives, and auto-reconnect
   - Capability-aware fleet selection (android_version, region, pad_code, task leases)
-  - Cloud-native proxy wiring: `adb reverse tcp:<port> tcp:<port>` + `http_proxy=127.0.0.1:<port>`
+  - Cloud-native proxy wiring: `adb reverse tcp:8788 tcp:<relay port>` + `http_proxy=127.0.0.1:8788`
+    (a ProxyRelay on 9088 in this container forwards to the host recorder published at 172.17.0.1:9088)
   - Non-destructive cloud release hygiene (reset proxy, clear reverse/forward, stop frida-server,
     optional pm clear, disconnect adb, close SSH tunnel without touching remote VM)
   - Opt-in local Android AVD / iOS Simulator fallback when prefer="local"
@@ -25,6 +26,7 @@ import hmac
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -56,6 +58,11 @@ PAD_ADB_COOLDOWN_SECONDS = 600
 # IN-1: the agent installs APKs and mints VSPhone/rtc tokens, so it must never
 # start unauthenticated. A token shorter than this is refused at startup.
 MIN_TOKEN_LEN = 32
+MOBILE_PROXY_DEVICE_PORT = 8788
+DEFAULT_PROXY_REVERSE_PORT = 9088
+PROXY_REVERSE_PORT_ENV = "OBSIDRA_MOBILE_PROXY_HOST_PORT"
+PROXY_RELAY_PORT_ENV = "OBSIDRA_MOBILE_PROXY_RELAY_PORT"
+PROXY_UPSTREAM_ENV = "OBSIDRA_MOBILE_PROXY_UPSTREAM"
 
 
 def _token_allowed(provided, expected):
@@ -209,6 +216,174 @@ def parse_proxy_port(proxy_val, explicit_port=None):
         except ValueError:
             return 0
     return 0
+
+
+def parse_proxy_reverse_port(explicit_port=None):
+    """Host port that `adb reverse tcp:8788 tcp:<port>` forwards to.
+
+    The Obsidra recorder listens on 8788 inside its container; docker-compose
+    publishes it as 127.0.0.1:9088 on the host. Reversing to 8788 therefore
+    targets a port where nothing is listening (task-84 capture failure). Prefer
+    the server-supplied value, then env, then the compose default 9088.
+    """
+    for raw in (explicit_port, os.environ.get(PROXY_REVERSE_PORT_ENV)):
+        if raw is None or str(raw).strip() == "":
+            continue
+        try:
+            p = int(raw)
+            if 1 <= p <= 65535:
+                return p
+        except (TypeError, ValueError):
+            continue
+    return DEFAULT_PROXY_REVERSE_PORT
+
+
+def _local_gateway_ip():
+    """Best-effort default-route gateway of this container (host bridge IP)."""
+    try:
+        with open("/proc/net/route", "r", encoding="utf-8") as f:
+            next(f, None)
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and parts[1] == "00000000":
+                    gw = int(parts[2], 16)
+                    if gw:
+                        return ".".join(str((gw >> (8 * i)) & 0xFF) for i in range(4))
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def proxy_relay_config():
+    """Resolve the in-container relay (adb reverse target) -> host recorder.
+
+    The adb server lives inside the obsidra-device-agent container, so
+    `adb reverse tcp:8788 tcp:<port>` targets 127.0.0.1:<port> in THIS
+    container, not the Docker host. A small relay on 9088 forwards to the
+    recorder published on the host docker bridge (default gateway:9088).
+    """
+    listen_port = parse_proxy_reverse_port(None)
+    raw_port = os.environ.get(PROXY_RELAY_PORT_ENV)
+    if raw_port:
+        try:
+            p = int(raw_port)
+            if 1 <= p <= 65535:
+                listen_port = p
+        except (TypeError, ValueError):
+            pass
+    host_port = DEFAULT_PROXY_REVERSE_PORT
+    raw_host_port = os.environ.get(PROXY_REVERSE_PORT_ENV)
+    if raw_host_port:
+        try:
+            p = int(raw_host_port)
+            if 1 <= p <= 65535:
+                host_port = p
+        except (TypeError, ValueError):
+            pass
+    upstream = (os.environ.get(PROXY_UPSTREAM_ENV) or "").strip()
+    if upstream:
+        if ":" in upstream:
+            host, _, port = upstream.rpartition(":")
+            try:
+                pp = int(port)
+                if host and 1 <= pp <= 65535:
+                    return ("127.0.0.1", listen_port, host, pp)
+            except ValueError:
+                pass
+    return ("127.0.0.1", listen_port, _local_gateway_ip() or "172.17.0.1", host_port)
+
+
+class ProxyRelay:
+    """Tiny TCP relay: adb reverse target -> host-published recorder.
+
+    adb reverse can only target a port on the adb server's own host (here the
+    device-agent container). Relaying to the host gateway makes the auto-wired
+    proxy reach the Obsidra recorder without changing the adb server topology.
+    """
+
+    def __init__(self, listen_host, listen_port, upstream_host, upstream_port, logger=None):
+        self.listen_host = listen_host
+        self.listen_port = listen_port
+        self.upstream_host = upstream_host
+        self.upstream_port = upstream_port
+        self.log = logger or (lambda m: None)
+        self._sock = None
+        self._stop = threading.Event()
+        self._thread = None
+        self.running = False
+
+    def start(self):
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            s.bind((self.listen_host, self.listen_port))
+            s.listen(64)
+            s.settimeout(1.0)
+            self._sock = s
+            self.listen_port = s.getsockname()[1]
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._serve, name="proxy-relay", daemon=True)
+            self._thread.start()
+            self.running = True
+            self.log("proxy relay %s:%d -> %s:%d" % (
+                self.listen_host, self.listen_port, self.upstream_host, self.upstream_port))
+            return True
+        except Exception as exc:
+            self.log("proxy relay start failed: %s" % exc)
+            self.running = False
+            return False
+
+    def _serve(self):
+        while not self._stop.is_set() and self._sock is not None:
+            try:
+                client, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle, args=(client,), daemon=True).start()
+
+    def _handle(self, client):
+        upstream = None
+        try:
+            upstream = socket.create_connection((self.upstream_host, self.upstream_port), timeout=5)
+            client.settimeout(None)
+            upstream.settimeout(None)
+            while not self._stop.is_set():
+                r, _, _ = select.select([client, upstream], [], [], 1.0)
+                if not r:
+                    continue
+                for src in r:
+                    data = src.recv(65536)
+                    if not data:
+                        return
+                    (upstream if src is client else client).sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s in (client, upstream):
+                if s is not None:
+                    try:
+                        s.close()
+                    except OSError:
+                        pass
+
+    def stop(self):
+        self._stop.set()
+        self.running = False
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+            self._sock = None
+
+    def status(self):
+        return {
+            "running": self.running,
+            "listen": "%s:%d" % (self.listen_host, self.listen_port),
+            "upstream": "%s:%d" % (self.upstream_host, self.upstream_port),
+        }
 
 
 def parse_expire_epoch(expire_str):
@@ -368,6 +543,7 @@ class Provisioner:
         self.ssh = find_tool("ssh", optional=True)
         self.xcrun = find_tool("xcrun", "XCODE_HOME", optional=True)
         self.vs_cli = self._find_vs_cli()
+        self.proxy_relay = None
         self.log = logger
         # Lock hierarchy (strict, deadlock-free):
         #   1. Per-device lock (self._device_lock(key)) is ALWAYS acquired OUTER, held across slow SSH/ADB/install I/O.
@@ -1636,7 +1812,7 @@ class Provisioner:
         if p.returncode != 0 or "Success" not in (p.stdout + p.stderr):
             raise RuntimeError("adb install failed: %s" % ((p.stdout or "") + (p.stderr or "")).strip()[:400])
 
-    def _apply_proxy_locked(self, serial, proxy, proxy_port=0):
+    def _apply_proxy_locked(self, serial, proxy, proxy_port=0, proxy_reverse_port=None):
         is_cloud = self._is_cloud_serial(serial)
         port = parse_proxy_port(proxy, proxy_port)
         if not proxy and port == 0:
@@ -1647,8 +1823,9 @@ class Provisioner:
 
         if is_cloud:
             if port <= 0:
-                port = 8788
-            self._run([self.adb, "-s", serial, "reverse", "tcp:%d" % port, "tcp:%d" % port], timeout=20, check=True)
+                port = MOBILE_PROXY_DEVICE_PORT
+            reverse_target = parse_proxy_reverse_port(proxy_reverse_port)
+            self._run([self.adb, "-s", serial, "reverse", "tcp:%d" % port, "tcp:%d" % reverse_target], timeout=20, check=True)
             val = "127.0.0.1:%d" % port
             self._run([self.adb, "-s", serial, "shell", "settings", "put", "global", "http_proxy", val], timeout=20, check=True)
             return val, "adb_reverse"
@@ -1661,6 +1838,7 @@ class Provisioner:
         serial = (req.get("serial") or "").strip()
         proxy = (req.get("proxy") or "").strip()
         proxy_port = req.get("proxy_port")
+        proxy_reverse_port = req.get("proxy_reverse_port")
         if not serial:
             devices = self._devices()
             if not devices:
@@ -1670,7 +1848,7 @@ class Provisioner:
             dev_id, _ = self._find_cloud_by_serial(serial)
         lock_key = dev_id or serial
         with self._device_lock(lock_key):
-            val, mode = self._apply_proxy_locked(serial, proxy, proxy_port)
+            val, mode = self._apply_proxy_locked(serial, proxy, proxy_port, proxy_reverse_port)
             return {"ok": True, "serial": serial, "http_proxy": val, "proxy_mode": mode}
 
     def _ensure_ios(self, req):
@@ -1811,6 +1989,7 @@ class Provisioner:
         package = (req.get("package") or "").strip()
         proxy = (req.get("proxy") or "").strip()
         proxy_port = req.get("proxy_port")
+        proxy_reverse_port = req.get("proxy_reverse_port")
         task_id = (req.get("task_id") or "").strip()
 
         # 4. Wire recording proxy cleanly for cloud (adb reverse) vs local (10.0.2.2)
@@ -1820,9 +1999,9 @@ class Provisioner:
         if proxy or eff_port > 0:
             if device_type == "cloud_real" and chosen_dev_id:
                 serial, (device_proxy, proxy_mode) = self._run_cloud_op_with_heal(
-                    chosen_dev_id, serial, lambda s: self._apply_proxy_locked(s, proxy, eff_port))
+                    chosen_dev_id, serial, lambda s: self._apply_proxy_locked(s, proxy, eff_port, proxy_reverse_port))
             else:
-                device_proxy, proxy_mode = self._apply_proxy_locked(serial, proxy, eff_port)
+                device_proxy, proxy_mode = self._apply_proxy_locked(serial, proxy, eff_port, proxy_reverse_port)
 
         # 4b. Tamper/cross-task hygiene: purge leftover artifacts in /data/local/tmp
         try:
@@ -1841,6 +2020,7 @@ class Provisioner:
             "device_id": chosen_dev_id,
             "is_cloud": device_type == "cloud_real",
             "proxy_port": eff_port,
+            "proxy_reverse_port": parse_proxy_reverse_port(proxy_reverse_port) if device_type == "cloud_real" else 0,
             "package": package,
         }
         with self.lock:
@@ -1857,7 +2037,7 @@ class Provisioner:
                     chosen_dev_id, serial, lambda s: self._install_artifact(s, apk))
                 # If reconnect changed serial/dropped reverse, re-apply proxy & lease key
                 if eff_port > 0:
-                    device_proxy, proxy_mode = self._apply_proxy_locked(serial, proxy, eff_port)
+                    device_proxy, proxy_mode = self._apply_proxy_locked(serial, proxy, eff_port, proxy_reverse_port)
             else:
                 self._install_artifact(serial, apk)
         installed = True
@@ -1876,6 +2056,7 @@ class Provisioner:
             "device_id": chosen_dev_id,
             "proxy_mode": proxy_mode,
             "device_proxy": device_proxy,
+            "proxy_reverse_port": parse_proxy_reverse_port(proxy_reverse_port) if device_type == "cloud_real" else 0,
             "meta": meta,
         }
         if cloud_errors and device_type != "cloud_real":
@@ -2020,6 +2201,7 @@ class Provisioner:
             "ssh_available": bool(self.ssh),
             "emulator_available": bool(self.emulator),
             "ios_simctl": bool(self.xcrun),
+            "proxy_relay": self.proxy_relay.status() if self.proxy_relay else {"running": False},
         }
 
     def _foreground_package(self, serial):
@@ -2228,7 +2410,16 @@ def main():
     os.makedirs(os.path.join(os.path.abspath(args.data_root), "mobile"), exist_ok=True)
     PROVISIONER = Provisioner(args.data_root, args.avd, args.boot_timeout,
                               lambda m: sys.stderr.write("device-agent: " + m + "\n"))
+    # Start the adb-reverse target relay (container loopback -> host-published
+    # Obsidra recorder) before serving; disable with OBSIDRA_MOBILE_PROXY_RELAY=0.
+    if (os.environ.get("OBSIDRA_MOBILE_PROXY_RELAY") or "1").strip() not in ("0", "false", "off"):
+        listen_host, listen_port, up_host, up_port = proxy_relay_config()
+        PROVISIONER.proxy_relay = ProxyRelay(listen_host, listen_port, up_host, up_port,
+                                             lambda m: sys.stderr.write("device-agent: " + m + "\n"))
+        PROVISIONER.proxy_relay.start()
     atexit.register(PROVISIONER.shutdown_all_tunnels)
+    if PROVISIONER.proxy_relay is not None:
+        atexit.register(PROVISIONER.proxy_relay.stop)
 
     def _handle_sig(signum, _frame):
         PROVISIONER.shutdown_all_tunnels()

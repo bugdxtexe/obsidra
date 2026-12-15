@@ -286,7 +286,7 @@ func hostSharesOrgRootWithScope(candidate string, scopeSuffixes []string) bool {
 // wasting turns.
 func (s *Server) toolMobileDoctor() actool.CoreTool {
 	return roTool(mobileDoctorToolName,
-		"Check health of mobile pentest runtimes in one call: ADB server & connected Android devices/emulators, host device_agent (:8799) including registered cloud real devices (SSH->ADB pool), and installed static/dynamic tools (apktool, jadx, frida, objection, aapt2, mcp-server-mobile). Returns recommended_runtime so you never waste turns probing dead device endpoints.",
+		"Check health of mobile pentest runtimes in one call: ADB server & connected Android devices/emulators, host device_agent (:8799) including registered cloud real devices (SSH->ADB pool), installed static/dynamic tools (apktool, jadx, frida, objection, aapt2, mcp-server-mobile), the recording-proxy reverse target (`capture`: device proxy 127.0.0.1:8788 -> host published port, default 9088), and exported Frida hook script paths/sha256 (`frida_hooks`). Returns recommended_runtime so you never waste turns probing dead device endpoints.",
 		objSchema(map[string]any{}),
 		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
 			status := s.checkMobileDoctor(ctx)
@@ -427,8 +427,10 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 			"devices":   adbDevices,
 		},
 		"host_device_agent":   agentSummary,
+		"capture":             mobileCaptureDoctor(),
 		"mobile_mcp_notes":    "In legacy robot mode, click/tap tools require integer x,y coordinates from mobile_list_elements_on_screen (do not pass element ref). On cloud devices proxy is auto-routed via adb reverse to 127.0.0.1:8788 (never use 10.0.2.2), and Frida connects from the container via `frida -H host.docker.internal:<port>`.",
 		"frida_server_cached": fridaCached,
+		"frida_hooks":         s.mobileFridaHooksBlock(),
 		"static_tools":        bins,
 	}
 }
@@ -787,7 +789,7 @@ func (s *Server) seedMobileAnalysisTools() {
 	}
 	pg := s.m.pg
 	agents := json.RawMessage(`["worker","mobile_pentest"]`)
-	for _, tool := range []actool.CoreTool{s.toolMobilePipeline(), s.toolMobileDoctor(), s.toolRequestOperatorOTP(), s.toolMobileSMSRead()} {
+	for _, tool := range []actool.CoreTool{s.toolMobilePipeline(), s.toolMobileDoctor(), s.toolRequestOperatorOTP(), s.toolMobileSMSRead(), s.toolMobileDeeplinkProbe()} {
 		schema, _ := json.Marshal(tool.InputSchema())
 		if err := pg.SeedTool(tool.Name(), tool.Description(), schema, agents); err != nil {
 			continue
@@ -797,16 +799,26 @@ func (s *Server) seedMobileAnalysisTools() {
 		}
 	}
 	const flag = "mobile_pipeline_tools_v2"
-	if v, _, _ := pg.GetSetting(flag); v == "true" {
-		return
-	}
-	bindTools := []string{mobilePipelineToolName, mobileDoctorToolName, operatorOTPToolName, mobileSMSReadToolName, "declare_dependency_scope", jsInventoryToolName, jsReadToolName, jsSearchToolName}
-	for _, key := range []string{"worker", mobilePentestAgentKey} {
-		if err := pg.AddAgentToToolBinding(key, bindTools); err != nil {
-			log.Printf("[mobile] binding mobile_pipeline/doctor tools to %s: %v", key, err)
+	if v, _, _ := pg.GetSetting(flag); v != "true" {
+		bindTools := []string{mobilePipelineToolName, mobileDoctorToolName, operatorOTPToolName, mobileSMSReadToolName, "declare_dependency_scope", jsInventoryToolName, jsReadToolName, jsSearchToolName}
+		for _, key := range []string{"worker", mobilePentestAgentKey} {
+			if err := pg.AddAgentToToolBinding(key, bindTools); err != nil {
+				log.Printf("[mobile] binding mobile_pipeline/doctor tools to %s: %v", key, err)
+			}
 		}
+		_ = pg.SetSetting(flag, "true")
 	}
-	_ = pg.SetSetting(flag, "true")
+	// Biaz-inspired runtime deep-link probe: one-shot binding for existing DBs
+	// (mobile_pipeline_tools_v2 already ran before this tool existed).
+	const deeplinkFlag = "mobile_deeplink_probe_tool_v1"
+	if v, _, _ := pg.GetSetting(deeplinkFlag); v != "true" {
+		for _, key := range []string{"worker", mobilePentestAgentKey} {
+			if err := pg.AddAgentToToolBinding(key, []string{mobileDeeplinkProbeToolName}); err != nil {
+				log.Printf("[mobile] binding mobile_deeplink_probe to %s: %v", key, err)
+			}
+		}
+		_ = pg.SetSetting(deeplinkFlag, "true")
+	}
 }
 
 // seedOperatorOTPTools binds request_operator_otp and mobile_sms_read

@@ -28,9 +28,15 @@ Do this now:
 1. Confirm the app and accounts are inside this task's authorized scope; if the handoff
    names anything out of scope, stop and say why.
 2. Resolve the artifact and the device (mobile_list_available_devices; pass the device
-   id explicitly on every device tool).
+   id explicitly on every device tool). Call mobile_doctor for capture wiring and the
+   exported Frida hook paths (frida_hooks); request bootstrap_frida=true when you need
+   instrumentation.
 3. Static pass, then runtime confirmation of the objective on the device (frida/objection
-   only where the skill calls for it), with capture through the task proxy when needed.
+   only where the skill calls for it): use mobile_deeplink_probe for a statically found
+   route and the exported hook scripts under /app/data/mobile/frida-scripts/ for pinning
+   or observation; verify capture wiring via mobile_doctor.capture (cloud reverse target
+   is the device-agent relay on 9088, forwarding to the host-published recorder at
+   172.17.0.1:9088). Static-only is not confirmed.
 4. For every confirmed issue, file a complete brief with
    add_task_hint(task_id=<the task header's id>, hint=<brief>) — vulnclass,
    severity, one-line name, real evidence and the exact reproduction. A hint is
@@ -55,6 +61,7 @@ var mobilePentestTools = []string{
 	"traffic_search", "traffic_get",
 	"list_findings", "list_assets",
 	"list_task_findings", "get_task_graph", "get_task_node_detail",
+	"mobile_deeplink_probe",
 	"request_operator_otp", "mobile_sms_read",
 	"get_task_worker_trace", "list_task_worker_traces", "search_task_worker_traces",
 }
@@ -363,6 +370,13 @@ func (s *Server) seedMobilePentestAgent() {
 		return
 	}
 	pg := s.m.pg
+	// Materialize the embedded Frida hook library once so live runs can pass a
+	// real path to `frida -l` without the repo source tree in the container.
+	if s.m.dir != "" {
+		if _, _, herr := ensureMobileFridaHookScripts(s.m.dir); herr != nil {
+			log.Printf("[mobile] exporting Frida hook scripts: %v", herr)
+		}
+	}
 	s.seedMobileDeviceTools()
 	s.seedMobileAnalysisTools()
 	s.seedOperatorOTPTools()
@@ -372,6 +386,7 @@ func (s *Server) seedMobilePentestAgent() {
 	s.upgradeMobilePentestHandoff()
 	s.upgradeMobilePentestHintBrief()
 	s.upgradeMobilePentestAPI()
+	s.upgradeMobilePentestBiazP1()
 	const flag = "mobile_pentest_agent_seed_v1"
 	if v, _, _ := pg.GetSetting(flag); v == "true" {
 		return
@@ -428,4 +443,35 @@ func (s *Server) seedMobilePentestAgent() {
 		return
 	}
 	log.Printf("[mobile] seeded the mobile-pentest agent (handoff tool request_mobile_pentest)")
+}
+
+// upgradeMobilePentestBiazP1 teaches an already-seeded mobile agent the
+// static-to-dynamic tools added after the Biaz comparison: exported Frida hook
+// paths + capture diagnosis from mobile_doctor, mobile_deeplink_probe for
+// runtime deep-link confirmation, and the corrected host-published reverse
+// target (9088). Only the untouched default prompt is rewritten.
+func (s *Server) upgradeMobilePentestBiazP1() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "mobile_pentest_biaz_p1_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	pg := s.m.pg
+	if err := pg.AddAgentToToolBinding(mobilePentestAgentKey, []string{mobileDeeplinkProbeToolName}); err != nil {
+		log.Printf("[mobile] binding mobile_deeplink_probe to the mobile-pentest agent: %v", err)
+	}
+	if a, err := pg.GetAgentByKey(mobilePentestAgentKey); err == nil && a != nil {
+		if cur, err := pg.CurrentPrompt(a.ID); err == nil &&
+			strings.Contains(cur, "API behind the app") &&
+			!strings.Contains(cur, "mobile_deeplink_probe") {
+			if _, err := pg.SavePrompt(a.ID, agent.MobilePentestDefaultPrompt, "mobile lane: Biaz P1 static-to-dynamic tools (hook export, deeplink probe, capture diagnostics)", "system"); err != nil {
+				log.Printf("[mobile] upgrading the mobile-pentest prompt for Biaz P1 tools: %v", err)
+				return
+			}
+			log.Printf("[mobile] upgraded the mobile-pentest prompt with Biaz P1 static-to-dynamic tools")
+		}
+	}
+	_ = pg.SetSetting(flag, "true")
 }

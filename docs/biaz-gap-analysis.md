@@ -1,6 +1,7 @@
 # Biaz vs Obsidra mobile — diff and steal plan
 
-Source: `https://github.com/bugdxtexe/Biaz` (Baiz, AGPL-3.0, inspected 2026-12-14).
+Source: `https://github.com/Seren0721/Biaz` (Baiz, AGPL-3.0; originally inspected
+as `bugdxtexe/Biaz` on 2026-12-14, now at Seren0721/Biaz).
 Biaz = local Android-app + backend-API security workbench (Go binary + React + SQLite, ~92.7k LOC Go).
 Obsidra mobile = `mobile_pentest` agent + `mobileanalysis/` static pipeline + VSPhone cloud fleet
 (REST control plane in `server/mobile_cloud_api.go` + `tools/device-agent`) + external mobile-mcp robot.
@@ -61,3 +62,39 @@ Both AGPL-3.0 (porting compatible with attribution).
 ## Execution
 
 P0 batch first (frida lifecycle + DEX index + hook scripts + Obsidra quick wins), then P1 by appetite.
+
+## Status 2026-12-16 — P0 done, P1-lite batch implemented
+
+P0 (Frida lifecycle, DEX class index, shipped hooks, quick wins) landed in
+`86ae522`, `6d4a095`, `39f39b5`, `24ac6a5`. The second batch (this pass) took
+the static+dynamic items from the P1 list that directly unblock runtime testing
+and is recorded in `docs/task84-mobile-assessment.md`:
+
+- **Capture path / capture doctor (P1-5 prerequisite + Biaz `capture_doctor` /
+  `capture_diagnosis`)**: the cloud device's `adb reverse` target is the
+  device-agent container (where the adb server runs), not the Docker host. Added
+  a `ProxyRelay` inside device-agent on 9088 forwarding to the recorder
+  published on the host docker bridge (`172.17.0.1:9088`), wired the server's
+  `proxy_reverse_port`, and added deterministic `mobile_doctor.capture`
+  diagnostics. Live-verified end-to-end capture on a leased cloud device
+  (`GET http://example.com/obsidra-capture-selftest-2` → exchange
+  `1797359014091183332-1`).
+- **Hook export (completes P0-3)**: embedded hooks are written to
+  `/app/data/mobile/frida-scripts/` at startup and listed with sha256 under
+  `mobile_doctor.frida_hooks`; `mobile_ensure_device(bootstrap_frida=true)`
+  names the path in its reply.
+- **Runtime deep-link probe (P1 Biaz `android_deeplinks` / `runtime_deeplinks`)**:
+  static `DeepLink` now carries component/auto_verify/path_prefix/path_pattern
+  (Biaz `DeepLinkRoute` shape) and respects Android 12+ export defaults;
+  `mobile_deeplink_probe` runs quoted `am start -W` on the leased serial and
+  reports delivery + top resumed activity. Bound to worker and mobile_pentest,
+  with a one-shot binding migration for existing databases.
+- **Skills/prompt**: android-pentesting, mobile-runtime-instrumentation and the
+  mobile-pentest prompt/handoff now use the exported hooks, the runtime probe,
+  and the capture diagnosis instead of pre-P0 repo paths.
+
+Still open from P1/P2: **VPN capture companion + UiRunner (P1-5/6, biggest
+remaining gap)**, hosted reverse queue (P1-7), evidence reconciliation (P1-8),
+guard sealing (P1-9), five-chapter report + DOCX (P1-10), verified app-store
+acquisition (P2-11), capability-research logic (P2-12), provider shims (P2-13),
+and remote mobile-MCP keyring login.

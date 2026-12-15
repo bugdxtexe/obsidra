@@ -267,13 +267,13 @@ func (s *Server) mobileVSPhoneList(w http.ResponseWriter, r *http.Request) {
 		Msg  string `json:"msg"`
 		Data []struct {
 			UserPads []struct {
-				PadCode         string `json:"padCode"`
-				ConfigName      string `json:"configName"`
-				AndroidVersion  string `json:"androidVersion"`
-				ArmCountryMsg   string `json:"armCountryMsg"`
-				CountryCode     string `json:"countryCode"`
-				Status          int    `json:"status"`
-				SignExpiration  int64  `json:"signExpirationTimeTamp"`
+				PadCode        string `json:"padCode"`
+				ConfigName     string `json:"configName"`
+				AndroidVersion string `json:"androidVersion"`
+				ArmCountryMsg  string `json:"armCountryMsg"`
+				CountryCode    string `json:"countryCode"`
+				Status         int    `json:"status"`
+				SignExpiration int64  `json:"signExpirationTimeTamp"`
 			} `json:"userPads"`
 		} `json:"data"`
 	}
@@ -352,7 +352,7 @@ func (s *Server) mobileCloudBootstrap(w http.ResponseWriter, r *http.Request) {
 	}
 	revPort := 0
 	if strings.Contains(serial, ":") && s.m != nil && s.m.TrafficEnabled() {
-		revPort = 8788
+		revPort = mobileProxyDevicePort
 	}
 	res := mobileBootstrapRun(s, r.Context(), serial, abi, wantCA, wantFrida, revPort)
 	ok := mobileBootstrapSucceeded(res, wantCA, wantFrida)

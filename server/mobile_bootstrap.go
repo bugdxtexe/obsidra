@@ -52,7 +52,8 @@ func (s *Server) bootstrapMobileMITMAndFrida(ctx context.Context, serial string,
 	// adbd restarting in root mode clears active `adb reverse` tunnels; re-establish immediately.
 	if reverseProxyPort > 0 {
 		spec := fmt.Sprintf("tcp:%d", reverseProxyPort)
-		_, _ = runADBQuick(ctx, adbBin, 15*time.Second, "-s", serial, "reverse", spec, spec)
+		target := fmt.Sprintf("tcp:%d", mobileRecorderHostPort())
+		_, _ = runADBQuick(ctx, adbBin, 15*time.Second, "-s", serial, "reverse", spec, target)
 	}
 	if !res.Rooted {
 		res.Notes = append(res.Notes, "device adbd is non-root; skipped system CA and frida-server bootstrap")

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf16"
 
@@ -223,7 +224,7 @@ func (a *scanAccumulator) addDeepLink(dl DeepLink) {
 	if dl.Scheme == "" {
 		return
 	}
-	key := dl.Scheme + "|" + dl.Host + "|" + dl.Path
+	key := dl.Scheme + "|" + dl.Host + "|" + dl.Path + "|" + dl.Component
 	if _, exists := a.deepLinks[key]; !exists {
 		a.deepLinks[key] = dl
 	}
@@ -745,17 +746,19 @@ type androidComponentXML struct {
 	Permission    string `xml:"permission,attr"`
 	Authorities   string `xml:"authorities,attr"`
 	IntentFilters []struct {
-		Actions []struct {
+		AutoVerify string `xml:"autoVerify,attr"`
+		Actions    []struct {
 			Name string `xml:"name,attr"`
 		} `xml:"action"`
 		Categories []struct {
 			Name string `xml:"name,attr"`
 		} `xml:"category"`
 		Data []struct {
-			Scheme     string `xml:"scheme,attr"`
-			Host       string `xml:"host,attr"`
-			Path       string `xml:"path,attr"`
-			PathPrefix string `xml:"pathPrefix,attr"`
+			Scheme      string `xml:"scheme,attr"`
+			Host        string `xml:"host,attr"`
+			Path        string `xml:"path,attr"`
+			PathPrefix  string `xml:"pathPrefix,attr"`
+			PathPattern string `xml:"pathPattern,attr"`
 		} `xml:"data"`
 	} `xml:"intent-filter"`
 }
@@ -807,9 +810,25 @@ func parseAndroidManifestXML(raw []byte, source string, rep *MobileReport, a *sc
 		})
 	}
 
+	// Android 12+ (targetSdk >= 31) changed the default for activities,
+	// services and receivers: a component with an intent-filter is NOT
+	// exported unless android:exported="true" is explicit. Providers have
+	// defaulted to private since API 17. Treat an unknown targetSdk as legacy
+	// so a potential exported surface is not silently dropped.
+	targetSDK, _ := strconv.Atoi(strings.TrimSpace(m.UsesSDK.TargetSDK))
 	inspectComps := func(kind string, comps []androidComponentXML) {
 		for _, c := range comps {
-			isExported := strings.EqualFold(c.Exported, "true") || (c.Exported == "" && len(c.IntentFilters) > 0)
+			isExported := false
+			switch {
+			case strings.EqualFold(c.Exported, "true"):
+				isExported = true
+			case strings.EqualFold(c.Exported, "false"):
+				isExported = false
+			case kind == "provider":
+				isExported = targetSDK > 0 && targetSDK < 17
+			case len(c.IntentFilters) > 0:
+				isExported = targetSDK == 0 || targetSDK < 31
+			}
 			if !isExported {
 				continue
 			}
@@ -823,6 +842,7 @@ func parseAndroidManifestXML(raw []byte, source string, rep *MobileReport, a *sc
 			}
 			browsable := false
 			for _, f := range c.IntentFilters {
+				autoVerify := strings.EqualFold(f.AutoVerify, "true")
 				for _, act := range f.Actions {
 					ec.Actions = append(ec.Actions, act.Name)
 				}
@@ -838,7 +858,19 @@ func parseAndroidManifestXML(raw []byte, source string, rep *MobileReport, a *sc
 						if path == "" {
 							path = d.PathPrefix
 						}
-						a.addDeepLink(DeepLink{Scheme: d.Scheme, Host: d.Host, Path: path, Source: c.Name})
+						if path == "" {
+							path = d.PathPattern
+						}
+						a.addDeepLink(DeepLink{
+							Scheme:      d.Scheme,
+							Host:        d.Host,
+							Path:        path,
+							PathPrefix:  d.PathPrefix,
+							PathPattern: d.PathPattern,
+							Component:   c.Name,
+							AutoVerify:  autoVerify,
+							Source:      c.Name,
+						})
 					}
 				}
 			}
@@ -1088,7 +1120,8 @@ func finalizeReport(rep *MobileReport, a *scanAccumulator) {
 		rep.DeepLinks = append(rep.DeepLinks, dl)
 	}
 	sort.Slice(rep.DeepLinks, func(i, j int) bool {
-		return rep.DeepLinks[i].Scheme+rep.DeepLinks[i].Host < rep.DeepLinks[j].Scheme+rep.DeepLinks[j].Host
+		a, b := rep.DeepLinks[i], rep.DeepLinks[j]
+		return a.Scheme+"|"+a.Host+"|"+a.Component+"|"+a.Path < b.Scheme+"|"+b.Host+"|"+b.Component+"|"+b.Path
 	})
 	for _, f := range a.findings {
 		rep.Findings = append(rep.Findings, f)

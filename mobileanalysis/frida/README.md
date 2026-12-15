@@ -24,21 +24,23 @@ crashing the target process.
 
 frida-server must match the client version exactly (the platform resolves
 this — see `mobile_ensure_device` with `bootstrap_frida=true`, which starts
-a version- and hash-verified server on a private, random device port). Then,
-from the container:
+a version- and hash-verified server on a private, random device port). The
+running container does not contain this source directory, so `mobile_doctor`
+exports the embedded scripts to `/app/data/mobile/frida-scripts/` and reports
+their paths + sha256 under `frida_hooks`; use those paths in deployed runs:
 
 ```sh
 # passive inventory only
 frida -H host.docker.internal:<port> -f com.target.app \
-  -l mobileanalysis/frida/network-observer.js --no-pause
+  -l /app/data/mobile/frida-scripts/network-observer.js --no-pause
 
 # OkHttp pinning bypass, then drive the app through the recording proxy
 frida -H host.docker.internal:<port> -f com.target.app \
-  -l mobileanalysis/frida/okhttp-unpin.js --no-pause
+  -l /app/data/mobile/frida-scripts/okhttp-unpin.js --no-pause
 
 # generic stack (HttpURLConnection / WebView)
 frida -H host.docker.internal:<port> -f com.target.app \
-  -l mobileanalysis/frida/trustmanager-unpin.js --no-pause
+  -l /app/data/mobile/frida-scripts/trustmanager-unpin.js --no-pause
 ```
 
 Spawn mode (`-f`) matters for the unpinning scripts: pinning checks that ran

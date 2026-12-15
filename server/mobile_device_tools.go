@@ -102,7 +102,15 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 			if pkg == "" {
 				pkg = app
 			}
-			return actool.Text(formatProvisionedDeviceMessage(dev, pkg)), nil
+			msg := formatProvisionedDeviceMessage(dev, pkg)
+			if dev.Bootstrap != nil && dev.Bootstrap.FridaRunning {
+				if hooks := s.mobileFridaHooksBlock(); hooks["available"] == true {
+					if dir, ok := hooks["dir"].(string); ok && dir != "" {
+						msg += fmt.Sprintf("\nFrida hook scripts exported at %s (network-observer.js passive; okhttp-unpin.js / trustmanager-unpin.js active); paths + sha256 are in mobile_doctor.frida_hooks.\n", dir)
+					}
+				}
+			}
+			return actool.Text(msg), nil
 		})
 }
 
@@ -124,7 +132,7 @@ func formatProvisionedDeviceMessage(dev *provisionedMobileDevice, pkg string) st
 		if proxy == "" {
 			proxy = "127.0.0.1:8788"
 		}
-		fmt.Fprintf(&b, "Recording proxy for the API behind the app: ALREADY routed via adb reverse tcp:8788 -> device-side http_proxy %s (do NOT use 10.0.2.2 on cloud devices).\n", proxy)
+		fmt.Fprintf(&b, "Recording proxy for the API behind the app: ALREADY routed via adb reverse tcp:%d -> tcp:%d (host recorder) and device-side http_proxy %s (do NOT use 10.0.2.2 on cloud devices).\n", mobileProxyDevicePort, mobileRecorderHostPort(), proxy)
 		appendBootstrapSummary(&b, dev.Bootstrap)
 		fmt.Fprintf(&b, "When your mobile work is finished, call mobile_shutdown_device(task_id=..., serial=%s) to clear proxy/reverse/frida, release the lease, and close the SSH tunnel cleanly (the cloud VM is preserved).", dev.Serial)
 		return b.String()

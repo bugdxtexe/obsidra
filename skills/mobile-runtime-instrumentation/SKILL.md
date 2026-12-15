@@ -109,10 +109,14 @@ produces is the traffic visibility itself —
 and any *unpinned* endpoint you discover (certificate pinning absent on some
 hosts) is its own reportable observation.
 
-### Shipped hook library (`mobileanalysis/frida/`)
+### Shipped hook library (`mobileanalysis/frida/`, exported at `/app/data/mobile/frida-scripts/`)
 
-These scripts ship embedded in the binary (no download needed); copy them out
-of the repo to load. Full guidance: `mobileanalysis/frida/README.md`.
+These scripts ship embedded in the binary (no download needed). The running
+container does not contain the repo source tree, so the platform exports them to
+`/app/data/mobile/frida-scripts/` and reports paths + sha256 under
+`mobile_doctor.frida_hooks` (and in the `mobile_ensure_device` reply when
+`bootstrap_frida=true`). Load the exported paths directly. Full guidance:
+`mobileanalysis/frida/README.md`.
 
 | Script | Mode | Use it for |
 |---|---|---|
@@ -128,9 +132,9 @@ version/sha256/dir in the bootstrap result. Typical run:
 
 ```
 frida -H host.docker.internal:<port> -f com.target.app \
-  -l mobileanalysis/frida/network-observer.js --no-pause    # passive first
+  -l /app/data/mobile/frida-scripts/network-observer.js --no-pause    # passive first
 frida -H host.docker.internal:<port> -f com.target.app \
-  -l mobileanalysis/frida/okhttp-unpin.js --no-pause        # or trustmanager-unpin.js
+  -l /app/data/mobile/frida-scripts/okhttp-unpin.js --no-pause        # or trustmanager-unpin.js
 ```
 
 Spawn mode (`-f`) for the unpinning scripts, before the first connection.

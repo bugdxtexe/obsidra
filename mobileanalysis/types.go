@@ -38,10 +38,17 @@ type ExportedComponent struct {
 
 // DeepLink records a custom URL scheme or App Link / Universal Link entry point.
 type DeepLink struct {
-	Scheme string `json:"scheme"`
-	Host   string `json:"host,omitempty"`
-	Path   string `json:"path,omitempty"`
-	Source string `json:"source"`
+	Scheme      string `json:"scheme"`
+	Host        string `json:"host,omitempty"`
+	Path        string `json:"path,omitempty"`
+	PathPrefix  string `json:"path_prefix,omitempty"`
+	PathPattern string `json:"path_pattern,omitempty"`
+	// Component and AutoVerify identify the owning exported activity and
+	// whether Android App Links verification is requested. Runtime deep-link
+	// probes use Component to target `am start -n` deterministically.
+	Component  string `json:"component,omitempty"`
+	AutoVerify bool   `json:"auto_verify,omitempty"`
+	Source     string `json:"source"`
 }
 
 // StaticFinding records one deterministic mobile security weakness or hardening
