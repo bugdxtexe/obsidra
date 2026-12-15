@@ -1,0 +1,76 @@
+# Cold readers + second-account replay
+
+Code: `server/cold_review.go`, `server/second_account_replay.go`,
+`db/cold_reviews.go`; tables `finding_cold_reviews` and `finding_receipts`
+(both previously empty); tests `server/cold_review_test.go`,
+`server/second_account_replay_test.go`, `db/cold_reviews_test.go`.
+
+## Role separation: writer ≠ validator ≠ component-owner
+
+Each finding has one **writer** (`findings.worker`, e.g. `work#7`). Cold review
+runs three server-owned roles that are distinct actors:
+
+| Role | DB role | Actor identity | Input |
+|---|---|---|---|
+| Validator | `cold_triager` | `cold_validator:<model>` | report + bound raw evidence + same-task sibling list (self-duplicate) |
+| Component owner | `cold_owner` | `cold_component_owner:<model>` | freshly built report + bound evidence only — **no validator verdict**, no sibling-duplicate framing |
+| Second-account replay | `clean_replay` | `second_account_replay:<label>` / `second_account_replay:host` | host replay result / deterministic binding audit |
+
+Code gates (`db.ValidateColdRoleActors`, `server.validateColdSeparation`):
+- writer, validator and component-owner actors are all required and must be
+  pairwise distinct; the replay actor must also differ from all three.
+- validator and component-owner prompts and packet digests must differ
+  (`prompt_sha256`, `context_sha256` recorded in `details`).
+- both LLM calls pass **zero tools** and a single cold message; there is no
+  writer transcript and no report-write tool; the owner call is made after the
+  validator call but receives no validator output.
+- every row records `writer`, `reviewer`, `role_label`, prompt/context digests
+  in `details`; the DB refuses a row whose reviewer equals the writer.
+
+Endpoints:
+- `POST /api/exploration/findings/{id}/cold-review` runs validator + component
+  owner + deterministic clean replay and returns the outcome (`cold_verified`
+  only when validator accepts, owner accepts, and clean replay is not
+  `not_reproduced`).
+- `GET /api/exploration/findings/{id}/cold-reviews` lists persisted rows.
+
+## Second-account replay
+
+Tool `record_second_account_replay` (triager-bound) and endpoint
+`POST /api/exploration/findings/{id}/second-account-replay`:
+
+1. The finding must have a bound proof/verification traffic binding with a
+   source traffic id; the host reads the recorded request from the traffic
+   store.
+2. The target host must pass `netguard.CheckURL` and
+   `TaskAllowsHostAuthorized` for the finding's task.
+3. `auth_header` must be one of `Authorization`, `Cookie`, `X-API-Key`,
+   `X-Auth-Token`, `X-Session-Token`; `auth_value` is used only for the
+   outbound replay and is never stored or logged by this path. The request is
+   re-sent with that header replaced, no redirects followed, response capped
+   at 1 MiB.
+4. `second_account` label must differ from the writer and cold roles;
+   `expected_marker` (≥3 chars) is required — a status-only replay is refused.
+5. A pass requires `observed_status == expected_status` (default: recorded
+   proof status) **and** the expected marker in the replayed response.
+   - Pass: `finding_receipts` row (`created_by=second_account_replay:<label>`,
+     sanitized URL without userinfo/query, output digest, redacted excerpt,
+     `control_ok=true`), `finding_cold_reviews` row `clean_replay` verdict
+     `replay_ok`, verification set to `verified` at POE ≥3, finding event +
+     triage re-arm.
+   - Fail: no receipt; `clean_replay` row verdict `replay_failed` with reason.
+
+The deterministic clean-replay pass in `RunColdReview` then reports:
+`replay_stable` when a passing second-account replay receipt (or artifact
+receipt, or proof + distinct baseline binding) exists; `inconclusive` for
+proof-only; `not_reproduced` when none exists.
+
+## Verification
+
+Local Postgres tests: cold-role validation, DB persistence/listing/guard,
+receipt insert + `HasPassingReceipt`, zero-tool separation and no
+validator→owner leakage, replay request rewrite/body preservation, auth
+redaction, and test-server replay.
+
+Not deployed while the Tarnbuckle baseline (task 81) runs; schema v59 is
+already committed and the cold/replay path needs no additional schema change.

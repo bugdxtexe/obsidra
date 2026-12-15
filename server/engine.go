@@ -821,8 +821,9 @@ var writeTools = map[string]bool{
 	"report_finding": true, "record_fact": true, "insert_assets": true,
 	"record_capability": true, "propose_hypothesis": true, "upsert_hypothesis": true, "record_chain_checkpoint": true,
 	"record_coverage": true, "update_finding_escalation": true, "record_learning": true, "admit_learning": true,
-	"capture_control": true,
-	"add_hint":        true, "add_task_hint": true, "set_goals": true,
+	"capture_control":              true,
+	"record_second_account_replay": true,
+	"add_hint":                     true, "add_task_hint": true, "set_goals": true,
 	"prove_goal": true, "goal_met": true, "add_task_scope": true,
 	"bind_finding_traffic": true, "update_finding_report": true,
 }

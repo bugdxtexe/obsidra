@@ -121,6 +121,7 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolBindFindingTraffic(),
 		s.toolBindReviewerEvidence(),
 		s.toolRecordArtifactReceipt(),
+		s.toolRecordSecondAccountReplay(),
 		s.toolFindFindingCandidates(),
 		s.toolCheckSubmissionReadiness(),
 		s.toolRenderEvidenceScreenshot(),
@@ -1059,7 +1060,7 @@ func (s *Server) seedTriagerAgent() {
 		"get_finding_traffic", "get_task_node_detail", "list_findings", "list_task_findings",
 		"get_task_worker_trace", "search_task_worker_traces",
 		"traffic_search", "traffic_get", "Bash", "browser_session", "obsidra_test_account", "WebFetch",
-		"record_artifact_receipt", "bind_reviewer_evidence",
+		"record_artifact_receipt", "record_second_account_replay", "bind_reviewer_evidence",
 	}); err != nil {
 		log.Printf("[triager] failed to bind tools: %v", err)
 	}
