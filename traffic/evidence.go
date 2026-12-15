@@ -48,6 +48,9 @@ func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) 
 	var legacy string
 	if err := t.db.QueryRow(`SELECT ts,url,method,status,content_type,req_len,resp_len,path FROM exchanges WHERE id=?`, id).
 		Scan(&e.TS, &e.URL, &e.Method, &e.Status, &e.ContentType, &e.ReqLen, &e.RespLen, &legacy); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("no captured record with this id (wrong task, pruned, or typo); use traffic_search and pass the exact exchange id, or omit traffic_refs")
+		}
 		return err
 	}
 	var req, resp []byte
@@ -77,6 +80,9 @@ func (t *Traffic) readEvidence(id string, consume func(EvidenceExchange) error) 
 			return err
 		}
 		return consume(e)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("exchange has no stored request/response body (it may have been pruned or only indexed); use another exchange or omit traffic_refs")
 	}
 	if err != nil {
 		return err

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
 	"obsidra/notify"
 )
@@ -52,6 +53,18 @@ func NormalizeTrafficRefs(refs []TrafficRef) ([]TrafficRef, error) {
 		ref.TrafficID = strings.TrimSpace(ref.TrafficID)
 		if ref.TrafficID == "" {
 			return nil, errors.New("traffic_id must not be empty")
+		}
+		// Models occasionally paste a whole note/role sentence, a placeholder,
+		// or an invisible-character copy into traffic_id. Those cannot be a
+		// real exchange id; reject them before the evidence lookup so the
+		// caller gets an actionable validation error instead of a raw SQL
+		// "no rows" from ReadEvidence.
+		for _, r := range ref.TrafficID {
+			if unicode.IsSpace(r) || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+				return nil, fmt.Errorf(
+					"invalid traffic_id %q: contains whitespace, control or zero-width characters; pass the exact exchange id from traffic_search (for example 1797323142193253165-4049), not role/note text; omit traffic_refs if no real exchange matched",
+					ref.TrafficID)
+			}
 		}
 		if ref.Role == "" {
 			ref.Role = "supporting"

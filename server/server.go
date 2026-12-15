@@ -213,6 +213,12 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		profChatAgents: map[int64]*agent.ChatAgent{},
 		provByProfile:  map[int64]*provEntry{}, llmHealth: newLLMHealthRegistry(m.pg),
 		taskAgents: map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1)}
+	if m != nil {
+		// Lease release is best-effort and async: a terminal task (including a
+		// timeout settlement, which never goes through pause/delete) must not
+		// leave paid cloud pads leased for the full TTL.
+		m.onTaskTerminal = func(taskID string) { go s.releaseMobileLeasesForTask(taskID) }
+	}
 	if trusted, err := ParseTrustedProxies(os.Getenv("OBSIDRA_TRUSTED_PROXIES")); err != nil {
 		// Fail closed: an unparsable list trusts nobody, so X-Forwarded-For
 		// is ignored instead of being attributed per a guessed config.

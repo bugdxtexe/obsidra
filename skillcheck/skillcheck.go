@@ -12,7 +12,8 @@ package skillcheck
 // They are recorded from measured baselines rather than picked as aspirations.
 const (
 	// MinSkills guards against a loader change that silently stops finding skills.
-	MinSkills = 402
+	// The retained post-prune corpus (e7599cd removed 253 per-class playbooks) is 166.
+	MinSkills = 160
 	// MaxIndexChars bounds the category index that rides in the Skill tool prompt on every
 	// request. The old flat listing was 14,620 characters, about 3,655 tokens, and still left
 	// 88 percent of the library name-only. The index lists categories; skill_search finds the

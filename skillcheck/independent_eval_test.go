@@ -11,25 +11,31 @@ import (
 // independentTasks are written the way a hunter describes work, not by reading skill
 // frontmatter. They are deliberately kept out of the routing-probe table: if the
 // library only routes to description-derived phrasings, this set shows it.
+//
+// They cover the retained post-prune corpus (methodology, recon, prioritization,
+// evidence and platform-tool skills). The removed per-class playbooks (idor, xss,
+// ssrf, …) are intentionally no longer targets: e7599cd replaced them with the
+// methodology/router surface, so class-specific lookup is expected to return the
+// relevant methodology/evidence skill instead.
 var independentTasks = []struct {
 	task string
 	want string
 }{
-	{"I found a parameter that returns another user's invoice when I change the number", "idor"},
-	{"the profile update accepts a role field the UI hides", "mass-assignment"},
-	{"a cookie decodes to JSON and the server trusts it", "insecure-deserialization"},
-	{"a quote in the search box produces a database error page", "sql-injection"},
-	{"the app fetched my URL and returned an internal service banner", "ssrf"},
-	{"uploading a file with a .jsp extension returns a stored path", "insecure-file-uploads"},
-	{"the XML endpoint expands my entity into /etc/passwd", "xxe"},
-	{"a second Content-Length lets me slip a request past the proxy", "http-request-smuggling"},
-	{"the password reset token still works after I use it", "password-reset-flow-attacks"},
-	{"I can redeem the same coupon twice when both requests arrive together", "race-conditions"},
-	{"the admin page loads if I call its API with my normal session", "broken-function-level-authorization"},
-	{"my HTML renders in the comment field and an admin sees it", "xss"},
-	{"the JWT is accepted after I delete its signature", "authentication-jwt"},
-	{"the redirect_uri sends my authorization code to my own site", "oauth"},
-	{"the cache stored my header value and served it to another user", "cache-poisoning"},
+	{"an old API version still answers; is it drifting from the current one?", "retired-endpoint-drift"},
+	{"how do I turn a recorded request into a replayable client for fuzzing?", "traffic-to-client"},
+	{"command injection is blind and the response is empty; how do I prove it fired?", "blind-evidence-and-exfil"},
+	{"the CDN hides the real server; how do I find the origin IP?", "origin-ip-discovery"},
+	{"drive a logged-in browser and save screenshots as evidence", "browser-session"},
+	{"I need a throwaway inbox to receive a signup verification link", "obsidra-test-account"},
+	{"what evidence actually proves this vulnerability class?", "class-evidence-gate"},
+	{"review the authorization predicate for default-state bypasses", "authorization-semantics-review"},
+	{"a proxy and backend disagree on request framing; can I poison the response queue?", "http-desync-and-cache"},
+	{"bypass a voice OTP by intercepting the voicemail", "voice-otp-bypass"},
+	{"turn this public writeup into a test for my target", "disclosure-to-technique"},
+	{"which asset should I spend my remaining time on?", "asset-prioritization"},
+	{"pull an Android APK apart and find its hidden endpoints", "mobile-app-reversing"},
+	{"map the AI feature surface of this SaaS app before testing", "ai-saas"},
+	{"the tool my AI agent calls has more authority than the caller", "agent-tool-abuse"},
 }
 
 // TestIndependentRoutingEval measures discovery on language the library did not author.

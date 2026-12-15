@@ -191,17 +191,24 @@ func TestReviewerHistoryReadsMeteredCallsForBudget(t *testing.T) {
 		clean()
 		_, _ = f.pg.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID)
 	})
-	insert := func(taskID string, age string) {
+	insert := func(taskID, sessionID, age string) {
 		t.Helper()
-		q := fmt.Sprintf(`INSERT INTO llm_usage(task_id, worker, model, status, ts) VALUES($1, 'reviewer', 'test-model', 'ok', now() - interval '%s')`, age)
-		if _, err := f.pg.Exec(q, taskID); err != nil {
+		q := fmt.Sprintf(`INSERT INTO llm_usage(task_id, worker, session_id, model, status, ts) VALUES($1, 'reviewer', $2, 'test-model', 'ok', now() - interval '%s')`, age)
+		if _, err := f.pg.Exec(q, taskID, sessionID); err != nil {
 			t.Fatalf("insert reviewer usage: %v", err)
 		}
 	}
-	insert(fmt.Sprint(task.ID), "0 seconds")
-	insert(fmt.Sprint(task.ID), "0 seconds")
-	insert("another-reviewer-task", "0 seconds")
-	insert(fmt.Sprint(task.ID), "2 days")
+	insert(fmt.Sprint(task.ID), "reviewer-test-1", "0 seconds")
+	insert(fmt.Sprint(task.ID), "reviewer-test-2", "0 seconds")
+	insert("another-reviewer-task", "reviewer-test-3", "0 seconds")
+	insert(fmt.Sprint(task.ID), "reviewer-test-old", "2 days")
+	// Legacy missed-review calls are stored under worker='reviewer' with a
+	// missed-review-* session. They must not consume the new autonomous
+	// reviewer's 12/day budget (task 84 had 12 legacy rows and got zero
+	// reviews).
+	for i := 0; i < 12; i++ {
+		insert("", fmt.Sprintf("missed-review-legacy-%d", i), "0 seconds")
+	}
 	last, taskReviews, dayReviews, err := (&Server{m: &Manager{pg: f.pg}}).reviewerHistory(task.ID, reviewerDayStartUTC(time.Now()))
 	if err != nil {
 		t.Fatal(err)

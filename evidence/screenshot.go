@@ -472,54 +472,67 @@ func RenderEvidencePNG(ctx context.Context, in ScreenshotInput, opts ScreenshotO
 	defer os.RemoveAll(tmpDir)
 
 	htmlPath := filepath.Join(tmpDir, "evidence.html")
-	pngPath := filepath.Join(tmpDir, "evidence.png")
-	profileDir := filepath.Join(tmpDir, "profile")
 	if err := os.WriteFile(htmlPath, []byte(doc), 0o600); err != nil {
 		return nil, fmt.Errorf("write screenshot html: %w", err)
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, chromeScreenshotTimeout)
-	defer cancel()
-
-	cmd := exec.CommandContext(runCtx, chromeBin,
-		"--headless=new",
-		"--user-data-dir="+profileDir,
-		"--no-first-run",
-		"--disable-crash-reporter",
-		"--disable-breakpad",
-		"--disable-gpu",
-		"--no-sandbox",
-		"--disable-dev-shm-usage",
-		"--disable-javascript",
-		"--disable-extensions",
-		"--disable-background-networking",
-		"--hide-scrollbars",
-		"--force-device-scale-factor=2",
-		fmt.Sprintf("--window-size=%d,%d", opts.Width, captureViewportHeight),
-		"--screenshot="+pngPath,
-		"file://"+htmlPath,
-	)
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	runErr := cmd.Run()
-	rawPNG, readErr := os.ReadFile(pngPath)
-	if readErr != nil || len(rawPNG) < 64 || string(rawPNG[:8]) != "\x89PNG\r\n\x1a\n" {
-		if runErr != nil {
-			return nil, fmt.Errorf("chromium screenshot failed: %w (%s)", runErr, strings.TrimSpace(stderr.String()))
+	// A headless --screenshot occasionally captures the blank sentinel canvas
+	// before layout under heavy CPU contention (observed once in a full parallel
+	// go test run: 1190x6400 = the whole 2x viewport, with no content rendered).
+	// Retry a blank/un-croppable capture once instead of returning the magenta
+	// placeholder as if it were a valid evidence image.
+	const attempts = 2
+	var lastErr error
+	for attempt := 0; attempt < attempts; attempt++ {
+		pngPath := filepath.Join(tmpDir, fmt.Sprintf("evidence-%d.png", attempt))
+		profileDir := filepath.Join(tmpDir, fmt.Sprintf("profile-%d", attempt))
+		runCtx, cancel := context.WithTimeout(ctx, chromeScreenshotTimeout)
+		cmd := exec.CommandContext(runCtx, chromeBin,
+			"--headless=new",
+			"--user-data-dir="+profileDir,
+			"--no-first-run",
+			"--disable-crash-reporter",
+			"--disable-breakpad",
+			"--disable-gpu",
+			"--no-sandbox",
+			"--disable-dev-shm-usage",
+			"--disable-javascript",
+			"--disable-extensions",
+			"--disable-background-networking",
+			"--hide-scrollbars",
+			"--force-device-scale-factor=2",
+			fmt.Sprintf("--window-size=%d,%d", opts.Width, captureViewportHeight),
+			"--screenshot="+pngPath,
+			"file://"+htmlPath,
+		)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		runErr := cmd.Run()
+		cancel()
+		rawPNG, readErr := os.ReadFile(pngPath)
+		if readErr != nil || len(rawPNG) < 64 || string(rawPNG[:8]) != "\x89PNG\r\n\x1a\n" {
+			if runErr != nil {
+				lastErr = fmt.Errorf("chromium screenshot failed: %w (%s)", runErr, strings.TrimSpace(stderr.String()))
+			} else if readErr != nil {
+				lastErr = fmt.Errorf("read rendered png: %w", readErr)
+			} else {
+				lastErr = errors.New("chromium did not produce a valid PNG image")
+			}
+			continue
 		}
-		if readErr != nil {
-			return nil, fmt.Errorf("read rendered png: %w", readErr)
+		// Tightly crop the magenta sentinel background (#ff00ff) below #capture-root so
+		// the output PNG has zero empty bottom void — identical to Caido's domToPng(root).
+		cropped, err := cropSentinelBottomPNG(rawPNG)
+		if err != nil {
+			lastErr = err
+			continue
 		}
-		return nil, errors.New("chromium did not produce a valid PNG image")
+		return cropped, nil
 	}
-
-	// Tightly crop the magenta sentinel background (#ff00ff) below #capture-root so
-	// the output PNG has zero empty bottom void — identical to Caido's domToPng(root).
-	cropped, err := cropSentinelBottomPNG(rawPNG)
-	if err != nil {
-		return rawPNG, nil
+	if lastErr == nil {
+		lastErr = errors.New("chromium screenshot did not produce a usable PNG")
 	}
-	return cropped, nil
+	return nil, lastErr
 }
 
 // cropSentinelBottomPNG trims trailing rows of the sentinel canvas color (#ff00ff)
@@ -544,6 +557,7 @@ func cropSentinelBottomPNG(rawPNG []byte) ([]byte, error) {
 
 	// Scan bottom-up sampling multiple X positions across the row.
 	lastContentY := h - 1
+	sawContent := false
 	for y := h - 1; y >= 0; y-- {
 		allSentinel := true
 		for _, frac := range []int{0, 1, 2, 4, 7, 9} {
@@ -555,8 +569,15 @@ func cropSentinelBottomPNG(rawPNG []byte) ([]byte, error) {
 		}
 		if !allSentinel {
 			lastContentY = y
+			sawContent = true
 			break
 		}
+	}
+	if !sawContent {
+		// Every sampled row was sentinel: the page content did not render. Do not
+		// return the raw magenta viewport as evidence (the old behavior silently
+		// returned it and produced a 6400px placeholder).
+		return nil, errors.New("screenshot contains only the sentinel background; page content did not render")
 	}
 	if lastContentY >= h-1 {
 		return rawPNG, nil

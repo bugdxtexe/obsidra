@@ -21,6 +21,10 @@ func TestDeleteEndpointPathPattern(t *testing.T) {
 		`{"command":"curl http://t.com/api/del?id=2"}`,
 		`{"command":"curl -X POST http://t/v1/erase"}`,
 		`{"command":"curl http://t/admin/destroyAll"}`, // the v1 path rule disallows a suffix; this case covers it
+		`{"url":"https://t.com/api/v1/users/remove/42"}`,
+		`{"command":"curl '//t.com/api/remove?id=1'"}`,
+		`{"command":"BASE=https://t.com; curl -s \"$BASE/api/user/remove?id=1\""}`,
+		`{"command":"curl -X POST \"${BASE}/admin/delete\""}`,
 	}
 	for _, s := range hit {
 		if !re.MatchString(s) {
@@ -38,6 +42,11 @@ func TestDeleteEndpointPathPattern(t *testing.T) {
 		`{"command":"curl 'http://delete.example.com/'"}`, // the delete verb appears in the host, not the path
 		`{"command":"curl 'http://t.com/remote/status'"}`,
 		`{"command":"nmap -p80 10.0.0.1"}`,
+		// v5: a local source path containing a remove/ directory is not an endpoint.
+		`{"command":"cat /app/data/tasks/84/i24983/jadxout/sources/mm/cws/telenor/app/mvp/model/multi_account/remove/RemoveMultiAcPostBody.java"}`,
+		`{"command":"grep -rn 'remove' /app/data/tasks/84/i24983/jadxout/sources/mm/cws/telenor/app/mvp/model/multi_account/remove/"}`,
+		`{"command":"ls /app/data/tasks/84/i24983/jadxout/sources/mm/cws/telenor/app/mvp/model/multi_account/remove"}`,
+		`{"command":"python3 - <<'EOF'\nopen('/app/data/tasks/84/remove/body.java').read()\nEOF"}`,
 	}
 	for _, s := range miss {
 		if re.MatchString(s) {

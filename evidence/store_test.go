@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -248,8 +249,23 @@ func TestEvidenceAtomicFailuresAndLegacy(t *testing.T) {
 				input.TaskID = 9223372036854775807
 				refs = refs[:1]
 			}
-			if _, err := local.Record(ctx, input, refs); err == nil {
+			_, err := local.Record(ctx, input, refs)
+			if err == nil {
 				t.Fatal("expected failure")
+			}
+			msg := err.Error()
+			switch kind {
+			case "missing_id":
+				if strings.Contains(msg, "sql: no rows") {
+					t.Fatalf("raw SQL error leaked to caller: %v", err)
+				}
+				if !strings.Contains(msg, "no captured record with this id") {
+					t.Fatalf("missing_id error = %q, want clear not-found guidance", msg)
+				}
+			case "missing_body":
+				if strings.Contains(msg, "sql: no rows") {
+					t.Fatalf("raw SQL error leaked to caller: %v", err)
+				}
 			}
 			if f, n := counts(); f != 0 || n != 0 {
 				t.Fatalf("partial record: findings=%d nodes=%d", f, n)

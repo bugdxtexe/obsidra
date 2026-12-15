@@ -276,13 +276,13 @@ func (s *Server) reviewerHistory(taskID int64, dayStart time.Time) (last time.Ti
 	}
 	var lastSQL sql.NullTime
 	if err := s.m.pg.QueryRow(`SELECT max(ts), count(*), count(*) FILTER (WHERE ts >= $2)
-FROM llm_usage WHERE worker='reviewer' AND task_id=$1`, strconv.FormatInt(taskID, 10), dayStart).Scan(&lastSQL, &taskReviews, &dayReviews); err != nil {
+FROM llm_usage WHERE worker='reviewer' AND session_id LIKE 'reviewer-%' AND task_id=$1`, strconv.FormatInt(taskID, 10), dayStart).Scan(&lastSQL, &taskReviews, &dayReviews); err != nil {
 		return time.Time{}, 0, 0, err
 	}
 	if lastSQL.Valid {
 		last = lastSQL.Time
 	}
-	if err := s.m.pg.QueryRow(`SELECT count(*) FROM llm_usage WHERE worker='reviewer' AND ts >= $1`, dayStart).Scan(&dayReviews); err != nil {
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM llm_usage WHERE worker='reviewer' AND session_id LIKE 'reviewer-%' AND ts >= $1`, dayStart).Scan(&dayReviews); err != nil {
 		return time.Time{}, 0, 0, err
 	}
 	return last, taskReviews, dayReviews, nil

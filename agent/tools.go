@@ -3246,6 +3246,20 @@ func (t *ToolSet) steerWorkTool() actool.CoreTool {
 		})
 }
 
+// workerTraceIntentError explains an invalid get_worker_trace/get_worker_output
+// intent id. Workers sometimes pass a fact/finding/hint node id they just read;
+// naming the actual node kind (and the tool to use for it) is more actionable
+// than the old generic "does not belong to this task" message.
+func workerTraceIntentError(id int64, node *db.Node) string {
+	if node == nil {
+		return fmt.Sprintf("intent_id %d is not a node of this task or a directly linked task; pass an intent id (the work handle from graph_overview/list_assets), not a foreign-task id", id)
+	}
+	if node.Kind != db.KindIntent {
+		return fmt.Sprintf("intent_id %d is a %s node, not an intent; get_worker_trace/get_worker_output/search_all_worker_traces take an intent id (the work handle) — use node_detail or traffic_get for findings/facts/hints/assets", id, node.Kind)
+	}
+	return fmt.Sprintf("intent_id %d is not an intent of this task", id)
+}
+
 // getWorkerOutput returns a work's final (or as-of-abort) conclusion text by intent id.
 func (t *ToolSet) getWorkerOutput() actool.CoreTool {
 	return t.readExpTool("get_worker_output", "Fetch the final output conclusion of one intent (work) of this task or a directly linked task. Linked-task results carry source_task_id/inherited=true and are read-only. A normal finish returns its summary; a terminated (stopped)/failed work returns its last output as of the abort.",
@@ -3264,7 +3278,7 @@ func (t *ToolSet) getWorkerOutput() actool.CoreTool {
 				return actool.Errorf(err.Error()), nil
 			}
 			if intentNode == nil || intentNode.Kind != db.KindIntent {
-				return actool.Errorf("intent_id does not belong to this task or a directly linked task"), nil
+				return actool.Errorf(workerTraceIntentError(id, intentNode)), nil
 			}
 			acts, _, err := t.ts.ActivityListWithSources(id, 0, 1000)
 			if err != nil {
@@ -3358,7 +3372,7 @@ func (t *ToolSet) getWorkerTrace() actool.CoreTool {
 				return actool.Errorf(nodeErr.Error()), nil
 			}
 			if intentNode == nil || intentNode.Kind != db.KindIntent {
-				return actool.Errorf("intent_id does not belong to this task or a directly linked task"), nil
+				return actool.Errorf(workerTraceIntentError(id, intentNode)), nil
 			}
 			// 3. detail drill-down by step ids, thinking excluded by the store.
 			if len(a.StepIDs) > 0 {

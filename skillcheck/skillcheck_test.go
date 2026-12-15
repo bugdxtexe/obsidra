@@ -31,18 +31,11 @@ func loadLibrary(t *testing.T) *skill.Registry {
 // routingProbes are realistic tasks with the skill that should answer them. They are the
 // reason discovery matters: a model that cannot find the skill cannot use it.
 var routingProbes = []struct{ task, want string }{
-	{"find an IDOR in the orders API", "idor"},
-	{"test the search box for reflected XSS", "xss"},
 	{"scan the target's ports", "naabu"},
 	{"drive a logged-in browser and capture evidence", "browser-session"},
 	{"automate a page with the playwright CLI", "playwright-cli"},
 	{"click through the app with agent-browser", "agent-browser"},
 	{"create a disposable inbox to receive a verification link", "obsidra-test-account"},
-	{"prove SSRF against the cloud metadata endpoint", "ssrf"},
-	{"attack the JWT signing configuration", "authentication-jwt"},
-	{"chain prototype pollution into RCE", "prototype-pollution"},
-	{"race two coupon redemptions", "race-conditions"},
-	{"abuse GraphQL introspection", "graphql"},
 	{"check whether this finding is submittable before reporting it", "triage-validity"},
 	{"decide if this alert is a false positive", "kill-signals"},
 	{"port scanning tool for hosts in scope", "naabu"},
@@ -56,7 +49,6 @@ var routingProbes = []struct{ task, want string }{
 	{"prove command injection on an endpoint that returns no output", "blind-evidence-and-exfil"},
 	{"exfiltrate command output over DNS with a collaborator callback", "blind-evidence-and-exfil"},
 	{"get javascript execution past a redirect filter and a WAF", "filter-layer-isolation"},
-	{"steal localStorage from a retired page through window.opener", "postmessage-security"},
 	// Recon depth: the derivation-closure workflow, the surface model, origin discovery and
 	// learned subdomain patterns must be findable by the words a planner uses.
 	{"discover every external asset a company owns starting from one domain", "recon-asset-discovery"},
@@ -83,54 +75,12 @@ var routingProbes = []struct{ task, want string }{
 	{"review authorization predicates for default-state bypasses", "authorization-semantics-review"},
 	{"decide what evidence actually proves a stored XSS finding", "class-evidence-gate"},
 	// Effectiveness pass: the deepened class skills must be findable by their task words.
-	{"test a file upload endpoint for content-type and parser bypass", "insecure-file-uploads"},
-	{"find blind SQL injection with a time-based oracle", "sql-injection"},
-	{"detect and fingerprint a server-side template injection engine", "ssti"},
-	{"read files outside the web root with path traversal", "path-traversal-lfi-rfi"},
-	{"leak data cross-site through a cache timing oracle", "xs-leaks-client-side"},
-	{"bypass function-level authorization on an admin endpoint", "broken-function-level-authorization"},
 	// Second effectiveness batch: deepened classes must be findable by their task words.
-	{"test a state-changing endpoint for cross-site request forgery", "csrf"},
-	{"attack a CI pipeline through pull_request_target", "cicd-security"},
-	{"get code execution from an insecure deserialization sink", "insecure-deserialization"},
-	{"read a local file with an XML external entity", "xxe"},
-	{"exploit a permissive CORS policy to read authenticated data", "cors-misconfiguration"},
-	{"trick a CDN into caching an authenticated response", "web-cache-deception"},
-	{"take over a private package with dependency confusion", "dependency-confusion"},
-	{"execute OS commands through a command injection parameter", "command-injection"},
 	// Third effectiveness batch: deepened classes must be findable by their task words.
-	{"forge or tamper a SAML assertion to bypass SSO", "saml"},
-	{"steal an authorization code through redirect_uri and state handling", "oauth"},
-	{"frame a sensitive action to trick a click", "clickjacking"},
-	{"http request smuggling with conflicting length headers", "http-request-smuggling"},
-	{"poison the cache with an unkeyed header", "cache-poisoning"},
-	{"bypass authentication with an LDAP injection filter", "ldap-injection"},
-	{"extract data through an XPath injection predicate", "xpath-injection"},
 	// Fourth effectiveness batch: deepened classes must be findable by their task words.
-	{"turn a server-side request forgery into internal network access", "ssrf"},
 	{"poison the response queue through a front-end parser disagreement", "http-desync-and-cache"},
-	{"GraphQL batching, aliasing and field expansion abuse", "graphql-attacks"},
-	{"abuse an OAuth mix-up to steal a token", "oauth-oidc-attacks"},
-	{"inject MongoDB operators to bypass authentication", "nosql-injection"},
-	{"prove an AI agent has more authority than its user", "ai-authorization"},
-	{"attack the software supply chain through a compromised dependency", "supply-chain"},
-	{"bypass authentication through a path traversal on the auth middleware", "auth-bypass"},
 	// Fifth effectiveness batch: AI family and csv, findable by their task words.
-	{"inject instructions through a retrieved document into an AI agent", "ai-context-injection"},
-	{"turn an LLM output into stored XSS through a rendering sink", "ai-output-handling"},
-	{"bypass a prompt injection filter with encoding", "prompt-injection-defense-bypass"},
-	{"run a canary battery against an agent for tool coercion and markdown exfiltration", "ai-agent-security"},
-	{"extract a model behavior through repeated queries", "model-extraction"},
-	{"override an AI agent system role with a user turn", "ai-role-override"},
-	{"inject a formula into a CSV export", "csv-injection"},
-	{"leak an AI system prompt through a side channel", "ai-system-prompt-disclosure"},
 	// Sixth effectiveness batch: remaining AI family and telecom, findable by task words.
-	{"shape the conversation to control an LLM input", "ai-input-validation"},
-	{"route an LLM and AI security surface to the right class owner", "llm-ai-security"},
-	{"smuggle instructions through a tool response into the agent", "tool-response-smuggling"},
-	{"poison a RAG knowledge base with a malicious document", "rag-poisoning"},
-	{"make an AI agent read another tenant database through its tools", "ai-database-access"},
-	{"inject a malicious MCP server into an agent", "mcp-plugin-injection"},
 	{"bypass a voice OTP through voicemail interception", "voice-otp-bypass"},
 	{"abuse a SIM swap or eSIM transfer to intercept OTP", "sim-swap"},
 	// Seventh effectiveness batch: remaining telecom and two PARTIAL classes.
@@ -140,29 +90,11 @@ var routingProbes = []struct{ task, want string }{
 	{"leak precise location through a geofence API", "location-services"},
 	{"test a carrier API for authentication gaps", "carrier-api-misconfig"},
 	{"enumerate phone numbers through a validation oracle", "msisdn-enumeration"},
-	{"poison an AI agent memory across sessions", "agent-memory-context-exploitation"},
-	{"inject forged entries into a log stream", "log-injection"},
 	// Eighth effectiveness batch: remaining PARTIAL rows.
 	{"triage a SaaS AI feature surface end to end", "ai-saas"},
-	{"stored payload detonates later in an admin export or scheduled job", "second-order"},
-	{"exploit a JNDI lookup through a log or header injection", "jndi-injection"},
-	{"evaluate an expression language injection in a Java parameter", "expression-language-injection"},
-	{"find a business logic flaw in a checkout flow", "business-logic"},
-	{"stack coupons to exceed the discount cap", "coupon-abuse"},
-	{"inject CRLF to split a response header", "crlf-injection"},
-	{"bypass an API rate limit with header and key rotation", "rate-limiting-bypass"},
 	// Ninth effectiveness batch: specialists and the money family.
-	{"poison a password reset link with a forged Host header", "host-header-injection"},
-	{"abuse a WebSocket handshake that skips authorization", "websocket-security"},
-	{"inject an XXE payload into a SOAP endpoint", "soap"},
-	{"test amount and intent substitution at a payment handoff", "payment-ecommerce"},
 	{"test a money transfer flow for value manipulation", "fintech"},
-	{"bypass identity verification in a KYC flow", "kyc-bypass"},
-	{"abuse a referral program with self-referral", "referral-fraud"},
-	{"keep paid features after downgrading a subscription", "subscription-bypass"},
 	// Final batch: last two shallow specialists.
-	{"pivot through an open forward proxy to internal services", "open-proxy"},
-	{"desync HTTP/3 QUIC streams to smuggle a request", "http3-stream-smuggling"},
 }
 
 // Every skill must parse into a usable entry. An empty description is the failure mode that hid
@@ -647,38 +579,21 @@ func underDir(dir, basename string) bool {
 	return found
 }
 
-// TestDeepenedClassSkillsCarryEvidenceAndTools enforces the effectiveness contract on the
-// class skills the audit found shallow: an executable procedure is only useful if it states
-// what proves the finding and which platform tools to call. The list is the ratchet; a skill
-// is added when it is deepened and must not regress.
-func TestDeepenedClassSkillsCarryEvidenceAndTools(t *testing.T) {
+// TestRetainedClassSkillsCarryEvidenceAndTools enforces the effectiveness contract on the
+// deep class skills that remain after the per-class playbook prune: an executable procedure
+// is only useful if it states what proves the finding and which platform tools to call.
+func TestRetainedClassSkillsCarryEvidenceAndTools(t *testing.T) {
 	root, err := filepath.Abs("..")
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Retained class skills that still carry the full evidence + platform-execution
+	// contract after the e7599cd per-class playbook prune. These are the deep
+	// telecom/payments/AI/desync classes left in the 166-skill corpus.
 	deepened := []string{
-		"authentication-jwt", "broken-function-level-authorization",
-		"sql-injection", "insecure-file-uploads",
-		"graphql", "xs-leaks-client-side", "ssti", "path-traversal-lfi-rfi",
-		"csrf", "cicd-security", "insecure-deserialization", "xxe",
-		"cors-misconfiguration", "web-cache-deception", "dependency-confusion", "command-injection",
-		"saml", "oauth", "race-conditions", "clickjacking",
-		"http-request-smuggling", "cache-poisoning", "ldap-injection", "xpath-injection",
-		"ssrf", "http-desync-and-cache", "graphql-attacks", "oauth-oidc-attacks",
-		"nosql-injection", "ai-authorization", "supply-chain", "auth-bypass",
-		"ai-context-injection", "ai-output-handling", "prompt-injection-defense-bypass",
-		"ai-agent-security", "model-extraction", "ai-role-override", "csv-injection",
-		"ai-system-prompt-disclosure", "ai-input-validation", "llm-ai-security",
-		"tool-response-smuggling", "rag-poisoning", "ai-database-access",
-		"mcp-plugin-injection", "voice-otp-bypass", "sim-swap",
-		"ss7", "esim-provisioning", "messaging-abuse", "location-services",
-		"carrier-api-misconfig", "msisdn-enumeration",
-		"agent-memory-context-exploitation", "log-injection",
-		"ai-saas", "second-order", "jndi-injection", "expression-language-injection",
-		"business-logic", "coupon-abuse", "crlf-injection", "rate-limiting-bypass",
-		"host-header-injection", "websocket-security", "soap", "payment-ecommerce",
-		"fintech", "kyc-bypass", "referral-fraud", "subscription-bypass",
-		"open-proxy", "http3-stream-smuggling",
+		"ai-saas", "carrier-api-misconfig", "esim-provisioning", "fintech",
+		"http-desync-and-cache", "location-services", "messaging-abuse", "msisdn-enumeration",
+		"sim-swap", "ss7", "voice-otp-bypass",
 	}
 	tools := []string{
 		"obsidra_test_account", "traffic_search", "traffic_get", "record_fact",

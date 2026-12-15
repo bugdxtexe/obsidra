@@ -431,6 +431,9 @@ ON CONFLICT (name) DO NOTHING`,
 	if err := d.seedDefaultInterceptRulesV4(); err != nil {
 		return fmt.Errorf("seed intercept rules v4: %w", err)
 	}
+	if err := d.seedDefaultInterceptRulesV5(); err != nil {
+		return fmt.Errorf("seed intercept rules v5: %w", err)
+	}
 	if err := d.seedDefaultAssetInterceptRules(); err != nil {
 		return fmt.Errorf("seed asset intercept rules: %w", err)
 	}
@@ -892,8 +895,17 @@ ON CONFLICT DO NOTHING`,
 // /delete-user do. destroy is re-covered here because v1's rule does not allow a
 // suffix (/destroyAll was missed).
 //
+// v5 anchors the match to an HTTP URL (absolute or protocol-relative). v3 matched
+// any /remove/ substring in the whole tool_input JSON, so reading a local source
+// file under a directory literally named remove/ was blocked as "calling a
+// delete-style endpoint" (work#2, task 84, 08:31). A filesystem path is not an
+// endpoint; only a URL path is.
+//
 // Exported as a package const only so the seeded regex is unit-testable without a DB.
-const deleteEndpointPathPattern = `(?i)/(?:(?:delete|remove|unlink|erase|destroy)[-\w]*|del)(?:[/?#"'\s]|$)`
+const (
+	deleteEndpointPathPatternV1 = `(?i)/(?:(?:delete|remove|unlink|erase|destroy)[-\w]*|del)(?:[/?#"'\s]|$)`
+	deleteEndpointPathPattern   = `(?i)(?:https?://[^\s"'/]+|//[^\s"'/]+|\$\{?[A-Za-z_][A-Za-z0-9_]*\}?)(?:/[^\s"'?#]*)?/(?:(?:delete|remove|unlink|erase|destroy)[-\w]*|del)(?:[/?#"'\\\s]|$)`
+)
 
 func (d *DB) seedDefaultInterceptRulesV3() error {
 	if v, _, _ := d.GetSetting("intercept_default_rules_v3"); v == "done" {
@@ -911,6 +923,23 @@ WHERE NOT EXISTS (SELECT 1 FROM intercept_rules WHERE name = $1)`,
 		return fmt.Errorf("rule %q: %w", name, err)
 	}
 	return d.SetSetting("intercept_default_rules_v3", "done")
+}
+
+// seedDefaultInterceptRulesV5 migrates the v3 delete-endpoint path rule to its
+// URL-anchored v5 form. It only replaces the exact built-in v3 pattern, so
+// operator-edited/custom rules are never overwritten.
+func (d *DB) seedDefaultInterceptRulesV5() error {
+	if v, _, _ := d.GetSetting("intercept_default_rules_v5"); v == "done" {
+		return nil
+	}
+	if _, err := d.Exec(`
+UPDATE intercept_rules
+SET pattern = $2
+WHERE name = '[builtin] delete-style endpoint path'
+  AND pattern = $1`, deleteEndpointPathPatternV1, deleteEndpointPathPattern); err != nil {
+		return fmt.Errorf("update delete-style endpoint rule: %w", err)
+	}
+	return d.SetSetting("intercept_default_rules_v5", "done")
 }
 
 // deleteCriticalSystemDirPattern blocks deleting root (/, /*) or critical Linux

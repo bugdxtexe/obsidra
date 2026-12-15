@@ -302,8 +302,13 @@ type Manager struct {
 	mu          sync.RWMutex
 	tasks       map[string]*Task
 	active      string
-	trafficOn   bool // traffic capture switch (off by default; settings.traffic_capture)
-	llmRecOn    bool // LLM recording switch (off by default; settings.llm_record)
+	// onTaskTerminal is invoked after a task wins a terminal transition (done or
+	// timeout), so per-task resources such as cloud-device leases are released
+	// even when the timeout settlement path—not pause/delete—ended the task.
+	// nil in tests that construct a bare Manager.
+	onTaskTerminal func(taskID string)
+	trafficOn      bool // traffic capture switch (off by default; settings.traffic_capture)
+	llmRecOn       bool // LLM recording switch (off by default; settings.llm_record)
 	// Web search switch and backend (off by default; settings.web_search_*). brave-free needs braveKey; tavily needs tavilyKey.
 	// webSearchProxy is a separate egress proxy (http/https/socks5), unrelated to the MITM proxy that records traffic.
 	webSearchOn      bool
@@ -1698,6 +1703,9 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 		})
 	}
 	m.mu.Unlock()
+	if m.onTaskTerminal != nil {
+		m.onTaskTerminal(id)
+	}
 	return true, nil
 }
 
@@ -1729,6 +1737,9 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 		})
 	}
 	m.mu.Unlock()
+	if pgdb.IsTerminal(status) && m.onTaskTerminal != nil {
+		m.onTaskTerminal(id)
+	}
 	return nil
 }
 
