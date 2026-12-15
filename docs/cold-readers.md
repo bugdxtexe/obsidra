@@ -34,6 +34,25 @@ Endpoints:
   `not_reproduced`).
 - `GET /api/exploration/findings/{id}/cold-reviews` lists persisted rows.
 
+## Acceptance gate
+
+`set_finding_triage(status="accepted")` runs `coldReviewAcceptVeto` after the
+deterministic verification/readiness gates:
+- cached rows for the finding's current `evidence_version` are reused (no
+  model call); any evidence change increments `evidence_version` and
+  invalidates the cache;
+- otherwise the isolated validator + component owner + clean replay run;
+- **any non-accept** verdict from validator or owner vetoes acceptance, as does
+  clean replay `not_reproduced`; the tool error states the role verdict,
+  summary, issues/objections and valid next actions (`needs_evidence`,
+  `duplicate` with `duplicate_of`);
+- validator/owner output is stored in `finding_cold_reviews.details` with
+  `evidence_version`; both calls are attributed in `llm_usage` to the finding's
+  task and worker lanes `cold_validator` / `cold_owner`;
+- provider unavailable / transient call error / partial outcome fails open
+  (the deterministic gates still apply), so a provider outage does not block
+  every acceptance.
+
 ## Second-account replay
 
 Tool `record_second_account_replay` (triager-bound) and endpoint

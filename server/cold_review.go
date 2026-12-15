@@ -66,6 +66,10 @@ type ColdReviewOutcome struct {
 	CleanReplay  *db.FindingColdReview `json:"second_account_replay,omitempty"`
 }
 
+// coldReviewRunHook lets tests substitute the model-backed cold review while
+// exercising the triage acceptance gate. Nil in production (RunColdReview).
+var coldReviewRunHook func(ctx context.Context, s *Server, findingID int64) (ColdReviewOutcome, error)
+
 func coldSHA256Hex(s string) string {
 	h := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(h[:])
@@ -127,6 +131,15 @@ func (s *Server) runColdReviewWithProvider(ctx context.Context, findingID int64,
 	if writer == "" {
 		writer = "writer:unattributed"
 	}
+	var taskID int64
+	if f.TaskID != nil {
+		taskID = *f.TaskID
+	}
+	// Cold-reader calls are real spend outside the agent loop: tag them with
+	// the finding's task and their own worker lanes so the cost ledger can
+	// attribute them (previously they would land in the unattributed bucket).
+	validatorCtx := analysisLLMContext(ctx, taskID, "cold_validator")
+	ownerCtx := analysisLLMContext(ctx, taskID, "cold_owner")
 	validatorActor, ownerActor, replayActor := coldRoleActors(writer, model)
 	if err := validateColdSeparation(writer, validatorActor, ownerActor, coldValidatorSystemPrompt, coldComponentOwnerSystemPrompt); err != nil {
 		return ColdReviewOutcome{}, err
@@ -144,7 +157,7 @@ func (s *Server) runColdReviewWithProvider(ctx context.Context, findingID int64,
 
 	out := ColdReviewOutcome{FindingID: findingID, Writer: writer}
 
-	if tv, terr := callColdReader(ctx, prov, coldValidatorSystemPrompt, validatorPacket); terr == nil {
+	if tv, terr := callColdReader(validatorCtx, prov, coldValidatorSystemPrompt, validatorPacket); terr == nil {
 		rec, rerr := s.m.pg.RecordFindingColdReview(ctx, db.FindingColdReview{
 			FindingID:   findingID,
 			Role:        db.ColdRoleValidator,
@@ -158,6 +171,7 @@ func (s *Server) runColdReviewWithProvider(ctx context.Context, findingID int64,
 				"reviewer":          validatorActor,
 				"prompt_sha256":     coldSHA256Hex(coldValidatorSystemPrompt),
 				"context_sha256":    coldSHA256Hex(validatorPacket),
+				"evidence_version":  f.EvidenceVersion,
 				"issues":            tv.Issues,
 				"severity_ok":       tv.SeverityOK,
 				"writer_transcript": false,
@@ -173,7 +187,7 @@ func (s *Server) runColdReviewWithProvider(ctx context.Context, findingID int64,
 	}
 
 	// Pass 2: component owner is independent of the validator verdict/result.
-	if ov, oerr := callColdReader(ctx, prov, coldComponentOwnerSystemPrompt, ownerPacket); oerr == nil {
+	if ov, oerr := callColdReader(ownerCtx, prov, coldComponentOwnerSystemPrompt, ownerPacket); oerr == nil {
 		rec, rerr := s.m.pg.RecordFindingColdReview(ctx, db.FindingColdReview{
 			FindingID:  findingID,
 			Role:       db.ColdRoleComponentOwner,
@@ -186,6 +200,7 @@ func (s *Server) runColdReviewWithProvider(ctx context.Context, findingID int64,
 				"reviewer":          ownerActor,
 				"prompt_sha256":     coldSHA256Hex(coldComponentOwnerSystemPrompt),
 				"context_sha256":    coldSHA256Hex(ownerPacket),
+				"evidence_version":  f.EvidenceVersion,
 				"objections":        ov.Objections,
 				"validator_verdict": "",
 				"writer_transcript": false,
@@ -209,6 +224,7 @@ func (s *Server) runColdReviewWithProvider(ctx context.Context, findingID int64,
 	details["writer"] = writer
 	details["reviewer"] = actor
 	details["tools"] = 0
+	details["evidence_version"] = f.EvidenceVersion
 	if rec, rerr := s.m.pg.RecordFindingColdReview(ctx, db.FindingColdReview{
 		FindingID:  findingID,
 		Role:       db.ColdRoleSecondAccountReplay,
@@ -225,6 +241,129 @@ func (s *Server) runColdReviewWithProvider(ctx context.Context, findingID int64,
 		out.Owner != nil && out.Owner.Verdict == "accept" &&
 		(out.CleanReplay == nil || out.CleanReplay.Verdict != "not_reproduced")
 	return out, nil
+}
+
+// coldReviewForVersion returns the cached cold-review rows recorded for the
+// finding's current evidence_version, if all three roles exist. A later
+// evidence version invalidates the cache so acceptance is judged on the new
+// proof packet.
+func (s *Server) coldReviewForVersion(ctx context.Context, f *db.DBFinding) (ColdReviewOutcome, bool, error) {
+	if s == nil || s.m == nil || s.m.pg == nil || f == nil {
+		return ColdReviewOutcome{}, false, fmt.Errorf("cold review storage unavailable")
+	}
+	items, err := s.m.pg.ListFindingColdReviews(ctx, f.ID)
+	if err != nil {
+		return ColdReviewOutcome{}, false, err
+	}
+	out := ColdReviewOutcome{FindingID: f.ID, Writer: strings.TrimSpace(f.Worker)}
+	if out.Writer == "" {
+		out.Writer = "writer:unattributed"
+	}
+	for i := range items {
+		it := items[i]
+		ev, ok := it.Details["evidence_version"]
+		if !ok || evidenceVersionOf(ev) != f.EvidenceVersion {
+			continue
+		}
+		switch it.Role {
+		case db.ColdRoleValidator:
+			cp := it
+			out.Validator = &cp
+		case db.ColdRoleComponentOwner:
+			cp := it
+			out.Owner = &cp
+		case db.ColdRoleSecondAccountReplay:
+			cp := it
+			out.CleanReplay = &cp
+		}
+	}
+	if out.Validator == nil || out.Owner == nil || out.CleanReplay == nil {
+		return out, false, nil
+	}
+	out.ColdVerified = out.Validator.Verdict == "accept" && out.Owner.Verdict == "accept" &&
+		out.CleanReplay.Verdict != "not_reproduced"
+	return out, true, nil
+}
+
+func evidenceVersionOf(raw any) int64 {
+	switch v := raw.(type) {
+	case float64:
+		return int64(v)
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	case json.Number:
+		n, _ := v.Int64()
+		return n
+	default:
+		return 0
+	}
+}
+
+// coldReviewAcceptVeto is the read-only cold-reader gate before an accepted
+// triage verdict. It reuses the cached verdict for the current evidence
+// version, otherwise runs the isolated validator + component-owner + clean
+// replay. Fail-open only when the model lane is unavailable or transiently
+// errors (the deterministic evidence gates still apply); a completed review
+// with any non-accept verdict is a hard veto.
+func (s *Server) coldReviewAcceptVeto(ctx context.Context, f *db.DBFinding) string {
+	if s == nil || s.m == nil || s.m.pg == nil || f == nil {
+		return ""
+	}
+	out, cached, err := s.coldReviewForVersion(ctx, f)
+	if err != nil {
+		log.Printf("[cold-review] finding %d cache lookup failed (fail-open): %v", f.ID, err)
+		return ""
+	}
+	if !cached {
+		if coldReviewRunHook != nil {
+			out, err = coldReviewRunHook(ctx, s, f.ID)
+		} else {
+			out, err = s.RunColdReview(ctx, f.ID)
+		}
+		if err != nil {
+			log.Printf("[cold-review] finding %d review unavailable before accept (fail-open): %v", f.ID, err)
+			return ""
+		}
+	}
+	return coldReviewVetoMessage(out, f)
+}
+
+// coldReviewVetoMessage turns a completed cold outcome into a triager-facing
+// veto, or "" when validator + owner accept and clean replay is not
+// not_reproduced. Partial outcomes (one role's call failed) fail open so a
+// transient provider error cannot block every acceptance.
+func coldReviewVetoMessage(out ColdReviewOutcome, f *db.DBFinding) string {
+	if out.Validator == nil || out.Owner == nil {
+		return ""
+	}
+	var reasons []string
+	if out.Validator.Verdict != "accept" {
+		msg := fmt.Sprintf("independent validator verdict=%q confidence=%q: %s", out.Validator.Verdict, out.Validator.Confidence, out.Validator.Summary)
+		if out.Validator.DuplicateOf != nil && *out.Validator.DuplicateOf > 0 {
+			msg += fmt.Sprintf(" (duplicate_of=%d)", *out.Validator.DuplicateOf)
+		}
+		if issues, ok := out.Validator.Details["issues"].([]any); ok && len(issues) > 0 {
+			msg += fmt.Sprintf(" issues=%v", issues)
+		}
+		reasons = append(reasons, msg)
+	}
+	if out.Owner.Verdict != "accept" {
+		msg := fmt.Sprintf("component owner verdict=%q confidence=%q: %s", out.Owner.Verdict, out.Owner.Confidence, out.Owner.Summary)
+		if objections, ok := out.Owner.Details["objections"].([]any); ok && len(objections) > 0 {
+			msg += fmt.Sprintf(" objections=%v", objections)
+		}
+		reasons = append(reasons, msg)
+	}
+	if out.CleanReplay != nil && out.CleanReplay.Verdict == "not_reproduced" {
+		reasons = append(reasons, fmt.Sprintf("clean replay verdict=%q: %s", out.CleanReplay.Verdict, out.CleanReplay.Summary))
+	}
+	if len(reasons) == 0 {
+		return ""
+	}
+	return "cold review veto: acceptance refused; " + strings.Join(reasons, "; ") +
+		". Do not mark accepted: fix the evidence/classification and call set_finding_triage again (needs_evidence or duplicate with duplicate_of are the valid outcomes)."
 }
 
 func callColdReader(ctx context.Context, prov llm.Provider, systemPrompt, userPrompt string) (*ColdReviewVerdict, error) {

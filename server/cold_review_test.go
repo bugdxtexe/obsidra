@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"iter"
 	"strings"
 	"testing"
@@ -9,15 +10,20 @@ import (
 	"obsidra-sdk/llm"
 
 	"obsidra/db"
+	"obsidra/llmrec"
 )
 
 type coldReaderCaptureProvider struct {
-	reqs  []llm.CompletionRequest
-	reply string
+	reqs    []llm.CompletionRequest
+	reply   string
+	workers []string
+	tasks   []string
 }
 
-func (p *coldReaderCaptureProvider) Complete(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+func (p *coldReaderCaptureProvider) Complete(ctx context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
 	p.reqs = append(p.reqs, req)
+	p.workers = append(p.workers, llmrec.WorkerFrom(ctx))
+	p.tasks = append(p.tasks, llmrec.TaskIDFrom(ctx))
 	reply := p.reply
 	if reply == "" {
 		if strings.Contains(strings.Join(req.System, "\n"), "independent validator") {
@@ -101,6 +107,12 @@ func TestColdReviewRolesAreIsolatedAndPersisted(t *testing.T) {
 	if len(prov.reqs) != 2 {
 		t.Fatalf("cold review calls = %d, want 2", len(prov.reqs))
 	}
+	if len(prov.workers) != 2 || prov.workers[0] != "cold_validator" || prov.workers[1] != "cold_owner" {
+		t.Fatalf("cold review worker attribution = %v, want [cold_validator cold_owner]", prov.workers)
+	}
+	if prov.tasks[0] != fmt.Sprintf("%d", task.ID) || prov.tasks[1] != fmt.Sprintf("%d", task.ID) {
+		t.Fatalf("cold review task attribution = %v, want task %d", prov.tasks, task.ID)
+	}
 	for i, req := range prov.reqs {
 		if len(req.Tools) != 0 {
 			t.Fatalf("call %d received %d tools; cold readers must have zero", i, len(req.Tools))
@@ -156,5 +168,166 @@ func TestColdReviewRolesAreIsolatedAndPersisted(t *testing.T) {
 	}
 	if !roles[db.ColdRoleValidator] || !roles[db.ColdRoleComponentOwner] || !roles[db.ColdRoleSecondAccountReplay] {
 		t.Fatalf("missing cold roles: %v", roles)
+	}
+}
+
+func TestColdReviewVetoMessage(t *testing.T) {
+	base := ColdReviewOutcome{
+		Validator:   &db.FindingColdReview{Verdict: "accept", Summary: "reproduced"},
+		Owner:       &db.FindingColdReview{Verdict: "accept", Summary: "genuine boundary break"},
+		CleanReplay: &db.FindingColdReview{Verdict: "replay_stable", Summary: "second account reproduced"},
+	}
+	if msg := coldReviewVetoMessage(base, &db.DBFinding{ID: 1}); msg != "" {
+		t.Fatalf("accept+accept+stable vetoed: %q", msg)
+	}
+	// A transient/partial review fails open.
+	if msg := coldReviewVetoMessage(ColdReviewOutcome{Validator: base.Validator}, &db.DBFinding{ID: 1}); msg != "" {
+		t.Fatalf("partial outcome must fail open: %q", msg)
+	}
+	ownerReject := base
+	ownerReject.Owner = &db.FindingColdReview{Verdict: "intended_behavior", Confidence: "high", Summary: "public decoy only",
+		Details: map[string]any{"objections": []any{"no negative-control diff"}}}
+	if msg := coldReviewVetoMessage(ownerReject, &db.DBFinding{ID: 1}); !strings.Contains(msg, "component owner verdict=\"intended_behavior\"") || !strings.Contains(msg, "no negative-control diff") {
+		t.Fatalf("owner veto message wrong: %q", msg)
+	}
+	valReject := base
+	valReject.Validator = &db.FindingColdReview{Verdict: "needs_evidence", Confidence: "medium", Summary: "no proof quote",
+		Details: map[string]any{"issues": []any{"proof missing"}}}
+	if msg := coldReviewVetoMessage(valReject, &db.DBFinding{ID: 1}); !strings.Contains(msg, "independent validator verdict=\"needs_evidence\"") || !strings.Contains(msg, "proof missing") {
+		t.Fatalf("validator veto message wrong: %q", msg)
+	}
+	valDup := base
+	dup := int64(42)
+	valDup.Validator = &db.FindingColdReview{Verdict: "duplicate", DuplicateOf: &dup, Summary: "same root cause as #42"}
+	if msg := coldReviewVetoMessage(valDup, &db.DBFinding{ID: 1}); !strings.Contains(msg, "duplicate_of=42") {
+		t.Fatalf("duplicate veto lacks canonical id: %q", msg)
+	}
+	noReplay := base
+	noReplay.CleanReplay = &db.FindingColdReview{Verdict: "not_reproduced", Summary: "no bound proof traffic"}
+	if msg := coldReviewVetoMessage(noReplay, &db.DBFinding{ID: 1}); !strings.Contains(msg, "clean replay verdict=\"not_reproduced\"") {
+		t.Fatalf("clean replay veto wrong: %q", msg)
+	}
+}
+
+func TestColdReviewCacheInvalidatesOnEvidenceVersion(t *testing.T) {
+	dsn, _, err := db.DSN()
+	if err != nil {
+		t.Skipf("no database config: %v", err)
+	}
+	d, err := db.Open(dsn)
+	if err != nil {
+		t.Skipf("postgres unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	task, err := d.CreateTask(t.Name(), "cold cache task", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	fid, err := d.AddFinding(task.ID, 0, "jwt-weakness", "JWT alg confusion", "high", "s", "e", "work#7", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, err := d.GetFinding(fid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, r := range []db.FindingColdReview{
+		{FindingID: fid, Role: db.ColdRoleValidator, Verdict: "accept", Confidence: "high", Summary: "accept", Details: map[string]any{"writer": "work#7", "reviewer": "cold_validator:m", "evidence_version": f.EvidenceVersion}},
+		{FindingID: fid, Role: db.ColdRoleComponentOwner, Verdict: "accept", Confidence: "high", Summary: "accept", Details: map[string]any{"writer": "work#7", "reviewer": "cold_component_owner:m", "evidence_version": f.EvidenceVersion}},
+		{FindingID: fid, Role: db.ColdRoleSecondAccountReplay, Verdict: "replay_stable", Confidence: "high", Summary: "stable", Details: map[string]any{"writer": "work#7", "reviewer": "second_account_replay:host", "evidence_version": f.EvidenceVersion}},
+	} {
+		if _, err := d.RecordFindingColdReview(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &Server{m: &Manager{pg: d, dir: t.TempDir()}}
+	oldHook := coldReviewRunHook
+	t.Cleanup(func() { coldReviewRunHook = oldHook })
+	calls := 0
+	coldReviewRunHook = func(ctx context.Context, s *Server, findingID int64) (ColdReviewOutcome, error) {
+		calls++
+		return ColdReviewOutcome{
+			FindingID:   findingID,
+			Validator:   &db.FindingColdReview{Verdict: "accept", Summary: "fresh"},
+			Owner:       &db.FindingColdReview{Verdict: "intended_behavior", Summary: "owner rejects fresh packet", Details: map[string]any{"objections": []any{"no control"}}},
+			CleanReplay: &db.FindingColdReview{Verdict: "replay_stable", Summary: "stable"},
+		}, nil
+	}
+	// Cached rows for the current evidence version let acceptance proceed
+	// without a model call.
+	if veto := s.coldReviewAcceptVeto(ctx, f); veto != "" || calls != 0 {
+		t.Fatalf("cached review veto=%q calls=%d", veto, calls)
+	}
+	// New evidence invalidates the cached review; the fresh owner verdict vetoes.
+	if _, err := d.Exec(`UPDATE findings SET evidence_version = evidence_version + 1 WHERE id=$1`, fid); err != nil {
+		t.Fatal(err)
+	}
+	f2, err := d.GetFinding(fid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	veto := s.coldReviewAcceptVeto(ctx, f2)
+	if calls != 1 || !strings.Contains(veto, "component owner verdict=\"intended_behavior\"") {
+		t.Fatalf("fresh review veto=%q calls=%d", veto, calls)
+	}
+}
+
+func TestTriageAcceptColdReviewVetoAndAllow(t *testing.T) {
+	s, f, _ := trafficEvidenceServer(t)
+	ctx := context.Background()
+	if _, err := s.m.pg.SetFindingReportByNodeID(f.NodeID, "# Confirmed Report\n\nReproducible cross-tenant read."); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.m.pg.SetFindingVerification(f.FindingID, db.VerificationVerified, 3, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.m.pg.Exec(`UPDATE findings SET severity='high', vulnclass='idor' WHERE id=$1`, f.FindingID); err != nil {
+		t.Fatal(err)
+	}
+	oldHook := coldReviewRunHook
+	t.Cleanup(func() { coldReviewRunHook = oldHook })
+	calls := 0
+	acceptOut := ColdReviewOutcome{
+		FindingID:   f.FindingID,
+		Validator:   &db.FindingColdReview{Verdict: "accept", Confidence: "high", Summary: "independent validator accepts"},
+		Owner:       &db.FindingColdReview{Verdict: "accept", Confidence: "high", Summary: "owner accepts"},
+		CleanReplay: &db.FindingColdReview{Verdict: "replay_stable", Confidence: "high", Summary: "stable"},
+	}
+	vetoOut := acceptOut
+	vetoOut.Owner = &db.FindingColdReview{Verdict: "intended_behavior", Confidence: "high", Summary: "self-only impact",
+		Details: map[string]any{"objections": []any{"no cross-account diff"}}}
+	coldReviewRunHook = func(ctx context.Context, s *Server, findingID int64) (ColdReviewOutcome, error) {
+		calls++
+		if calls == 1 {
+			return vetoOut, nil
+		}
+		return acceptOut, nil
+	}
+	acceptArgs := map[string]any{
+		"finding_id": f.FindingID, "status": "accepted", "reason": "verified cross-tenant read",
+		"business_intent": "security_bug",
+		"prerequisite_ledger": []map[string]any{
+			{"prerequisite": "sequential order_id", "acquisition_step": "enumerable integer", "status": "reachable"},
+		},
+	}
+	veto := workflowCall(t, ctx, s.toolSetFindingTriage(), acceptArgs, true)
+	if !strings.Contains(veto, "cold review veto") || !strings.Contains(veto, "component owner verdict=\"intended_behavior\"") {
+		t.Fatalf("cold owner veto not surfaced: %s", veto)
+	}
+	var status string
+	if err := s.m.pg.QueryRow(`SELECT status FROM findings WHERE id=$1`, f.FindingID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status == db.FindingConfirmed {
+		t.Fatalf("vetoed finding was confirmed")
+	}
+	workflowCall(t, ctx, s.toolSetFindingTriage(), acceptArgs, false)
+	if err := s.m.pg.QueryRow(`SELECT status FROM findings WHERE id=$1`, f.FindingID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != db.FindingConfirmed || calls != 2 {
+		t.Fatalf("accepted cold-reviewed finding status=%q calls=%d", status, calls)
 	}
 }
