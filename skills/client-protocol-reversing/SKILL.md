@@ -3,7 +3,7 @@ name: client-protocol-reversing
 category: methodology
 description: "Client reversing for JavaScript, WebAssembly, Electron and extension clients: locate the request signing code in minified bundles, recover the algorithm and key through deobfuscation, rebuild the signer to reproduce signed API requests, and decode the client protocol (WebSocket, protobuf, gRPC, binary framing) so requests can be tampered one field at a time."
 aliases: ["client_reversing", "protocol_reversing", "request_signer_recovery"]
-depends_on: [js-analysis, api-recon, websocket-security, source-secret-detection]
+depends_on: [js-analysis, api-recon]
 ---
 
 # Client Protocol Reversing

@@ -2,7 +2,7 @@
 name: http-desync-and-cache
 category: methodology
 description: Methodology for request desync and cache work - a parser-pair decision tree, the framing algebra frontier from TE.0 through trailers and HTTP/2 downgrade, Expect and pause abuse, response queue poisoning as its own class, cache key and rule divergence, byte-level evidence, and blast-radius stop rules that keep a shared connection safe.
-depends_on: [http-request-smuggling, cache-poisoning, http2-desync, web-cache-deception]
+depends_on: []
 ---
 
 # HTTP Desync and Cache

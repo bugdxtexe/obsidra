@@ -3,7 +3,7 @@ name: blind-oracle-harness
 category: methodology
 description: "Blind oracle harness: inventory every observable a silent endpoint still leaks (status transition, error text, body length, ETag and header validators, ordering, cache state, out-of-band callback, timing), calibrate the one channel that moves with the input, then run an extraction loop (prefix, ordinal, truncation, error-based) that extracts a recovered secret one bit per request, with false-positive controls, stopping rules and the evidence bar a blind finding must meet."
 aliases: ["blind-oracle", "oracle-harness", "boolean-oracle", "blind-extraction"]
-depends_on: [blind-evidence-and-exfil, sql-injection, command-injection, ssti, xxe, ssrf, race-conditions, timing-side-channels, hunting-decision-logic, coverage-and-stops]
+depends_on: [blind-evidence-and-exfil, hunting-decision-logic, coverage-and-stops]
 ---
 
 # Blind Oracle Harness

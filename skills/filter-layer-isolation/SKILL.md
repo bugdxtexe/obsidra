@@ -3,7 +3,7 @@ name: filter-layer-isolation
 category: methodology
 aliases: ["filter-isolation"]
 description: "Decision procedure for a payload rejected by several stacked filters: inventory the layers, bisect the payload to find which layer rejects it, then invert that layer's assumption - a WAF shape match, a substring host allowlist, a scheme check, or a parser differential - so a redirect parameter bypasses the remaining check and reaches a DOM XSS sink as javascript: execution."
-depends_on: [open-redirect, waf-bypass, xss]
+depends_on: [waf-bypass-hunter]
 ---
 
 # Filter Layer Isolation

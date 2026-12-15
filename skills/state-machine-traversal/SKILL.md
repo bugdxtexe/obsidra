@@ -2,7 +2,7 @@
 name: state-machine-traversal
 category: methodology
 description: Map workflow states + transitions, then test illegal transitions, terminal-state shortcuts, and skipped-step bypasses
-depends_on: [business-logic]
+depends_on: [business-logic-mapper]
 ---
 
 # State Machine Traversal

@@ -3,7 +3,7 @@ name: retired-endpoint-drift
 category: methodology
 description: Use when a retired ghost API or deprecated endpoint is still live and the question is control parity rather than liveness, so compare the current path against the old API version on authentication, MFA, ownership and tenant binding, and record the A/B workflow that shows which control the new path enforces and the old one does not.
 aliases: ["control-parity", "enforcement-drift", "deprecated-endpoint-parity"]
-depends_on: [api-security, boundary-spec-violation, surface-mapping]
+depends_on: [boundary-spec-violation, surface-mapping]
 ---
 
 # Retired Endpoint Drift

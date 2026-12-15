@@ -2,7 +2,7 @@
 name: location-services
 category: telecom
 description: Executable procedure to prove a location or geofence API discloses another line's precise or coarse position without valid consent, covering LBS endpoints, consent-state bypass, device and line identifier substitution, precision downgrades, tracking correlation and the chain to stalking-grade impact, with the rule that only consenting test accounts are ever located.
-depends_on: [idor, account-takeover, carrier-api-misconfig]
+depends_on: [carrier-api-misconfig]
 ---
 
 # Location service abuse

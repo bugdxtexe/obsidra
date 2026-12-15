@@ -2,7 +2,7 @@
 name: electron-app-testing
 category: tooling
 description: Drive an Electron desktop target for authorized testing by attaching to its Chrome DevTools Protocol port, covering how to launch the app with remote debugging, connect a driver, snapshot and interact, and what to test in an Electron build beyond the web surface. Pairs with electron-desktop-security, which covers the vulnerability classes, and states the scope and consent limits of testing a desktop app.
-depends_on: [electron-desktop-security]
+depends_on: []
 ---
 
 # Testing an Electron desktop target

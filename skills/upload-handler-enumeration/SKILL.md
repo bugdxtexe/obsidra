@@ -2,7 +2,7 @@
 name: upload-handler-enumeration
 category: methodology
 description: Enumerate every file-accepting handler in a source tree per framework, audit the six-step validation chain, prove a bypass non-destructively, and write one atomic fact or finding per handler
-depends_on: [insecure-file-uploads]
+depends_on: []
 ---
 
 # Upload Handler Enumeration

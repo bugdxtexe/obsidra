@@ -2,7 +2,7 @@
 name: sim-swap
 category: telecom
 description: Executable procedure to prove a port-out, eSIM transfer or carrier line-management flow is abusable on a program-authorized test line and chain the resulting SMS or voice OTP interception to account takeover, with the hard rule that no real port-out is ever performed.
-depends_on: [sms-verification, esim-provisioning, account-takeover]
+depends_on: [sms-verification, esim-provisioning]
 ---
 
 # SIM swap / number takeover

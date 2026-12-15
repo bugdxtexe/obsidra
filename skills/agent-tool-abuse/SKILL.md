@@ -2,7 +2,7 @@
 name: agent-tool-abuse
 category: ai
 description: "Agent and MCP tool abuse proving a tool call carries more authority than its caller: walk the prompt-to-tool ladder hop by hop, test the sandbox boundary and the browser egress channel, and report a server-side effect as evidence."
-depends_on: [ai-agent-security, ai-authorization, mcp-plugin-injection, authority-graph]
+depends_on: [authority-graph]
 ---
 
 # Agent Tool Abuse

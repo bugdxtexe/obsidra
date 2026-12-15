@@ -2,7 +2,7 @@
 name: esim-provisioning
 category: telecom
 description: Executable procedure to prove eSIM profile provisioning and transfer abuse on carrier-authorized test profiles - activation code and matching ID properties, profile download and re-download, transfer identity checks, carrier API object authorization and state divergence, with the hard gate that no real subscriber profile is ever touched and live provisioning needs carrier authorization.
-depends_on: [sim-swap, sms-verification, carrier-api-misconfig, account-takeover]
+depends_on: [sim-swap, sms-verification, carrier-api-misconfig]
 ---
 
 # eSIM provisioning flaws

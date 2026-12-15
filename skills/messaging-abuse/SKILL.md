@@ -2,7 +2,7 @@
 name: messaging-abuse
 category: telecom
 description: Executable procedure to prove SMS pumping, A2P sender-ID spoofing, OTP flooding and rate-limit economics, message-content injection, and consent or unsubscribe abuse on program-provided numbers and consenting test handsets, including the measured cost or availability impact and the missing control.
-depends_on: [sms-verification, rate-limiting-bypass, email-header-injection, account-takeover]
+depends_on: [sms-verification]
 ---
 
 # SMS / OTP abuse

@@ -3,7 +3,7 @@ name: mobile-runtime-instrumentation
 category: tooling
 aliases: ["frida", "objection", "android-instrumentation", "ios-instrumentation", "runtime-hooking"]
 description: Use when an authorized Android or iOS build is available on a test device and traffic, storage, or crypto must be observed at runtime - Frida hooking, objection workflows, TLS-unpinning, and keylog/keystore interception with scope discipline
-depends_on: [android-exported-components, mobile-local-storage]
+depends_on: []
 ---
 
 # Mobile Runtime Instrumentation

@@ -3,7 +3,7 @@ name: origin-ip-discovery
 category: reconnaissance
 description: "Find the real origin IP behind Cloudflare, Akamai, Fastly or any CDN or WAF: historical DNS, DNS-only siblings, certificate and inventory pivots generate candidates, a Host-and-SNI triad confirms one, and a scoped edge-versus-origin differential proves the bypass."
 aliases: ["origin-ip", "origin-unmasking", "cdn-origin-discovery", "real-ip-discovery"]
-depends_on: [cloudflare, recon-subdomains, recon-passive-intel, waf-bypass]
+depends_on: [recon-subdomains, recon-passive-intel, waf-bypass-hunter]
 ---
 
 # Origin IP Discovery

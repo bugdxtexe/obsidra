@@ -3,7 +3,7 @@ name: parser-differential-kit
 category: methodology
 aliases: ["parser-differential", "parser-confusion", "canonicalization-differential"]
 description: Turn two components reading the same bytes differently into a proven, single-variable parser differential - the component-pair matrix from browser, CDN, WAF and proxy to app server, framework, ORM, email, XML and archive parsers, duplicate-name and duplicate-key primitives, nine normalization families, same-bytes test design, and the evidence gate that separates a server-side effect from a parser error.
-depends_on: [url-parser-confusion, http-parameter-pollution, http-request-smuggling, http-desync-and-cache, web-cache-deception, mutation-xss, boundary-spec-violation]
+depends_on: [http-desync-and-cache, boundary-spec-violation]
 ---
 
 # Parser Differential Kit

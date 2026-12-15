@@ -3,7 +3,7 @@ name: ai-saas
 aliases: ["ai-saas"]
 category: archetypes
 description: "Archetype router for AI and ML SaaS products: inventory the product-shaped surface, run one bounded battery with exact curl and python3 requests for keys, metering, tenancy, uploads and agent authority, then route every observed effect to the AI class owner that can prove it."
-depends_on: [llm-ai-security, agent-tool-abuse, ai-authorization]
+depends_on: [agent-tool-abuse]
 ---
 
 # AI and ML SaaS

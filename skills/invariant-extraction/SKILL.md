@@ -2,7 +2,7 @@
 name: invariant-extraction
 category: methodology
 description: Extract data-model conservation and monotonicity invariants from source, then probe whether every state-mutating endpoint preserves them
-depends_on: [state-machine-traversal, business-logic]
+depends_on: [state-machine-traversal, business-logic-mapper]
 ---
 
 # Invariant Extraction

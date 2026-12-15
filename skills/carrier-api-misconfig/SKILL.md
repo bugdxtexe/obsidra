@@ -2,7 +2,7 @@
 name: carrier-api-misconfig
 category: telecom
 description: Prove cross-tenant, cross-environment or unscoped access in carrier and partner APIs - SIM and eSIM lifecycle, number verification, carrier billing and webhook trust - using program-provided test tenants and test lines, and chain the broken authorization to subscriber data, billing or account takeover.
-depends_on: [sim-swap, esim-provisioning, api-security, auth-matrix-systematic]
+depends_on: [sim-swap, esim-provisioning, auth-matrix-systematic]
 ---
 
 # Carrier API misconfiguration

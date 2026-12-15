@@ -3,7 +3,7 @@ name: parameter-cross-pollution
 aliases: ["parameter-cross-pollution"]
 category: methodology
 description: Test methodology for cross-parameter and cross-endpoint pollution — discover when a parameter from Endpoint A influences behavior at Endpoint B, uncovering hidden coupling bugs invisible to single-endpoint testing
-depends_on: [http-parameter-pollution, business-logic]
+depends_on: [business-logic-mapper]
 ---
 
 # Parameter Cross-Pollution

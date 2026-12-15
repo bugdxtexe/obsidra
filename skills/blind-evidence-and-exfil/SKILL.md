@@ -3,7 +3,7 @@ name: blind-evidence-and-exfil
 category: methodology
 description: "Methodology for proving a blind injection when an endpoint returns no output: baseline timing, a differential sleep protocol and negative controls across command injection, SQL, template, XXE, SSRF and LDAP or XPath injection, then exfil over a DNS or HTTP out-of-band callback so a silent class becomes evidence."
 aliases: ["blind-injection", "blind-rce", "oob-exfiltration"]
-depends_on: [command-injection, ssrf]
+depends_on: []
 ---
 
 # Blind Evidence and Exfiltration

@@ -2,7 +2,7 @@
 name: voice-otp-bypass
 category: telecom
 description: Executable procedure to prove a voice-OTP or IVR verification gate is bypassable on a program-provided test line, covering IVR menu traversal, voicemail and call-forwarding interception, DTMF capture and replay, caller-ID and number-format checks, re-enrollment and fallback abuse, and the chain to account takeover.
-depends_on: [sms-verification, account-takeover]
+depends_on: [sms-verification]
 ---
 
 # Voice OTP / IVR bypass

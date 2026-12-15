@@ -3,7 +3,7 @@ name: fintech
 aliases: ["state-mutation-workflows"]
 category: archetypes
 description: "Executable fintech state-mutation procedure: value manipulation on transfer and payment flows, balance race conditions, unit conversion and rounding abuse, transaction replay, idempotency seams, verification gate bypass, multi-axis rate limits, negative amounts, actor substitution, signature canonicalization and parser differentials, with exact curl and python3 per test, decision tree, false positives, evidence bar, chain to impact and platform execution path."
-depends_on: [payment-ecommerce, card-funding-logic, business-logic, workflow-invariant-testing]
+depends_on: [business-logic-mapper, workflow-invariant-testing]
 ---
 
 # State-Mutation Workflow Testing (Fintech Archetype)

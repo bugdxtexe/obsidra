@@ -3,7 +3,7 @@ name: gaming-virtual-economy
 aliases: ["gaming-virtual-economy"]
 category: archetypes
 description: Gaming and virtual economy platform archetype — in-game currency manipulation, item duplication, marketplace arbitrage, matchmaking abuse, leaderboard manipulation, and anti-cheat bypass vectors
-depends_on: [business-logic, race-conditions]
+depends_on: [business-logic-mapper]
 ---
 
 # Gaming & Virtual Economy Platform Archetype

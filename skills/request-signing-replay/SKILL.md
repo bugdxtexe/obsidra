@@ -2,7 +2,7 @@
 name: request-signing-replay
 category: methodology
 description: Test APIs that sign requests (HMAC, AWS SigV4, nonce/timestamp, mTLS) for canonicalization gaps, replay, and tampering
-depends_on: [api-security, authentication-jwt]
+depends_on: []
 ---
 
 # Request Signing and Replay

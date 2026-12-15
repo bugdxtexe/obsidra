@@ -3,7 +3,7 @@ name: workflow-invariant-testing
 category: methodology
 aliases: []
 description: "Workflow and business logic testing that treats the target as a state machine with guards and side effects, derives each invariant, and falsifies it with the cheapest experiment: step skipping, replay, idempotency and ordering abuse, entitlement and tenancy per step, async settlement, proved by a server-side state delta and negative-control evidence."
-depends_on: [business-logic, business-logic-mapper, state-machine-traversal, race-conditions, authority-graph, coverage-and-stops]
+depends_on: [business-logic-mapper, state-machine-traversal, authority-graph, coverage-and-stops]
 ---
 
 # Workflow Invariant Testing

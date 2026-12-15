@@ -3,7 +3,7 @@ name: ecommerce-marketplace
 aliases: ["ecommerce-marketplace"]
 category: archetypes
 description: E-commerce and marketplace platform archetype — payment flow manipulation, cart/checkout abuse, inventory exhaustion, coupon/promo logic exploitation, order lifecycle manipulation, and seller/buyer fraud vectors
-depends_on: [business-logic, payment-ecommerce]
+depends_on: [business-logic-mapper]
 ---
 
 # E-Commerce & Marketplace Platform Archetype

@@ -2,7 +2,7 @@
 name: cloud-credential-path
 category: methodology
 description: "Executes the credential half of an SSRF finding on a cloud workload: which metadata path still exists today (AWS IMDSv1 against IMDSv2, GCP under the Metadata-Flavor header, Azure IMDS, ECS, EKS and CI identities), how the read becomes a credential and then a role, how far that role is walked with one bounded read, and what hop transcript, negative control and blocked verdict count as evidence."
-depends_on: [ssrf, cloud-identity-chain, ci-oidc-trust]
+depends_on: []
 ---
 
 # Cloud Credential Path

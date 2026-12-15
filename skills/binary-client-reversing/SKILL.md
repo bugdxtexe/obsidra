@@ -3,7 +3,7 @@ name: binary-client-reversing
 category: methodology
 description: "Binary-client reversing: triage a shipped binary in Go, Rust, .NET, JAR/WAR or Electron form in minutes with strings and binutils, recover endpoints, versions, secrets, flags and protocol facts, and record an honest stop verdict when HTTP surface mapping is cheaper."
 aliases: ["binary-triage", "go-binary-reversing", "rust-binary-reversing", "dotnet-assembly-triage", "desktop-client-reversing", "native-client-reversing"]
-depends_on: [decompilers, advisory-evaluation, source-secret-detection]
+depends_on: [decompilers, advisory-evaluation]
 ---
 
 # Binary Client Reversing
