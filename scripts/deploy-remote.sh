@@ -39,8 +39,9 @@ REMOTE_BAK="$REMOTE_DIR/obsidra.backup-$TS"
 echo "[*] copying to $SSH_HOST:$REMOTE_NEW"
 scp -q "$BIN" "$SSH_HOST:$REMOTE_NEW"
 
-echo "[*] backing up /app/obsidra -> $REMOTE_BAK, swapping binary, restarting $CONTAINER"
+echo "[*] backing up schema and /app/obsidra, swapping binary, restarting $CONTAINER"
 ssh -o ConnectTimeout=20 -o BatchMode=yes "$SSH_HOST" "set -e
+  docker compose -f $REMOTE_COMPOSE exec -T postgres pg_dump -U obsidra -d obsidra --schema-only > $REMOTE_DIR/schema-before-$TS.sql
   docker cp $CONTAINER:/app/obsidra $REMOTE_BAK
   docker cp $REMOTE_NEW $CONTAINER:/app/obsidra
   docker restart $CONTAINER >/dev/null
