@@ -145,6 +145,7 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolMobileReverse(),
 		s.ToolMobileUIObserve(),
 		s.ToolMobileUIAction(),
+		s.toolMobileVPN(),
 		s.toolRequestOperatorOTP(),
 		s.toolMobileSMSRead(),
 		s.toolDeclareDependencyScope(),

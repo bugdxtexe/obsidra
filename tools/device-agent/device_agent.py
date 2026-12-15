@@ -63,6 +63,12 @@ DEFAULT_PROXY_REVERSE_PORT = 9088
 PROXY_REVERSE_PORT_ENV = "OBSIDRA_MOBILE_PROXY_HOST_PORT"
 PROXY_RELAY_PORT_ENV = "OBSIDRA_MOBILE_PROXY_RELAY_PORT"
 PROXY_UPSTREAM_ENV = "OBSIDRA_MOBILE_PROXY_UPSTREAM"
+# Per-app VPN capture companion (BAIZ-TCP/EVENT) reverse target: device
+# 127.0.0.1:9090 -> this container's relay -> host-published Obsidra VPN relay.
+DEFAULT_VPN_RELAY_PORT = 9090
+VPN_RELAY_PORT_ENV = "OBSIDRA_MOBILE_VPN_RELAY_PORT"
+VPN_HOST_PORT_ENV = "OBSIDRA_MOBILE_VPN_HOST_PORT"
+VPN_UPSTREAM_ENV = "OBSIDRA_MOBILE_VPN_UPSTREAM"
 
 
 def _token_allowed(provided, expected):
@@ -300,6 +306,45 @@ def proxy_relay_config():
                     return ("127.0.0.1", listen_port, host, pp)
             except ValueError:
                 pass
+    return ("127.0.0.1", listen_port, _local_gateway_ip() or "172.17.0.1", host_port)
+
+
+def vpn_relay_config():
+    """Resolve the per-app VPN companion relay target -> host VPN relay.
+
+    The companion connects to 127.0.0.1:9090 on the device; `adb reverse
+    tcp:9090 tcp:9090` lands in THIS container (where the adb server runs), so
+    a relay here forwards to the Obsidra VPN relay published on the host docker
+    bridge (default gateway:9090). Env overrides mirror the proxy relay so
+    non-default deployments can align server and agent ports.
+    """
+    listen_port = DEFAULT_VPN_RELAY_PORT
+    raw = (os.environ.get(VPN_RELAY_PORT_ENV) or "").strip()
+    if raw:
+        try:
+            p = int(raw)
+            if 1 <= p <= 65535:
+                listen_port = p
+        except ValueError:
+            pass
+    host_port = DEFAULT_VPN_RELAY_PORT
+    raw_host = (os.environ.get(VPN_HOST_PORT_ENV) or "").strip()
+    if raw_host:
+        try:
+            p = int(raw_host)
+            if 1 <= p <= 65535:
+                host_port = p
+        except ValueError:
+            pass
+    upstream = (os.environ.get(VPN_UPSTREAM_ENV) or "").strip()
+    if upstream and ":" in upstream:
+        host, _, port = upstream.rpartition(":")
+        try:
+            pp = int(port)
+            if host and 1 <= pp <= 65535:
+                return ("127.0.0.1", listen_port, host, pp)
+        except ValueError:
+            pass
     return ("127.0.0.1", listen_port, _local_gateway_ip() or "172.17.0.1", host_port)
 
 
@@ -554,6 +599,7 @@ class Provisioner:
         self.xcrun = find_tool("xcrun", "XCODE_HOME", optional=True)
         self.vs_cli = self._find_vs_cli()
         self.proxy_relay = None
+        self.vpn_relay = None
         self.log = logger
         # Lock hierarchy (strict, deadlock-free):
         #   1. Per-device lock (self._device_lock(key)) is ALWAYS acquired OUTER, held across slow SSH/ADB/install I/O.
@@ -1442,6 +1488,12 @@ class Provisioner:
 
     def _cleanup_cloud_device_locked(self, serial, cleanup_package=""):
         # Non-destructive cleanup: reset proxy, clear reverse/forward ports, stop frida-server cleanly (`-x`, never `-f`!).
+        # Stop the companion's per-app VPN and one-shot UI driver before removing
+        # reverse rules; force-stop is safe here because the task is being released.
+        try:
+            self._run([self.adb, "-s", serial, "shell", "am", "force-stop", "com.baiz.capture"], timeout=10)
+        except Exception:
+            pass
         try:
             self._run([self.adb, "-s", serial, "shell", "settings", "put", "global", "http_proxy", ":0"], timeout=15)
         except Exception:
@@ -1464,6 +1516,7 @@ class Provisioner:
             self._run([self.adb, "-s", serial, "shell",
                        "rm -rf /data/local/tmp/frida-server /data/local/tmp/frida-server.gz "
                        "/data/local/tmp/obsidra_cacerts /data/local/tmp/obsidra_install.apk "
+                       "/data/local/tmp/obsidra_companion.apk "
                        "/data/local/tmp/*.0 2>/dev/null || true"], timeout=15)
         except Exception:
             pass
@@ -2285,6 +2338,7 @@ class Provisioner:
             "emulator_available": bool(self.emulator),
             "ios_simctl": bool(self.xcrun),
             "proxy_relay": self.proxy_relay.status() if self.proxy_relay else {"running": False},
+            "proxy_relay_vpn": self.vpn_relay.status() if self.vpn_relay else {"running": False},
         }
 
     def _foreground_package(self, serial):
@@ -2500,9 +2554,17 @@ def main():
         PROVISIONER.proxy_relay = ProxyRelay(listen_host, listen_port, up_host, up_port,
                                              lambda m: sys.stderr.write("device-agent: " + m + "\n"))
         PROVISIONER.proxy_relay.start()
+    # Second relay for the companion's VPN capture channel (9090 by default).
+    if (os.environ.get("OBSIDRA_MOBILE_VPN_RELAY") or "1").strip() not in ("0", "false", "off"):
+        listen_host, listen_port, up_host, up_port = vpn_relay_config()
+        PROVISIONER.vpn_relay = ProxyRelay(listen_host, listen_port, up_host, up_port,
+                                           lambda m: sys.stderr.write("device-agent: " + m + "\n"))
+        PROVISIONER.vpn_relay.start()
     atexit.register(PROVISIONER.shutdown_all_tunnels)
     if PROVISIONER.proxy_relay is not None:
         atexit.register(PROVISIONER.proxy_relay.stop)
+    if PROVISIONER.vpn_relay is not None:
+        atexit.register(PROVISIONER.vpn_relay.stop)
 
     def _handle_sig(signum, _frame):
         PROVISIONER.shutdown_all_tunnels()

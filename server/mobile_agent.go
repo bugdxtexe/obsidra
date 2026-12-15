@@ -50,7 +50,14 @@ Do this now:
    launch/open_url needs the latest snapshot_id; observe returns node rows whose 'id'
    you pass as 'node_id'; the driver does not snapshot-fingerprint-gate back/enter, so
    re-observe if the screen may have changed. Apps ignoring http_proxy are not
-   covered by VPN capture in this build — do not claim their traffic was captured.
+   covered by the proxy: use mobile_vpn action=start with serial + package after
+   bootstrap_mitm=true for HTTPS (or mobile_ensure_device(..., vpn_capture=true)).
+   If state=awaiting_consent approve the system VPN dialog (mobile_ui_observe/action
+   or device UI) and poll mobile_vpn action=status until ready. Plain HTTP is recorded;
+   TLS is MITM only when the system CA is installed and mode allows it, otherwise
+   opaque (not decrypted). The companion blocks QUIC/non-DNS UDP and IPv6 — an empty
+   traffic list is not proof of no API call; never claim traffic you did not record.
+   Stop with mobile_vpn action=stop or mobile_shutdown_device.
 4. For every confirmed issue, file a complete brief with
    add_task_hint(task_id=<the task header's id>, hint=<brief>) — vulnclass,
    severity, one-line name, real evidence and the exact reproduction. A hint is
@@ -77,6 +84,7 @@ var mobilePentestTools = []string{
 	"list_task_findings", "get_task_graph", "get_task_node_detail",
 	"mobile_deeplink_probe",
 	"mobile_reverse", "mobile_ui_observe", "mobile_ui_action",
+	"mobile_vpn",
 	"request_operator_otp", "mobile_sms_read",
 	"get_task_worker_trace", "list_task_worker_traces", "search_task_worker_traces",
 }
@@ -403,6 +411,7 @@ func (s *Server) seedMobilePentestAgent() {
 	s.upgradeMobilePentestAPI()
 	s.upgradeMobilePentestBiazP1()
 	s.upgradeMobilePentestReverseUI()
+	s.upgradeMobilePentestVPN()
 	const flag = "mobile_pentest_agent_seed_v1"
 	if v, _, _ := pg.GetSetting(flag); v == "true" {
 		return
@@ -515,6 +524,33 @@ func (s *Server) upgradeMobilePentestReverseUI() {
 				return
 			}
 			log.Printf("[mobile] upgraded the mobile-pentest prompt with reverse queue + UiRunner tools")
+		}
+	}
+	_ = pg.SetSetting(flag, "true")
+}
+
+// upgradeMobilePentestVPN teaches the already-seeded mobile agent about the
+// per-app VPN capture tool and its consent/caveats. Only the untouched default
+// (the version with mobile_reverse but not mobile_vpn) is rewritten; tool
+// binding is added by seedMobileAnalysisTools' mobile_vpn_tool_v1 flag.
+func (s *Server) upgradeMobilePentestVPN() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "mobile_pentest_vpn_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	pg := s.m.pg
+	if a, err := pg.GetAgentByKey(mobilePentestAgentKey); err == nil && a != nil {
+		if cur, err := pg.CurrentPrompt(a.ID); err == nil &&
+			strings.Contains(cur, "mobile_reverse") &&
+			!strings.Contains(cur, "mobile_vpn") {
+			if _, err := pg.SavePrompt(a.ID, agent.MobilePentestDefaultPrompt, "mobile lane: per-app VPN capture tool (companion VpnService over adb-reverse relay)", "system"); err != nil {
+				log.Printf("[mobile] upgrading the mobile-pentest prompt for VPN capture: %v", err)
+				return
+			}
+			log.Printf("[mobile] upgraded the mobile-pentest prompt with per-app VPN capture")
 		}
 	}
 	_ = pg.SetSetting(flag, "true")

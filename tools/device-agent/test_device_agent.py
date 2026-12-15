@@ -216,6 +216,14 @@ class TestDeviceAgentCloud(unittest.TestCase):
         with patch.dict(os.environ, {"OBSIDRA_MOBILE_PROXY_UPSTREAM": "10.0.0.5:9999",
                                      "OBSIDRA_MOBILE_PROXY_RELAY_PORT": "9011"}, clear=False):
             self.assertEqual(device_agent.proxy_relay_config(), ("127.0.0.1", 9011, "10.0.0.5", 9999))
+        with patch.dict(os.environ, {"OBSIDRA_MOBILE_VPN_UPSTREAM": "10.0.0.6:9091",
+                                     "OBSIDRA_MOBILE_VPN_RELAY_PORT": "9092"}, clear=False):
+            self.assertEqual(device_agent.vpn_relay_config(), ("127.0.0.1", 9092, "10.0.0.6", 9091))
+        with patch.dict(os.environ, {"OBSIDRA_MOBILE_VPN_UPSTREAM": "",
+                                     "OBSIDRA_MOBILE_VPN_RELAY_PORT": "",
+                                     "OBSIDRA_MOBILE_VPN_HOST_PORT": ""}, clear=False):
+            self.assertEqual(device_agent.vpn_relay_config()[0], "127.0.0.1")
+            self.assertEqual(device_agent.vpn_relay_config()[1], device_agent.DEFAULT_VPN_RELAY_PORT)
 
         # In-process echo server stands in for the Obsidra recorder.
         echo = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

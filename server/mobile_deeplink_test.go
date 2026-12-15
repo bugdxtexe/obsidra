@@ -95,7 +95,7 @@ func TestHostToolsProvidersIncludeMobileTools(t *testing.T) {
 	for _, tool := range tools {
 		names[tool.Name()] = true
 	}
-	for _, want := range []string{mobilePipelineToolName, mobileDoctorToolName, mobileDeeplinkProbeToolName, mobileReverseToolName, MobileUIObserveToolName, MobileUIActionToolName} {
+	for _, want := range []string{mobilePipelineToolName, mobileDoctorToolName, mobileDeeplinkProbeToolName, mobileReverseToolName, MobileUIObserveToolName, MobileUIActionToolName, mobileVPNToolName} {
 		if !names[want] {
 			t.Fatalf("hostTools() missing %q (would be dropped despite DB binding); got %v", want, names)
 		}

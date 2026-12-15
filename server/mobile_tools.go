@@ -286,7 +286,7 @@ func hostSharesOrgRootWithScope(candidate string, scopeSuffixes []string) bool {
 // wasting turns.
 func (s *Server) toolMobileDoctor() actool.CoreTool {
 	return roTool(mobileDoctorToolName,
-		"Check health of mobile pentest runtimes in one call: ADB server & connected Android devices/emulators, host device_agent (:8799) including registered cloud real devices (SSH->ADB pool), installed static/dynamic tools (apktool, jadx, frida, objection, aapt2, mcp-server-mobile), the recording-proxy reverse target (`capture`: device proxy 127.0.0.1:8788 -> host published port, default 9088), and exported Frida hook script paths/sha256 (`frida_hooks`). Returns recommended_runtime so you never waste turns probing dead device endpoints.",
+		"Check health of mobile pentest runtimes in one call: ADB server & connected Android devices/emulators, host device_agent (:8799) including registered cloud real devices (SSH->ADB pool), installed static/dynamic tools (apktool, jadx, frida, objection, aapt2, mcp-server-mobile), the recording-proxy reverse target (`capture`: device proxy 127.0.0.1:8788 -> host published port, default 9088, expected vs observed + device-agent relay), the per-app VPN relay (`vpn_capture`: relay/sessions + agent_reported.proxy_relay_vpn), companion/UiRunner availability, and exported Frida hook script paths/sha256 (`frida_hooks`). Returns recommended_runtime so you never waste turns probing dead device endpoints.",
 		objSchema(map[string]any{}),
 		func(ctx context.Context, _ json.RawMessage) (actool.Result, error) {
 			status := s.checkMobileDoctor(ctx)
@@ -409,7 +409,7 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 	// Surface the device-agent's own relay/health fields (/health.proxy_relay)
 	// instead of dropping them: the capture diagnosis references relay state and
 	// agents cannot probe :8799 directly under the platform self-probe guard.
-	for _, key := range []string{"proxy_relay", "cloud_online_count"} {
+	for _, key := range []string{"proxy_relay", "proxy_relay_vpn", "cloud_online_count"} {
 		if v, ok := agentHealth[key]; ok {
 			agentSummary[key] = v
 		}
@@ -448,6 +448,11 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 		"snapshot_ttl_seconds": 60,
 		"note":                 "one-shot UiAutomation driver; no AccessibilityService setup; action requires latest snapshot_id and a unique request_id; uncertain outcomes must be re-observed, never replayed.",
 	}
+	vpnCapture := s.mobileVPNRelayStatus()
+	if v, ok := agentHealth["proxy_relay_vpn"]; ok {
+		vpnCapture["agent_reported"] = v
+	}
+	vpnCapture["note"] = "relay running/listen + sessions; per-app VPN capture via mobile_vpn (companion VpnService). agent_reported is device-agent /health.proxy_relay_vpn. A running relay alone is not proof of traffic; start a session with mobile_vpn and check traffic_get/traffic_search."
 	return map[string]any{
 		"recommended_runtime": recommended,
 		"device_preference":   pref,
@@ -462,6 +467,7 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 		"companion":           companion,
 		"reverse":             reverse,
 		"ui_runner":           uiRunner,
+		"vpn_capture":         vpnCapture,
 		"mobile_mcp_notes":    "In legacy robot mode, click/tap tools require integer x,y coordinates from mobile_list_elements_on_screen (do not pass element ref). On cloud devices proxy is auto-routed via adb reverse to 127.0.0.1:8788 (never use 10.0.2.2), and Frida connects from the container via `frida -H host.docker.internal:<port>`.",
 		"frida_server_cached": fridaCached,
 		"frida_hooks":         s.mobileFridaHooksBlock(),
@@ -823,7 +829,7 @@ func (s *Server) seedMobileAnalysisTools() {
 	}
 	pg := s.m.pg
 	agents := json.RawMessage(`["worker","mobile_pentest"]`)
-	for _, tool := range []actool.CoreTool{s.toolMobilePipeline(), s.toolMobileDoctor(), s.toolRequestOperatorOTP(), s.toolMobileSMSRead(), s.toolMobileDeeplinkProbe(), s.toolMobileReverse(), s.ToolMobileUIObserve(), s.ToolMobileUIAction()} {
+	for _, tool := range []actool.CoreTool{s.toolMobilePipeline(), s.toolMobileDoctor(), s.toolRequestOperatorOTP(), s.toolMobileSMSRead(), s.toolMobileDeeplinkProbe(), s.toolMobileReverse(), s.ToolMobileUIObserve(), s.ToolMobileUIAction(), s.toolMobileVPN()} {
 		schema, _ := json.Marshal(tool.InputSchema())
 		if err := pg.SeedTool(tool.Name(), tool.Description(), schema, agents); err != nil {
 			continue
@@ -865,6 +871,17 @@ func (s *Server) seedMobileAnalysisTools() {
 			}
 		}
 		_ = pg.SetSetting(reverseUIFlag, "true")
+	}
+	// Per-app VPN capture tool (companion VpnService over the relay). Separate
+	// one-shot binding because mobile_reverse_ui_tools_v1 already ran.
+	const vpnFlag = "mobile_vpn_tool_v1"
+	if v, _, _ := pg.GetSetting(vpnFlag); v != "true" {
+		for _, key := range []string{"worker", mobilePentestAgentKey} {
+			if err := pg.AddAgentToToolBinding(key, []string{mobileVPNToolName}); err != nil {
+				log.Printf("[mobile] binding mobile_vpn to %s: %v", key, err)
+			}
+		}
+		_ = pg.SetSetting(vpnFlag, "true")
 	}
 }
 

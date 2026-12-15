@@ -1036,6 +1036,10 @@ func (m *Manager) Close() error {
 	// Stop hosted reverse jobs first: their workers are detached from tool calls
 	// and a JVM/goroutine must not write cache or job manifests after shutdown.
 	closeMobileReverseQueueForDir(m.dir)
+	// Stop the per-app VPN relay before closing the recorder/database: its
+	// connections forward through the recorder proxy and would otherwise race
+	// the traffic store closing.
+	closeMobileVPNRuntimeForDir(m.dir)
 	// Stop enrichment first: its workers probe through the recording proxy and
 	// write to the database, and Close waits for in-flight probes, so nothing
 	// writes assets after the traffic store and PostgreSQL are closed.

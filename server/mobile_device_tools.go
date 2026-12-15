@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -34,6 +35,9 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 			"region":          strParam("optional: preferred region/country from the fleet (e.g. HK, VN, KR, GB)"),
 			"bootstrap_mitm":  map[string]any{"type": "boolean", "description": "optional (default false): root + install Obsidra's CA into the Android SYSTEM trust store. Needed only for HTTPS inspection of apps that do not trust user CAs (targetSdk >= 24). Rooting trips root/tamper detection in hardened apps, so request it deliberately; proxy-only capture already covers cleartext APIs."},
 			"bootstrap_frida": map[string]any{"type": "boolean", "description": "optional (default false): install a version-matched, hash-verified frida-server under a private per-device dir on a random device port, forward it to host.docker.internal:<port>, and report version/sha256/dir. Requires root and leaves detectable artifacts; enable only for instrumentation/pinning work."},
+			"vpn_capture":     map[string]any{"type": "boolean", "description": "optional (default false): after provisioning, start per-app VPN capture for the target package through the embedded companion (captures apps that ignore http_proxy). Requires traffic capture on; use bootstrap_mitm=true for HTTPS plaintext. Equivalent to calling mobile_vpn action=start."},
+			"vpn_mode":        map[string]any{"type": "string", "enum": []string{"auto", "mitm", "opaque"}, "description": "optional TLS mode for vpn_capture (default auto: MITM if system CA is installed, else opaque tunnel)"},
+			"vpn_network":     map[string]any{"type": "boolean", "description": "optional DNS passthrough for vpn_capture (default true): allows UDP/53 to the active DNS resolver; false blocks all UDP/DNS"},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -45,6 +49,9 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 				Region         string `json:"region"`
 				BootstrapMITM  *bool  `json:"bootstrap_mitm"`
 				BootstrapFrida *bool  `json:"bootstrap_frida"`
+				VPNCapture     *bool  `json:"vpn_capture"`
+				VPNMode        string `json:"vpn_mode"`
+				VPNNetwork     *bool  `json:"vpn_network"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("invalid input"), nil
@@ -107,6 +114,22 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 				if hooks := s.mobileFridaHooksBlock(); hooks["available"] == true {
 					if dir, ok := hooks["dir"].(string); ok && dir != "" {
 						msg += fmt.Sprintf("\nFrida hook scripts exported at %s (network-observer.js passive; okhttp-unpin.js / trustmanager-unpin.js active); paths + sha256 are in mobile_doctor.frida_hooks.\n", dir)
+					}
+				}
+			}
+			if a.VPNCapture != nil && *a.VPNCapture {
+				if !regexp.MustCompile("^" + mobileVPNPackageRe + "$").MatchString(pkg) {
+					msg += "\nVPN capture requested but the target package is unknown; call mobile_vpn action=start with serial=" + dev.Serial + " and the authorized package."
+				} else {
+					net := true
+					if a.VPNNetwork != nil {
+						net = *a.VPNNetwork
+					}
+					st, verr := s.startMobileVPN(ctx, dev.Serial, pkg, mobileVPNStartOptions{Mode: a.VPNMode, Network: &net, TaskID: taskID})
+					if verr != nil {
+						msg += "\nVPN capture could not start: " + verr.Error() + " (device remains ready; fix the cause and call mobile_vpn action=start)."
+					} else {
+						msg += "\n" + formatMobileVPNStartMessage(st)
 					}
 				}
 			}
@@ -238,6 +261,10 @@ func (s *Server) toolMobileShutdownDevice() actool.CoreTool {
 					taskID = strconv.FormatInt(tid, 10)
 				}
 			}
+			// Stop any companion VPN before releasing the device; the device-agent
+			// cleanup also force-stops the companion, but stopping here waits for
+			// the token-checked ConfigActivity stop and removes the reverse rule.
+			s.stopMobileVPNForSerial(ctx, serial)
 			relResp, err := s.releaseMobileDeviceWithDetails(ctx, serial, taskID, strings.TrimSpace(a.CleanupPackage))
 			if err != nil {
 				return actool.Errorf("releasing the device: " + err.Error()), nil
