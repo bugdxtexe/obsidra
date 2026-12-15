@@ -8,6 +8,12 @@ AGPL-3.0; attribution is recorded in `NOTICE`,
 This is the second P1 batch after `40b3798`. It closes four of the remaining
 P1 items and fixes a registration bug found while wiring the new tools.
 
+**Follow-up:** the remaining P1-5 per-app VPN capture capability landed after
+this batch in commits `bf42f81` and `78506ca`; see
+`docs/biaz-vpn-capture.md` for the relay/lifecycle, live verification and
+caveats. Statements in this document that VPN capture is not enabled describe
+the batch-2 snapshot (`7754586`), not the current build.
+
 ## 0. Registration bug found and fixed
 
 `mobile_deeplink_probe` (added in `40b3798`) was seeded and bound in the DB but
@@ -16,8 +22,9 @@ callable when returned by that provider, so ToolAugment dropped it even though
 the DB binding existed. Added to `server/orchestration.go` and covered by
 `TestHostToolsProvidersIncludeMobileTools` (`server/mobile_deeplink_test.go`)
 which asserts `mobile_pipeline`, `mobile_doctor`, `mobile_deeplink_probe`,
-`mobile_reverse`, `mobile_ui_observe`, and `mobile_ui_action` are all returned
-by `hostTools()`. New tools are registered in the same provider list.
+`mobile_reverse`, `mobile_ui_observe`, `mobile_ui_action`, and (since `bf42f81`)
+`mobile_vpn` are all returned by `hostTools()`. New tools are registered in the
+same provider list.
 
 ## 1. Hosted reverse queue (P1-7)
 
