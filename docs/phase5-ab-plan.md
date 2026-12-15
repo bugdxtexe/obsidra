@@ -31,6 +31,12 @@ after task 81 reaches a terminal state and the baseline driver has exited.
    relevant to A/B (Dreamer, traffic capture, insight config, triager
    trigger), and a schema/list of tables `finding_cold_reviews`,
    `finding_receipts`, `working_controls`.
+   Also record the live skill tree (`/home/research/obsidra/skills` is a bind
+   mount, currently 167 dirs including an extra `scopesentry`; 166 match the
+   repo's kept corpus, and live files still carry old `depends_on` metadata).
+   **Do not sync skills during deploy**: the repo's `b7f5185` prune is
+   metadata-only for the build audit; keeping the live skill corpus identical
+   keeps the A/B factor on the binary (skill content unchanged from baseline).
 4. Build the release from the committed tree (`ff55879` or later), including
    frontend assets:
    `./build.sh --target linux/amd64`
