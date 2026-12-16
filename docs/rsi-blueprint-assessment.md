@@ -368,10 +368,28 @@ implemented through Task 7; docs (Task 8) committed with it:
 | 6 Capability snapshot | `222c808` | read-only aggregate + Brier/binned calibration + insert/list |
 | 7 HTTP surfaces | `fc9a4e9` | five `/api/rsi/*` endpoints, bounded JSON, 400/404/503 mapping; no consumers |
 
-Verified locally with scratch Postgres: full targeted `db`/`server`/`agent`
-tests for hypotheses, lessons/retests, skill routing, and RSI pass; `go build ./...`
-clean. Known environmental failure unrelated to this slice:
-`TestSetFindingTriageAndReadinessToolEndToEndLivePG` fails identically on the
-baseline commit `c0d1109` because cold review calls a real LLM profile with an
-invalid API key (401) in the local DB. Not yet deployed; next slices S2–S5 and
-the boundary hardening items in §4/G8–G9 remain.
+Verified locally with scratch Postgres: targeted `db`/`server`/`agent` tests
+for hypotheses, lessons/retests, skill routing, and RSI pass; the full `db`
+package passes on rerun (163.5s); `go build ./...` clean; `guard`/`intercept`
+pass. `server` has two environment-only failures in the local DB
+(`TestSetFindingTriageAndReadinessToolEndToEndLivePG`,
+`TestAcceptedFindingBecomesEscalationCandidate`) caused by cold review calling
+a real LLM profile with an invalid API key (401); the first was verified to fail
+identically on baseline `c0d1109`.
+
+**Deployed + live verified (2026-12-16):** panel binary `f88402d`
+(sha256 `7bfbc6a782441f80`), schema migrated to 61, both RSI tables present.
+`POST /api/rsi/capability/snapshot` (30d) stored snapshot `id=1`
+(`generated_by=baseline-2026-12-16`) returning the live baseline above plus
+calibration: **scored 171, Brier 0.34155**, bins
+`0.8-1.0: n=56, mean_conf 0.9198, outcome_rate 0.0536` (all other bins outcome
+0), `lessons_created=35`, `lesson_usage={}`, `skill_calls=357`,
+`llm_calls=208347, cost_usd=175.42643`. Candidate smoke covered
+create → duplicate-dedupe → `benchmarked` → illegal `promoted` (400) →
+`rejected`, missing-hypothesis (400), missing-id (404), list filter; smoke row
+deleted afterward (`candidates_left=0`). CI run `49782517763` for `f88402d`:
+`pg=success`, `go=success`, `guard=success`, `web=success`; the remaining
+`traffic-windows` job failure (pre-existing `wal_space.go` syscall.Statfs_t)
+is fixed in `0d79a05`.
+
+Next slices S2–S5 and the boundary hardening items in §4/G8–G9 remain.
