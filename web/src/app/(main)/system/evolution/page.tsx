@@ -29,6 +29,19 @@ interface DashboardView {
   counts?: Record<string, number>;
 }
 
+interface PanelData {
+  candidates: Record<string, unknown>[];
+  evaluations: Record<string, unknown>[];
+  targets: Record<string, unknown>[];
+  rollbacks: Record<string, unknown>[];
+  blindspots: Record<string, unknown>[];
+  lessons: Record<string, unknown>[];
+  skills: Record<string, unknown>[];
+  riskCounts: Record<string, number>;
+  riskAdvisory: boolean;
+  snapshots: Record<string, unknown>[];
+}
+
 function kpiKind(kpi: KpiView | null | undefined): MetricState {
   if (!kpi) return "legacy";
   if (kpi.status === "insufficient_data") return "insufficient";
@@ -88,6 +101,19 @@ export default function EvolutionCenterPage() {
   const [busy, setBusy] = React.useState(false);
   const [message, setMessage] = React.useState("");
   const [proposals, setProposals] = React.useState<Record<string, unknown>[]>([]);
+  const [panelNote, setPanelNote] = React.useState("");
+  const [panels, setPanels] = React.useState<PanelData>({
+    candidates: [],
+    evaluations: [],
+    targets: [],
+    rollbacks: [],
+    blindspots: [],
+    lessons: [],
+    skills: [],
+    riskCounts: {},
+    riskAdvisory: true,
+    snapshots: [],
+  });
 
   // Operator action forms (T122).
   const [criticMode, setCriticMode] = React.useState("shadow");
@@ -119,16 +145,53 @@ export default function EvolutionCenterPage() {
   const [ruleMaxDrop, setRuleMaxDrop] = React.useState("0.2");
   const [ruleEnabled, setRuleEnabled] = React.useState(false);
 
+  const loadPanels = React.useCallback(async () => {
+    const failures: string[] = [];
+    const safe = async <T,>(name: string, p: Promise<T>, fallback: T): Promise<T> => {
+      try {
+        return await p;
+      } catch {
+        failures.push(name);
+        return fallback;
+      }
+    };
+    const [c, e, t, r, b, l, sk, rt, snaps] = await Promise.all([
+      safe("candidates", api.rsiOps.candidates(), { candidates: [] }),
+      safe("evaluations", api.rsiOps.evaluations(), { evaluations: [] }),
+      safe("targets", api.rsiOps.targets(), { targets: [] }),
+      safe("rollbacks", api.rsiOps.rollbacks(), { rollbacks: [] }),
+      safe("blindspots", api.rsiOps.blindspots(), { blindspots: [] }),
+      safe("lessons", api.rsiOps.lessons(), { lessons: [] }),
+      safe("skill effectiveness", api.rsiOps.skillEffectiveness(), { skills: [] }),
+      safe("risk tiers", api.rsiOps.riskTiers(), { tiers: [], counts: {}, advisory_only: true }),
+      safe("capability snapshots", api.rsiOps.capabilitySnapshots(), { snapshots: [] }),
+    ]);
+    setPanels({
+      candidates: c.candidates || [],
+      evaluations: e.evaluations || [],
+      targets: t.targets || [],
+      rollbacks: r.rollbacks || [],
+      blindspots: b.blindspots || [],
+      lessons: l.lessons || [],
+      skills: sk.skills || [],
+      riskCounts: rt.counts || {},
+      riskAdvisory: rt.advisory_only !== false,
+      snapshots: snaps.snapshots || [],
+    });
+    setPanelNote(failures.length ? `Some panels unavailable: ${failures.join(", ")}` : "");
+  }, []);
+
   const load = React.useCallback(async () => {
     setError("");
     try {
       const raw = (await api.rsiOps.dashboard()) as unknown as DashboardView;
       setData(raw);
+      await loadPanels();
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load Evolution Center");
       setData(null);
     }
-  }, []);
+  }, [loadPanels]);
 
   React.useEffect(() => {
     void load();
@@ -847,6 +910,132 @@ export default function EvolutionCenterPage() {
               )}
             </div>
           </section>
+
+          <section className="grid gap-4 md:grid-cols-2">
+            <div className="rounded border p-3">
+              <h2 className="mb-2 text-sm font-semibold">Risk tiers (advisory only)</h2>
+              {panels.riskAdvisory && (
+                <div className="text-muted-foreground mb-1 text-xs">
+                  Advisory projection; never changes scope, egress or proof gates.
+                </div>
+              )}
+              <div className="flex flex-wrap gap-2 text-xs">
+                {["R0", "R1", "R2", "R3", "R4", "unclassified"].map((tier) => (
+                  <span key={tier} className="rounded border px-2 py-0.5">
+                    {tier}: {panels.riskCounts[tier] ?? 0}
+                  </span>
+                ))}
+              </div>
+            </div>
+            <div className="rounded border p-3">
+              <h2 className="mb-2 text-sm font-semibold">Capability history ({panels.snapshots.length})</h2>
+              {panels.snapshots.map((s, i) => {
+                const metrics = (s.metrics && typeof s.metrics === "object" ? s.metrics : {}) as Record<
+                  string,
+                  unknown
+                >;
+                const risk = (metrics.findings_by_risk_tier || {}) as Record<string, unknown>;
+                return (
+                  <div key={String(s.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                    #{integer(s.id)} · {text(s.window_key, "—")} · findings {integer(metrics.findings_created)} · tasks{" "}
+                    {integer(metrics.tasks_created)} · risk{" "}
+                    {Object.keys(risk).length
+                      ? Object.entries(risk)
+                          .map(([k, v]) => `${k}:${v}`)
+                          .join(" ")
+                      : "—"}
+                  </div>
+                );
+              })}
+              {panels.snapshots.length === 0 && (
+                <div className="text-muted-foreground text-xs">No snapshots yet (empty or unavailable).</div>
+              )}
+            </div>
+            <div className="rounded border p-3">
+              <h2 className="mb-2 text-sm font-semibold">Candidate registry ({panels.candidates.length})</h2>
+              {panels.candidates.slice(0, 10).map((c, i) => (
+                <div key={String(c.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                  #{integer(c.id)} · {text(c.title, "untitled")} · {text(c.status, "proposed")} · {text(c.target, "—")}
+                </div>
+              ))}
+              {panels.candidates.length === 0 && (
+                <div className="text-muted-foreground text-xs">No candidates (empty or unavailable).</div>
+              )}
+            </div>
+            <div className="rounded border p-3">
+              <h2 className="mb-2 text-sm font-semibold">Shadow evaluations ({panels.evaluations.length})</h2>
+              {panels.evaluations.slice(0, 10).map((e, i) => (
+                <div key={String(e.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                  #{integer(e.id)} · candidate {integer(e.candidate_id)} · {text(e.status, "—")} ·{" "}
+                  {text(e.verdict, "—")}
+                </div>
+              ))}
+              {panels.evaluations.length === 0 && (
+                <div className="text-muted-foreground text-xs">No evaluations (empty or unavailable).</div>
+              )}
+            </div>
+            <div className="rounded border p-3">
+              <h2 className="mb-2 text-sm font-semibold">Strategy targets ({panels.targets.length})</h2>
+              {panels.targets.slice(0, 10).map((t, i) => (
+                <div key={String(t.target ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                  {text(t.target, "—")} · active {text(t.active_version, "builtin")} · previous{" "}
+                  {text(t.previous_version, "builtin")}
+                </div>
+              ))}
+              {panels.targets.length === 0 && (
+                <div className="text-muted-foreground text-xs">No targets (empty or unavailable).</div>
+              )}
+            </div>
+            <div className="rounded border p-3">
+              <h2 className="mb-2 text-sm font-semibold">Rollbacks ({panels.rollbacks.length})</h2>
+              {panels.rollbacks.slice(0, 10).map((r, i) => (
+                <div key={String(r.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                  #{integer(r.id)} · {text(r.target, "—")} · {text(r.status, "—")} · {text(r.trigger, "manual")} ·{" "}
+                  {text(r.reason)}
+                </div>
+              ))}
+              {panels.rollbacks.length === 0 && (
+                <div className="text-muted-foreground text-xs">No rollbacks (empty or unavailable).</div>
+              )}
+            </div>
+            <div className="rounded border p-3">
+              <h2 className="mb-2 text-sm font-semibold">Blindspots ({panels.blindspots.length})</h2>
+              {panels.blindspots.slice(0, 10).map((b, i) => (
+                <div key={String(b.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                  #{integer(b.id)} · {text(b.category, "gap")} · {text(b.summary || b.signature, "")} ·{" "}
+                  {text(b.status, "open")} · x{integer(b.occurrences, 1)}
+                </div>
+              ))}
+              {panels.blindspots.length === 0 && (
+                <div className="text-muted-foreground text-xs">No blindspots (empty or unavailable).</div>
+              )}
+            </div>
+            <div className="rounded border p-3">
+              <h2 className="mb-2 text-sm font-semibold">Lessons ({panels.lessons.length})</h2>
+              {panels.lessons.slice(0, 10).map((l, i) => (
+                <div key={String(l.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                  #{integer(l.id)} · {text(l.kind, "—")} · {text(l.status, "candidate")} · {text(l.cue || l.action, "")}
+                </div>
+              ))}
+              {panels.lessons.length === 0 && (
+                <div className="text-muted-foreground text-xs">No lessons (empty or unavailable).</div>
+              )}
+            </div>
+            <div className="rounded border p-3">
+              <h2 className="mb-2 text-sm font-semibold">Skill effectiveness ({panels.skills.length})</h2>
+              {panels.skills.slice(0, 10).map((sk, i) => (
+                <div key={String(sk.skill ?? sk.slug ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                  {text(sk.skill || sk.name || sk.slug || sk.agent_key, "—")} ·{" "}
+                  {text(sk.selected ?? sk.runs ?? sk.calls ?? sk.decisions, "")}
+                  {sk.effectiveness !== undefined ? ` · effect ${text(sk.effectiveness)}` : ""}
+                </div>
+              ))}
+              {panels.skills.length === 0 && (
+                <div className="text-muted-foreground text-xs">No skill data (empty or unavailable).</div>
+              )}
+            </div>
+          </section>
+          {panelNote && <div className="text-muted-foreground text-xs">{panelNote}</div>}
         </>
       )}
     </div>

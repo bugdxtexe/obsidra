@@ -2244,5 +2244,18 @@ export const api = {
       ),
     memoryProposalAction: (id: number, action: "approve" | "reject" | "withdraw", reason: string) =>
       post<Record<string, unknown>>(`/rsi/memory/proposals/${id}/${action}`, { reason }),
+    // Read-only panel feeds (T121).
+    candidates: () => get<{ candidates: Record<string, unknown>[] }>("/rsi/candidates"),
+    evaluations: () => get<{ evaluations: Record<string, unknown>[] }>("/rsi/evaluations?limit=10"),
+    targets: () => get<{ targets: Record<string, unknown>[] }>("/rsi/targets"),
+    rollbacks: () => get<{ rollbacks: Record<string, unknown>[] }>("/rsi/rollbacks?limit=10"),
+    blindspots: () => get<{ blindspots: Record<string, unknown>[] }>("/rsi/blindspots?limit=10"),
+    lessons: () => get<{ lessons: Record<string, unknown>[] }>("/rsi/lessons?limit=10"),
+    skillEffectiveness: () => get<{ skills: Record<string, unknown>[] }>("/rsi/skills/effectiveness?limit=10"),
+    riskTiers: () =>
+      get<{ tiers: Record<string, unknown>[]; counts: Record<string, number>; advisory_only: boolean }>(
+        "/rsi/risk-tiers",
+      ),
+    capabilitySnapshots: () => get<{ snapshots: Record<string, unknown>[] }>("/rsi/capability/snapshots?limit=10"),
   },
 };

@@ -76,3 +76,7 @@ Status: **Slice 7 (US7) implemented (backend + minimal console)** — schema v69
 ### Evolution Center console (T121/T122)
 
 `/system/evolution` renders KPI cards, capability snapshots, firing alerts, schedules, alert rules, recent audit and automation pause state, and wires operator actions through the authenticated API client (`web/src/lib/api.ts` `rsiOps`): pause/resume, manual snapshot, alert retry/resolve, schedule create/run/toggle/delete, alert-rule create/toggle/delete, candidate promotion (candidate id + completed evaluation id + note), target rollback, pending memory proposal load with approve/reject/withdraw, risk-tier classification, and critic mode/challenge forms. Every action has loading/disabled state and surfaces API errors in-page; no secrets or raw provider payloads are rendered. Full candidate/lesson detail panels and browser automation tests remain follow-ups (T121/T123).
+
+#### Read-only panels (round 7)
+
+The console also renders advisory read-only panels: risk-tier counts, capability history with `findings_by_risk_tier`, candidate registry, shadow evaluations, strategy targets, rollbacks, blindspots, lessons and skill effectiveness. Each panel degrades independently (partial data shows an "unavailable" note; empty states are explicit); no panel alters scope/egress or proof gates.
