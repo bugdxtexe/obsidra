@@ -81,6 +81,7 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			"self_only_state":       map[string]any{"type": "boolean", "description": "set true when impact only modifies attacker's own state with no proven downstream trust consumer (blocks accepted)"},
 			"session_swap":          map[string]any{"type": "boolean", "description": "set true for login CSRF / attacker-account session swap without proven High+ victim impact"},
 			"escalation_hypothesis": strParam("accepted only: one concrete higher-impact chain hypothesis for the planner; required for critical findings to be escalation candidates"),
+			"risk_tier":             map[string]any{"type": "string", "enum": []string{"R0", "R1", "R2", "R3", "R4"}, "description": "optional advisory R0-R4 risk-tier classification applied with this verdict (audited; never changes scope/egress gates)"},
 		}, "finding_id", "status", "reason"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -97,6 +98,7 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 				SelfOnlyState        bool                    `json:"self_only_state"`
 				SessionSwap          bool                    `json:"session_swap"`
 				EscalationHypothesis string                  `json:"escalation_hypothesis"`
+				RiskTier             string                  `json:"risk_tier"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("invalid input"), nil
@@ -108,6 +110,10 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			reason := strings.TrimSpace(a.Reason)
 			if reason == "" {
 				return actool.Errorf("reason is required"), nil
+			}
+			riskTier := strings.ToUpper(strings.TrimSpace(a.RiskTier))
+			if riskTier != "" && !db.ValidRiskTier(riskTier) {
+				return actool.Errorf("risk_tier must be R0, R1, R2, R3 or R4"), nil
 			}
 			var status string
 			var readinessWarnings []string
@@ -199,6 +205,13 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			}
 			if _, err := s.m.pg.SetFindingTriageWithEvidence(f.ID, status, reason, a.MissingEvidence, "triager", a.DuplicateOf); err != nil {
 				return actool.Errorf(err.Error()), nil
+			}
+			// T098: optional advisory risk-tier classification applied with the
+			// verdict (audited, advisory-only; never affects scope/egress gates).
+			if riskTier != "" {
+				if _, _, rerr := s.m.pg.SetFindingRiskTier(ctx, f.ID, riskTier, "set_finding_triage: "+reason, "triager"); rerr != nil {
+					return actool.Errorf("triage saved but risk_tier classification failed: " + rerr.Error()), nil
+				}
 			}
 			if a.Status == "needs_evidence" {
 				s.notifyTaskNeedsEvidence(ctx, f, reason, a.MissingEvidence)

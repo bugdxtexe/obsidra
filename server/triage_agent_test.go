@@ -145,3 +145,32 @@ func TestReportFindingWaitsForTriagerInsteadOfQuarantining(t *testing.T) {
 		t.Fatalf("triage-mode finding status = %q, want pending (legacy gate must not decide)", row.Status)
 	}
 }
+
+// T098: optional risk_tier on set_finding_triage classifies the finding in the
+// shared advisory projection; invalid tiers are refused before any write.
+func TestSetFindingTriageOptionalRiskTier(t *testing.T) {
+	s, f, _ := trafficEvidenceServer(t)
+	ctx := context.Background()
+	tool := s.toolSetFindingTriage()
+	// Invalid tier refused before triage write.
+	workflowCall(t, ctx, tool, map[string]any{
+		"finding_id": f.FindingID, "status": "needs_review", "reason": "needs look", "risk_tier": "R9",
+	}, true)
+	row, err := s.m.pg.GetFinding(f.FindingID)
+	tier, terr := s.m.pg.FindingRiskTier(ctx, f.FindingID)
+	if err != nil || terr != nil || row.Status == "needs_review" || tier != "" {
+		t.Fatalf("invalid risk_tier wrote state: %+v tier=%q terr=%v err=%v", row, tier, terr, err)
+	}
+	// Valid tier applied with the verdict.
+	workflowCall(t, ctx, tool, map[string]any{
+		"finding_id": f.FindingID, "status": "needs_review", "reason": "needs look", "risk_tier": "R3",
+	}, false)
+	row, err = s.m.pg.GetFinding(f.FindingID)
+	tier, terr = s.m.pg.FindingRiskTier(ctx, f.FindingID)
+	if err != nil || terr != nil || tier != "R3" {
+		t.Fatalf("triage risk_tier = %q terr=%v err=%v", tier, terr, err)
+	}
+	if row.Status != "needs_review" {
+		t.Fatalf("triage status = %q, want needs_review", row.Status)
+	}
+}

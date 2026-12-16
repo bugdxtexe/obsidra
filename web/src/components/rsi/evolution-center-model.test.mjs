@@ -93,3 +93,22 @@ test("dashboard mapping preserves honest empty/error/partial states", () => {
   assert.equal(actions.find((a) => a.id === "pause").label, "Resume automation");
   assert.equal(actions.find((a) => a.id === "retry-alert").enabled, true);
 });
+
+// T130: console mapping/action descriptors only carry allowlisted dashboard fields;
+// a sentinel placed in environment/unused payload fields never appears in mapped
+// console output.
+test("console mapping does not echo an environment sentinel", () => {
+  const sentinel = "SENTINEL_CONSOLE_SECRET_9b2e";
+  process.env.OBSIDRA_RSI_TEST_SENTINEL = sentinel;
+  const mapped = mapDashboard({
+    generated_at: "2026-12-17T00:00:00Z",
+    automation: { paused: false, dreamer_mode: "off", critic_mode: "shadow" },
+    kpis: [{ metric_key: "cost_per_verified_finding", status: "ok", value: 1.25 }],
+    snapshots: [{ id: 1, window_key: "2026-12-17", metrics: { findings_created: 2 } }],
+    counts: { snapshots: 1 },
+  });
+  const actions = actionDescriptors(mapped);
+  const serialized = JSON.stringify({ mapped, actions });
+  assert.equal(serialized.includes(sentinel), false);
+  delete process.env.OBSIDRA_RSI_TEST_SENTINEL;
+});

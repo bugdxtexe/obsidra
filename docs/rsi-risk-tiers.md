@@ -32,3 +32,7 @@ Findings also gain `cold_accepted_evidence_version`, `cold_accepted_packet_hash`
 ## Capability snapshot projection
 
 Capability snapshots include an additive `findings_by_risk_tier` map (window findings grouped by stored tier; unstored tiers count as `unclassified`), so capability history shows the advisory distribution without changing finding/scope semantics. `GET /api/rsi/risk-tiers` returns canonical R0–R4 definitions and current counts; finding list/detail/export DTOs carry `risk_tier`. Coverage/prioritization projections and optional triage-tool `risk_tier` remain follow-ups (`tasks.md` T098).
+
+## Triage-tool classification
+
+`set_finding_triage` accepts an optional `risk_tier` (`R0`–`R4`). The tier is validated before any write (invalid tiers are refused with no triage change) and applied with the verdict as an audited `SetFindingRiskTier` call; it remains advisory metadata and never affects scope/egress/proof gates. Coverage/prioritization read-surface projections remain the only T098 follow-ups.
