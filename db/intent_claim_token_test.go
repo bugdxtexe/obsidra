@@ -12,8 +12,8 @@ import (
 // in schema.sql (CREATE TABLE + idempotent ALTER for pre-existing tables),
 // and schemaVersion was bumped 53 -> 54 (later bumped to 55 by the dreamer port).
 func TestSchemaV54UnclaimTokenContract(t *testing.T) {
-	if schemaVersion != 60 {
-		t.Fatalf("schemaVersion = %d, want 60 (54 unclaim_token + 55 dreamer memory + 56 chat bridges + 57 dreamer enabled-by-default + 58 dreamer lease gates + 59 working_controls + hint TTL + 60 evidence_hint_node_id + task_guard_policy)", schemaVersion)
+	if schemaVersion != 61 {
+		t.Fatalf("schemaVersion = %d, want 61 (54 unclaim_token + 55 dreamer memory + 56 chat bridges + 57 dreamer enabled-by-default + 58 dreamer lease gates + 59 working_controls + hint TTL + 60 evidence_hint_node_id + task_guard_policy + 61 rsi evolution registry)", schemaVersion)
 	}
 	for _, s := range []string{
 		"unclaim_token  TEXT",

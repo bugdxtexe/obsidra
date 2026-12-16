@@ -3245,3 +3245,47 @@ CREATE TABLE IF NOT EXISTS task_guard_policy (
 );
 CREATE INDEX IF NOT EXISTS idx_task_guard_policy_latest
     ON task_guard_policy(task_id, revision DESC);
+
+-- RSI evolution registry (Slice 1, shadow-only): strategy candidates are
+-- versioned proposals with a governed lifecycle. Nothing reads this table to
+-- change prompts, skills, or settings; promotion/rollback are recorded by an
+-- operator/agent explicitly and are not consumed automatically.
+CREATE TABLE IF NOT EXISTS rsi_strategy_candidates (
+    id              BIGSERIAL PRIMARY KEY,
+    title           TEXT NOT NULL,
+    target          TEXT NOT NULL,  -- planner-prompt | worker-prompt | skill:<name> | tool-guidance:<name>
+    hypothesis      TEXT NOT NULL,  -- capability-gap explanation this candidate addresses
+    patch           JSONB NOT NULL DEFAULT '{}'::jsonb,  -- described change; stored, never applied
+    status          TEXT NOT NULL DEFAULT 'proposed'
+                    CHECK (status IN ('proposed','benchmarked','shadow','promoted','rejected','rolled_back')),
+    benchmark_refs  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    benchmark_notes TEXT NOT NULL DEFAULT '',
+    created_by      TEXT NOT NULL DEFAULT '',
+    decided_by      TEXT NOT NULL DEFAULT '',
+    decision_note   TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_rsi_candidates_pending_title
+    ON rsi_strategy_candidates(title) WHERE status = 'proposed';
+CREATE INDEX IF NOT EXISTS idx_rsi_candidates_status
+    ON rsi_strategy_candidates(status, created_at DESC);
+DROP TRIGGER IF EXISTS trg_rsi_strategy_candidates_upd ON rsi_strategy_candidates;
+CREATE TRIGGER trg_rsi_strategy_candidates_upd BEFORE UPDATE ON rsi_strategy_candidates
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- Capability snapshots: point-in-time aggregates over existing research tables
+-- (tasks/findings/hypotheses/lessons/skill_usage/llm_usage). Metrics are JSON so
+-- the snapshot schema does not have to change for each new metric; keys are
+-- defined by CapabilityMetrics in db/rsi_evolution.go.
+CREATE TABLE IF NOT EXISTS rsi_capability_snapshots (
+    id           BIGSERIAL PRIMARY KEY,
+    window_start TIMESTAMPTZ NOT NULL,
+    window_end   TIMESTAMPTZ NOT NULL,
+    generated_by TEXT NOT NULL DEFAULT '',
+    metrics      JSONB NOT NULL,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (window_end > window_start)
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_capability_snapshots_created
+    ON rsi_capability_snapshots(created_at DESC);
