@@ -361,7 +361,7 @@ implemented through Task 7; docs (Task 8) committed with it:
 | Task | Commit | What landed |
 |---|---|---|
 | 1 Hypothesis terminal truth | `d04ab2d` | `finding_filed` closes `confirmed`; cause/state mismatch rejected; re-close refused; reopen clears `terminal_cause` |
-| 2 Loop-B trigger | `174b62e` | extraction wired into status/retest transactions; rollback on failure |
+| 2 Loop-B trigger | `174b62e` + `e927b18` | extraction wired into status, triage and retest transactions; rollback on failure; deletion withdraws finding/retest evidence and retires empty lessons |
 | 3 Skill visibility | `a717ee2` | worker auto-routing filters to `agent_skill_visibility` (per-run resolver; nil = legacy unrestricted, empty = none) |
 | 4 Schema v61 | `fb637e7` | `rsi_strategy_candidates`, `rsi_capability_snapshots`; schemaVersion 60→61 |
 | 5 Candidate registry | `4b25da4` | validated insert/dedupe, exhaustive transitions, list |

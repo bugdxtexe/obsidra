@@ -40,9 +40,10 @@ prompt/skill/setting changes come from the registry. Plan:
 `docs/superpowers/plans/2026-12-16-rsi-phase5-foundation.md`.
 
 Also landed with this slice: Loop-B extraction is now wired into finding
-status transitions (`SetFindingStatus`, `SetFindingStatusTx`) and completed
-retest verdicts (`FinishFindingRetest`) in the same transaction (the helpers
-previously had no callers); `finding_filed` closes a hypothesis as `confirmed`
+status transitions (`SetFindingStatus`, `SetFindingStatusTx`), triage verdicts
+(`SetFindingTriageWithEvidence`), and completed retest verdicts
+(`FinishFindingRetest`) in the same transaction, and finding deletion withdraws
+its lesson evidence (the helpers previously had no callers); `finding_filed` closes a hypothesis as `confirmed`
 (was mapped to `refuted`) and reopen clears stale `terminal_cause`; worker
 auto-routed skills now honour `agent_skill_visibility`.
 
@@ -53,10 +54,13 @@ memory layer of the RSI work: it records what earlier tasks proved, not what a
 model guessed, and it never changes a prompt by itself.
 
 Extraction runs automatically inside the status-change transaction
-(`SetFindingStatus` / `SetFindingStatusTx`) and on completed retest verdicts
-(`FinishFindingRetest`); a failed extraction rolls the disposition back.
-Before 2026-12-16 the sync helpers existed with zero callers, so only manual
-extraction and Dreamer advice ever produced lessons.
+(`SetFindingStatus` / `SetFindingStatusTx`), the triage verdict transaction
+(`SetFindingTriageWithEvidence`), and on completed retest verdicts
+(`FinishFindingRetest`); deleting findings withdraws their (and their retests')
+lesson evidence and retires lessons left with no live support. A failed
+extraction rolls the disposition back. Before 2026-12-16 the sync helpers
+existed with zero callers, so only manual extraction and Dreamer advice ever
+produced lessons.
 
 The admission rule follows the harness2 Library (Google Research, Apache-2.0,
 arXiv 2610.14224): a lesson exists only when it carries a cue, an action, and
