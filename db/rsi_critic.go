@@ -137,19 +137,58 @@ func (d *DB) RecordCriticReview(ctx context.Context, in CriticReviewInput) (Crit
 		ev = map[string]any{}
 	}
 	// F2: operator challenge replay idempotency is keyed by a request fingerprint
-	// (reason + evidence text + evidence version) so identical retries do not
-	// re-apply severity/status transitions.
+	// including mode and verdict, so identical retries do not re-apply
+	// severity/status transitions while a previously blocked/shadow attempt does
+	// not cache over a later eligible on-mode attempt with a real verdict.
 	requestFP := ""
 	if in.Trigger == CriticTriggerOperator {
 		reasonText, _ := ev["reason"].(string)
 		evidenceText, _ := ev["evidence_text"].(string)
-		sum := sha256.Sum256([]byte(fmt.Sprintf("op|%d|%d|%s|%s", in.FindingID, in.EvidenceVersion, reasonText, evidenceText)))
+		sum := sha256.Sum256([]byte(fmt.Sprintf("op|%d|%d|%s|%s|%s|%s", in.FindingID, in.EvidenceVersion, in.Mode, in.Verdict, reasonText, evidenceText)))
 		requestFP = hex.EncodeToString(sum[:16])
 		ev["request_fingerprint"] = requestFP
 	}
 	evJSON, _ := json.Marshal(ev)
 	if len(evJSON) > 64<<10 {
 		return CriticReview{}, false, fmt.Errorf("%w: evidence payload too large", ErrCriticInvalid)
+	}
+	if in.Trigger == CriticTriggerOperator && requestFP != "" {
+		// F2-R1: serialize concurrent identical operator challenges on the finding
+		// row and perform fingerprint lookup + insert in one transaction; only the
+		// first caller gets created=true, so the handler applies one transition.
+		tx, err := d.BeginTx(ctx, nil)
+		if err != nil {
+			return CriticReview{}, false, err
+		}
+		defer tx.Rollback() //nolint:errcheck
+		var taskID int64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(task_id,0) FROM findings WHERE id=$1 FOR UPDATE`, in.FindingID).Scan(&taskID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return CriticReview{}, false, sql.ErrNoRows
+			}
+			return CriticReview{}, false, err
+		}
+		var taskArg any
+		if taskID > 0 {
+			taskArg = taskID
+		}
+		existing, gerr := scanCriticReview(tx.QueryRowContext(ctx, `SELECT `+criticReviewCols+` FROM finding_critic_reviews WHERE finding_id=$1 AND trigger='operator' AND evidence->>'request_fingerprint'=$2 ORDER BY id DESC LIMIT 1`, in.FindingID, requestFP))
+		if gerr == nil {
+			return existing, false, nil
+		}
+		if !errors.Is(gerr, sql.ErrNoRows) {
+			return CriticReview{}, false, gerr
+		}
+		var id int64
+		if err := tx.QueryRowContext(ctx, `INSERT INTO finding_critic_reviews(finding_id,task_id,trigger,evidence_version,verdict,previous_status,new_status,evidence,reason,actor,mode)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11) RETURNING id`, in.FindingID, taskArg, in.Trigger, in.EvidenceVersion, in.Verdict, in.PreviousStatus, in.NewStatus, string(evJSON), in.Reason, in.Actor, in.Mode).Scan(&id); err != nil {
+			return CriticReview{}, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return CriticReview{}, false, err
+		}
+		r, err := scanCriticReview(d.QueryRowContext(ctx, `SELECT `+criticReviewCols+` FROM finding_critic_reviews WHERE id=$1`, id))
+		return r, true, err
 	}
 	var taskArg any
 	var taskID int64
@@ -162,21 +201,10 @@ func (d *DB) RecordCriticReview(ctx context.Context, in CriticReviewInput) (Crit
 	if taskID > 0 {
 		taskArg = taskID
 	}
-	if in.Trigger == CriticTriggerOperator && requestFP != "" {
-		existing, gerr := scanCriticReview(d.QueryRowContext(ctx, `SELECT `+criticReviewCols+` FROM finding_critic_reviews WHERE finding_id=$1 AND trigger='operator' AND evidence->>'request_fingerprint'=$2 ORDER BY id DESC LIMIT 1`, in.FindingID, requestFP))
-		if gerr == nil {
-			return existing, false, nil
-		}
-	}
 	var id int64
 	var err error
-	if in.Trigger == CriticTriggerOperator {
-		// Operator challenges are an explicit audit history: each challenge appends
-		// a review even at the same evidence version. Automatic triggers are
-		// idempotent per (finding, trigger, evidence_version).
-		err = d.QueryRowContext(ctx, `INSERT INTO finding_critic_reviews(finding_id,task_id,trigger,evidence_version,verdict,previous_status,new_status,evidence,reason,actor,mode)
-VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11) RETURNING id`, in.FindingID, taskArg, in.Trigger, in.EvidenceVersion, in.Verdict, in.PreviousStatus, in.NewStatus, string(evJSON), in.Reason, in.Actor, in.Mode).Scan(&id)
-	} else {
+	{
+		// Automatic triggers are idempotent per (finding, trigger, evidence_version).
 		err = d.QueryRowContext(ctx, `INSERT INTO finding_critic_reviews(finding_id,task_id,trigger,evidence_version,verdict,previous_status,new_status,evidence,reason,actor,mode)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11)
 ON CONFLICT (finding_id, trigger, evidence_version) WHERE verdict <> 'blocked' AND trigger <> 'operator' DO NOTHING

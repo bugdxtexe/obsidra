@@ -421,7 +421,8 @@ const experimentOutcomeCols = `id,intent_id,task_id,hypothesis_ids,expected_outc
 
 // SettleExperimentOutcome idempotently records/updates the outcome for an
 // experiment intent with deterministic calibration residual. Actual cost defaults
-// to the consumed cost reservations + experiment cost estimate when not given.
+// to consumed cost reservations; a successful run with no consumed row falls back
+// to the experiment cost estimate, released/blocked runs report 0.
 func (d *DB) SettleExperimentOutcome(ctx context.Context, intentID int64, actualOutcome map[string]any, actualCostUSD *float64) (ExperimentOutcome, error) {
 	if d == nil {
 		return ExperimentOutcome{}, fmt.Errorf("no database")

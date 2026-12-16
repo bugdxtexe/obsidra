@@ -249,14 +249,20 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	// inconclusive on confirmed -> needs_review). Other verdicts leave state.
 	downgradeApplied := false
 	if finalStatus == "completed" && (verdict == "fixed" || verdict == "inconclusive") {
-		// F4: deliverable set includes risk_accepted; in_progress is not yet delivered.
-		deliverable := priorFindingStatus == FindingConfirmed || priorFindingStatus == FindingResolved || priorFindingStatus == FindingRiskAccepted
-		if deliverable {
+		// F4: deliverable set is confirmed|resolved|risk_accepted|fixed; in_progress
+		// is not yet delivered. A `fixed` verdict on an already-fixed finding is not
+		// a downgrade; an `inconclusive` verdict on any deliverable state is.
+		deliverable := priorFindingStatus == FindingConfirmed || priorFindingStatus == FindingResolved ||
+			priorFindingStatus == FindingRiskAccepted || priorFindingStatus == FindingFixed
+		alreadyFixed := verdict == "fixed" && priorFindingStatus == FindingFixed
+		if deliverable && !alreadyFixed {
 			if _, err := tx.Exec(`UPDATE finding_retests SET downgrade_applied=true, previous_finding_status=$2 WHERE id=$1`, id, priorFindingStatus); err != nil {
 				return err
 			}
 			downgradeApplied = true
+			newStatus := FindingFixed
 			if verdict == "inconclusive" {
+				newStatus = FindingNeedsReview
 				if _, _, _, _, err := SetFindingStatusTx(context.Background(), tx, findingID, FindingNeedsReview); err != nil {
 					return err
 				}
@@ -265,7 +271,7 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 				Actor: "retester", Action: "finding.retest_downgrade", ObjectKind: "finding", ObjectID: fmt.Sprintf("%d", findingID),
 				Reason: fmt.Sprintf("retest verdict %s", verdict),
 				Before: map[string]any{"status": priorFindingStatus, "evidence_version": priorEvidenceVersion},
-				After:  map[string]any{"downgrade_applied": downgradeApplied, "verdict": verdict, "new_status": map[bool]string{true: FindingNeedsReview, false: FindingFixed}[verdict == "inconclusive"]},
+				After:  map[string]any{"downgrade_applied": downgradeApplied, "verdict": verdict, "new_status": newStatus},
 			}); err != nil {
 				return err
 			}

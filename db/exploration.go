@@ -341,6 +341,9 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 					if json.Unmarshal(goalRaw, &gm) == nil {
 						goalMaxIntents = int64(numberFromPayload(gm, "budget_max_intents"))
 					}
+					// N3: persist the single-open-goal attribution so goal-cap accounting
+					// (including unbacked/reopened intents) stays durable across batches.
+					payload["goal_id"] = goalID
 				}
 			}
 			// F2: a configured cost cap requires an explicit cost estimate so the

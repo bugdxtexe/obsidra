@@ -61,7 +61,7 @@ Frontier ordering: operator directives first, Dreamer blindspot gap-fillers seco
 
 - Settlement is idempotent (`ON CONFLICT (intent_id) DO UPDATE`): `SettleExperimentOutcome(intentID, actualOutcome, actualCost?)` and automatic settlement from `SetNodeState` on terminal intent states (`done|blocked|exhausted|stopped|deleted`); terminal state also settles the intent budget.
 - Expected snapshot captures expected outcome/value/falsifiers/rationale/cost estimate; hypothesis ids combine `competing_hypothesis_ids` with `hypothesis_id`.
-- Actual cost defaults to consumed cost reservations + experiment cost estimate.
+- Actual cost defaults to consumed cost reservations; for a successful (`done`) run with no consumed cost row it falls back to the experiment cost estimate. Released/blocked/stopped/deleted runs report 0.
 - Calibration signal is deterministic: `actualSuccess - expectedProbability`, where expected probability is the payload EV `likelihood` (default 0.5) and actual success is 1 for `done`/`confirmed`/`met` or `actual.success=true`, else 0. Stored rounded to 4 decimals for future prior/EV recalibration; `RefreshLearnedPriors` continues reading existing settled-intent/finding outcomes (outcome rows are additive history).
 - `GET /api/rsi/experiments?task_id=&status=&limit=&before_id=` lists structured and legacy-flagged experiment intents with metadata/outcome/VOI; `GET /api/rsi/experiments/{intent_id}` returns detail + outcome; missing/invalid inputs `400/404`, no-DB `503`.
 
