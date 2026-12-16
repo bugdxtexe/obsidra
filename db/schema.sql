@@ -3620,3 +3620,170 @@ DROP TRIGGER IF EXISTS trg_rsi_strategy_rollback_immutable ON rsi_strategy_rollb
 CREATE TRIGGER trg_rsi_strategy_rollback_immutable
     BEFORE UPDATE OR DELETE ON rsi_strategy_rollbacks
     FOR EACH ROW EXECUTE FUNCTION rsi_strategy_rollback_immutable();
+
+-- =====================================================================
+-- RSI memory lifecycle and Dreamer (schema v65). Graph fact supersession
+-- relations, Dreamer memory proposals, blindspot queue, KB usage/retirement,
+-- legislation dismiss/expiry/rollback, and scoped target learnings.
+-- =====================================================================
+-- 1) exploration_edges relation vocabulary: add supersedes / contradicts.
+DO $$
+DECLARE cname text;
+BEGIN
+    FOR cname IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'exploration_edges'::regclass AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%rel%'
+          AND pg_get_constraintdef(oid) NOT LIKE '%supersedes%'
+    LOOP
+        EXECUTE 'ALTER TABLE exploration_edges DROP CONSTRAINT ' || quote_ident(cname);
+    END LOOP;
+    IF NOT EXISTS (
+        SELECT 1 FROM pg_constraint
+        WHERE conrelid = 'exploration_edges'::regclass AND conname = 'ck_edge_rel'
+    ) THEN
+        ALTER TABLE exploration_edges ADD CONSTRAINT ck_edge_rel
+            CHECK (rel IN ('spawns','derived_from','yields','proves','covers','supersedes','contradicts'));
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_expnodes_fact_claim
+    ON exploration_nodes(exploration_id, (payload->>'claim_key')) WHERE kind='fact';
+
+-- 2) Dreamer memory proposals (shadow stores pending; on auto-applies eligible
+-- fact/relation proposals as inferred facts with lineage/supersession).
+CREATE TABLE IF NOT EXISTS rsi_memory_proposals (
+    id                   BIGSERIAL PRIMARY KEY,
+    task_id              BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    exploration_id       BIGINT REFERENCES explorations(id) ON DELETE SET NULL,
+    batch_id             BIGINT REFERENCES task_dreamer_batches(id) ON DELETE SET NULL,
+    proposal_index       INTEGER NOT NULL DEFAULT 0,
+    kind                 TEXT NOT NULL CHECK (kind IN ('fact','relation','blindspot','caution','other')),
+    payload              JSONB NOT NULL,
+    confidence           TEXT NOT NULL DEFAULT 'inferred',
+    provenance           TEXT NOT NULL DEFAULT 'unverified',
+    status               TEXT NOT NULL DEFAULT 'pending'
+                         CHECK (status IN ('pending','applied','rejected','withdrawn')),
+    auto_applied         BOOLEAN NOT NULL DEFAULT false,
+    applied_fact_node_id BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    supersedes_fact_id   BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    reviewed_by          TEXT NOT NULL DEFAULT '',
+    reviewed_at          TIMESTAMPTZ,
+    review_reason        TEXT NOT NULL DEFAULT '',
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_rsi_memory_proposals_batch_idx
+    ON rsi_memory_proposals(batch_id, proposal_index) WHERE batch_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_rsi_memory_proposals_task_status
+    ON rsi_memory_proposals(task_id, status, id DESC);
+CREATE INDEX IF NOT EXISTS idx_rsi_memory_proposals_batch
+    ON rsi_memory_proposals(batch_id);
+
+-- 3) Blindspot queue (dedupe-upserted; operator-visible; never silently dropped).
+CREATE TABLE IF NOT EXISTS rsi_blindspots (
+    id              BIGSERIAL PRIMARY KEY,
+    dedupe_key      TEXT NOT NULL UNIQUE,
+    task_id         BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    exploration_id  BIGINT REFERENCES explorations(id) ON DELETE SET NULL,
+    company_id      BIGINT REFERENCES companies(id) ON DELETE SET NULL,
+    source          TEXT NOT NULL CHECK (source IN ('dreamer','reviewer','planner','conflict','edge','operator')),
+    category        TEXT NOT NULL CHECK (category IN ('gap','unknown','contradiction','missing_evidence','other')),
+    summary         TEXT NOT NULL,
+    detail          TEXT NOT NULL DEFAULT '',
+    evidence        JSONB NOT NULL DEFAULT '[]'::jsonb,
+    status          TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','reviewed','resolved','dismissed')),
+    occurrences     INTEGER NOT NULL DEFAULT 1 CHECK (occurrences >= 1),
+    first_seen_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_by     TEXT NOT NULL DEFAULT '',
+    resolved_at     TIMESTAMPTZ,
+    resolution_note TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_blindspots_status ON rsi_blindspots(status, last_seen_at DESC);
+CREATE INDEX IF NOT EXISTS idx_rsi_blindspots_task ON rsi_blindspots(task_id);
+DROP TRIGGER IF EXISTS trg_rsi_blindspots_upd ON rsi_blindspots;
+CREATE TRIGGER trg_rsi_blindspots_upd BEFORE UPDATE ON rsi_blindspots
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- 4) KB usage counters/status (existing rows become active, usage 0).
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS usage_count INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS last_used_at TIMESTAMPTZ;
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS retired_at TIMESTAMPTZ;
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS retired_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS retirement_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE kb_entries ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='kb_entries'::regclass AND conname='ck_kb_entries_status') THEN
+        ALTER TABLE kb_entries ADD CONSTRAINT ck_kb_entries_status CHECK (status IN ('active','retired'));
+    END IF;
+END $$;
+DROP TRIGGER IF EXISTS trg_kb_entries_upd ON kb_entries;
+CREATE TRIGGER trg_kb_entries_upd BEFORE UPDATE ON kb_entries
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS kb_usage (
+    id                BIGSERIAL PRIMARY KEY,
+    kb_id             BIGINT NOT NULL REFERENCES kb_entries(id) ON DELETE CASCADE,
+    task_id           BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    exploration_id    BIGINT,
+    agent_key         TEXT NOT NULL DEFAULT '',
+    event_kind        TEXT NOT NULL CHECK (event_kind IN ('search_hit','explicit_use')),
+    query_fingerprint TEXT NOT NULL DEFAULT '',
+    score             DOUBLE PRECISION NOT NULL DEFAULT 0,
+    outcome           TEXT NOT NULL DEFAULT '',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_kb_usage_kb ON kb_usage(kb_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_kb_usage_task ON kb_usage(task_id);
+
+-- 5) Legislation lifecycle: dismiss / expiry / rollback with applied KB retirement.
+ALTER TABLE legislation_proposals ADD COLUMN IF NOT EXISTS expires_at TIMESTAMPTZ;
+ALTER TABLE legislation_proposals ADD COLUMN IF NOT EXISTS applied_at TIMESTAMPTZ;
+ALTER TABLE legislation_proposals ADD COLUMN IF NOT EXISTS applied_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE legislation_proposals ADD COLUMN IF NOT EXISTS dismissed_at TIMESTAMPTZ;
+ALTER TABLE legislation_proposals ADD COLUMN IF NOT EXISTS dismissed_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE legislation_proposals ADD COLUMN IF NOT EXISTS dismiss_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE legislation_proposals ADD COLUMN IF NOT EXISTS rolled_back_at TIMESTAMPTZ;
+ALTER TABLE legislation_proposals ADD COLUMN IF NOT EXISTS rolled_back_by TEXT NOT NULL DEFAULT '';
+ALTER TABLE legislation_proposals ADD COLUMN IF NOT EXISTS rollback_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE legislation_proposals ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+DO $$
+DECLARE cname text;
+BEGIN
+    FOR cname IN
+        SELECT conname FROM pg_constraint
+        WHERE conrelid = 'legislation_proposals'::regclass AND contype = 'c'
+          AND pg_get_constraintdef(oid) LIKE '%status%'
+          AND pg_get_constraintdef(oid) NOT LIKE '%rolled_back%'
+    LOOP
+        EXECUTE 'ALTER TABLE legislation_proposals DROP CONSTRAINT ' || quote_ident(cname);
+    END LOOP;
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='legislation_proposals'::regclass AND conname='ck_legislation_status') THEN
+        ALTER TABLE legislation_proposals ADD CONSTRAINT ck_legislation_status
+            CHECK (status IN ('pending','applied','dismissed','expired','rolled_back'));
+    END IF;
+END $$;
+DROP TRIGGER IF EXISTS trg_legislation_proposals_upd ON legislation_proposals;
+CREATE TRIGGER trg_legislation_proposals_upd BEFORE UPDATE ON legislation_proposals
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+CREATE INDEX IF NOT EXISTS idx_legislation_expiry ON legislation_proposals(status, expires_at) WHERE expires_at IS NOT NULL;
+
+-- 6) Target-learning scoping (existing rows stay task-scoped; company_id backfilled
+-- from the owning task for provenance but scope_kind remains 'task').
+ALTER TABLE target_learnings ADD COLUMN IF NOT EXISTS scope_kind TEXT NOT NULL DEFAULT 'task';
+ALTER TABLE target_learnings ADD COLUMN IF NOT EXISTS company_id BIGINT REFERENCES companies(id) ON DELETE SET NULL;
+ALTER TABLE target_learnings ADD COLUMN IF NOT EXISTS program_id BIGINT REFERENCES bounty_programs(id) ON DELETE SET NULL;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='target_learnings'::regclass AND conname='ck_target_learnings_scope_kind') THEN
+        ALTER TABLE target_learnings ADD CONSTRAINT ck_target_learnings_scope_kind
+            CHECK (scope_kind IN ('task','company','program'));
+    END IF;
+END $$;
+UPDATE target_learnings l SET company_id = t.company_id
+FROM tasks t WHERE l.task_id = t.id AND l.company_id IS NULL AND t.company_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_target_learnings_company ON target_learnings(company_id, status) WHERE company_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_target_learnings_program ON target_learnings(program_id, status) WHERE program_id IS NOT NULL;

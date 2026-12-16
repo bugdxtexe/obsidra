@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -179,11 +180,29 @@ type DreamerWriteback struct {
 	Payload map[string]any
 }
 
+func payloadInt64(m map[string]any, key string) int64 {
+	switch v := m[key].(type) {
+	case float64:
+		return int64(v)
+	case int64:
+		return v
+	case json.Number:
+		n, _ := v.Int64()
+		return n
+	}
+	return 0
+}
+
 func validateDreamerWritebacks(payload json.RawMessage, writebacks []DreamerWriteback) error {
 	var batch struct {
 		Proposals []struct {
 			Text string `json:"text"`
 		} `json:"proposals"`
+	}
+	// Shadow mode publishes the candidate batch with no graph writebacks; the
+	// proposals are stored as pending rsi_memory_proposals instead.
+	if len(writebacks) == 0 {
+		return nil
 	}
 	if json.Unmarshal(payload, &batch) != nil || len(batch.Proposals) != len(writebacks) {
 		return errors.New("Dreamer records do not match the candidate batch")
@@ -203,11 +222,9 @@ func validateDreamerWritebacks(payload json.RawMessage, writebacks []DreamerWrit
 // Priority 5 mirrors the record_fact and add_intent defaults.
 func insertDreamerWritebacks(ctx context.Context, tx *sql.Tx, expID int64, writebacks []DreamerWriteback, recordIDs []int64) error {
 	origin, originLookedUp := int64(0), false
+	var taskID int64
+	_ = tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE exploration_id=$1`, expID).Scan(&taskID)
 	for i, wb := range writebacks {
-		raw, err := json.Marshal(wb.Payload)
-		if err != nil {
-			return err
-		}
 		state := "open"
 		if wb.Kind == KindFact {
 			state = "confirmed"
@@ -216,12 +233,111 @@ func insertDreamerWritebacks(ctx context.Context, tx *sql.Tx, expID int64, write
 		if wb.Payload["dreamer_kind"] == "blindspot" {
 			priority = DreamerBlindspotPriority // leads below planner default 5
 		}
+		payload := wb.Payload
+		if payload == nil {
+			payload = map[string]any{}
+		}
+		var supersede []int64
+		claim := ""
+		if wb.Kind == KindFact {
+			if s, ok := payload["summary"].(string); ok && strings.TrimSpace(s) != "" {
+				claim = NormalizeClaimKey(s)
+				if claim != "" {
+					// Rejected fact claims never auto-reapply: skip the writeback
+					// node (recordIDs[i] stays 0) and leave the proposal pending.
+					if rejected, rerr := rejectedProposalLikeTx(ctx, tx, taskID, claim); rerr == nil && rejected {
+						continue
+					}
+					payload["claim_key"] = claim
+					// Only supersede inferred/unknown current facts; observed/verified
+					// evidence is never overridden by Dreamer writebacks.
+					rows, qerr := tx.QueryContext(ctx, `
+SELECT id FROM exploration_nodes n
+WHERE n.exploration_id=$1 AND n.kind='fact' AND n.state <> 'origin'
+  AND COALESCE(n.payload->>'claim_key','')=$2
+  AND COALESCE(n.payload->>'superseded_by','')=''
+  AND COALESCE(n.payload->>'retracted','false')<>'true'
+  AND COALESCE(n.payload->>'confidence','inferred') NOT IN ('observed','verified')
+  AND NOT EXISTS (SELECT 1 FROM exploration_edges e WHERE e.exploration_id=n.exploration_id AND e.rel='supersedes' AND e.dst_id=n.id)
+ORDER BY n.id DESC LIMIT 4`, expID, claim)
+					if qerr != nil {
+						return qerr
+					}
+					for rows.Next() {
+						var id int64
+						if err := rows.Scan(&id); err != nil {
+							rows.Close()
+							return err
+						}
+						supersede = append(supersede, id)
+					}
+					rows.Close()
+					if err := rows.Err(); err != nil {
+						return err
+					}
+					if len(supersede) > 0 {
+						payload["supersedes"] = supersede
+					}
+				}
+			}
+		}
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return err
+		}
 		var node int64
 		if err := tx.QueryRowContext(ctx, `INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 VALUES($1,$2,$3,$4,$5,'dreamer') RETURNING id`, expID, wb.Kind, string(raw), priority, state).Scan(&node); err != nil {
 			return err
 		}
 		recordIDs[i] = node
+		if wb.Kind == KindFact && len(supersede) > 0 {
+			now := time.Now().UTC()
+			for _, oldID := range supersede {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id)
+VALUES($1,$2,'supersedes',$3) ON CONFLICT (exploration_id,src_id,rel,dst_id) DO NOTHING`, expID, node, oldID); err != nil {
+					return err
+				}
+				if err := annotateFactPayloadTx(ctx, tx, oldID, map[string]any{
+					"superseded_by": node, "superseded_at": now.Format(time.RFC3339),
+				}); err != nil {
+					return err
+				}
+			}
+		}
+		if wb.Kind == KindFact {
+			// Relation writebacks carry from/to facts: record the typed edge
+			// rather than dropping the proposed relation (derive/supersede/
+			// contradict). Observed/verified targets are never annotated.
+			from := payloadInt64(payload, "from_fact_id")
+			to := payloadInt64(payload, "to_fact_id")
+			if from > 0 && to > 0 && from != to {
+				rel := strings.ToLower(strings.TrimSpace(fmt.Sprint(payload["relation"])))
+				edgeRel := ""
+				switch rel {
+				case "supersedes":
+					edgeRel = EdgeRelSupersedes
+				case "contradicts":
+					edgeRel = EdgeRelContradicts
+				case "supports", "duplicates", "derived_from":
+					edgeRel = EdgeRelDerivedFrom
+				}
+				if edgeRel != "" {
+					if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id)
+VALUES($1,$2,$3,$4) ON CONFLICT (exploration_id,src_id,rel,dst_id) DO NOTHING`, expID, from, edgeRel, to); err != nil {
+						return err
+					}
+					if edgeRel == EdgeRelSupersedes {
+						// Never supersede observed/verified facts; annotate only inferred.
+						var toConf string
+						_ = tx.QueryRowContext(ctx, `SELECT COALESCE(payload->>'confidence','') FROM exploration_nodes WHERE id=$1`, to).Scan(&toConf)
+						if factConfidenceRank(toConf) < factConfidenceRank(FactConfidenceObserved) {
+							_ = annotateFactPayloadTx(ctx, tx, to, map[string]any{"superseded_by": from, "superseded_at": time.Now().UTC().Format(time.RFC3339)})
+						}
+					}
+				}
+			}
+		}
 		if wb.Kind != KindIntent {
 			continue
 		}
@@ -305,22 +421,32 @@ ON CONFLICT(task_id,input_hash) DO NOTHING RETURNING id`, c.TaskID, hash, string
 		}
 		// A repeated input window keeps the nodes written with its first
 		// publication: write back only when this batch row was newly inserted.
-		if err == nil && batchID > 0 && len(writebacks) > 0 {
+		if err == nil && batchID > 0 {
 			// Keep the audit trail on the immutable batch in proposal order.
 			// Never infer the source of a record by matching free text.
 			ids := make([]int64, len(writebacks))
-			if err := insertDreamerWritebacks(ctx, tx, expID, writebacks, ids); err != nil {
-				return false, err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE task_dreamer_batches SET record_ids=$3
+			if len(writebacks) > 0 {
+				if err := insertDreamerWritebacks(ctx, tx, expID, writebacks, ids); err != nil {
+					return false, err
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE task_dreamer_batches SET record_ids=$3
 WHERE task_id=$1 AND input_hash=$2`, c.TaskID, hash, ids); err != nil {
+					return false, err
+				}
+			}
+			// Persist proposal rows and blindspots in both shadow and on modes.
+			// Shadow leaves proposals pending; on auto-applies eligible fact/
+			// relation proposals (never overriding observed/verified evidence).
+			if err := storeDreamerMemoryProposalsTx(ctx, tx, c.TaskID, expID, batchID, payload, writebacks, ids); err != nil {
 				return false, err
 			}
 			// Advice proposals also enter the RSI lesson library through the
 			// existing admission path (lessons.go) — never a parallel store.
 			// Shadow publications pass no writebacks and admit nothing.
-			if err := insertDreamerAdviceLessons(ctx, tx, c.TaskID, batchID, payload); err != nil {
-				return false, err
+			if len(writebacks) > 0 {
+				if err := insertDreamerAdviceLessons(ctx, tx, c.TaskID, batchID, payload); err != nil {
+					return false, err
+				}
 			}
 		}
 	}
@@ -426,8 +552,25 @@ func insertDreamerAdviceLessons(ctx context.Context, tx *sql.Tx, taskID, batchID
 		if action == "" {
 			continue
 		}
-		id, err := upsertLessonQ(ctx, tx, lessonDedupeKey("caution", categoryID, companyID, cue, action),
-			"caution", cue, action, categoryID, companyID)
+		// Respect operator review/retirement: a lesson already retired is not
+		// re-admitted by a later Dreamer advice proposal, and a blindspot the
+		// operator dismissed/resolved for this proposal is not pushed back into
+		// the lesson library.
+		key := lessonDedupeKey("caution", categoryID, companyID, cue, action)
+		var existingStatus string
+		if err := tx.QueryRowContext(ctx, `SELECT status FROM rsi_lessons WHERE dedupe_key=$1`, key).Scan(&existingStatus); err == nil && existingStatus == "retired" {
+			continue
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		var blindspotClosed bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM rsi_blindspots
+WHERE task_id=$1 AND LOWER(summary)=LOWER($2) AND status IN ('dismissed','resolved'))`, taskID, strings.TrimSpace(proposal.Text)).Scan(&blindspotClosed); err == nil && blindspotClosed {
+			continue
+		} else if err != nil {
+			return err
+		}
+		id, err := upsertLessonQ(ctx, tx, key, "caution", cue, action, categoryID, companyID)
 		if err != nil {
 			return err
 		}

@@ -12,8 +12,8 @@ import (
 // tables, the paging index and the lease-invalidation trigger are present in
 // schema.sql, guarded so re-running the script is idempotent.
 func TestDreamerSchemaV55Contract(t *testing.T) {
-	if schemaVersion != 64 {
-		t.Fatalf("schemaVersion = %d, want 64 (54 unclaim_token + 55 dreamer memory + 56 chat bridges + 57 dreamer enabled-by-default + 58 dreamer lease gates + 59 working_controls + hint TTL + 60 evidence_hint_node_id + task_guard_policy + 61 rsi evolution registry + 62 shared operator audit + 63 benchmark evidence + 64 shadow evaluation/rollback)", schemaVersion)
+	if schemaVersion != 65 {
+		t.Fatalf("schemaVersion = %d, want 65 (54 unclaim_token + 55 dreamer memory + 56 chat bridges + 57 dreamer enabled-by-default + 58 dreamer lease gates + 59 working_controls + hint TTL + 60 evidence_hint_node_id + task_guard_policy + 61 rsi evolution registry + 62 shared operator audit + 63 benchmark evidence + 64 shadow evaluation/rollback + 65 memory lifecycle)", schemaVersion)
 	}
 	for _, s := range []string{
 		"CREATE TABLE IF NOT EXISTS task_dreamer_batches",

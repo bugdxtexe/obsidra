@@ -380,3 +380,13 @@ This document is adapted from BaaRai/ARTEX `RSI.md` and
 `docs/rsi-lessons.md` (AGPL), with Obsidra paths, flag names, and the
 legislation gate substituted. The Obsidra lesson implementation points at
 this file (`db/lessons.go`); keep the two in step when behavior changes.
+
+## Dreamer advice admission and memory-lifecycle interactions (Slice 3, v65)
+
+Dreamer `advice` proposals can still enter the lesson library as `caution` lessons in **on** mode through the existing evidence-gated admission path (`insertDreamerAdviceLessons` → `upsertLessonQ`), with three additional rules:
+
+- **Retired lessons are not re-admitted.** If a lesson with Dreamer's dedupe key is already `status='retired'`, later Dreamer advice with the same action is skipped instead of being revived as a candidate.
+- **Closed blindspots stay closed.** If an operator has dismissed or resolved a `rsi_blindspots` entry matching the advice summary for the task, Dreamer does not push that advice back into the lesson library.
+- **Meta-caution filter unchanged.** The deterministic `dreamerMetaPhrases` filter still drops record-integrity/bookkeeping meta proposals before publication; only target evidence/triage gap advice reaches admission.
+
+Advice proposals are also stored in `rsi_memory_proposals` (kind `blindspot`, linked to the blindspot queue) in both shadow and on modes; operator review/retirement of proposals or lessons governs later admissions. Shadow publications admit no lessons and write no graph facts. See `docs/rsi-memory.md`.

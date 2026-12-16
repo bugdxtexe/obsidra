@@ -940,7 +940,15 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// negative results) so the planner sees them in one call; full content
 	// via node_detail(id).
 	vulnNodes, _ := t.ts.ListByKind(db.KindFinding, 1000)
-	factNodes, _ := t.ts.ListByKind(db.KindFact, 1000) // newest first
+	factNodesAll, _ := t.ts.ListByKind(db.KindFact, 1000) // newest first
+	// Current memory only: superseded/retracted facts remain in history via
+	// list_facts(include_superseded=true) / node_detail but are not repeated as current.
+	factNodes := make([]*db.Node, 0, len(factNodesAll))
+	for _, n := range factNodesAll {
+		if n != nil && db.FactPayloadCurrent(n.Payload) {
+			factNodes = append(factNodes, n)
+		}
+	}
 	// Totals must come from SQL, not len(capped newest-1000 window): a large
 	// graph otherwise reports a capped count as the total (and finding nodes
 	// include quarantined/needs_evidence/duplicate rows, so confirmed is
@@ -955,9 +963,15 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	}
 	factsTotal := len(factNodes)
 	if n, cerr := t.ts.CountByKind(db.KindFact); cerr == nil {
-		factsTotal = n
+		// Preserve the old SQL-total semantics for legacy callers except for
+		// superseded/retracted rows hidden above (best-effort).
+		if len(factNodes) < 1000 {
+			factsTotal = len(factNodes)
+		} else {
+			factsTotal = n
+		}
 	}
-	out["facts"] = factsTotal // number of exploration facts/conclusions (including negative conclusions)
+	out["facts"] = factsTotal // current exploration facts/conclusions (including negative conclusions)
 	// findings are the task's highest-value product → the overview carries the newest window (≤10 entries; vulnNodes is already ordered by id descending, i.e. newest first),
 	// so the planner sees the most recently confirmed vulnerabilities at a glance every round when judging goals; use list_findings for everything/older.
 	// Each entry keeps only {id, summary, from_intent?}: from_intent is the intent that produced this vulnerability.
@@ -1700,15 +1714,17 @@ const factsPageSize = 20
 func (t *ToolSet) listFacts() actool.CoreTool {
 	return t.readExpTool("list_facts", "Page through the [exploration facts/conclusions] of this task and its directly linked tasks, newest first (compact: id+summary+state; long summaries are truncated, use node_detail(id) for the full text). All parameters are optional: limit (default 20, max 100), before (cursor; pass the next_before from the previous page to get an older page; omitted/0 = the newest page), q (filter by summary keyword). Returns {facts, total, has_more, next_before}: total is the filtered count, and when has_more=true keep paging with next_before. Linked-task entries carry source_task_id/inherited=true and are read-only. See list_findings for vulnerabilities.",
 		obj(map[string]any{
-			"limit":  intp("Number of entries to return, default 20, max 100"),
-			"before": intp("Paging cursor: return only older facts whose id is below this value; omitted or 0 = the newest page"),
-			"q":      str("Filter by keyword in the fact summary (case-insensitive); omitted = no filtering"),
+			"limit":              intp("Number of entries to return, default 20, max 100"),
+			"before":             intp("Paging cursor: return only older facts whose id is below this value; omitted or 0 = the newest page"),
+			"q":                  str("Filter by keyword in the fact summary (case-insensitive); omitted = no filtering"),
+			"include_superseded": map[string]any{"type": "boolean", "description": "Include superseded/retracted historical facts (default false: current memory only)"},
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				Limit  int    `json:"limit"`
-				Before int64  `json:"before"`
-				Q      string `json:"q"`
+				Limit             int    `json:"limit"`
+				Before            int64  `json:"before"`
+				Q                 string `json:"q"`
+				IncludeSuperseded bool   `json:"include_superseded"`
 			}
 			_ = json.Unmarshal(in, &a)
 			limit := a.Limit
@@ -1718,7 +1734,17 @@ func (t *ToolSet) listFacts() actool.CoreTool {
 			if limit > 100 {
 				limit = 100
 			}
-			f, hasMore, total, err := t.ts.ListByKindPageWithSources(db.KindFact, a.Before, limit, strings.TrimSpace(a.Q))
+			var (
+				f       []*db.Node
+				hasMore bool
+				total   int
+				err     error
+			)
+			if a.IncludeSuperseded {
+				f, hasMore, total, err = t.ts.ListByKindPageWithSources(db.KindFact, a.Before, limit, strings.TrimSpace(a.Q))
+			} else {
+				f, hasMore, total, err = t.ts.ListCurrentFactsPageWithSources(a.Before, limit, strings.TrimSpace(a.Q))
+			}
 			if err != nil {
 				return actool.Result{}, err
 			}
@@ -2682,29 +2708,31 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 // must NOT be stuffed into the asset graph via upsert_asset.
 // factItem is one fact of record_fact, in batch or single form.
 type factItem struct {
-	Summary    string            `json:"summary"`
-	Detail     string            `json:"detail"`
-	Evidence   string            `json:"evidence"`   // one line of key evidence (command + key output lines) supporting the conclusion and easing later review
-	Confidence string            `json:"confidence"` // observed (seen directly) | inferred (inferred from symptoms)
-	IntentID   json.RawMessage   `json:"intent_id"`
-	AssetIDs   []json.RawMessage `json:"asset_ids"`
+	Summary      string            `json:"summary"`
+	Detail       string            `json:"detail"`
+	Evidence     string            `json:"evidence"`   // one line of key evidence (command + key output lines) supporting the conclusion and easing later review
+	Confidence   string            `json:"confidence"` // observed (seen directly) | inferred (inferred from symptoms) | verified
+	IntentID     json.RawMessage   `json:"intent_id"`
+	AssetIDs     []json.RawMessage `json:"asset_ids"`
+	ClaimKey     string            `json:"claim_key"`   // optional explicit normalized claim key for dedupe/supersession
+	Supersedes   json.RawMessage   `json:"supersedes"`  // optional prior fact id to supersede (never observed/verified with inferred)
+	Contradicts  json.RawMessage   `json:"contradicts"` // optional prior fact id this fact contradicts
+	EvidenceRefs []string          `json:"evidence_refs"`
 }
 
 // recordOneFact writes one fact node and links it to the intent (intent→yields→fact). defaultIntent is
 // the batch default intent (used when this entry gives no intent_id).
 func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error) {
+	res, err := t.recordOneFactResult(it, defaultIntent)
+	return res.ID, err
+}
+
+// recordOneFactResult is recordOneFact plus the additive memory result
+// (claim key, duplicate/superseded/conflict ids) for batch output.
+func (t *ToolSet) recordOneFactResult(it factItem, defaultIntent int64) (db.FactMemoryResult, error) {
+	var res db.FactMemoryResult
 	if strings.TrimSpace(it.Summary) == "" {
-		return 0, fmt.Errorf("summary cannot be empty")
-	}
-	payload := map[string]any{"summary": it.Summary}
-	if it.Detail != "" {
-		payload["detail"] = it.Detail
-	}
-	if e := strings.TrimSpace(it.Evidence); e != "" {
-		payload["evidence"] = e
-	}
-	if c := strings.TrimSpace(it.Confidence); c != "" {
-		payload["confidence"] = c
+		return res, fmt.Errorf("summary cannot be empty")
 	}
 	intent := pid(it.IntentID)
 	if intent <= 0 {
@@ -2713,14 +2741,43 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 	if intent > 0 {
 		node, err := t.ts.GetNode(intent)
 		if err != nil || node == nil || node.Kind != db.KindIntent {
-			return 0, fmt.Errorf("intent_id must be an intent of this task (linked-task intents are read-only)")
+			return res, fmt.Errorf("intent_id must be an intent of this task (linked-task intents are read-only)")
 		}
 	}
-	// a fact is its OWN node kind (distinct from a vuln finding).
 	anchors := pidList(it.AssetIDs)
-	id, err := t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, anchors)
-	if err != nil {
-		return 0, err
+	var id int64
+	if t.ts != nil && t.ts.DB() != nil {
+		conf := strings.TrimSpace(it.Confidence)
+		if conf == "" {
+			conf = db.FactConfidenceObserved
+		}
+		var err error
+		res, err = t.ts.DB().RecordFactMemory(context.Background(), db.FactMemoryInput{
+			ExplorationID: t.ts.ID(), Summary: it.Summary, Detail: it.Detail, Evidence: strings.TrimSpace(it.Evidence),
+			Confidence: conf, ClaimKey: it.ClaimKey, SupersedesFactID: pid(it.Supersedes), ContradictsFactID: pid(it.Contradicts),
+			EvidenceRefs: it.EvidenceRefs, Anchors: anchors, Origin: t.worker, Priority: 5,
+		})
+		if err != nil {
+			return res, err
+		}
+		id = res.ID
+	} else {
+		payload := map[string]any{"summary": it.Summary}
+		if it.Detail != "" {
+			payload["detail"] = it.Detail
+		}
+		if e := strings.TrimSpace(it.Evidence); e != "" {
+			payload["evidence"] = e
+		}
+		if c := strings.TrimSpace(it.Confidence); c != "" {
+			payload["confidence"] = c
+		}
+		var err error
+		id, err = t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, anchors)
+		if err != nil {
+			return res, err
+		}
+		res = db.FactMemoryResult{ID: id, Node: db.Node{ID: id, Kind: db.KindFact}}
 	}
 	if intent > 0 {
 		_ = t.ts.Link(intent, db.RelYields, id) // chain: intent -> fact
@@ -2735,8 +2792,10 @@ func (t *ToolSet) recordOneFact(it factItem, defaultIntent int64) (int64, error)
 		}
 	}
 	t.autoRecordCapabilities(id, it.Summary, it.Detail, "", it.Confidence, false, anchors, nil)
-	t.writes.Facts++
-	return id, nil
+	if !res.Duplicate {
+		t.writes.Facts++
+	}
+	return res, nil
 }
 
 func (t *ToolSet) recordFact() actool.CoreTool {
@@ -2748,13 +2807,17 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 		"  · confidence = observed (seen directly in the output) | inferred (inferred from symptoms).\n"+
 		"  · **Negative conclusions** (not injectable/port closed/no entry found etc.) state only \"what was observed + a tentative reading\" - state what you actually saw, and let the Planner decide globally whether to abandon the direction; always give evidence, mark inferred when the means were not exhausted or the evidence is weak (including probing only once, or merely looking like it), and mark observed only when truly exhausted and seen directly.",
 		obj(map[string]any{
-			"facts":      map[string]any{"type": "array", "description": "[Use when there are several distinct conclusions] Fact array; element fields are the same as the top-level fields below (summary/detail/evidence/confidence/intent_id/asset_ids); omitting intent_id falls back to the top-level intent_id. The returned ids have the same length and order as this array.", "items": map[string]any{"type": "object"}},
-			"summary":    str("[One summarizing sentence] of this exploration's conclusion (a distillation of detail)"),
-			"intent_id":  idp("intent id that produced this fact (the intent you claimed; the default for all entries in a batch)"),
-			"detail":     str("Related details of this fact: write all the observations of this exploration here"),
-			"evidence":   str("[One line of] key evidence: the command + the one or two output lines that best prove the conclusion. Keep it brief; do not paste large output (details belong in detail)."),
-			"confidence": str("observed (seen directly in the output) | inferred (inferred from symptoms). Negative conclusions must be labeled honestly."),
-			"asset_ids":  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Related asset ids (optional, 0/1/several): which assets this fact involves"},
+			"facts":         map[string]any{"type": "array", "description": "[Use when there are several distinct conclusions] Fact array; element fields are the same as the top-level fields below (summary/detail/evidence/confidence/intent_id/asset_ids); omitting intent_id falls back to the top-level intent_id. The returned ids have the same length and order as this array.", "items": map[string]any{"type": "object"}},
+			"summary":       str("[One summarizing sentence] of this exploration's conclusion (a distillation of detail)"),
+			"intent_id":     idp("intent id that produced this fact (the intent you claimed; the default for all entries in a batch)"),
+			"detail":        str("Related details of this fact: write all the observations of this exploration here"),
+			"evidence":      str("[One line of] key evidence: the command + the one or two output lines that best prove the conclusion. Keep it brief; do not paste large output (details belong in detail)."),
+			"confidence":    str("observed (seen directly in the output) | inferred (inferred from symptoms) | verified. Negative conclusions must be labeled honestly."),
+			"asset_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Related asset ids (optional, 0/1/several): which assets this fact involves"},
+			"claim_key":     str("optional normalized claim key for dedupe/supersession (defaults to the normalized summary)"),
+			"supersedes":    idp("optional prior fact id this fact supersedes (inferred writes never override observed/verified evidence; they record a conflict instead)"),
+			"contradicts":   idp("optional prior fact id this fact contradicts (both remain current as conflicting)"),
+			"evidence_refs": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional evidence reference identifiers"},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -2789,26 +2852,70 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			defaultIntent := pid(a.factItem.IntentID) // top-level intent_id = batch default
 
 			ids := make([]int64, len(items))
+			results := make([]db.FactMemoryResult, len(items))
 			errs := map[string]string{}
 			for i, it := range items {
-				id, err := t.recordOneFact(it, defaultIntent)
+				res, err := t.recordOneFactResult(it, defaultIntent)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
-				ids[i] = id
+				results[i] = res
+				ids[i] = res.ID
 			}
 
-			if !batch { // single: keep the original return
+			if !batch { // single: keep the legacy string unless memory fields are relevant
 				if e, bad := errs["0"]; bad {
 					if strings.Contains(e, "summary cannot be empty") {
 						e += ` (pass top-level "summary" or "facts":[{"summary":...}]; note the array key is "facts", not "fact")`
 					}
 					return actool.Errorf(e), nil
 				}
-				return actool.Text(fmt.Sprintf("fact recorded: %d", ids[0])), nil
+				it := items[0]
+				res := results[0]
+				additive := res.Duplicate || len(res.SupersededFactIDs) > 0 || len(res.ConflictFactIDs) > 0 || it.ClaimKey != "" || pid(it.Supersedes) > 0 || pid(it.Contradicts) > 0 || len(it.EvidenceRefs) > 0
+				if !additive {
+					return actool.Text(fmt.Sprintf("fact recorded: %d", ids[0])), nil
+				}
+				out := map[string]any{"id": ids[0], "claim_key": res.ClaimKey, "duplicate": res.Duplicate}
+				if len(res.SupersededFactIDs) > 0 {
+					out["superseded_fact_ids"] = res.SupersededFactIDs
+				}
+				if len(res.ConflictFactIDs) > 0 {
+					out["conflict_fact_ids"] = res.ConflictFactIDs
+				}
+				return jsonResult(out)
 			}
 			out := map[string]any{"ids": ids}
+			claimKeys := make([]string, len(items))
+			superseded := map[string][]int64{}
+			conflicts := map[string][]int64{}
+			duplicates := map[string]bool{}
+			for i, res := range results {
+				if res.ID == 0 {
+					continue
+				}
+				claimKeys[i] = res.ClaimKey
+				if res.Duplicate {
+					duplicates[strconv.Itoa(i)] = true
+				}
+				if len(res.SupersededFactIDs) > 0 {
+					superseded[strconv.Itoa(i)] = res.SupersededFactIDs
+				}
+				if len(res.ConflictFactIDs) > 0 {
+					conflicts[strconv.Itoa(i)] = res.ConflictFactIDs
+				}
+			}
+			out["claim_keys"] = claimKeys
+			if len(superseded) > 0 {
+				out["superseded_fact_ids"] = superseded
+			}
+			if len(conflicts) > 0 {
+				out["conflict_fact_ids"] = conflicts
+			}
+			if len(duplicates) > 0 {
+				out["duplicates"] = duplicates
+			}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}

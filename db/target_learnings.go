@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,6 +48,9 @@ type TargetLearning struct {
 	ExpiredByExchangeID string         `json:"expired_by_exchange_id,omitempty"`
 	CreatedAt           time.Time      `json:"created_at"`
 	ExpiredAt           *time.Time     `json:"expired_at,omitempty"`
+	ScopeKind           string         `json:"scope_kind,omitempty"`
+	CompanyID           int64          `json:"company_id,omitempty"`
+	ProgramID           int64          `json:"program_id,omitempty"`
 }
 
 // ObservedExchangeSignal is the compact HTTP response fact evaluated against
@@ -70,6 +74,19 @@ type ObservedExchangeSignal struct {
 func ValidateLearningAdmission(l TargetLearning) error {
 	if l.TaskID <= 0 {
 		return errors.New("target_learning: task_id must be positive")
+	}
+	switch strings.TrimSpace(l.ScopeKind) {
+	case "", LearningScopeTask:
+	case LearningScopeCompany:
+		if l.CompanyID <= 0 {
+			return errors.New("target_learning: company scope requires company_id")
+		}
+	case LearningScopeProgram:
+		if l.ProgramID <= 0 {
+			return errors.New("target_learning: program scope requires program_id")
+		}
+	default:
+		return fmt.Errorf("target_learning: invalid scope_kind %q", l.ScopeKind)
 	}
 	if strings.TrimSpace(l.Host) == "" {
 		return errors.New("target_learning: host is required")
@@ -158,6 +175,10 @@ func (d *DB) AdmitTargetLearning(ctx context.Context, l TargetLearning) (TargetL
 		return TargetLearning{}, err
 	}
 	l.Host = strings.ToLower(strings.TrimSpace(l.Host))
+	l.ScopeKind = strings.ToLower(strings.TrimSpace(l.ScopeKind))
+	if l.ScopeKind == "" {
+		l.ScopeKind = LearningScopeTask
+	}
 	l.Line = strings.TrimSpace(l.Line)
 	l.EvidenceExchangeID = strings.TrimSpace(l.EvidenceExchangeID)
 	l.ControlExchangeID = strings.TrimSpace(l.ControlExchangeID)
@@ -168,11 +189,20 @@ func (d *DB) AdmitTargetLearning(ctx context.Context, l TargetLearning) (TargetL
 	if err != nil {
 		return TargetLearning{}, err
 	}
+	// Task scope stays task-only; task-scope rows still record the owning task's
+	// company for provenance/backfill parity, never widening selection.
+	var taskCompany sql.NullInt64
+	if l.ScopeKind == LearningScopeTask {
+		_ = d.QueryRowContext(ctx, `SELECT company_id FROM tasks WHERE id=$1`, l.TaskID).Scan(&taskCompany)
+		if taskCompany.Valid {
+			l.CompanyID = taskCompany.Int64
+		}
+	}
 	err = d.QueryRowContext(ctx, `
-INSERT INTO target_learnings (task_id, host, kind, line, evidence_exchange_id, control_exchange_id, death_condition, status)
-VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'active')
+INSERT INTO target_learnings (task_id, host, kind, line, evidence_exchange_id, control_exchange_id, death_condition, status, scope_kind, company_id, program_id)
+VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'active', $8, NULLIF($9,0), NULLIF($10,0))
 RETURNING id, status, created_at`,
-		l.TaskID, l.Host, l.Kind, l.Line, l.EvidenceExchangeID, l.ControlExchangeID, string(dcRaw),
+		l.TaskID, l.Host, l.Kind, l.Line, l.EvidenceExchangeID, l.ControlExchangeID, string(dcRaw), l.ScopeKind, l.CompanyID, l.ProgramID,
 	).Scan(&l.ID, &l.Status, &l.CreatedAt)
 	return l, err
 }
@@ -184,9 +214,18 @@ func (d *DB) ListActiveTargetLearnings(ctx context.Context, taskID int64, host, 
 	}
 	query := `
 SELECT id, task_id, host, kind, line, evidence_exchange_id, control_exchange_id,
-       COALESCE(death_condition, '{}'::jsonb), status, expired_reason, expired_by_exchange_id, created_at, expired_at
-FROM target_learnings
-WHERE task_id = $1 AND status = 'active'`
+       COALESCE(death_condition, '{}'::jsonb), status, expired_reason, expired_by_exchange_id, created_at, expired_at,
+       scope_kind, COALESCE(company_id,0), COALESCE(program_id,0)
+FROM target_learnings l
+WHERE status = 'active' AND (
+    (scope_kind = 'task' AND task_id = $1)
+    OR (scope_kind = 'company' AND company_id IS NOT NULL AND company_id = (SELECT company_id FROM tasks WHERE id=$1))
+    OR (scope_kind = 'program' AND program_id IS NOT NULL AND program_id IN (
+        SELECT id FROM bounty_programs WHERE company_id = (SELECT company_id FROM tasks WHERE id=$1)
+        UNION
+        SELECT program_id FROM company_programs WHERE company_id = (SELECT company_id FROM tasks WHERE id=$1)
+    ))
+)`
 	args := []any{taskID}
 	idx := 2
 	if h := strings.ToLower(strings.TrimSpace(host)); h != "" {
@@ -214,7 +253,7 @@ WHERE task_id = $1 AND status = 'active'`
 		var dcRaw []byte
 		if err := rows.Scan(&l.ID, &l.TaskID, &l.Host, &l.Kind, &l.Line, &l.EvidenceExchangeID,
 			&l.ControlExchangeID, &dcRaw, &l.Status, &l.ExpiredReason, &l.ExpiredByExchangeID,
-			&l.CreatedAt, &l.ExpiredAt); err != nil {
+			&l.CreatedAt, &l.ExpiredAt, &l.ScopeKind, &l.CompanyID, &l.ProgramID); err != nil {
 			return nil, err
 		}
 		if len(dcRaw) > 0 {

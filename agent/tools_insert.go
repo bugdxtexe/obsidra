@@ -452,7 +452,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	tools := []actool.CoreTool{
 		// list_findings is kept: check this task's confirmed vulnerabilities before reporting, to avoid reporting the same one twice.
 		t.listFindings(),
-		t.addFinding(), t.recordFact(), t.addHint(),
+		t.addFinding(), t.recordFact(), t.recordBlindspot(), t.addHint(),
 		// asset management (handlers guard nil store internally).
 		// add_company_scope is not given to worker: defining company asset scope is the job of planning/main-control/Auto; the worker only executes exploration.
 		t.insertAssets(), t.listAssets(),
@@ -515,7 +515,7 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 		// asset management (handlers guard nil store internally)
 		t.insertAssets(), t.addCompanyScope(), t.listAssets(),
 		t.ingestNmapXML(), t.ingestNucleiJSONL(), t.ingestSARIF(), t.ingestLockfiles(), t.ingestFFUFJSON(), t.ingestSubfinderText(),
-		t.addFinding(), t.recordFact(),
+		t.addFinding(), t.recordFact(), t.recordBlindspot(),
 		t.addTaskScope(),
 		// list_untested_assets: look up untested assets in this task's scope on demand (type + paging) and decide whether to test more.
 		t.listUntestedAssets(),

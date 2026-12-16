@@ -35,6 +35,19 @@ import (
 // started next to it in New. The database lease (ClaimDreamerPass) fences
 // overlapping server processes; this single goroutine serializes passes
 // within the process.
+// effectiveDreamerMode resolves the shared operator mode (env > DB setting >
+// default) and honors the global automation pause. The legacy dreamerMode
+// helper remains for direct env tests.
+func (s *Server) effectiveDreamerMode(ctx context.Context) string {
+	if s != nil && s.m != nil && s.m.pg != nil {
+		if paused, err := s.rsiAutomationPaused(ctx); err == nil && paused {
+			return db.RSIDreamerModeOff
+		}
+		return s.rsiDreamerMode(ctx).Mode
+	}
+	return dreamerMode()
+}
+
 func dreamerMode() string {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv("OBSIDRA_DREAMER"))) {
 	case "off", "":
@@ -69,7 +82,7 @@ func (s *Server) runDreamer(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if dreamerMode() == "off" || s.m == nil || s.m.pg == nil {
+			if s.effectiveDreamerMode(ctx) == "off" || s.m == nil || s.m.pg == nil {
 				continue
 			}
 			for _, task := range s.m.List() {
@@ -285,10 +298,10 @@ func (s *Server) runDreamerPass(parent context.Context, t *Task, claim db.Dreame
 	}
 	input, _ := json.Marshal(snapshot.Sources)
 	hash := sha256.Sum256(input)
-	// Shadow mode stores the display batch only. Writebacks (graph nodes and,
-	// inside PublishDreamerPass, advice-lesson admission) happen only in "on".
+	// Shadow mode stores pending proposals/blindspots only; writebacks (graph
+	// nodes and advice-lesson admission) happen only in "on".
 	var writebacks []db.DreamerWriteback
-	if dreamerMode() == "on" {
+	if s.effectiveDreamerMode(ctx) == "on" {
 		writebacks = dreamerWritebacks(result)
 	}
 	code = dreamerCommitStatus(s.m.pg.PublishDreamerPass(ctx, claim, next, hex.EncodeToString(hash[:]), payload, writebacks))

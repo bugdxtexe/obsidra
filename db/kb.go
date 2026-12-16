@@ -23,15 +23,22 @@ import (
 // duplication is a no-op on token sets, so the bonus is added explicitly here.
 
 type KBEntry struct {
-	ID          int64     `json:"id"`
-	Title       string    `json:"title"`
-	Description string    `json:"description"`
-	Detail      string    `json:"detail,omitempty"`
-	Commands    []string  `json:"commands,omitempty"`
-	Tags        []string  `json:"tags,omitempty"`
-	Source      string    `json:"source,omitempty"`
-	TaskID      int64     `json:"task_id,omitempty"`
-	CreatedAt   time.Time `json:"created_at"`
+	ID               int64      `json:"id"`
+	Title            string     `json:"title"`
+	Description      string     `json:"description"`
+	Detail           string     `json:"detail,omitempty"`
+	Commands         []string   `json:"commands,omitempty"`
+	Tags             []string   `json:"tags,omitempty"`
+	Source           string     `json:"source,omitempty"`
+	TaskID           int64      `json:"task_id,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UsageCount       int        `json:"usage_count"`
+	LastUsedAt       *time.Time `json:"last_used_at,omitempty"`
+	Status           string     `json:"status"`
+	RetiredAt        *time.Time `json:"retired_at,omitempty"`
+	RetiredBy        string     `json:"retired_by,omitempty"`
+	RetirementReason string     `json:"retirement_reason,omitempty"`
+	UpdatedAt        *time.Time `json:"updated_at,omitempty"`
 }
 
 // KBBrief is the search-stage projection: no detail text, so a search result
@@ -162,14 +169,28 @@ func kbScore(query string, e KBEntry) float64 {
 	return float64(int(score*1000)) / 1000
 }
 
-const kbEntryCols = `id, title, description, detail, commands, tags, source, task_id, created_at`
+const kbEntryCols = `id, title, description, detail, commands, tags, source, task_id, created_at, usage_count, last_used_at, status, retired_at, retired_by, retirement_reason, updated_at`
 
 func scanKBEntry(s interface{ Scan(...any) error }) (KBEntry, error) {
 	var e KBEntry
 	var commandsRaw, tagsRaw []byte
-	err := s.Scan(&e.ID, &e.Title, &e.Description, &e.Detail, &commandsRaw, &tagsRaw, &e.Source, &e.TaskID, &e.CreatedAt)
+	var lastUsed, retiredAt, updatedAt sql.NullTime
+	err := s.Scan(&e.ID, &e.Title, &e.Description, &e.Detail, &commandsRaw, &tagsRaw, &e.Source, &e.TaskID, &e.CreatedAt,
+		&e.UsageCount, &lastUsed, &e.Status, &retiredAt, &e.RetiredBy, &e.RetirementReason, &updatedAt)
 	if err != nil {
 		return KBEntry{}, err
+	}
+	if lastUsed.Valid {
+		t := lastUsed.Time
+		e.LastUsedAt = &t
+	}
+	if retiredAt.Valid {
+		t := retiredAt.Time
+		e.RetiredAt = &t
+	}
+	if updatedAt.Valid {
+		t := updatedAt.Time
+		e.UpdatedAt = &t
 	}
 	logDiscarded("scanKBEntry commands", json.Unmarshal(commandsRaw, &e.Commands))
 	logDiscarded("scanKBEntry tags", json.Unmarshal(tagsRaw, &e.Tags))
@@ -218,6 +239,12 @@ func (d *DB) GetKBEntry(ctx context.Context, id int64) (*KBEntry, error) {
 // case-insensitive match. Load is bounded (kbSearchLoadLimit newest-accessed
 // by id) — the corpus is expected to stay well below that.
 func (d *DB) SearchKBEntries(ctx context.Context, query, tag string, limit int) ([]KBBrief, error) {
+	return d.SearchKBEntriesOpts(ctx, query, tag, limit, false)
+}
+
+// SearchKBEntriesOpts is SearchKBEntries with optional retired history. Active
+// entries are the default; agent/legacy callers never see retired entries.
+func (d *DB) SearchKBEntriesOpts(ctx context.Context, query, tag string, limit int, includeRetired bool) ([]KBBrief, error) {
 	if limit <= 0 {
 		limit = 5
 	}
@@ -235,6 +262,9 @@ func (d *DB) SearchKBEntries(ctx context.Context, query, tag string, limit int) 
 		e, err := scanKBEntry(rows)
 		if err != nil {
 			return nil, err
+		}
+		if !includeRetired && e.Status == "retired" {
+			continue
 		}
 		if tag != "" {
 			found := false

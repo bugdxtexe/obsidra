@@ -59,6 +59,18 @@ func (t *ToolSet) kbSearchTool() actool.CoreTool {
 			if err != nil {
 				return actool.Text(`{"error":` + jsonString(err.Error()) + `}`), nil
 			}
+			// Usage ledger: record search hits (hashed query fingerprint, never raw
+			// query text) when the KB store supports it; counters update atomically.
+			if logger, ok := t.kb.(interface {
+				RecordKBUsage(ctx context.Context, u db.KBUsage) (db.KBUsage, error)
+			}); ok {
+				for _, h := range hits {
+					_, _ = logger.RecordKBUsage(ctx, db.KBUsage{
+						KBID: h.ID, TaskID: t.taskID, ExplorationID: t.ts.ID(), AgentKey: t.worker,
+						EventKind: "search_hit", QueryFingerprint: db.KBQueryFingerprint(a.Query), Score: h.Score,
+					})
+				}
+			}
 			out := map[string]any{"query": strings.TrimSpace(a.Query), "count": len(hits), "entries": hits}
 			if len(hits) == 0 {
 				out["note"] = "no KB entry matched; if you learn a reusable technique on this task, record it with kb_add"

@@ -20,23 +20,35 @@ import (
 // generator proposes, a human-facing agent decides.
 
 type LegislationProposal struct {
-	ID          int64          `json:"id"`
-	Kind        string         `json:"kind"`
-	Title       string         `json:"title"`
-	Description string         `json:"description"`
-	Detail      string         `json:"detail,omitempty"`
-	Commands    []string       `json:"commands,omitempty"`
-	Tags        []string       `json:"tags,omitempty"`
-	Basis       map[string]any `json:"basis,omitempty"`
-	Status      string         `json:"status"`
-	AppliedKBID int64          `json:"applied_kb_id,omitempty"`
-	CreatedAt   time.Time      `json:"created_at"`
+	ID             int64          `json:"id"`
+	Kind           string         `json:"kind"`
+	Title          string         `json:"title"`
+	Description    string         `json:"description"`
+	Detail         string         `json:"detail,omitempty"`
+	Commands       []string       `json:"commands,omitempty"`
+	Tags           []string       `json:"tags,omitempty"`
+	Basis          map[string]any `json:"basis,omitempty"`
+	Status         string         `json:"status"`
+	AppliedKBID    int64          `json:"applied_kb_id,omitempty"`
+	CreatedAt      time.Time      `json:"created_at"`
+	ExpiresAt      *time.Time     `json:"expires_at,omitempty"`
+	AppliedAt      *time.Time     `json:"applied_at,omitempty"`
+	AppliedBy      string         `json:"applied_by,omitempty"`
+	DismissedAt    *time.Time     `json:"dismissed_at,omitempty"`
+	DismissedBy    string         `json:"dismissed_by,omitempty"`
+	DismissReason  string         `json:"dismiss_reason,omitempty"`
+	RolledBackAt   *time.Time     `json:"rolled_back_at,omitempty"`
+	RolledBackBy   string         `json:"rolled_back_by,omitempty"`
+	RollbackReason string         `json:"rollback_reason,omitempty"`
+	UpdatedAt      *time.Time     `json:"updated_at,omitempty"`
 }
 
 const (
-	legislationStatusPending   = "pending"
-	legislationStatusApplied   = "applied"
-	legislationStatusDismissed = "dismissed"
+	legislationStatusPending    = "pending"
+	legislationStatusApplied    = "applied"
+	legislationStatusDismissed  = "dismissed"
+	legislationStatusExpired    = "expired"
+	legislationStatusRolledBack = "rolled_back"
 
 	legislationKindKB        = "kb"
 	legislationListDefault   = 20
@@ -60,14 +72,37 @@ func validateLegislationProposal(p LegislationProposal) error {
 	})
 }
 
-const legislationCols = `id, kind, title, description, detail, commands, tags, basis, status, applied_kb_id, created_at`
+const legislationCols = `id, kind, title, description, detail, commands, tags, basis, status, applied_kb_id, created_at,
+COALESCE(expires_at, NULL), applied_at, applied_by, dismissed_at, dismissed_by, dismiss_reason, rolled_back_at, rolled_back_by, rollback_reason, updated_at`
 
 func scanLegislationProposal(s interface{ Scan(...any) error }) (LegislationProposal, error) {
 	var p LegislationProposal
 	var commandsRaw, tagsRaw, basisRaw []byte
-	err := s.Scan(&p.ID, &p.Kind, &p.Title, &p.Description, &p.Detail, &commandsRaw, &tagsRaw, &basisRaw, &p.Status, &p.AppliedKBID, &p.CreatedAt)
+	var expires, appliedAt, dismissedAt, rolledBackAt, updatedAt sql.NullTime
+	err := s.Scan(&p.ID, &p.Kind, &p.Title, &p.Description, &p.Detail, &commandsRaw, &tagsRaw, &basisRaw, &p.Status, &p.AppliedKBID, &p.CreatedAt,
+		&expires, &appliedAt, &p.AppliedBy, &dismissedAt, &p.DismissedBy, &p.DismissReason, &rolledBackAt, &p.RolledBackBy, &p.RollbackReason, &updatedAt)
 	if err != nil {
 		return LegislationProposal{}, err
+	}
+	if expires.Valid {
+		t := expires.Time
+		p.ExpiresAt = &t
+	}
+	if appliedAt.Valid {
+		t := appliedAt.Time
+		p.AppliedAt = &t
+	}
+	if dismissedAt.Valid {
+		t := dismissedAt.Time
+		p.DismissedAt = &t
+	}
+	if rolledBackAt.Valid {
+		t := rolledBackAt.Time
+		p.RolledBackAt = &t
+	}
+	if updatedAt.Valid {
+		t := updatedAt.Time
+		p.UpdatedAt = &t
 	}
 	logDiscarded("scanLegislationProposal commands", json.Unmarshal(commandsRaw, &p.Commands))
 	logDiscarded("scanLegislationProposal tags", json.Unmarshal(tagsRaw, &p.Tags))
@@ -112,10 +147,10 @@ func (d *DB) InsertLegislationProposal(ctx context.Context, p LegislationProposa
 	}
 	title := strings.TrimSpace(p.Title)
 	var id int64
-	err := d.QueryRowContext(ctx, `INSERT INTO legislation_proposals(kind,title,description,detail,commands,tags,basis,status)
-		VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,'pending')
+	err := d.QueryRowContext(ctx, `INSERT INTO legislation_proposals(kind,title,description,detail,commands,tags,basis,status,expires_at)
+		VALUES($1,$2,$3,$4,$5::jsonb,$6::jsonb,$7::jsonb,'pending',$8)
 		ON CONFLICT (title) WHERE status = 'pending' DO NOTHING RETURNING id`,
-		kind, title, p.Description, p.Detail, commands, tags, basis).Scan(&id)
+		kind, title, p.Description, p.Detail, commands, tags, basis, p.ExpiresAt).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		// An identical title is already pending: report that row.
 		var existing int64
@@ -137,9 +172,12 @@ func (d *DB) InsertLegislationProposal(ctx context.Context, p LegislationProposa
 func (d *DB) ListLegislationProposals(ctx context.Context, status string, limit int) ([]LegislationProposal, error) {
 	status = strings.TrimSpace(status)
 	switch status {
-	case "", legislationStatusPending, legislationStatusApplied, legislationStatusDismissed:
+	case "", legislationStatusPending, legislationStatusApplied, legislationStatusDismissed, legislationStatusExpired, legislationStatusRolledBack:
 	default:
 		return nil, fmt.Errorf("legislation: unknown status %q", status)
+	}
+	if _, err := d.ExpireLegislationProposals(ctx); err != nil {
+		return nil, err
 	}
 	if limit <= 0 {
 		limit = legislationListDefault
@@ -166,6 +204,9 @@ func (d *DB) ListLegislationProposals(ctx context.Context, status string, limit 
 
 // GetLegislationProposal returns one proposal, or (nil, nil) when absent.
 func (d *DB) GetLegislationProposal(ctx context.Context, id int64) (*LegislationProposal, error) {
+	if _, err := d.ExpireLegislationProposals(ctx); err != nil {
+		return nil, err
+	}
 	p, err := scanLegislationProposal(d.QueryRowContext(ctx, `SELECT `+legislationCols+` FROM legislation_proposals WHERE id=$1`, id))
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -181,11 +222,24 @@ func (d *DB) GetLegislationProposal(ctx context.Context, id int64) (*Legislation
 // pending (already applied, dismissed, or missing), so a double-apply can
 // never silently stamp a second KB id over the first.
 func (d *DB) MarkLegislationApplied(ctx context.Context, id, kbID int64) error {
+	return d.MarkLegislationAppliedBy(ctx, id, kbID, "agent")
+}
+
+// MarkLegislationAppliedBy transitions a pending proposal to applied with an
+// actor (empty defaults to "agent") and stamps applied_at.
+func (d *DB) MarkLegislationAppliedBy(ctx context.Context, id, kbID int64, actor string) error {
 	if kbID <= 0 {
 		return errors.New("legislation: applied kb id must be positive")
 	}
-	res, err := d.ExecContext(ctx, `UPDATE legislation_proposals SET status='applied', applied_kb_id=$2
-		WHERE id=$1 AND status='pending'`, id, kbID)
+	if _, err := d.ExpireLegislationProposals(ctx); err != nil {
+		return err
+	}
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
+		actor = "agent"
+	}
+	res, err := d.ExecContext(ctx, `UPDATE legislation_proposals SET status='applied', applied_kb_id=$2, applied_at=now(), applied_by=$3
+		WHERE id=$1 AND status='pending'`, id, kbID, actor)
 	if err != nil {
 		return err
 	}

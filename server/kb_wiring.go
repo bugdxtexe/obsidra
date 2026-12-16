@@ -19,6 +19,10 @@ func (k kbStore) GetKBEntry(ctx context.Context, id int64) (*db.KBEntry, error) 
 	return k.pg.GetKBEntry(ctx, id)
 }
 
+func (k kbStore) RecordKBUsage(ctx context.Context, u db.KBUsage) (db.KBUsage, error) {
+	return k.pg.RecordKBUsage(ctx, u)
+}
+
 func (k kbStore) AddKBEntry(ctx context.Context, e db.KBEntry) (int64, error) {
 	return k.pg.AddKBEntry(ctx, e)
 }

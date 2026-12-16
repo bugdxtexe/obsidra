@@ -110,7 +110,11 @@ func BuildWorkerPreLaunchRecallBlock(
 				if l.EvidenceExchangeID != "" {
 					ref = " [traffic_get:" + l.EvidenceExchangeID + "]"
 				}
-				lines = append(lines, fmt.Sprintf("- [learning:%s @ %s] %s%s", l.Kind, l.Host, clipChainStr(l.Line, 180), ref))
+				scopeTag := ""
+				if l.ScopeKind != "" && l.ScopeKind != "task" {
+					scopeTag = " scope:" + l.ScopeKind
+				}
+				lines = append(lines, fmt.Sprintf("- [learning:%s%s @ %s] %s%s", l.Kind, scopeTag, l.Host, clipChainStr(l.Line, 180), ref))
 				if len(lines) >= 6 {
 					break
 				}
