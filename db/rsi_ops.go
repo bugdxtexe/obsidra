@@ -738,7 +738,9 @@ func (d *DB) FireAlertEvent(ctx context.Context, ruleID int64, dedupeKey string,
 			return existing, true, nil
 		}
 		// After cooldown: refresh the existing firing event (single firing event per dedupe key).
-		if _, err := tx.ExecContext(ctx, `UPDATE rsi_alert_events SET severity=$2, context=$3::jsonb, last_fired_at=$4, notification_status='pending', notification_error='', updated_at=now() WHERE id=$1`, existing.ID, severity, string(ctxJSON), now.UTC()); err != nil {
+		// F4: a refire starts a fresh delivery cycle, so attempts reset too and the
+		// 10-attempt cap cannot leave a pending event unretryable.
+		if _, err := tx.ExecContext(ctx, `UPDATE rsi_alert_events SET severity=$2, context=$3::jsonb, last_fired_at=$4, notification_status='pending', notification_error='', delivery_attempts=0, updated_at=now() WHERE id=$1`, existing.ID, severity, string(ctxJSON), now.UTC()); err != nil {
 			return RSIAlertEvent{}, false, err
 		}
 		if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{Actor: defaultActor(actor), Action: "alert.fired", ObjectKind: "alert_event", ObjectID: fmt.Sprintf("%d", existing.ID), After: map[string]any{"rule_id": ruleID, "dedupe_key": dedupeKey, "refired": true}}); err != nil {
@@ -873,12 +875,24 @@ func (d *DB) MarkAlertDelivery(ctx context.Context, eventID int64, status, errMs
 	if utf8.RuneCountInString(errMsg) > 500 {
 		errMsg = string([]rune(errMsg)[:500])
 	}
-	res, err := d.ExecContext(ctx, `UPDATE rsi_alert_events SET notification_status=$2, notification_error=$3, delivery_attempts=delivery_attempts+1, updated_at=now() WHERE id=$1`, eventID, status, errMsg)
+	// F4: enforce the delivery-attempt cap atomically for all delivery updates.
+	res, err := d.ExecContext(ctx, `UPDATE rsi_alert_events SET notification_status=$2, notification_error=$3, delivery_attempts=delivery_attempts+1, updated_at=now()
+WHERE id=$1 AND delivery_attempts < 10`, eventID, status, errMsg)
 	if err != nil {
 		return RSIAlertEvent{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
-		return RSIAlertEvent{}, sql.ErrNoRows
+		var attempts int
+		qerr := d.QueryRowContext(ctx, `SELECT delivery_attempts FROM rsi_alert_events WHERE id=$1`, eventID).Scan(&attempts)
+		if errors.Is(qerr, sql.ErrNoRows) {
+			return RSIAlertEvent{}, sql.ErrNoRows
+		}
+		if qerr != nil {
+			return RSIAlertEvent{}, qerr
+		}
+		if attempts >= 10 {
+			return RSIAlertEvent{}, fmt.Errorf("%w: delivery attempt cap reached (10)", ErrAlertInvalid)
+		}
 	}
 	return d.GetAlertEvent(ctx, eventID)
 }
@@ -1049,18 +1063,27 @@ func (d *DB) ComputeDerivedKPIs(ctx context.Context, from, to time.Time) ([]RSIM
 	// cost_per_verified_finding
 	var verified int
 	var cost, costRows float64
-	_ = d.QueryRowContext(ctx, `SELECT COUNT(*) FROM findings WHERE verification_status='verified' AND created_at >= $1 AND created_at < $2`, from, to).Scan(&verified)
-	_ = d.QueryRowContext(ctx, `SELECT COALESCE(SUM(amount),0), COUNT(*) FROM budget_reservations WHERE kind='cost_usd' AND state='consumed' AND settled_at >= $1 AND settled_at < $2`, from, to).Scan(&cost, &costRows)
+	if err := d.QueryRowContext(ctx, `SELECT COUNT(*) FROM findings WHERE verification_status='verified' AND created_at >= $1 AND created_at < $2`, from, to).Scan(&verified); err != nil {
+		return nil, fmt.Errorf("cost_per_verified_finding findings query: %w", err)
+	}
+	if err := d.QueryRowContext(ctx, `SELECT COALESCE(SUM(amount),0), COUNT(*) FROM budget_reservations WHERE kind='cost_usd' AND state='consumed' AND settled_at >= $1 AND settled_at < $2`, from, to).Scan(&cost, &costRows); err != nil {
+		return nil, fmt.Errorf("cost_per_verified_finding cost query: %w", err)
+	}
 	if verified == 0 {
 		mk("cost_per_verified_finding", cost, 0, "insufficient_data", "no verified findings in window")
 	} else if costRows == 0 {
-		mk("cost_per_verified_finding", cost, float64(verified), "partial", "no consumed cost ledger rows in window; cost treated as 0")
+		// F3 (slice-7 review): never fabricate a 0 value when cost ledger data is
+		// missing; keep the denominator and omit the value with an explicit reason.
+		mk("cost_per_verified_finding", cost, float64(verified), "partial", "no consumed cost ledger rows in window; value unavailable")
+		vals[len(vals)-1].Value = nil
 	} else {
 		mk("cost_per_verified_finding", cost, float64(verified), "ok", "")
 	}
 	// calibration_brier
 	var calSum, calN float64
-	_ = d.QueryRowContext(ctx, `SELECT COALESCE(SUM(ABS(calibration_signal)),0), COUNT(*) FROM rsi_experiment_outcomes WHERE status='settled' AND settled_at >= $1 AND settled_at < $2`, from, to).Scan(&calSum, &calN)
+	if err := d.QueryRowContext(ctx, `SELECT COALESCE(SUM(ABS(calibration_signal)),0), COUNT(*) FROM rsi_experiment_outcomes WHERE status='settled' AND settled_at >= $1 AND settled_at < $2`, from, to).Scan(&calSum, &calN); err != nil {
+		return nil, fmt.Errorf("calibration_brier query: %w", err)
+	}
 	if calN == 0 {
 		mk("calibration_brier", 0, 0, "insufficient_data", "no settled experiment outcomes in window")
 	} else {
@@ -1068,11 +1091,13 @@ func (d *DB) ComputeDerivedKPIs(ctx context.Context, from, to time.Time) ([]RSIM
 	}
 	// benchmark_lift
 	var liftSum, liftN, completedEval float64
-	_ = d.QueryRowContext(ctx, `SELECT
+	if err := d.QueryRowContext(ctx, `SELECT
   COALESCE(SUM(CASE WHEN jsonb_typeof(metrics->'delta'->'acceptance_rate')='number' THEN (metrics->'delta'->>'acceptance_rate')::double precision ELSE 0 END),0),
   COUNT(*) FILTER (WHERE jsonb_typeof(metrics->'delta'->'acceptance_rate')='number'),
   COUNT(*)
-FROM rsi_shadow_evaluations WHERE status='completed' AND created_at >= $1 AND created_at < $2`, from, to).Scan(&liftSum, &liftN, &completedEval)
+FROM rsi_shadow_evaluations WHERE status='completed' AND created_at >= $1 AND created_at < $2`, from, to).Scan(&liftSum, &liftN, &completedEval); err != nil {
+		return nil, fmt.Errorf("benchmark_lift query: %w", err)
+	}
 	switch {
 	case liftN == 0:
 		mk("benchmark_lift", 0, 0, "insufficient_data", "no completed shadow evaluations with delta acceptance_rate in window")
@@ -1083,7 +1108,9 @@ FROM rsi_shadow_evaluations WHERE status='completed' AND created_at >= $1 AND cr
 	}
 	// shadow_acceptance_rate
 	var improved, completed float64
-	_ = d.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE verdict='improved'), COUNT(*) FROM rsi_shadow_evaluations WHERE status='completed' AND created_at >= $1 AND created_at < $2`, from, to).Scan(&improved, &completed)
+	if err := d.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE verdict='improved'), COUNT(*) FROM rsi_shadow_evaluations WHERE status='completed' AND created_at >= $1 AND created_at < $2`, from, to).Scan(&improved, &completed); err != nil {
+		return nil, fmt.Errorf("shadow_acceptance_rate query: %w", err)
+	}
 	if completed == 0 {
 		mk("shadow_acceptance_rate", 0, 0, "insufficient_data", "no completed shadow evaluations in window")
 	} else {
@@ -1091,7 +1118,9 @@ FROM rsi_shadow_evaluations WHERE status='completed' AND created_at >= $1 AND cr
 	}
 	// lesson_hit_rate
 	var usedRows, totalRows float64
-	_ = d.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE used), COUNT(*) FROM rsi_lesson_usage WHERE last_seen_at >= $1 AND last_seen_at < $2`, from, to).Scan(&usedRows, &totalRows)
+	if err := d.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE used), COUNT(*) FROM rsi_lesson_usage WHERE last_seen_at >= $1 AND last_seen_at < $2`, from, to).Scan(&usedRows, &totalRows); err != nil {
+		return nil, fmt.Errorf("lesson_hit_rate query: %w", err)
+	}
 	if totalRows == 0 {
 		mk("lesson_hit_rate", 0, 0, "insufficient_data", "no lesson usage exposures in window")
 	} else {
@@ -1235,6 +1264,10 @@ func (d *DB) EvolutionDashboardData(ctx context.Context, from, to time.Time) (Ev
 	if err != nil {
 		return dash, err
 	}
+	// F5: dashboard summarizes firing alerts without free-text notification errors.
+	for i := range firing {
+		firing[i].NotificationError = ""
+	}
 	dash.FiringAlerts = firing
 	defs, err := d.ListMetricDefinitions(ctx)
 	if err != nil {
@@ -1246,7 +1279,22 @@ func (d *DB) EvolutionDashboardData(ctx context.Context, from, to time.Time) (Ev
 		return dash, err
 	}
 	dash.RecentAudit = audits
-	counts := map[string]int{"schedules": len(scheds), "alert_rules": len(rules), "firing_alerts": len(firing), "snapshots": len(snaps)}
+	// F10: counts are true SQL counts, not capped page lengths.
+	counts := map[string]int{}
+	for key, table := range map[string]string{"schedules": "rsi_schedules", "alert_rules": "rsi_alert_rules", "snapshots": "rsi_capability_snapshots"} {
+		var c int
+		if qerr := d.QueryRowContext(ctx, `SELECT count(*) FROM `+table).Scan(&c); qerr != nil {
+			return dash, qerr
+		}
+		counts[key] = c
+	}
+	{
+		var c int
+		if qerr := d.QueryRowContext(ctx, `SELECT count(*) FROM rsi_alert_events WHERE status='firing'`).Scan(&c); qerr != nil {
+			return dash, qerr
+		}
+		counts["firing_alerts"] = c
+	}
 	for _, k := range []string{"rsi_strategy_candidates", "rsi_benchmark_runs", "rsi_shadow_evaluations", "rsi_memory_proposals", "rsi_blindspots", "kb_entries", "legislation_proposals"} {
 		var n int
 		if qerr := d.QueryRowContext(ctx, `SELECT count(*) FROM `+k).Scan(&n); qerr == nil {
@@ -1258,3 +1306,10 @@ func (d *DB) EvolutionDashboardData(ctx context.Context, from, to time.Time) (Ev
 }
 
 var _ = math.Abs
+
+// ValidateAlertRuleInputForHTTP exposes alert-rule validation without writing
+// (used by handlers to return 400 before the no-DB 503 check).
+func ValidateAlertRuleInputForHTTP(in RSIAlertRuleInput) error {
+	cp := in
+	return validateAlertRuleInput(&cp)
+}

@@ -307,14 +307,36 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 		}
 		if taskID > 0 {
 			goalID := payloadInt64(payload, "goal_id")
-			// F2: when no explicit goal_id is supplied, attribute to the task's
-			// single open goal so its budget_max_intents remains a tighter cap.
-			if goalID == 0 {
-				_ = s.db.QueryRow(`SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal' AND state='open' ORDER BY id LIMIT 1`, s.expID).Scan(&goalID)
-			}
 			if goalID > 0 {
+				// Explicit goal_id must belong to this exploration as a goal (F3).
 				var goalRaw []byte
-				if gerr := s.db.QueryRow(`SELECT payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='goal'`, goalID, s.expID).Scan(&goalRaw); gerr == nil {
+				gerr := s.db.QueryRow(`SELECT payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='goal'`, goalID, s.expID).Scan(&goalRaw)
+				if errors.Is(gerr, sql.ErrNoRows) {
+					return 0, fmt.Errorf("%w: goal_id %d is not a goal of this task", ErrExperimentInvalid, goalID)
+				}
+				if gerr != nil {
+					return 0, fmt.Errorf("goal budget lookup failed: %w", gerr)
+				}
+				gm := map[string]any{}
+				if json.Unmarshal(goalRaw, &gm) == nil {
+					goalMaxIntents = int64(numberFromPayload(gm, "budget_max_intents"))
+				}
+			} else {
+				// When no explicit goal_id is supplied, attribute to the task's single
+				// open goal so its budget_max_intents stays a tighter cap. Multiple open
+				// goals are ambiguous; fail closed for goal-capped budgets by not guessing.
+				var openGoals int
+				if gerr := s.db.QueryRow(`SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal' AND state='open'`, s.expID).Scan(&openGoals); gerr != nil {
+					return 0, fmt.Errorf("goal attribution lookup failed: %w", gerr)
+				}
+				if openGoals == 1 {
+					if gerr := s.db.QueryRow(`SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal' AND state='open'`, s.expID).Scan(&goalID); gerr != nil {
+						return 0, fmt.Errorf("goal attribution lookup failed: %w", gerr)
+					}
+					var goalRaw []byte
+					if gerr := s.db.QueryRow(`SELECT payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='goal'`, goalID, s.expID).Scan(&goalRaw); gerr != nil {
+						return 0, fmt.Errorf("goal budget lookup failed: %w", gerr)
+					}
 					gm := map[string]any{}
 					if json.Unmarshal(goalRaw, &gm) == nil {
 						goalMaxIntents = int64(numberFromPayload(gm, "budget_max_intents"))
@@ -606,6 +628,11 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent'
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		// R2: a reopened intent is pending again; clear the prior settled outcome so
+		// rerun settlement records the new result instead of a stale one.
+		_, _ = s.db.Exec(`DELETE FROM rsi_experiment_outcomes WHERE intent_id=$1`, id)
+	}
 	return n > 0, nil
 }
 
@@ -613,12 +640,26 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent'
 // (batch rerun after e.g. an LLM/network outage that blocked many at once). Returns the
 // number reopened. Workers resume from their transcripts; kept graph writes remain.
 func (s *ExplorationStore) ReopenBlockedIntents() (int64, error) {
+	rows, qerr := s.db.Query(`SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
+	var ids []int64
+	if qerr == nil {
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err == nil {
+				ids = append(ids, id)
+			}
+		}
+		rows.Close()
+	}
 	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL
 WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
 	if err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
+	for _, id := range ids {
+		_, _ = s.db.Exec(`DELETE FROM rsi_experiment_outcomes WHERE intent_id=$1`, id)
+	}
 	return n, nil
 }
 

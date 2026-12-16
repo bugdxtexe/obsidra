@@ -190,15 +190,26 @@ func (v *IntentValue) applyVOI(voi *VOIInput) {
 	if cost <= 0 {
 		cost = 1
 	}
+	// F10: cap/validate before rounding so finite-but-huge inputs cannot overflow
+	// to +Inf in rendered ev/total score.
+	if value > 1e9 {
+		value = 1e9
+	}
 	raw := value * unc * dpRaw / cost
-	if math.IsNaN(raw) || math.IsInf(raw, 0) || raw < 0 {
+	if math.IsNaN(raw) || math.IsInf(raw, 0) || raw < 0 || raw > 1e12 {
 		raw = 0
 	}
 	v.VOIScore = math.Round(raw*100) / 100
-	if math.IsNaN(v.Score) || math.IsInf(v.Score, 0) {
+	if math.IsNaN(v.VOIScore) || math.IsInf(v.VOIScore, 0) || v.VOIScore > 1e12 {
+		v.VOIScore = 0
+	}
+	if math.IsNaN(v.Score) || math.IsInf(v.Score, 0) || v.Score < 0 || v.Score > 1e12 {
 		v.Score = 0
 	}
 	v.TotalScore = math.Round((v.Score+v.VOIScore)*100) / 100
+	if math.IsNaN(v.TotalScore) || math.IsInf(v.TotalScore, 0) {
+		v.TotalScore = 0
+	}
 	if v.VOIScore > 0 {
 		v.Basis = append(v.Basis, fmt.Sprintf("VOI: value %.2f x uncertainty %.2f x distinguishing_power %.4f / cost %.2f = %.2f", value, unc, dpRaw, cost, v.VOIScore))
 	}
@@ -253,6 +264,9 @@ func IntentValueOf(in IntentValueInput) IntentValue {
 		v.Basis = append(v.Basis, "cost supplied by the planner")
 	}
 	v.Score = math.Round((v.PayoutUSD*v.Likelihood/v.Cost)*100) / 100
+	if math.IsNaN(v.Score) || math.IsInf(v.Score, 0) || v.Score < 0 || v.Score > 1e12 {
+		v.Score = 0
+	}
 	v.applyVOI(in.VOI)
 	return v
 }

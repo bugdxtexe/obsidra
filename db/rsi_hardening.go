@@ -36,8 +36,17 @@ func coldPacketHash(f *DBFinding) string {
 	if f == nil {
 		return ""
 	}
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|finding=%d|ev=%d|report_ev=%d|status=%s|severity=%s|vuln=%s|summary=%s|evidence=%s|report=%s",
-		coldAcceptancePacketVersion, f.ID, f.EvidenceVersion, f.ReportEvidenceVersion, f.Status, f.Severity, f.VulnClass, f.Summary, f.Evidence, f.Report)))
+	// F5 (slice-6 review): length-prefixed encoding makes boundaries injective so
+	// summary/evidence/report boundary shifts cannot collide.
+	fields := []string{
+		coldAcceptancePacketVersion, fmt.Sprint(f.ID), fmt.Sprint(f.EvidenceVersion), fmt.Sprint(f.ReportEvidenceVersion),
+		f.Status, f.Severity, f.VulnClass, f.Summary, f.Evidence, f.Report,
+	}
+	var b strings.Builder
+	for _, field := range fields {
+		fmt.Fprintf(&b, "%d:%s;", len(field), field)
+	}
+	sum := sha256.Sum256([]byte(b.String()))
 	return hex.EncodeToString(sum[:])
 }
 

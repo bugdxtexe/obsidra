@@ -228,7 +228,8 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 		return err
 	}
 	var priorFindingStatus string
-	if err := tx.QueryRow(`SELECT status FROM findings WHERE id=$1`, findingID).Scan(&priorFindingStatus); err != nil {
+	var priorEvidenceVersion int64
+	if err := tx.QueryRow(`SELECT status, evidence_version FROM findings WHERE id=$1`, findingID).Scan(&priorFindingStatus, &priorEvidenceVersion); err != nil {
 		return err
 	}
 	var finalStatus, verdict string
@@ -248,7 +249,8 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	// inconclusive on confirmed -> needs_review). Other verdicts leave state.
 	downgradeApplied := false
 	if finalStatus == "completed" && (verdict == "fixed" || verdict == "inconclusive") {
-		deliverable := priorFindingStatus == FindingConfirmed || priorFindingStatus == FindingInProgress || priorFindingStatus == FindingResolved
+		// F4: deliverable set includes risk_accepted; in_progress is not yet delivered.
+		deliverable := priorFindingStatus == FindingConfirmed || priorFindingStatus == FindingResolved || priorFindingStatus == FindingRiskAccepted
 		if deliverable {
 			if _, err := tx.Exec(`UPDATE finding_retests SET downgrade_applied=true, previous_finding_status=$2 WHERE id=$1`, id, priorFindingStatus); err != nil {
 				return err
@@ -262,7 +264,7 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 			if _, err := AppendRSIAudit(context.Background(), tx, RSIAuditEntry{
 				Actor: "retester", Action: "finding.retest_downgrade", ObjectKind: "finding", ObjectID: fmt.Sprintf("%d", findingID),
 				Reason: fmt.Sprintf("retest verdict %s", verdict),
-				Before: map[string]any{"status": priorFindingStatus, "evidence_version": 0},
+				Before: map[string]any{"status": priorFindingStatus, "evidence_version": priorEvidenceVersion},
 				After:  map[string]any{"downgrade_applied": downgradeApplied, "verdict": verdict, "new_status": map[bool]string{true: FindingNeedsReview, false: FindingFixed}[verdict == "inconclusive"]},
 			}); err != nil {
 				return err

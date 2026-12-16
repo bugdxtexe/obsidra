@@ -47,7 +47,10 @@ func (s *Server) rsiCriticMode(ctx context.Context) rsiModeResolution {
 		return rsiModeResolution{Mode: db.NormalizeRSICriticMode(raw), Source: "env", EnvOverride: true}
 	}
 	if s != nil && s.m != nil && s.m.pg != nil {
-		if raw, ok, err := s.m.pg.GetSetting(db.SettingRSICriticMode); err == nil && ok {
+		if raw, ok, err := s.m.pg.GetSetting(db.SettingRSICriticMode); err != nil {
+			// F8: unreadable mode setting fails closed (off) rather than silently shadow.
+			return rsiModeResolution{Mode: db.RSICriticModeOff, Source: "setting_read_error"}
+		} else if ok {
 			return rsiModeResolution{Mode: db.NormalizeRSICriticMode(raw), Source: "setting"}
 		}
 	}

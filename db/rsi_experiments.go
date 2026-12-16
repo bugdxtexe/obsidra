@@ -277,6 +277,12 @@ func ValidateExperiment(exp *Experiment, required, alternativesExist bool) error
 	if !exp.ValueEstimatePresent {
 		return fmt.Errorf("%w: value_estimate_usd is required", ErrExperimentInvalid)
 	}
+	if exp.ValueEstimateUSD > 1e9 {
+		return fmt.Errorf("%w: value_estimate_usd must be <= 1e9", ErrExperimentInvalid)
+	}
+	if exp.CostEstimateUSD > 1e9 {
+		return fmt.Errorf("%w: cost_estimate_usd must be <= 1e9", ErrExperimentInvalid)
+	}
 	if strings.TrimSpace(exp.UncertaintyRationale) == "" || utf8.RuneCountInString(exp.UncertaintyRationale) > experimentRationaleMax {
 		return fmt.Errorf("%w: uncertainty_rationale must be 1..%d characters", ErrExperimentInvalid, experimentRationaleMax)
 	}
@@ -630,11 +636,13 @@ func (s *ExplorationStore) settleExperimentForIntentState(intentID int64, state 
 	if err != nil || node == nil || node.Kind != KindIntent {
 		return
 	}
-	// Only settle after a terminal state; experiments never invented for legacy
-	// intents (no experiment block -> still records a legacy outcome snapshot).
+	// R1 (slice-4 re-review): budget first, then outcome. Only `done` consumes
+	// reservations; blocked/exhausted/stopped/deleted release them so the outcome
+	// reports actual_cost_usd from consumed cost reservations (or estimate only for
+	// a successful run with no consumed row).
+	_ = s.db.SettleIntentBudget(context.Background(), intentID, nil, state != "done")
 	actual := map[string]any{"state": state}
 	_, _ = s.db.SettleExperimentOutcome(context.Background(), intentID, actual, nil)
-	_ = s.db.SettleIntentBudget(context.Background(), intentID, nil, state == "blocked" || state == "exhausted")
 }
 
 // ExperimentIntentView is one experiment-capable intent with metadata, EV/VOI

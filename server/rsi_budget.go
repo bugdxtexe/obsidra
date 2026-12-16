@@ -111,7 +111,7 @@ func (s *Server) rsiTaskBudgetPut(w http.ResponseWriter, r *http.Request) {
 	var fields map[string]json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	if err := dec.Decode(&fields); err != nil {
+	if err := dec.Decode(&fields); err != nil || fields == nil {
 		writeErr(w, http.StatusBadRequest, "invalid budget body")
 		return
 	}

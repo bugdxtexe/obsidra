@@ -148,7 +148,7 @@ func TestRSIHardeningEndpointsWithDB(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("set critic shadow = %d", rec.Code)
 	}
-	rec = rsiMemoryCall(s.rsiFindingChallenge, http.MethodPost, fmt.Sprintf("/api/rsi/findings/%d/challenge", fid), `{"reason":"operator review","evidence":"nothing conflicting"}`, map[string]string{"id": fmt.Sprint(fid)})
+	rec = rsiMemoryCall(s.rsiFindingChallenge, http.MethodPost, fmt.Sprintf("/api/rsi/findings/%d/challenge", fid), `{"reason":"operator review","evidence":"current proof stands"}`, map[string]string{"id": fmt.Sprint(fid)})
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"verdict":"upheld"`) || !strings.Contains(rec.Body.String(), `"idempotent_replay":false`) || !strings.Contains(rec.Body.String(), `"status":"pending"`) {
 		t.Fatalf("shadow challenge = %d body=%s", rec.Code, rec.Body.String())
 	}
@@ -165,9 +165,29 @@ func TestRSIHardeningEndpointsWithDB(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("set critic on = %d", rec.Code)
 	}
+	// F1 (slice-6 review): on-mode requires a wired critic provider; absent one the
+	// challenge fails closed with blocked and no finding mutation.
 	rec = rsiMemoryCall(s.rsiFindingChallenge, http.MethodPost, fmt.Sprintf("/api/rsi/findings/%d/challenge", fid), `{"reason":"counterevidence","evidence":"replay falsified the original claim"}`, map[string]string{"id": fmt.Sprint(fid)})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"verdict":"blocked"`) || !strings.Contains(rec.Body.String(), "provider_unconfigured") || !strings.Contains(rec.Body.String(), `"status":"pending"`) {
+		t.Fatalf("on-mode without provider = %d body=%s", rec.Code, rec.Body.String())
+	}
+	oldHook := s.criticChallengeFn
+	s.criticChallengeFn = func(context.Context, string) (string, string, error) {
+		return db.CriticVerdictOverturn, "counterevidence falsifies finding", nil
+	}
+	rec = rsiMemoryCall(s.rsiFindingChallenge, http.MethodPost, fmt.Sprintf("/api/rsi/findings/%d/challenge", fid), `{"reason":"counterevidence","evidence":"second replay falsified the original claim"}`, map[string]string{"id": fmt.Sprint(fid)})
+	s.criticChallengeFn = oldHook
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"verdict":"overturn"`) || !strings.Contains(rec.Body.String(), `"status":"false_positive"`) || !strings.Contains(rec.Body.String(), `"idempotent_replay":false`) {
 		t.Fatalf("on-mode overturn = %d body=%s", rec.Code, rec.Body.String())
+	}
+	// F2: identical operator challenge replay is idempotent (no second transition).
+	s.criticChallengeFn = func(context.Context, string) (string, string, error) {
+		return db.CriticVerdictOverturn, "counterevidence falsifies finding", nil
+	}
+	rec = rsiMemoryCall(s.rsiFindingChallenge, http.MethodPost, fmt.Sprintf("/api/rsi/findings/%d/challenge", fid), `{"reason":"counterevidence","evidence":"second replay falsified the original claim"}`, map[string]string{"id": fmt.Sprint(fid)})
+	s.criticChallengeFn = oldHook
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"idempotent_replay":true`) {
+		t.Fatalf("operator replay idempotency = %d body=%s", rec.Code, rec.Body.String())
 	}
 	f, _ = pg.GetFinding(fid)
 	if f.Status != db.FindingFalsePositive {

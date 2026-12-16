@@ -2,7 +2,9 @@ package db
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -134,6 +136,17 @@ func (d *DB) RecordCriticReview(ctx context.Context, in CriticReviewInput) (Crit
 	if ev == nil {
 		ev = map[string]any{}
 	}
+	// F2: operator challenge replay idempotency is keyed by a request fingerprint
+	// (reason + evidence text + evidence version) so identical retries do not
+	// re-apply severity/status transitions.
+	requestFP := ""
+	if in.Trigger == CriticTriggerOperator {
+		reasonText, _ := ev["reason"].(string)
+		evidenceText, _ := ev["evidence_text"].(string)
+		sum := sha256.Sum256([]byte(fmt.Sprintf("op|%d|%d|%s|%s", in.FindingID, in.EvidenceVersion, reasonText, evidenceText)))
+		requestFP = hex.EncodeToString(sum[:16])
+		ev["request_fingerprint"] = requestFP
+	}
 	evJSON, _ := json.Marshal(ev)
 	if len(evJSON) > 64<<10 {
 		return CriticReview{}, false, fmt.Errorf("%w: evidence payload too large", ErrCriticInvalid)
@@ -148,6 +161,12 @@ func (d *DB) RecordCriticReview(ctx context.Context, in CriticReviewInput) (Crit
 	}
 	if taskID > 0 {
 		taskArg = taskID
+	}
+	if in.Trigger == CriticTriggerOperator && requestFP != "" {
+		existing, gerr := scanCriticReview(d.QueryRowContext(ctx, `SELECT `+criticReviewCols+` FROM finding_critic_reviews WHERE finding_id=$1 AND trigger='operator' AND evidence->>'request_fingerprint'=$2 ORDER BY id DESC LIMIT 1`, in.FindingID, requestFP))
+		if gerr == nil {
+			return existing, false, nil
+		}
 	}
 	var id int64
 	var err error
@@ -239,10 +258,15 @@ func CriticPromptEvidence(payload map[string]any) string {
 // or contradictory input is a fail-closed blocked verdict.
 func ClassifyCriticVerdict(evidenceText string) (verdict, reason string) {
 	lower := strings.ToLower(evidenceText)
+	// F1 (slice-6 review): deterministic fallback is negation-aware and fails
+	// closed on negated/hedged language instead of substring-matching keywords.
+	negated := containsAny(lower, " not ", "not ", "no ", "never ", "unfixed", "isn't", "is not", "cannot", "can't", "without")
 	switch {
 	case strings.Contains(lower, "provider_error") || strings.Contains(lower, "malformed") || strings.Contains(lower, "unparseable"):
 		return CriticVerdictBlocked, "critic evidence unparseable or provider error; failing closed"
-	case strings.Contains(lower, "falsified") || strings.Contains(lower, "contradict") || strings.Contains(lower, "fixed") || strings.Contains(lower, "overturn"):
+	case negated:
+		return CriticVerdictBlocked, "negated or ambiguous critic evidence; failing closed for operator review"
+	case strings.Contains(lower, "falsified") || strings.Contains(lower, "contradict") || strings.Contains(lower, "overturn"):
 		return CriticVerdictOverturn, "counterevidence contradicts the finding claim"
 	case strings.Contains(lower, "weaker") || strings.Contains(lower, "downgrade") || strings.Contains(lower, "inconclusive") || strings.Contains(lower, "partial"):
 		return CriticVerdictDowngrade, "evidence is weaker than claimed"

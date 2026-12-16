@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Unified R0-R4 risk tiers (US6). Tiers are advisory classification metadata
@@ -68,7 +69,7 @@ func (d *DB) SetFindingRiskTier(ctx context.Context, findingID int64, tier, reas
 		return "", "", fmt.Errorf("%w: tier must be R0..R4 or empty", ErrRiskTierInvalid)
 	}
 	reason = strings.TrimSpace(reason)
-	if len(reason) > 500 {
+	if utf8.RuneCountInString(reason) > 500 {
 		return "", "", fmt.Errorf("%w: reason too long", ErrRiskTierInvalid)
 	}
 	actor = defaultActor(actor)

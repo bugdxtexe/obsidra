@@ -2119,7 +2119,7 @@ func retractAppliedProposalEffectsTx(ctx context.Context, tx *sql.Tx, p MemoryPr
 			edgeRel = EdgeRelSupersedes
 		case "contradicts":
 			edgeRel = EdgeRelContradicts
-		case "supports", "duplicates", "derived_from":
+		case "", "supports", "duplicates", "derived_from":
 			edgeRel = EdgeRelDerivedFrom
 		}
 		if edgeRel != "" {
@@ -2315,7 +2315,8 @@ func storeDreamerMemoryProposalsTx(ctx context.Context, tx *sql.Tx, taskID, expI
 				if sup > 0 {
 					supersedes = &sup
 				}
-				appliedFact = nil
+				// R2: keep the linked relation-text writeback node so rejection can
+				// retract it along with the edge (appliedFact stays &wbNode).
 			case MemoryProposalKindBlindspot:
 				if _, berr := applyBlindspotProposalTx(ctx, tx, p, "dreamer"); berr != nil {
 					return berr

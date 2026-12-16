@@ -127,9 +127,11 @@ company, cue, and action, so the same lesson from several tasks becomes one
 row with several evidence entries and a higher support count.
 
 Lifecycle: `status` starts as `candidate`. Extraction auto-retires a lesson
-when its last live evidence is retracted. It un-retires only a retired lesson
-with no remaining live evidence. `adopted` stays adopted; a retired lesson
-that still has evidence stays retired. There is no time-based decay.
+when its last live evidence is retracted. A retired lesson is **never**
+auto-un-retired by extraction or by adding evidence (operator `RestoreLesson`
+is required, and it refuses unless the lesson has at least one live evidence
+row). `adopted` stays adopted; a retired lesson that still has evidence stays
+retired. There is no time-based decay.
 
 ### Extraction
 

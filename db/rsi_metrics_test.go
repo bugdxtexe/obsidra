@@ -65,7 +65,7 @@ func TestMetricDefinitionsSeededIdempotentlyAndDerivedKPIs(t *testing.T) {
 	}
 	kpis, _ = d.ComputeDerivedKPIs(ctx, from, to)
 	k := kpiByKey(kpis)
-	if k["cost_per_verified_finding"].Status != "partial" || k["cost_per_verified_finding"].Value == nil || *k["cost_per_verified_finding"].Value != 0 || k["calibration_brier"].Status != "insufficient_data" {
+	if k["cost_per_verified_finding"].Status != "partial" || k["cost_per_verified_finding"].Value != nil || k["calibration_brier"].Status != "insufficient_data" {
 		t.Fatalf("partial cost KPI = %+v calibration=%+v", k["cost_per_verified_finding"], k["calibration_brier"])
 	}
 	// Seed all KPI inputs: consumed cost 10, calibration 0.4, improved eval delta 0.2, lesson used 1/2.

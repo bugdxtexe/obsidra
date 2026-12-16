@@ -100,7 +100,7 @@ func (t *ToolSet) probeGateway() actool.CoreTool {
 					out = append(out, result{URL: raw, State: "error"})
 					continue
 				}
-				state, changed, prev, rerr := t.as.RecordSurfaceAccess(ctx, t.taskID, host, p, status, respHeaders, body)
+				_, state, changed, prev, rerr := t.as.RecordSurfaceAccessEdge(ctx, t.taskID, host, p, db.EdgeInput{StatusCode: status, Headers: respHeaders, Body: string(body)}, "")
 				if rerr != nil {
 					out = append(out, result{URL: raw, Status: status, State: "record_error"})
 					continue

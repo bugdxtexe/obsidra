@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 	"strings"
@@ -223,6 +224,44 @@ func (s *Server) rsiScheduleRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"result": res})
 }
 
+// decodeRSIAlertRuleInput parses an alert-rule body and applies the schema
+// default cooldown (3600s) when the field is omitted (F4 slice-7 review).
+func decodeRSIAlertRuleInput(r *http.Request) (db.RSIAlertRuleInput, error) {
+	raw, err := readRSIBody(r, rsiOpsBodyMaxBytes)
+	if err != nil {
+		return db.RSIAlertRuleInput{}, err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return db.RSIAlertRuleInput{}, errors.New("request body is required")
+	}
+	var wire struct {
+		Name            string         `json:"name"`
+		Kind            string         `json:"kind"`
+		Severity        string         `json:"severity"`
+		Config          map[string]any `json:"config"`
+		CooldownSeconds *int           `json:"cooldown_seconds"`
+		ChannelIDs      []int64        `json:"channel_ids"`
+		Enabled         bool           `json:"enabled"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if err := dec.Decode(&wire); err != nil {
+		return db.RSIAlertRuleInput{}, errors.New("invalid JSON body")
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return db.RSIAlertRuleInput{}, errors.New("invalid JSON body: trailing data")
+	}
+	if wire.CooldownSeconds == nil {
+		// Omitted cooldown uses the schema default rather than silently disabling suppression.
+		cooldown := 3600
+		wire.CooldownSeconds = &cooldown
+	}
+	return db.RSIAlertRuleInput{
+		Name: wire.Name, Kind: wire.Kind, Severity: wire.Severity, Config: wire.Config,
+		CooldownSeconds: *wire.CooldownSeconds, ChannelIDs: wire.ChannelIDs, Enabled: wire.Enabled,
+	}, nil
+}
+
 // GET/POST /api/rsi/alert-rules
 func (s *Server) rsiAlertRules(w http.ResponseWriter, r *http.Request) {
 	pg := s.rsiDB()
@@ -245,16 +284,15 @@ func (s *Server) rsiAlertRules(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"alert_rules": items})
 		return
 	}
-	var in db.RSIAlertRuleInput
-	if err := decodeRSIJSONBody(r, &in); err != nil {
+	in, err := decodeRSIAlertRuleInput(r)
+	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	if pg == nil {
-		// Validate before DB/no-DB: use CreateRSIAlertRule? it requires DB; do a
-		// lightweight shape check then 503.
-		if strings.TrimSpace(in.Name) == "" {
-			writeErr(w, http.StatusBadRequest, "name is required")
+		// Validate before DB/no-DB: validate shape locally, then 503.
+		if err := db.ValidateAlertRuleInputForHTTP(in); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		writeRSINoDB(w)
@@ -298,9 +336,9 @@ func (s *Server) rsiAlertRuleItem(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": id})
 		return
 	}
-	var in db.RSIAlertRuleInput
-	if err := decodeRSIJSONBody(r, &in); err != nil {
-		writeErr(w, http.StatusBadRequest, err.Error())
+	in, derr := decodeRSIAlertRuleInput(r)
+	if derr != nil {
+		writeErr(w, http.StatusBadRequest, derr.Error())
 		return
 	}
 	rule, err := pg.UpdateRSIAlertRule(r.Context(), id, in, rsiOperatorActor())
@@ -404,9 +442,19 @@ func (s *Server) rsiAlertResolve(w http.ResponseWriter, r *http.Request) {
 		Reason string `json:"reason"`
 	}
 	if r.Body != nil {
-		_ = decodeRSIJSONBody(r, &req)
+		raw, rerr := readRSIBody(r, rsiOpsBodyMaxBytes)
+		if rerr != nil {
+			writeErr(w, http.StatusBadRequest, rerr.Error())
+			return
+		}
+		if len(bytes.TrimSpace(raw)) > 0 {
+			if derr := json.Unmarshal(raw, &req); derr != nil {
+				writeErr(w, http.StatusBadRequest, "invalid JSON body")
+				return
+			}
+		}
 	}
-	if utf8.RuneCountInString(req.Reason) > 300 {
+	if strings.ContainsRune(req.Reason, 0) || utf8.RuneCountInString(req.Reason) > 300 {
 		writeErr(w, http.StatusBadRequest, "reason must be at most 300 characters")
 		return
 	}

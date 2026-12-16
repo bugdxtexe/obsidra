@@ -241,6 +241,13 @@ func insertDreamerWritebacks(ctx context.Context, tx *sql.Tx, expID int64, write
 		var observedConflicts []int64
 		claim := ""
 		if wb.Kind == KindFact {
+			// R2: relation writebacks suppressed by a rejected relation key must not
+			// re-promote relation-text fact nodes each batch.
+			if relKey := relationSuppressionKey(payload); relKey != "" {
+				if rejected, rerr := rejectedProposalLikeTx(ctx, tx, taskID, relKey); rerr == nil && rejected {
+					continue
+				}
+			}
 			if s, ok := payload["summary"].(string); ok && strings.TrimSpace(s) != "" {
 				claim = NormalizeClaimKey(s)
 				if claim != "" {

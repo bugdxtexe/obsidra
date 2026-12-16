@@ -139,6 +139,10 @@ func (s *Server) rsiFindingRiskTier(w http.ResponseWriter, r *http.Request) {
 
 // GET /api/rsi/critic/mode
 func (s *Server) rsiCriticModeGet(w http.ResponseWriter, r *http.Request) {
+	if s.rsiDB() == nil {
+		writeRSINoDB(w)
+		return
+	}
 	res := s.rsiCriticMode(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{"mode": res.Mode, "effective_mode": res.Mode, "source": res.Source})
 }
@@ -251,8 +255,8 @@ func (s *Server) rsiFindingChallenge(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	reason := strings.TrimSpace(req.Reason)
-	if utf8.RuneCountInString(reason) > 500 {
-		writeErr(w, http.StatusBadRequest, "reason must be at most 500 characters")
+	if strings.ContainsRune(reason, 0) || utf8.RuneCountInString(reason) > 500 {
+		writeErr(w, http.StatusBadRequest, "reason must be control-free and at most 500 characters")
 		return
 	}
 	evidenceText := strings.TrimSpace(req.Evidence)
@@ -262,6 +266,12 @@ func (s *Server) rsiFindingChallenge(w http.ResponseWriter, r *http.Request) {
 	pg := s.rsiDB()
 	if pg == nil {
 		writeRSINoDB(w)
+		return
+	}
+	modeRes := s.rsiCriticMode(r.Context())
+	if modeRes.Mode == db.RSICriticModeOff {
+		// F8: off-mode is refused before loading finding details (403, not 404).
+		writeErr(w, http.StatusForbidden, "critic is off")
 		return
 	}
 	f, err := pg.GetFinding(findingID)
@@ -274,11 +284,6 @@ func (s *Server) rsiFindingChallenge(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "finding not found")
 		return
 	}
-	modeRes := s.rsiCriticMode(r.Context())
-	if modeRes.Mode == db.RSICriticModeOff {
-		writeErr(w, http.StatusForbidden, "critic is off")
-		return
-	}
 	// Untrusted evidence is framed with delimiters and never interpolated into
 	// instructions; only bounded fields are persisted as review evidence.
 	evidenceMap := map[string]any{
@@ -289,7 +294,11 @@ func (s *Server) rsiFindingChallenge(w http.ResponseWriter, r *http.Request) {
 	promptEvidence := db.CriticPromptEvidence(evidenceMap)
 	_ = promptEvidence
 	verdict, critiqueReason := db.ClassifyCriticVerdict(strings.ToLower(evidenceText + " " + reason))
-	if s.criticChallengeFn != nil {
+	if modeRes.Mode == db.RSICriticModeOn && s.criticChallengeFn == nil {
+		// F1: on-mode transitions require a wired evidence-grounded critic; without
+		// one, fail closed rather than drive mutations from keyword heuristics.
+		verdict, critiqueReason = db.CriticVerdictBlocked, "provider_unconfigured: critic provider not wired for on-mode; failing closed"
+	} else if s.criticChallengeFn != nil {
 		v, rr, cerr := s.criticChallengeFn(r.Context(), promptEvidence)
 		if cerr != nil {
 			verdict, critiqueReason = db.CriticVerdictBlocked, "provider_error: critic invocation failed; failing closed"

@@ -187,7 +187,7 @@ func (d *DB) ListRSIAudit(ctx context.Context, f RSIAuditFilter) ([]RSIAuditRow,
 	}
 	args = append(args, limit+1)
 	query := fmt.Sprintf(`SELECT id, actor, action, object_kind, object_id, reason, before, after, created_at
-FROM rsi_audit_log WHERE %s ORDER BY created_at DESC, id DESC LIMIT $%d`, strings.Join(where, " AND "), len(args))
+FROM rsi_audit_log WHERE %s ORDER BY id DESC LIMIT $%d`, strings.Join(where, " AND "), len(args))
 	rows, err := d.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, false, err
