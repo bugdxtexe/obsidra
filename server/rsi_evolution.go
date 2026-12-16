@@ -414,7 +414,8 @@ func (s *Server) rsiCandidateTransition(w http.ResponseWriter, r *http.Request) 
 			errors.Is(err, db.ErrPromotionEvaluationRequired),
 			errors.Is(err, db.ErrInvalidStrategyVersion):
 			writeErr(w, http.StatusBadRequest, err.Error())
-		case errors.Is(err, db.ErrRollbackVerification):
+		case errors.Is(err, db.ErrRollbackVerification), errors.Is(err, db.ErrStrategyTargetChanged),
+			errors.Is(err, db.ErrAutoRollbackAlreadyApplied):
 			writeErr(w, http.StatusConflict, err.Error())
 		default:
 			log.Printf("[rsi] transition strategy candidate #%d failed: %v", id, err)

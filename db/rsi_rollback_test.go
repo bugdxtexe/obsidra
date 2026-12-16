@@ -191,27 +191,54 @@ func TestRollbackVerificationFailureIsSafeAndRetryable(t *testing.T) {
 		}
 	}
 
-	// Repair the target and retry the failed rollback: a new successful row is
-	// created while the failed row remains in history.
+	// Repairing the target to a different state means the old failed transition
+	// (v1 -> corrupt previous) is stale: retry must refuse rather than roll back
+	// whatever is active now. A fresh rollback then succeeds.
 	if _, err := d.Exec(`UPDATE rsi_strategy_targets SET previous_version_id=NULL WHERE target=$1`, "planner-prompt"); err != nil {
 		t.Fatal(err)
 	}
-	retried, err := d.RetryRollback(ctx, failedRB.ID, "operator", "retry after repair")
-	if err != nil {
-		t.Fatalf("retry rollback: %v", err)
+	if _, err := d.RetryRollback(ctx, failedRB.ID, "operator", "retry after repair"); !errors.Is(err, ErrStrategyTargetChanged) {
+		t.Fatalf("retry stale transition err = %v, want ErrStrategyTargetChanged", err)
 	}
-	if retried.ID == failedRB.ID || retried.Outcome != RollbackOutcomeSucceeded || retried.ToVersionID != nil || retried.FromVersionID == nil || *retried.FromVersionID != v1 {
-		t.Fatalf("retried rollback = %+v", retried)
+	if active, _ := d.ResolveActiveStrategy(ctx, "planner-prompt"); active == nil || active.ID != v1 {
+		t.Fatalf("stale retry moved active pointer: %+v", active)
 	}
-	if !strings.Contains(string(retried.Evidence), "retry_of") {
-		t.Fatalf("retry evidence missing retry_of: %s", retried.Evidence)
+	if rollbacks, _, _ := d.ListStrategyRollbacks(ctx, "planner-prompt", 10, 0); len(rollbacks) != 1 {
+		t.Fatalf("stale retry appended rollback rows: %+v", rollbacks)
+	}
+	fresh, _, _, err := d.RollbackTarget(ctx, "planner-prompt", RollbackTriggerOperator, "operator", "fresh rollback after repair", nil)
+	if err != nil || fresh.Outcome != RollbackOutcomeSucceeded || fresh.ToVersionID != nil {
+		t.Fatalf("fresh rollback after repair = %+v err=%v", fresh, err)
 	}
 	active, err = d.ResolveActiveStrategy(ctx, "planner-prompt")
 	if err != nil || active != nil {
-		t.Fatalf("active after retry = %+v err=%v, want builtin", active, err)
+		t.Fatalf("active after fresh rollback = %+v err=%v, want builtin", active, err)
+	}
+	// A retry that still matches the original transition succeeds: seed a failed
+	// automatic row whose from/to equal the current target state, then retry as
+	// operator. Trigger becomes operator; original failed row remains in history.
+	cid2 := rsiNewPromotableCandidate(t, d, "retry-candidate", "bench:retry-1")
+	r2, err := d.TransitionStrategyCandidateWithResult(ctx, cid2, CandidateStatusPromoted, "operator", "promote retry candidate")
+	if err != nil {
+		t.Fatalf("promote retry candidate: %v", err)
+	}
+	v2 := *r2.Activation.VersionID
+	// previous on target is currently nil; seed a failed automatic rollback row
+	// for v2 -> builtin (which matches the target's current active/previous).
+	var retryID int64
+	if err := d.QueryRow(`INSERT INTO rsi_strategy_rollbacks(target,from_version_id,to_version_id,trigger,reason,evidence,actor,outcome,error,completed_at)
+VALUES($1,$2,NULL,'automatic','simulated transient failure','{}','rollback-policy','failed','transient',now()) RETURNING id`, "planner-prompt", v2).Scan(&retryID); err != nil {
+		t.Fatal(err)
+	}
+	retried, err := d.RetryRollback(ctx, retryID, "operator", "retry after repair")
+	if err != nil || retried.ID == retryID || retried.Outcome != RollbackOutcomeSucceeded || retried.Trigger != RollbackTriggerOperator || retried.FromVersionID == nil || *retried.FromVersionID != v2 {
+		t.Fatalf("retried rollback = %+v err=%v", retried, err)
+	}
+	if !strings.Contains(string(retried.Evidence), "retry_of") || !strings.Contains(string(retried.Evidence), "retry_of_trigger") {
+		t.Fatalf("retry evidence missing lineage: %s", retried.Evidence)
 	}
 	rollbacks, _, _ = d.ListStrategyRollbacks(ctx, "planner-prompt", 10, 0)
-	if len(rollbacks) != 2 || rollbacks[0].Outcome != RollbackOutcomeSucceeded || rollbacks[1].Outcome != RollbackOutcomeFailed {
+	if rollbacks[0].ID != retried.ID || rollbacks[0].Outcome != RollbackOutcomeSucceeded || rollbacks[0].Trigger != RollbackTriggerOperator {
 		t.Fatalf("rollback history after retry = %+v", rollbacks)
 	}
 	// Retrying a succeeded or missing rollback is refused.
@@ -220,5 +247,53 @@ func TestRollbackVerificationFailureIsSafeAndRetryable(t *testing.T) {
 	}
 	if _, err := d.RetryRollback(ctx, 99999999, "operator", "missing"); !errors.Is(err, ErrRollbackNotFound) {
 		t.Fatalf("retry missing rollback err = %v", err)
+	}
+}
+
+func TestNestedCandidateRollbackFailurePersistsFailedRow(t *testing.T) {
+	d := openScratchDB(t, "_rsi_nested_rollback_fail_it")
+	ctx := context.Background()
+	_ = rsiTestArtifactRoot(t)
+	cid := rsiNewPromotableCandidate(t, d, "nested-failure-candidate", "bench:nested-failure-1")
+	res, err := d.TransitionStrategyCandidateWithResult(ctx, cid, CandidateStatusPromoted, "operator", "promote")
+	if err != nil {
+		t.Fatalf("promote: %v", err)
+	}
+	v1 := *res.Activation.VersionID
+	otherVer, err := d.CreateStrategyVersion(ctx, StrategyVersionInput{Target: "worker-prompt", VersionLabel: "nested-other-target", Artifact: json.RawMessage(`{"kind":"prompt","text":"other"}`), CreatedBy: "operator"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE rsi_strategy_targets SET previous_version_id=$1 WHERE target='planner-prompt'`, otherVer.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.TransitionStrategyCandidateWithOptions(ctx, cid, CandidateStatusRolledBack, "operator", "nested rollback", CandidateTransitionOptions{}); !errors.Is(err, ErrRollbackVerification) {
+		t.Fatalf("nested rollback failure err = %v, want ErrRollbackVerification", err)
+	}
+	// Candidate status unchanged, active pointer unchanged, failed row + audit persisted.
+	c, _ := d.GetStrategyCandidate(ctx, cid)
+	if c.Status != CandidateStatusPromoted {
+		t.Fatalf("candidate status after failed nested rollback = %q", c.Status)
+	}
+	active, _ := d.ResolveActiveStrategy(ctx, "planner-prompt")
+	if active == nil || active.ID != v1 {
+		t.Fatalf("active after failed nested rollback = %+v", active)
+	}
+	rbs, _, err := d.ListStrategyRollbacks(ctx, "planner-prompt", 10, 0)
+	if err != nil || len(rbs) != 1 || rbs[0].Outcome != RollbackOutcomeFailed || rbs[0].Error == "" || rbs[0].CompletedAt == nil {
+		t.Fatalf("nested failed rollback rows = %+v err=%v", rbs, err)
+	}
+	rows, _, err := d.ListRSIAudit(ctx, RSIAuditFilter{ObjectKind: "strategy_target", ObjectID: "planner-prompt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, r := range rows {
+		if r.Action == "strategy.rollback.failed" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("nested failure audit row missing: %+v", rows)
 	}
 }

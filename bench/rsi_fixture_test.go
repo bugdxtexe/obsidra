@@ -153,3 +153,22 @@ func TestFixtureSuiteErrors(t *testing.T) {
 		t.Fatal("missing transcript must error")
 	}
 }
+
+func TestFixtureSuiteSymlinkEscapeRefused(t *testing.T) {
+	root := t.TempDir()
+	external := t.TempDir()
+	writeFixtureSuite(t, external, "evil-suite", baseManifest("evil-suite", 1), []map[string]any{
+		caseRow("pos-1", "baseline", true, true), caseRow("pos-2", "baseline", true, true), caseRow("neg-1", "baseline", false, false), caseRow("ctl-1", "baseline", false, false),
+	})
+	if err := os.Symlink(filepath.Join(external, "evil-suite"), filepath.Join(root, "evil-suite")); err != nil {
+		t.Fatalf("symlink: %v", err)
+	}
+	if _, _, _, err := LoadFixtureSuite(root, "evil-suite"); err == nil {
+		t.Fatal("symlinked fixture suite escaping the root must be refused")
+	}
+	// A regular suite under the root still loads.
+	writeFixtureSuite(t, root, "good-suite", baseManifest("good-suite", 1), nil)
+	if _, _, _, err := LoadFixtureSuite(root, "good-suite"); err != nil {
+		t.Fatalf("regular suite under root rejected: %v", err)
+	}
+}

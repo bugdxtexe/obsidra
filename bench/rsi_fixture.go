@@ -164,16 +164,34 @@ func ResolveFixtureSuiteDir(root, suiteKey string) (string, error) {
 		return "", fmt.Errorf("invalid suite_key %q", suiteKey)
 	}
 	root = FixtureSuiteRoot(root)
-	dir := filepath.Join(root, suiteKey)
-	rel, err := filepath.Rel(root, dir)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", fmt.Errorf("fixture root unavailable: %v", err)
+	}
+	dir := filepath.Join(rootAbs, suiteKey)
+	rel, err := filepath.Rel(rootAbs, dir)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || rel == "." || filepath.IsAbs(rel) {
 		return "", fmt.Errorf("suite_key escapes fixture root")
 	}
 	st, err := os.Stat(dir)
 	if err != nil || !st.IsDir() {
 		return "", fmt.Errorf("fixture suite %q not found", suiteKey)
 	}
-	return dir, nil
+	// Resolve symlinks on both sides and require real containment: a symlinked
+	// suite directory under the fixture root must not read files outside it.
+	realRoot, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return "", fmt.Errorf("fixture root unavailable: %v", err)
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", fmt.Errorf("fixture suite %q not found", suiteKey)
+	}
+	relReal, err := filepath.Rel(realRoot, realDir)
+	if err != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) || relReal == "." || filepath.IsAbs(relReal) {
+		return "", fmt.Errorf("fixture suite %q resolves outside the configured fixture root", suiteKey)
+	}
+	return realDir, nil
 }
 
 // LoadFixtureSuite loads and validates a suite manifest and returns the raw

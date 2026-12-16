@@ -57,6 +57,24 @@ func TestRSIEvaluationParsingAndValidation(t *testing.T) {
 	if err != nil || req.Evaluator != bench.BenchReportImportID || req.SuiteVersion != "imported" || req.FixtureVersion != "imported" || req.Async {
 		t.Fatalf("import request = %+v err=%v", req, err)
 	}
+	// Import fields are bounded/validated before DB (suite key/digest/path-size).
+	longVal := strings.Repeat("a", 201)
+	longSuite := strings.Repeat("a", 20000)
+	for _, body := range []string{
+		`{"evaluator":"bench-report-import/1","report_ref":"import-report.json","suite_key":"` + longSuite + `"}`,
+		`{"evaluator":"bench-report-import/1","report_ref":"import-report.json","suite_version":"` + longVal + `"}`,
+		`{"evaluator":"bench-report-import/1","report_ref":"import-report.json","fixture_version":"` + longVal + `"}`,
+		`{"evaluator":"bench-report-import/1","report_ref":"import-report.json","baseline_version":"` + longVal + `"}`,
+		`{"evaluator":"bench-report-import/1","report_ref":"import-report.json","suite_version":"bad\nvalue"}`,
+	} {
+		if _, err := parseEvaluationRequest(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(body))); err == nil {
+			t.Fatalf("oversized/invalid import field accepted: %.80s", body)
+		}
+	}
+	req, err = parseEvaluationRequest(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"evaluator":"bench-report-import/1","report_ref":"import-report.json","suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","baseline_version":"builtin","async":false}`)))
+	if err != nil || req.SuiteKey != "rsi-fixture-suite" || req.SuiteVersion != "1.0" || req.FixtureVersion != "fx-1.0" {
+		t.Fatalf("bounded import request = %+v err=%v", req, err)
+	}
 	// Transition parser accepts optional evaluation_id and rejects negatives.
 	_, _, _, evalID, err := parseCandidateTransitionRequestFull(httptest.NewRequest(http.MethodPost, "/", strings.NewReader(`{"to":"promoted","decided_by":"operator","evaluation_id":12}`)))
 	if err != nil || evalID != 12 {
@@ -327,19 +345,33 @@ func TestRSIEvaluationPromotionAndRollbackHandlersWithDB(t *testing.T) {
 	}
 }
 
+func rsiImportReportJSON(subjectSHA, verdict, metricsJSON string) string {
+	return fmt.Sprintf(`{"suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","evaluator":"bench-report-import/1","subject_kind":"candidate","subject_version":"cand-v1","subject_sha256":%q,"verdict":%q,"metrics":%s}`,
+		subjectSHA, verdict, metricsJSON)
+}
+
 func TestRSIImportEvaluationWithDB(t *testing.T) {
 	s, pg := rsiTestServerWithDB(t)
+	ctx := context.Background()
 	prefix := fmt.Sprintf("rsiimp%d", time.Now().UnixNano())
 	root := t.TempDir()
 	t.Setenv("OBSIDRA_RSI_ARTIFACT_ROOTS", root)
 	target := "tool-guidance:" + prefix
 	cid, _ := rsiServerFixture(t, s, pg, prefix, target, root)
-	report := `{"suite_key":"rsi-fixture-suite","verdict":"improved","metrics":{"vulnerability_recall":0.8,"evidence_recall":0.8,"acceptance_rate":0.9,"samples":{"cases":6},"failures":{"baseline":2,"candidate":0},"regressions":[]}}`
-	if err := os.WriteFile(filepath.Join(root, "import.json"), []byte(report), 0o600); err != nil {
+	cand, err := pg.GetStrategyCandidate(ctx, cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := db.StrategyArtifactDigest(cand.Patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	goodMetrics := `{"vulnerability_recall":0.8,"evidence_recall":0.8,"acceptance_rate":0.9,"samples":{"cases":6},"failures":{"candidate":0},"regressions":[]}`
+	if err := os.WriteFile(filepath.Join(root, "import.json"), []byte(rsiImportReportJSON(digest, "improved", goodMetrics)), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	req := httptest.NewRequest(http.MethodPost, "/api/rsi/candidates/"+fmt.Sprint(cid)+"/evaluations",
-		strings.NewReader(`{"evaluator":"bench-report-import/1","report_ref":"import.json","async":false}`))
+		strings.NewReader(`{"evaluator":"bench-report-import/1","report_ref":"import.json","suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","async":false}`))
 	req.SetPathValue("id", fmt.Sprint(cid))
 	rec := httptest.NewRecorder()
 	s.rsiEvaluationCreate(rec, req)
@@ -354,6 +386,85 @@ func TestRSIImportEvaluationWithDB(t *testing.T) {
 	}
 	if out.Evaluation.Status != db.ShadowEvalCompleted || out.Evaluation.Verdict != "improved" || !strings.Contains(string(out.Evaluation.Reproducibility), "report_sha256") {
 		t.Fatalf("imported evaluation = %+v reproducibility=%s", out.Evaluation, out.Evaluation.Reproducibility)
+	}
+	// Valid bound report can justify promotion with an explicit evaluation id.
+	treq := httptest.NewRequest(http.MethodPost, "/api/rsi/candidates/"+fmt.Sprint(cid)+"/transition",
+		strings.NewReader(`{"to":"promoted","decided_by":"operator","note":"bound report promote","evaluation_id":`+fmt.Sprint(out.Evaluation.ID)+`}`))
+	treq.SetPathValue("id", fmt.Sprint(cid))
+	trec := httptest.NewRecorder()
+	s.rsiCandidateTransition(trec, treq)
+	if trec.Code != http.StatusOK {
+		t.Fatalf("promote with bound report = %d body=%s", trec.Code, trec.Body.String())
+	}
+}
+
+func TestRSIImportEvaluationRejectsUnboundOrIncompleteReport(t *testing.T) {
+	s, pg := rsiTestServerWithDB(t)
+	ctx := context.Background()
+	prefix := fmt.Sprintf("rsiimpbad%d", time.Now().UnixNano())
+	root := t.TempDir()
+	t.Setenv("OBSIDRA_RSI_ARTIFACT_ROOTS", root)
+	target := "tool-guidance:" + prefix
+	cid, _ := rsiServerFixture(t, s, pg, prefix, target, root)
+	cand, err := pg.GetStrategyCandidate(ctx, cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, _ := db.StrategyArtifactDigest(cand.Patch)
+	goodMetrics := `{"vulnerability_recall":0.8,"acceptance_rate":0.9,"samples":{"cases":6},"failures":{"candidate":0},"regressions":[]}`
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"wrong subject digest", rsiImportReportJSON(strings.Repeat("f", 64), "improved", goodMetrics), "subject_sha256"},
+		{"missing subject kind", `{"suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","subject_version":"v1","subject_sha256":"` + digest + `","verdict":"improved","metrics":` + goodMetrics + `}`, "subject_kind"},
+		{"missing subject version", `{"suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","subject_kind":"candidate","subject_sha256":"` + digest + `","verdict":"improved","metrics":` + goodMetrics + `}`, "subject_version"},
+		{"empty metrics", rsiImportReportJSON(digest, "improved", `{}`), "metrics"},
+		{"missing samples", rsiImportReportJSON(digest, "improved", `{"acceptance_rate":0.9}`), "samples"},
+		{"string cases", rsiImportReportJSON(digest, "improved", `{"acceptance_rate":0.9,"samples":{"cases":"6"}}`), "samples.cases"},
+		{"zero cases", rsiImportReportJSON(digest, "improved", `{"acceptance_rate":0.9,"samples":{"cases":0}}`), "samples.cases"},
+		{"no allowlisted metric", rsiImportReportJSON(digest, "improved", `{"samples":{"cases":6},"bogus_metric":1}`), "allowlisted"},
+		{"suite mismatch", strings.Replace(rsiImportReportJSON(digest, "improved", goodMetrics), `"suite_key":"rsi-fixture-suite"`, `"suite_key":"other-suite"`, 1), "suite_key"},
+	}
+	for i, tc := range cases {
+		name := fmt.Sprintf("bad%d.json", i)
+		if err := os.WriteFile(filepath.Join(root, name), []byte(tc.body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/rsi/candidates/"+fmt.Sprint(cid)+"/evaluations",
+			strings.NewReader(`{"evaluator":"bench-report-import/1","report_ref":"`+name+`","suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","async":false}`))
+		req.SetPathValue("id", fmt.Sprint(cid))
+		rec := httptest.NewRecorder()
+		s.rsiEvaluationCreate(rec, req)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("%s: handler status = %d body=%s", tc.name, rec.Code, rec.Body.String())
+		}
+		var out struct {
+			Evaluation db.ShadowEvaluation `json:"evaluation"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		if out.Evaluation.Status != db.ShadowEvalIncomplete || out.Evaluation.Verdict != "" || !strings.Contains(out.Evaluation.Error, tc.want) {
+			t.Fatalf("%s: evaluation = %+v (want incomplete containing %q)", tc.name, out.Evaluation, tc.want)
+		}
+		// Never eligible for promotion; status stays shadow and no active version surfaces.
+		treq := httptest.NewRequest(http.MethodPost, "/api/rsi/candidates/"+fmt.Sprint(cid)+"/transition",
+			strings.NewReader(`{"to":"promoted","decided_by":"operator","evaluation_id":`+fmt.Sprint(out.Evaluation.ID)+`}`))
+		treq.SetPathValue("id", fmt.Sprint(cid))
+		trec := httptest.NewRecorder()
+		s.rsiCandidateTransition(trec, treq)
+		if trec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: promotion with incomplete report = %d body=%s", tc.name, trec.Code, trec.Body.String())
+		}
+	}
+	c, _ := pg.GetStrategyCandidate(ctx, cid)
+	if c.Status != db.CandidateStatusShadow {
+		t.Fatalf("candidate status after refused promotions = %q", c.Status)
+	}
+	if active, _ := pg.ResolveActiveStrategy(ctx, target); active != nil && active.CandidateID != nil && *active.CandidateID == cid {
+		t.Fatalf("unbound/incomplete report activated a version: %+v", active)
 	}
 }
 

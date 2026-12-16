@@ -65,6 +65,15 @@ var (
 	ErrRollbackVerification = errors.New("strategy rollback verification failed")
 	// ErrRollbackNotFound marks a missing rollback row.
 	ErrRollbackNotFound = errors.New("strategy rollback not found")
+	// ErrStrategyTargetChanged marks a rollback/promotion expectation that no
+	// longer matches the locked target row (concurrent pointer change).
+	ErrStrategyTargetChanged = errors.New("strategy target active state changed")
+	// ErrAutoRollbackAlreadyApplied marks an automatic rollback that already
+	// succeeded for the same evaluation (idempotency guard).
+	ErrAutoRollbackAlreadyApplied = errors.New("automatic rollback already applied for this evaluation")
+	// ErrEvaluationConcurrent marks a terminal transition lost to a concurrent
+	// completion (terminal immutability under contention).
+	ErrEvaluationConcurrent = errors.New("shadow evaluation was completed concurrently")
 )
 
 const (
@@ -77,8 +86,59 @@ const (
 )
 
 var strategyTargetNameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
-var strategyAWSAccessKeyRe = regexp.MustCompile(`AKIA[0-9A-Z]{16}`)
-var strategyGitHubTokenRe = regexp.MustCompile(`gh[pousr]_[A-Za-z0-9]{20,}`)
+var strategyAWSAccessKeyRe = regexp.MustCompile(`(?:AKIA|ASIA)[0-9A-Z]{16}`)
+var strategyGitHubTokenRe = regexp.MustCompile(`(?:gh[pousr]|github_pat)_[A-Za-z0-9_]{20,}`)
+var strategySlackTokenRe = regexp.MustCompile(`xox[baprs]-[A-Za-z0-9-]{10,}`)
+var strategyOpenAIKeyRe = regexp.MustCompile(`sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}`)
+var strategyPEMRe = regexp.MustCompile(`(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----`)
+var strategyBearerRe = regexp.MustCompile(`(?i)bearer\s+[A-Za-z0-9._~+/-]{20,}`)
+var strategyJWTRe = regexp.MustCompile(`eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`)
+
+func screenStrategyText(s string) bool {
+	lower := strings.ToLower(s)
+	for _, marker := range []string{"aws_secret_access_key", "begin private key", "begin rsa private key", "begin openssh private key"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return strategyAWSAccessKeyRe.MatchString(s) || strategyGitHubTokenRe.MatchString(s) ||
+		strategySlackTokenRe.MatchString(s) || strategyOpenAIKeyRe.MatchString(s) ||
+		strategyPEMRe.MatchString(s) || strategyBearerRe.MatchString(s) || strategyJWTRe.MatchString(s)
+}
+
+func screenStrategyArtifactValue(v any) error {
+	switch x := v.(type) {
+	case string:
+		if screenStrategyText(x) {
+			return fmt.Errorf("%w: artifact contains a secret-shaped value", ErrInvalidStrategyVersion)
+		}
+	case map[string]any:
+		for k, val := range x {
+			if screenStrategyText(k) {
+				return fmt.Errorf("%w: artifact contains a secret-shaped value", ErrInvalidStrategyVersion)
+			}
+			if err := screenStrategyArtifactValue(val); err != nil {
+				return err
+			}
+		}
+	case []any:
+		for _, val := range x {
+			if err := screenStrategyArtifactValue(val); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func pathHasControlChars(p string) bool {
+	for _, r := range p {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
 
 // ValidateStrategyTarget checks the target vocabulary: planner-prompt,
 // worker-prompt, skill:<name>, tool-guidance:<name>.
@@ -287,6 +347,15 @@ func getShadowEvaluationQ(ctx context.Context, q rsiQueryer, id int64) (ShadowEv
 	return e, err
 }
 
+func getShadowEvaluationForUpdateQ(ctx context.Context, q rsiQueryer, id int64) (ShadowEvaluation, error) {
+	row := q.QueryRowContext(ctx, `SELECT `+shadowEvalFields+` FROM rsi_shadow_evaluations WHERE id=$1 FOR UPDATE`, id)
+	e, err := scanShadowEvaluation(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ShadowEvaluation{}, fmt.Errorf("shadow evaluation #%d not found: %w", id, ErrEvaluationNotFound)
+	}
+	return e, err
+}
+
 // CreateShadowEvaluation validates and stores a pending evaluation.
 func (d *DB) CreateShadowEvaluation(ctx context.Context, in ShadowEvaluationInput) (ShadowEvaluation, error) {
 	if d == nil {
@@ -425,7 +494,7 @@ func (d *DB) CompleteShadowEvaluation(ctx context.Context, id int64, status, ver
 		return ShadowEvaluation{}, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	cur, err := getShadowEvaluationQ(ctx, tx, id)
+	cur, err := getShadowEvaluationForUpdateQ(ctx, tx, id)
 	if err != nil {
 		return ShadowEvaluation{}, err
 	}
@@ -433,12 +502,18 @@ func (d *DB) CompleteShadowEvaluation(ctx context.Context, id int64, status, ver
 		return ShadowEvaluation{}, fmt.Errorf("%w: evaluation #%d is %s", ErrEvaluationTerminal, id, cur.Status)
 	}
 	now := time.Now().UTC()
-	if _, err := tx.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 UPDATE rsi_shadow_evaluations
 SET status=$2, verdict=$3, metrics=$4, reproducibility=$5, error=$6, completed_at=$7
 WHERE id=$1 AND status IN ('pending','running')`,
-		id, status, verdict, string(metrics), string(reproducibility), errorText, now); err != nil {
+		id, status, verdict, string(metrics), string(reproducibility), errorText, now)
+	if err != nil {
 		return ShadowEvaluation{}, err
+	}
+	if n, aerr := res.RowsAffected(); aerr != nil {
+		return ShadowEvaluation{}, aerr
+	} else if n != 1 {
+		return ShadowEvaluation{}, fmt.Errorf("%w: evaluation #%d was completed concurrently", ErrEvaluationConcurrent, id)
 	}
 	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
 		Actor: actor, Action: "evaluation.complete", ObjectKind: "shadow_evaluation", ObjectID: fmt.Sprintf("%d", id),
@@ -557,21 +632,23 @@ func ValidateStrategyArtifact(target string, raw json.RawMessage) (json.RawMessa
 		return nil, "", fmt.Errorf("%w: artifact exceeds %d bytes", ErrInvalidStrategyVersion, maxSize)
 	}
 	lower := strings.ToLower(string(trimmed))
-	for _, marker := range []string{"-----begin private key", "-----begin rsa private key", "-----begin openssh private key", "aws_secret_access_key", "ghp_", "xoxb-", "xoxp-", "sk-proj-", "sk-ant-"} {
+	for _, marker := range []string{"-----begin private key", "-----begin rsa private key", "-----begin openssh private key", "aws_secret_access_key", "ghp_", "github_pat_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "sk-proj-", "sk-ant-"} {
 		if strings.Contains(lower, marker) {
 			return nil, "", fmt.Errorf("%w: artifact contains a secret-shaped value", ErrInvalidStrategyVersion)
 		}
 	}
-	// Secret scan runs on the raw JSON; escaped newlines could hide PEM markers.
-	if strings.Contains(lower, "begin private key") || strings.Contains(lower, "begin rsa private key") {
-		return nil, "", fmt.Errorf("%w: artifact contains a secret-shaped value", ErrInvalidStrategyVersion)
-	}
-	if strategyAWSAccessKeyRe.MatchString(string(trimmed)) || strategyGitHubTokenRe.MatchString(string(trimmed)) {
-		return nil, "", fmt.Errorf("%w: artifact contains a secret-shaped value", ErrInvalidStrategyVersion)
-	}
 	var obj map[string]json.RawMessage
 	if err := json.Unmarshal(trimmed, &obj); err != nil {
 		return nil, "", fmt.Errorf("%w: artifact must be a JSON object", ErrInvalidStrategyVersion)
+	}
+	// Decode all string values recursively and screen the decoded text: raw-byte
+	// scanning alone is bypassed by JSON unicode escapes in string values.
+	var decoded any
+	if err := json.Unmarshal(trimmed, &decoded); err != nil {
+		return nil, "", fmt.Errorf("%w: artifact must be a JSON object", ErrInvalidStrategyVersion)
+	}
+	if err := screenStrategyArtifactValue(decoded); err != nil {
+		return nil, "", err
 	}
 	textOf := func() (string, error) {
 		rawText, ok := obj["text"]
@@ -637,7 +714,7 @@ func ValidateStrategyArtifact(target string, raw json.RawMessage) (json.RawMessa
 		seen := map[string]bool{}
 		for _, f := range files {
 			p := strings.TrimSpace(f.Path)
-			if p == "" || len(p) > 240 || strings.ContainsRune(p, 0) || strings.Contains(p, "\\") || strings.HasPrefix(p, "/") || filepathIsAbs(p) {
+			if p == "" || len(p) > 240 || strings.Contains(p, "\\") || strings.HasPrefix(p, "/") || filepathIsAbs(p) || pathHasControlChars(p) || pathHasControlChars(f.Path) {
 				return nil, "", fmt.Errorf("%w: unsafe skill file path %q", ErrInvalidStrategyVersion, f.Path)
 			}
 			for _, seg := range strings.Split(p, "/") {
@@ -905,6 +982,20 @@ const strategyTargetFields = `target,active_version_id,previous_version_id,rollb
 
 func getStrategyTargetQ(ctx context.Context, q rsiQueryer, target string) (*StrategyTarget, error) {
 	row := q.QueryRowContext(ctx, `SELECT `+strategyTargetFields+` FROM rsi_strategy_targets WHERE target=$1`, target)
+	t, err := scanStrategyTarget(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// getStrategyTargetForUpdateQ locks the target row for the duration of the
+// transaction; all pointer mutations (promotion/rollback) go through it.
+func getStrategyTargetForUpdateQ(ctx context.Context, q rsiQueryer, target string) (*StrategyTarget, error) {
+	row := q.QueryRowContext(ctx, `SELECT `+strategyTargetFields+` FROM rsi_strategy_targets WHERE target=$1 FOR UPDATE`, target)
 	t, err := scanStrategyTarget(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -1394,7 +1485,7 @@ func promoteCandidateInTx(ctx context.Context, tx *sql.Tx, cand StrategyCandidat
 	if ver.ArtifactSHA256 != digest {
 		return nil, nil, nil, fmt.Errorf("%w: internal artifact digest mismatch", ErrInvalidStrategyVersion)
 	}
-	targetRow, err := getStrategyTargetQ(ctx, tx, cand.Target)
+	targetRow, err := getStrategyTargetForUpdateQ(ctx, tx, cand.Target)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -1470,21 +1561,67 @@ func getStrategyActivationQ(ctx context.Context, q rsiQueryer, id int64) (Strate
 	return scanStrategyActivation(row)
 }
 
+// RollbackExpectation optionally pins the state a rollback must observe while
+// holding the target row lock (used by automatic rollback, retries and nested
+// candidate transitions to close TOCTOU windows).
+type RollbackExpectation struct {
+	RequireActive     bool
+	ActiveVersionID   *int64
+	RequirePrevious   bool
+	PreviousVersionID *int64
+	CandidateID       *int64
+	EvaluationID      int64
+}
+
+func sameNullableID(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
 // rollbackTargetTx performs a verified rollback inside an existing transaction.
-// On verification failure it inserts a failed rollback row (without changing
-// target) and returns ErrRollbackVerification; the caller must commit that
-// failure row for standalone rollbacks or roll back everything for nested
-// transitions.
-func rollbackTargetTx(ctx context.Context, tx *sql.Tx, target, trigger, actor, reason string, evidence map[string]any) (StrategyRollback, StrategyTarget, *StrategyActivation, error) {
-	t, err := getStrategyTargetQ(ctx, tx, target)
+// On verification failure before any pointer mutation it inserts a failed
+// rollback row and returns ErrRollbackVerification; the caller commits that
+// failure row for standalone rollbacks or rolls back everything for nested
+// transitions. Pointer changes are only kept when all checks pass; any
+// post-update failure returns a non-verification error so the caller's
+// transaction rolls back (never committing a pointer move with a failed row).
+func rollbackTargetTx(ctx context.Context, tx *sql.Tx, target, trigger, actor, reason string, evidence map[string]any, exp RollbackExpectation) (StrategyRollback, StrategyTarget, *StrategyActivation, error) {
+	t, err := getStrategyTargetForUpdateQ(ctx, tx, target)
 	if err != nil {
 		return StrategyRollback{}, StrategyTarget{}, nil, err
 	}
 	if t == nil || t.ActiveVersionID == nil {
 		return StrategyRollback{}, StrategyTarget{}, nil, fmt.Errorf("%w: no active strategy version for target %q", ErrNothingToRollback, target)
 	}
+	if exp.RequireActive && !sameNullableID(t.ActiveVersionID, exp.ActiveVersionID) {
+		return StrategyRollback{}, *t, nil, fmt.Errorf("%w: active version changed for target %q", ErrStrategyTargetChanged, target)
+	}
+	if exp.RequirePrevious && !sameNullableID(t.PreviousVersionID, exp.PreviousVersionID) {
+		return StrategyRollback{}, *t, nil, fmt.Errorf("%w: previous version changed for target %q", ErrStrategyTargetChanged, target)
+	}
 	fromID := *t.ActiveVersionID
 	toID := t.PreviousVersionID
+	if exp.CandidateID != nil {
+		activeVer, aerr := getStrategyVersionQ(ctx, tx, fromID)
+		if aerr != nil {
+			return StrategyRollback{}, *t, nil, aerr
+		}
+		if activeVer.CandidateID == nil || *activeVer.CandidateID != *exp.CandidateID {
+			return StrategyRollback{}, *t, nil, fmt.Errorf("%w: active strategy for target %q is no longer from candidate %d", ErrStrategyTargetChanged, target, *exp.CandidateID)
+		}
+	}
+	if exp.EvaluationID > 0 {
+		var already bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM rsi_strategy_rollbacks
+WHERE target=$1 AND outcome='succeeded' AND trigger='automatic' AND evidence->>'evaluation_id' = $2)`, target, fmt.Sprintf("%d", exp.EvaluationID)).Scan(&already); err != nil {
+			return StrategyRollback{}, *t, nil, err
+		}
+		if already {
+			return StrategyRollback{}, *t, nil, fmt.Errorf("%w: evaluation #%d already rolled back target %q", ErrAutoRollbackAlreadyApplied, exp.EvaluationID, target)
+		}
+	}
 	if evidence == nil {
 		evidence = map[string]any{}
 	}
@@ -1505,11 +1642,16 @@ VALUES($1,$2,$3,$4,$5,$6,$7,'failed',$8,$9) RETURNING id`,
 			target, fromID, nullableInt64(toID), trigger, reason, string(evRaw), actor, errMsg, now).Scan(&rbID); err != nil {
 			return StrategyRollback{}, StrategyTarget{}, nil, err
 		}
-		rb, _ := getStrategyRollbackQ(ctx, tx, rbID)
-		_, _ = AppendRSIAudit(ctx, tx, RSIAuditEntry{
+		rb, rerr := getStrategyRollbackQ(ctx, tx, rbID)
+		if rerr != nil {
+			return StrategyRollback{}, StrategyTarget{}, nil, rerr
+		}
+		if _, aerr := AppendRSIAudit(ctx, tx, RSIAuditEntry{
 			Actor: actor, Action: "strategy.rollback.failed", ObjectKind: "strategy_target", ObjectID: target, Reason: reason,
 			After: map[string]any{"rollback_id": rbID, "from_version_id": fromID, "error": errMsg},
-		})
+		}); aerr != nil {
+			return StrategyRollback{}, StrategyTarget{}, nil, fmt.Errorf("audit failed rollback: %w", aerr)
+		}
 		return rb, *t, nil, fmt.Errorf("%w: %s", ErrRollbackVerification, errMsg)
 	}
 
@@ -1574,19 +1716,20 @@ UPDATE rsi_strategy_targets SET active_version_id=$2, previous_version_id=$3, up
 WHERE target=$1`, target, nullableInt64(toID), nullableInt64(restorePrev), actor); err != nil {
 		return StrategyRollback{}, StrategyTarget{}, nil, err
 	}
-	// Verify the restored active pointer resolves to the intended version.
-	newTarget, err := getStrategyTargetQ(ctx, tx, target)
+	// Re-read and validate the restored pointer. Any failure here returns a
+	// non-verification error so the caller rolls the transaction back (the
+	// pointer move must never commit alongside a failed rollback row).
+	newTarget, err := getStrategyTargetForUpdateQ(ctx, tx, target)
 	if err != nil || newTarget == nil {
-		return StrategyRollback{}, StrategyTarget{}, nil, fmt.Errorf("%w: strategy target disappeared after rollback", ErrRollbackVerification)
+		return StrategyRollback{}, StrategyTarget{}, nil, fmt.Errorf("rollback post-update verification: target unavailable: %v", err)
 	}
-	activeOK := (newTarget.ActiveVersionID == nil && toID == nil) || (newTarget.ActiveVersionID != nil && toID != nil && *newTarget.ActiveVersionID == *toID)
-	if !activeOK {
-		return failedRow("restored active pointer does not match the rollback target")
+	if !sameNullableID(newTarget.ActiveVersionID, toID) {
+		return StrategyRollback{}, StrategyTarget{}, nil, fmt.Errorf("rollback post-update verification: active pointer mismatch")
 	}
 	if newTarget.ActiveVersionID != nil {
 		activeVer, err := getStrategyVersionQ(ctx, tx, *newTarget.ActiveVersionID)
 		if err != nil || activeVer.Target != target {
-			return failedRow("restored active version could not be resolved")
+			return StrategyRollback{}, StrategyTarget{}, nil, fmt.Errorf("rollback post-update verification: restored active version could not be resolved")
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -1596,7 +1739,7 @@ UPDATE rsi_strategy_rollbacks SET outcome='succeeded', completed_at=now() WHERE 
 	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
 		Actor: actor, Action: "strategy.rollback", ObjectKind: "strategy_target", ObjectID: target, Reason: reason,
 		Before: map[string]any{"active_version_id": fromID},
-		After:  map[string]any{"active_version_id": nullableInt64(toID), "previous_version_id": fromID, "rollback_id": rbID, "trigger": trigger},
+		After:  map[string]any{"active_version_id": nullableInt64(toID), "previous_version_id": nullableInt64(restorePrev), "rollback_id": rbID, "trigger": trigger},
 	}); err != nil {
 		return StrategyRollback{}, StrategyTarget{}, nil, err
 	}
@@ -1622,6 +1765,14 @@ func nullableInt64(v *int64) any {
 // known-good version (or builtin when previous is NULL). A verification
 // failure records a failed rollback row and leaves target unchanged.
 func (d *DB) RollbackTarget(ctx context.Context, target, trigger, actor, reason string, evidence map[string]any) (StrategyRollback, StrategyTarget, *StrategyActivation, error) {
+	return d.RollbackTargetExpected(ctx, target, trigger, actor, reason, evidence, RollbackExpectation{})
+}
+
+// RollbackTargetExpected is RollbackTarget with optional pinned expectations
+// (active/previous version, candidate, evaluation idempotency). The target row
+// is locked FOR UPDATE before any expectation is checked, so concurrent
+// promotion/rollback serializes.
+func (d *DB) RollbackTargetExpected(ctx context.Context, target, trigger, actor, reason string, evidence map[string]any, exp RollbackExpectation) (StrategyRollback, StrategyTarget, *StrategyActivation, error) {
 	if d == nil {
 		return StrategyRollback{}, StrategyTarget{}, nil, fmt.Errorf("no database")
 	}
@@ -1649,7 +1800,7 @@ func (d *DB) RollbackTarget(ctx context.Context, target, trigger, actor, reason 
 		return StrategyRollback{}, StrategyTarget{}, nil, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	rb, targetRow, act, err := rollbackTargetTx(ctx, tx, target, trigger, actor, reason, evidence)
+	rb, targetRow, act, err := rollbackTargetTx(ctx, tx, target, trigger, actor, reason, evidence, exp)
 	if err != nil {
 		if errors.Is(err, ErrRollbackVerification) {
 			// Persist the failed rollback row for operator visibility/retry.
@@ -1666,8 +1817,89 @@ func (d *DB) RollbackTarget(ctx context.Context, target, trigger, actor, reason 
 	return rb, targetRow, act, nil
 }
 
-// RetryRollback retries a failed rollback for its target, returning the new
-// rollback row (the original failed row remains in history).
+// RecordFailedRollbackStandalone records a failed rollback row + audit in its
+// own short transaction. Used by nested candidate transitions where the outer
+// transaction rolls back on verification failure (so the failure record must
+// survive independently) and the target pointer is left unchanged.
+func (d *DB) RecordFailedRollbackStandalone(ctx context.Context, target, trigger, actor, reason string, evidence map[string]any, errMsg string) (StrategyRollback, error) {
+	if d == nil {
+		return StrategyRollback{}, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	target = strings.TrimSpace(target)
+	trigger = strings.ToLower(strings.TrimSpace(trigger))
+	if trigger != RollbackTriggerOperator && trigger != RollbackTriggerAutomatic {
+		trigger = RollbackTriggerOperator
+	}
+	actor = defaultActor(actor)
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "rollback verification failed"
+	}
+	if utf8.RuneCountInString(reason) > strategyRollbackReasonMax {
+		reason = string([]rune(reason)[:strategyRollbackReasonMax])
+	}
+	if utf8.RuneCountInString(errMsg) > 2000 {
+		errMsg = string([]rune(errMsg)[:2000])
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return StrategyRollback{}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	t, err := getStrategyTargetQ(ctx, tx, target)
+	if err != nil {
+		return StrategyRollback{}, err
+	}
+	var fromID *int64
+	var toID *int64
+	if t != nil {
+		fromID = t.ActiveVersionID
+		toID = t.PreviousVersionID
+	}
+	if evidence == nil {
+		evidence = map[string]any{}
+	}
+	if fromID != nil {
+		evidence["from_version_id"] = *fromID
+	}
+	if toID != nil {
+		evidence["to_version_id"] = *toID
+	} else {
+		evidence["to_version_id"] = nil
+	}
+	evRaw, _ := json.Marshal(evidence)
+	now := time.Now().UTC()
+	var rbID int64
+	if err := tx.QueryRowContext(ctx, `
+INSERT INTO rsi_strategy_rollbacks(target, from_version_id, to_version_id, trigger, reason, evidence, actor, outcome, error, completed_at)
+VALUES($1,$2,$3,$4,$5,$6,$7,'failed',$8,$9) RETURNING id`,
+		target, nullableInt64(fromID), nullableInt64(toID), trigger, reason, string(evRaw), actor, errMsg, now).Scan(&rbID); err != nil {
+		return StrategyRollback{}, err
+	}
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
+		Actor: actor, Action: "strategy.rollback.failed", ObjectKind: "strategy_target", ObjectID: target, Reason: reason,
+		After: map[string]any{"rollback_id": rbID, "from_version_id": nullableInt64(fromID), "error": errMsg},
+	}); err != nil {
+		return StrategyRollback{}, err
+	}
+	rb, err := getStrategyRollbackQ(ctx, tx, rbID)
+	if err != nil {
+		return StrategyRollback{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return StrategyRollback{}, err
+	}
+	return rb, nil
+}
+
+// RetryRollback retries a failed rollback for its target only when the target
+// still matches the original transition (active == from, previous == to). The
+// original failed row remains in history; a new rollback row is returned.
+// Operator-initiated retries of an automatic failure are recorded with
+// trigger=operator (the original trigger is kept in evidence).
 func (d *DB) RetryRollback(ctx context.Context, rollbackID int64, actor, reason string) (StrategyRollback, error) {
 	if d == nil {
 		return StrategyRollback{}, fmt.Errorf("no database")
@@ -1682,11 +1914,16 @@ func (d *DB) RetryRollback(ctx context.Context, rollbackID int64, actor, reason 
 	if old.Outcome != RollbackOutcomeFailed {
 		return StrategyRollback{}, fmt.Errorf("%w: rollback #%d is %s, only failed rollbacks can be retried", ErrInvalidRollback, rollbackID, old.Outcome)
 	}
-	if strings.TrimSpace(actor) == "" {
+	actor = strings.TrimSpace(actor)
+	if actor == "" {
 		actor = old.Actor
 	}
 	if strings.TrimSpace(reason) == "" {
 		reason = old.Reason
+	}
+	trigger := old.Trigger
+	if trigger == RollbackTriggerAutomatic && actor != "rollback-policy" {
+		trigger = RollbackTriggerOperator
 	}
 	var evidence map[string]any
 	_ = json.Unmarshal(old.Evidence, &evidence)
@@ -1694,8 +1931,21 @@ func (d *DB) RetryRollback(ctx context.Context, rollbackID int64, actor, reason 
 		evidence = map[string]any{}
 	}
 	evidence["retry_of"] = old.ID
-	rb, _, _, err := d.RollbackTarget(ctx, old.Target, old.Trigger, actor, reason, evidence)
-	return rb, err
+	evidence["retry_of_trigger"] = old.Trigger
+	exp := RollbackExpectation{
+		RequireActive:     true,
+		ActiveVersionID:   old.FromVersionID,
+		RequirePrevious:   true,
+		PreviousVersionID: old.ToVersionID,
+	}
+	rb, _, _, rerr := d.RollbackTargetExpected(ctx, old.Target, trigger, actor, reason, evidence, exp)
+	if rerr != nil && errors.Is(rerr, ErrRollbackVerification) {
+		return rb, rerr
+	}
+	if rerr != nil {
+		return rb, rerr
+	}
+	return rb, nil
 }
 
 // rollbackCandidateInTx performs an operator rollback only when the target's
@@ -1720,7 +1970,9 @@ func rollbackCandidateInTx(ctx context.Context, tx *sql.Tx, cand StrategyCandida
 	if reason == "" {
 		reason = fmt.Sprintf("candidate %d rolled back", cand.ID)
 	}
-	rb, targetRow, act, err := rollbackTargetTx(ctx, tx, cand.Target, RollbackTriggerOperator, actor, reason, map[string]any{"candidate_id": cand.ID, "transition": "rolled_back"})
+	activeID := t.ActiveVersionID
+	rb, targetRow, act, err := rollbackTargetTx(ctx, tx, cand.Target, RollbackTriggerOperator, actor, reason, map[string]any{"candidate_id": cand.ID, "transition": "rolled_back"},
+		RollbackExpectation{RequireActive: true, ActiveVersionID: activeID, CandidateID: &cand.ID})
 	if err != nil {
 		return nil, nil, nil, err
 	}

@@ -228,12 +228,17 @@ func (s *Server) rsiRollbackRetry(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	reason := strings.TrimSpace(req.Reason)
+	if utf8.RuneCountInString(reason) > 2000 {
+		writeErr(w, http.StatusBadRequest, "reason must be at most 2000 characters")
+		return
+	}
 	pg := s.rsiDB()
 	if pg == nil {
 		writeRSINoDB(w)
 		return
 	}
-	rb, err := pg.RetryRollback(r.Context(), id, rsiOperatorActor(), strings.TrimSpace(req.Reason))
+	rb, err := pg.RetryRollback(r.Context(), id, rsiOperatorActor(), reason)
 	if err != nil {
 		switch {
 		case errors.Is(err, db.ErrRollbackNotFound):
@@ -241,6 +246,13 @@ func (s *Server) rsiRollbackRetry(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, db.ErrInvalidRollback):
 			writeErr(w, http.StatusConflict, err.Error())
 		case errors.Is(err, db.ErrRollbackVerification):
+			// Failed retry is recorded; surface the new failed row too.
+			if rb.ID > 0 {
+				writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "rollback": rb})
+			} else {
+				writeErr(w, http.StatusConflict, err.Error())
+			}
+		case errors.Is(err, db.ErrStrategyTargetChanged), errors.Is(err, db.ErrAutoRollbackAlreadyApplied):
 			writeErr(w, http.StatusConflict, err.Error())
 		case errors.Is(err, db.ErrNothingToRollback), errors.Is(err, db.ErrStrategyTargetNotFound):
 			writeErr(w, http.StatusConflict, err.Error())
@@ -298,7 +310,8 @@ func (s *Server) rsiTargetRollback(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, db.ErrRollbackVerification):
 			// Failed rollback is recorded; surface the failed rollback row too.
 			writeJSON(w, http.StatusConflict, map[string]any{"error": err.Error(), "rollback": rb})
-		case errors.Is(err, db.ErrNothingToRollback), errors.Is(err, db.ErrStrategyTargetNotFound):
+		case errors.Is(err, db.ErrNothingToRollback), errors.Is(err, db.ErrStrategyTargetNotFound),
+			errors.Is(err, db.ErrStrategyTargetChanged), errors.Is(err, db.ErrAutoRollbackAlreadyApplied):
 			writeErr(w, http.StatusConflict, err.Error())
 		default:
 			log.Printf("[rsi] rollback target %q failed: %v", target, err)

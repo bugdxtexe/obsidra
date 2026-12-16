@@ -406,6 +406,18 @@ VALUES($1,$2,$3,$4,$5,$6) RETURNING id, verified_at, created_at`,
 		cand := StrategyCandidate{ID: id, Target: target, Patch: json.RawMessage(patchRaw), BenchmarkRefs: json.RawMessage(refsRaw)}
 		rb, act, tgt, rerr := rollbackCandidateInTx(ctx, tx, cand, decidedBy, note)
 		if rerr != nil {
+			if errors.Is(rerr, ErrRollbackVerification) {
+				// Roll back the candidate transaction, then persist the failed
+				// rollback row + audit in its own short transaction so the record
+				// survives and the operator can inspect/retry it.
+				_ = tx.Rollback()
+				failReason := strings.TrimSpace(note)
+				if failReason == "" {
+					failReason = fmt.Sprintf("candidate %d rolled back", id)
+				}
+				_, _ = d.RecordFailedRollbackStandalone(ctx, target, RollbackTriggerOperator, decidedBy, failReason,
+					map[string]any{"candidate_id": id, "transition": "rolled_back"}, rerr.Error())
+			}
 			return res, rerr
 		}
 		_ = tgt

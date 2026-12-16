@@ -3621,6 +3621,25 @@ CREATE TRIGGER trg_rsi_strategy_rollback_immutable
     BEFORE UPDATE OR DELETE ON rsi_strategy_rollbacks
     FOR EACH ROW EXECUTE FUNCTION rsi_strategy_rollback_immutable();
 
+-- Statement-level TRUNCATE guards for append-only/terminal-immutable tables.
+CREATE OR REPLACE FUNCTION rsi_append_only_no_truncate() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION '% is append-only: TRUNCATE is not permitted', TG_TABLE_NAME;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_rsi_shadow_evaluation_no_truncate ON rsi_shadow_evaluations;
+CREATE TRIGGER trg_rsi_shadow_evaluation_no_truncate
+    BEFORE TRUNCATE ON rsi_shadow_evaluations
+    FOR EACH STATEMENT EXECUTE FUNCTION rsi_append_only_no_truncate();
+DROP TRIGGER IF EXISTS trg_rsi_strategy_activation_no_truncate ON rsi_strategy_activations;
+CREATE TRIGGER trg_rsi_strategy_activation_no_truncate
+    BEFORE TRUNCATE ON rsi_strategy_activations
+    FOR EACH STATEMENT EXECUTE FUNCTION rsi_append_only_no_truncate();
+DROP TRIGGER IF EXISTS trg_rsi_strategy_rollback_no_truncate ON rsi_strategy_rollbacks;
+CREATE TRIGGER trg_rsi_strategy_rollback_no_truncate
+    BEFORE TRUNCATE ON rsi_strategy_rollbacks
+    FOR EACH STATEMENT EXECUTE FUNCTION rsi_append_only_no_truncate();
+
 -- =====================================================================
 -- RSI memory lifecycle and Dreamer (schema v65). Graph fact supersession
 -- relations, Dreamer memory proposals, blindspot queue, KB usage/retirement,

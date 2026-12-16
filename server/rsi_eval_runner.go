@@ -9,8 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
+	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -34,7 +36,10 @@ const (
 	rsiEvalListMax         = 200
 	rsiRollbackListDefault = 50
 	rsiRollbackListMax     = 200
+	rsiImportFieldMaxRunes = 200
 )
+
+var rsiImportSuiteKeyRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,79}$`)
 
 type rsiEvaluationRequest struct {
 	Evaluator       string
@@ -113,6 +118,21 @@ func parseEvaluationRequest(r *http.Request) (rsiEvaluationRequest, error) {
 		if _, verr := db.ValidateRSIArtifactRef(req.ReportRef, nil); verr != nil {
 			return req, fmt.Errorf("report_ref: %v", verr)
 		}
+		if req.SuiteKey != "" && !rsiImportSuiteKeyRe.MatchString(req.SuiteKey) {
+			return req, fmt.Errorf("suite_key is invalid")
+		}
+		for _, pair := range []struct {
+			name, val string
+		}{{"suite_version", req.SuiteVersion}, {"fixture_version", req.FixtureVersion}, {"baseline_version", req.BaselineVersion}} {
+			if utf8.RuneCountInString(pair.val) > rsiImportFieldMaxRunes {
+				return req, fmt.Errorf("%s must be at most %d characters", pair.name, rsiImportFieldMaxRunes)
+			}
+			for _, r := range pair.val {
+				if r < 0x20 || r == 0x7f {
+					return req, fmt.Errorf("%s contains control characters", pair.name)
+				}
+			}
+		}
 		if req.SuiteVersion == "" {
 			req.SuiteVersion = "imported"
 		}
@@ -162,7 +182,10 @@ func (s *Server) runShadowEvaluation(ctx context.Context, evalID int64, req rsiE
 		}
 		rows, terr := bench.LoadFixtureTranscript(dir)
 		if terr != nil {
-			errText = terr.Error()
+			errText = strings.ReplaceAll(terr.Error(), dir, req.SuiteKey)
+			if len(errText) > 1000 {
+				errText = errText[:1000]
+			}
 			break
 		}
 		completed := time.Now().UTC()
@@ -214,8 +237,11 @@ type importedBenchMetrics struct {
 }
 
 // importBenchReport imports an existing local bench report artifact. No URL
-// fetch and no live target traffic. The report shape is the fixture report
-// contract: suite/version/verdict/metrics (+ optional samples/regressions).
+// fetch and no live target traffic. Security-hardened (Slice 2 review F2): the
+// report must bind to the evaluated candidate artifact (subject_kind=candidate,
+// subject_version, subject_sha256 == evaluation candidate_sha256), declare
+// numeric samples.cases > 0 and at least one allowlisted numeric metric; only
+// allowlisted metric/sample/failure/regression fields are copied.
 func (s *Server) importBenchReport(ctx context.Context, ref string, ev db.ShadowEvaluation, started time.Time) (importedBenchMetrics, error) {
 	var out importedBenchMetrics
 	resolved, err := db.ValidateRSIArtifactRef(ref, nil)
@@ -236,6 +262,9 @@ func (s *Server) importBenchReport(ctx context.Context, ref string, ev db.Shadow
 		SuiteVersion   string         `json:"suite_version"`
 		FixtureVersion string         `json:"fixture_version"`
 		Verdict        string         `json:"verdict"`
+		SubjectKind    string         `json:"subject_kind"`
+		SubjectVersion string         `json:"subject_version"`
+		SubjectSHA256  string         `json:"subject_sha256"`
 		Metrics        map[string]any `json:"metrics"`
 	}
 	if err := json.Unmarshal(raw, &report); err != nil {
@@ -247,67 +276,159 @@ func (s *Server) importBenchReport(ctx context.Context, ref string, ev db.Shadow
 	default:
 		return out, fmt.Errorf("report_ref verdict is missing or invalid")
 	}
-	if report.SuiteKey != "" && report.SuiteKey != ev.SuiteKey {
+	if req := strings.TrimSpace(report.SubjectKind); req != db.BenchmarkSubjectCandidate {
+		return out, fmt.Errorf("report_ref subject_kind must be candidate")
+	}
+	if strings.TrimSpace(report.SubjectVersion) == "" {
+		return out, fmt.Errorf("report_ref subject_version is required")
+	}
+	if utf8.RuneCountInString(report.SubjectVersion) > 200 {
+		return out, fmt.Errorf("report_ref subject_version is too long")
+	}
+	subjectSHA := strings.ToLower(strings.TrimSpace(report.SubjectSHA256))
+	if len(subjectSHA) != 64 || !isHex64(subjectSHA) {
+		return out, fmt.Errorf("report_ref subject_sha256 must be a 64-character hex digest")
+	}
+	if subjectSHA != ev.CandidateSHA256 {
+		return out, fmt.Errorf("report_ref subject_sha256 does not match the evaluated candidate artifact")
+	}
+	if report.SuiteKey != ev.SuiteKey {
 		return out, fmt.Errorf("report_ref suite_key %q does not match evaluation suite %q", report.SuiteKey, ev.SuiteKey)
 	}
-	if report.SuiteVersion != "" && report.SuiteVersion != ev.SuiteVersion {
+	if report.SuiteVersion != ev.SuiteVersion {
 		return out, fmt.Errorf("report_ref suite_version %q does not match evaluation suite_version %q", report.SuiteVersion, ev.SuiteVersion)
 	}
+	if report.FixtureVersion != "" && report.FixtureVersion != ev.FixtureVersion {
+		return out, fmt.Errorf("report_ref fixture_version %q does not match evaluation fixture_version %q", report.FixtureVersion, ev.FixtureVersion)
+	}
+	if len(report.Metrics) == 0 {
+		return out, fmt.Errorf("report_ref metrics object is required")
+	}
 
-	metricsObj := map[string]any{}
-	candidate := map[string]any{}
-	for _, key := range []string{"vulnerability_recall", "evidence_recall", "precision", "acceptance_rate", "false_positive_rate", "cost_usd", "latency_ms"} {
+	metricKeys := []string{"vulnerability_recall", "evidence_recall", "precision", "acceptance_rate", "false_positive_rate", "cost_usd", "latency_ms", "cost_ratio", "latency_ratio"}
+	parseNumeric := func(v any) (float64, bool) {
+		switch x := v.(type) {
+		case float64:
+			if math.IsNaN(x) || math.IsInf(x, 0) {
+				return 0, false
+			}
+			return x, true
+		case int:
+			return float64(x), true
+		case json.Number:
+			f, err := x.Float64()
+			return f, err == nil
+		}
+		return 0, false
+	}
+	candidate := map[string]float64{}
+	baseline := map[string]float64{}
+	for _, key := range metricKeys {
 		if v, ok := report.Metrics[key]; ok {
-			candidate[key] = v
+			f, ok := parseNumeric(v)
+			if !ok {
+				return out, fmt.Errorf("report_ref metric %s must be numeric", key)
+			}
+			candidate[key] = f
 		}
-	}
-	baseline := map[string]any{}
-	for _, key := range []string{"vulnerability_recall", "evidence_recall", "precision", "acceptance_rate", "false_positive_rate", "cost_usd", "latency_ms"} {
 		if v, ok := report.Metrics["baseline_"+key]; ok {
-			baseline[key] = v
+			f, ok := parseNumeric(v)
+			if !ok {
+				return out, fmt.Errorf("report_ref metric baseline_%s must be numeric", key)
+			}
+			baseline[key] = f
 		}
 	}
-	metricsObj["baseline"] = baseline
-	metricsObj["candidate"] = candidate
-	delta := map[string]any{}
-	for k := range candidate {
-		delta[k] = 0.0
+	if len(candidate) == 0 {
+		return out, fmt.Errorf("report_ref must include at least one allowlisted numeric metric")
 	}
-	if df, ok := candidate["acceptance_rate"].(float64); ok {
-		if bf, ok2 := baseline["acceptance_rate"].(float64); ok2 {
-			delta["acceptance_rate"] = df - bf
-		} else {
-			delta["acceptance_rate"] = 0.0
-		}
+	// samples.cases must be a positive integer (no missing/zero/string coercion).
+	rawSamples, ok := report.Metrics["samples"].(map[string]any)
+	if !ok {
+		return out, fmt.Errorf("report_ref samples object with numeric cases is required")
 	}
-	if df, ok := candidate["false_positive_rate"].(float64); ok {
-		if bf, ok2 := baseline["false_positive_rate"].(float64); ok2 {
-			delta["false_positive_rate"] = df - bf
-		} else {
-			delta["false_positive_rate"] = 0.0
-		}
-	}
-	metricsObj["delta"] = delta
 	samples := map[string]any{}
-	if rawSamples, ok := report.Metrics["samples"].(map[string]any); ok {
-		for k, v := range rawSamples {
-			samples[k] = v
+	for _, key := range []string{"cases", "positive", "negative", "control", "baseline", "candidate"} {
+		v, ok := rawSamples[key]
+		if !ok {
+			continue
 		}
+		f, ok := parseNumeric(v)
+		if !ok || f != math.Trunc(f) || f < 0 {
+			return out, fmt.Errorf("report_ref samples.%s must be a non-negative integer", key)
+		}
+		samples[key] = int64(f)
 	}
-	metricsObj["samples"] = samples
+	cases, _ := samples["cases"].(int64)
+	if cases <= 0 {
+		return out, fmt.Errorf("report_ref samples.cases must be a positive integer")
+	}
 	failures := map[string]any{}
-	if rawFailures, ok := report.Metrics["failures"].(map[string]any); ok {
-		for k, v := range rawFailures {
-			failures[k] = v
+	if rawFailures, ok := report.Metrics["failures"]; ok {
+		switch fv := rawFailures.(type) {
+		case map[string]any:
+			for _, key := range []string{"baseline", "candidate", "total"} {
+				v, ok := fv[key]
+				if !ok {
+					continue
+				}
+				f, ok := parseNumeric(v)
+				if !ok || f != math.Trunc(f) || f < 0 {
+					return out, fmt.Errorf("report_ref failures.%s must be a non-negative integer", key)
+				}
+				failures[key] = int64(f)
+			}
+		default:
+			f, ok := parseNumeric(rawFailures)
+			if !ok || f != math.Trunc(f) || f < 0 {
+				return out, fmt.Errorf("report_ref failures must be a non-negative integer or object")
+			}
+			failures["total"] = int64(f)
 		}
 	}
-	metricsObj["failures"] = failures
-	if regs, ok := report.Metrics["regressions"]; ok {
-		metricsObj["regressions"] = regs
-	} else {
-		metricsObj["regressions"] = []any{}
+	regressions := []rsiEvalRegression{}
+	if rawRegs, ok := report.Metrics["regressions"]; ok && rawRegs != nil {
+		regRaw, _ := json.Marshal(rawRegs)
+		var parsed []rsiEvalRegression
+		if err := json.Unmarshal(regRaw, &parsed); err != nil {
+			return out, fmt.Errorf("report_ref regressions must be an array of regression objects")
+		}
+		if len(parsed) > 64 {
+			return out, fmt.Errorf("report_ref regressions exceeds 64 entries")
+		}
+		for _, r := range parsed {
+			r.Metric = strings.TrimSpace(r.Metric)
+			r.Severity = strings.TrimSpace(r.Severity)
+			if r.Metric == "" || len(r.Metric) > 120 || len(r.Severity) > 40 {
+				return out, fmt.Errorf("report_ref regression entry is invalid")
+			}
+			regressions = append(regressions, r)
+		}
 	}
-	metricsJSON, _ := json.Marshal(metricsObj)
+	delta := map[string]float64{}
+	for _, key := range []string{"vulnerability_recall", "evidence_recall", "precision", "acceptance_rate", "false_positive_rate", "cost_usd", "latency_ms"} {
+		cv, cok := candidate[key]
+		bv, bok := baseline[key]
+		if cok && bok {
+			delta[key] = cv - bv
+		} else if cok {
+			delta[key] = cv
+		}
+	}
+	if cb, ok := candidate["cost_usd"]; ok {
+		bb := baseline["cost_usd"]
+		if bb > 0 {
+			delta["cost_ratio"] = cb / bb
+		} else if cb <= 0 {
+			delta["cost_ratio"] = 1
+		} else {
+			delta["cost_ratio"] = cb
+		}
+	}
+	metricsJSON, _ := json.Marshal(map[string]any{
+		"baseline": baseline, "candidate": candidate, "delta": delta,
+		"samples": samples, "failures": failures, "regressions": regressions,
+	})
 	completed := time.Now().UTC()
 	reproObj := map[string]any{
 		"evaluator_version": bench.BenchReportImportID,
@@ -316,6 +437,9 @@ func (s *Server) importBenchReport(ctx context.Context, ref string, ev db.Shadow
 		"suite_key":         ev.SuiteKey,
 		"suite_version":     ev.SuiteVersion,
 		"fixture_version":   ev.FixtureVersion,
+		"subject_kind":      report.SubjectKind,
+		"subject_version":   report.SubjectVersion,
+		"subject_sha256":    subjectSHA,
 		"started_at":        started,
 		"completed_at":      completed,
 	}

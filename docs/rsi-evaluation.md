@@ -14,11 +14,34 @@ curl -sS -b cookies.txt -X POST http://127.0.0.1:9087/api/rsi/candidates/7/evalu
 Request (all fields optional, defaults in parentheses):
 
 - `evaluator`: `fixture-runner/1` (default) or `bench-report-import/1`.
-- `suite_key`: fixture suite key (default `rsi-fixture-suite`).
-- `suite_version`, `fixture_version`: optional consistency checks (for `fixture-runner/1` they default to the loaded suite; must match if supplied).
-- `baseline_version`: label stored with the run (default: active version label for the candidate target, else `builtin`).
+- `suite_key`: fixture suite key (default `rsi-fixture-suite`); bounded to the fixture-key pattern.
+- `suite_version`, `fixture_version`: optional consistency checks (for `fixture-runner/1` they default to the loaded suite; must match if supplied). In import mode they are bounded (≤200 runes, control chars rejected) and default to `imported`; pass explicit values matching the report when importing fixture reports.
+- `baseline_version`: label stored with the run (default: active version label for the candidate target, else `builtin`); ≤200 runes.
 - `async`: `true` (default; responds `202` and runs in-process) or `false` (runs synchronously, responds `201`).
 - `report_ref`: required for `bench-report-import/1`; a local artifact path validated with the Slice 1 artifact-containment rules. No URLs are fetched.
+
+### Imported bench report schema (`bench-report-import/1`)
+
+The local report must be a JSON object binding to the evaluated candidate:
+
+```json
+{
+  "suite_key": "rsi-fixture-suite", "suite_version": "1.0", "fixture_version": "fx-1.0",
+  "evaluator": "bench-report-import/1",
+  "subject_kind": "candidate", "subject_version": "candidate-7-v1",
+  "subject_sha256": "<candidate canonical artifact sha256>",
+  "verdict": "improved",
+  "metrics": {
+    "vulnerability_recall": 0.8, "evidence_recall": 0.8, "precision": 0.9,
+    "acceptance_rate": 0.9, "false_positive_rate": 0.05, "cost_usd": 1.2, "latency_ms": 1000,
+    "samples": {"cases": 6, "positive": 3, "negative": 1, "control": 2},
+    "failures": {"candidate": 0, "baseline": 1},
+    "regressions": []
+  }
+}
+```
+
+Validation is fail-closed: `subject_kind` must be `candidate`, `subject_version` non-empty, and `subject_sha256` must equal the evaluation's `candidate_sha256`; `suite_key`/`suite_version` must match the evaluation (and `fixture_version` if present); `metrics` must be a non-empty object with at least one allowlisted numeric metric; `samples.cases` must be a positive integer (missing/zero/string/non-numeric → evaluation `incomplete`, never eligible for promotion). Only allowlisted metric keys (`vulnerability_recall`, `evidence_recall`, `precision`, `acceptance_rate`, `false_positive_rate`, `cost_usd`, `latency_ms`, `cost_ratio`, `latency_ratio`; `baseline_*` variants), allowlisted integer sample/failure keys, and sanitized `regressions` entries (`metric`/`baseline`/`candidate`/`threshold`/`severity`) are copied. The fixture `sample-benchmark-report.json` uses a placeholder `subject_sha256` (`000…001`); it is illustrative and will be rejected until its subject fields match the target candidate.
 
 Fixture evaluation is deterministic and offline: cases come from `bench/rsi_suites/<suite_key>/manifest.json`, role outputs from `fixtures/fixture-transcript.jsonl` (baseline/candidate). Metrics include baseline/candidate/delta for `vulnerability_recall`, `evidence_recall`, `precision`, `acceptance_rate`, `false_positive_rate`, `cost_usd`, `latency_ms` (plus cost/latency ratios), `samples`, `failures`, and `regressions`. Verdicts:
 
@@ -74,9 +97,22 @@ Overlays are rendered as code-owned `=== ACTIVE STRATEGY OVERLAY (...) ===` bloc
 
 Rollback policies are per target and opt-in (empty = manual-only):
 
-`PUT /api/rsi/targets/{target}/rollback-policy` with `{"rollback_policy":{...},"reason":"..."}`; allowed keys: `auto_rollback`, `min_samples`, `max_acceptance_regression`, `max_false_positive_rise`, `max_cost_ratio`, `max_error_rate`, `evaluation_window_hours`, `min_verified_findings` (unknown keys and negative values refused). When `auto_rollback` is enabled and a completed evaluation for the currently active candidate's strategy breaches policy (verdict `regressed`, blocking regressions, or delta thresholds, with at least `min_samples` cases), the server records and executes an automatic rollback (`trigger:"automatic"`, actor `rollback-policy`). Manual rollback and the retry endpoint remain available while automation is paused.
+`PUT /api/rsi/targets/{target}/rollback-policy` with `{"rollback_policy":{...},"reason":"..."}`; allowed keys (unknown keys and negative values refused):
 
-`GET /api/rsi/rollbacks?target=&limit=&before_id=` lists rollback history. Failed rollbacks never change the active pointer.
+- `auto_rollback` (bool): enable automatic evaluation-driven rollback; default false.
+- `min_samples` (int): evaluation must carry integer `samples.cases >= min_samples`; missing/zero/non-integer/string cases fail closed (no rollback).
+- `max_acceptance_regression` (float): breach if `delta.acceptance_rate < -threshold`.
+- `max_false_positive_rise` (float): breach if `delta.false_positive_rate > threshold`.
+- `max_cost_ratio` (float): breach if `delta.cost_ratio > threshold`.
+- `max_error_rate` (float): breach if candidate failure rate exceeds threshold; the rate is `failures.candidate / samples.cases` when present, else `1 - candidate.acceptance_rate`; missing/non-numeric evidence fails closed.
+- `evaluation_window_hours` (int): evaluation must have completed within the window; old evaluations or missing `completed_at` fail closed.
+- `min_verified_findings` (int): requires `samples.verified_findings` or `candidate.verified_findings >= threshold`; missing/below fails closed.
+
+Metrics are decoded strictly; malformed metrics or missing policy-required evidence never trigger a rollback. When `auto_rollback` is enabled and a completed evaluation for the currently active candidate's strategy breaches policy (verdict `regressed`, blocking/regression severity entries, or the delta/error-rate thresholds), the server locks the target row, verifies the expected active version/candidate, enforces per-`(target,evaluation)` idempotency, records and executes an automatic rollback (`trigger:"automatic"`, actor `rollback-policy`), and audits it. Concurrent evaluations can produce at most one successful rollback; a stale evaluation never rolls back a further/unrelated version. Manual rollback and the retry endpoint remain available while automation is paused.
+
+`GET /api/rsi/rollbacks?target=&limit=&before_id=` lists rollback history. Failed rollbacks never change the active pointer. Retrying a failed rollback pins the original transition: retry is refused (`409`) unless the locked target still has `active == from_version_id` and `previous == to_version_id`; this prevents an old retry from rolling back a version that became active later. Operator retries of an automatic failure are recorded with `trigger:"operator"` (original trigger retained in evidence as `retry_of_trigger`). Nested `promoted → rolled_back` verification failures roll back the candidate transaction and persist the failed rollback row + audit in a short independent transaction, leaving candidate status and active pointer unchanged.
+
+Append-only/terminal-immutable tables have statement-level `BEFORE TRUNCATE` guards (`rsi_benchmark_runs`, `rsi_shadow_evaluations`, `rsi_strategy_versions`, `rsi_strategy_activations`, `rsi_strategy_rollbacks`, `rsi_candidate_evidence_snapshots`, `rsi_audit_log`). Fixture suite directories are resolved through `EvalSymlinks` and must remain inside the configured fixture root (symlinked escapes are refused). Strategy artifacts are decoded and secret-screened on all string values (JSON unicode escapes included), with JWT/PEM/AWS/GitHub/Slack/OpenAI/Bearer patterns; skill file paths reject control characters.
 
 ## Security notes
 
