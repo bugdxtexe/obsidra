@@ -22,6 +22,10 @@ export function kpiState(kpi, error = null) {
   if (status === "insufficient_data") {
     return { kind: "insufficient", label: "Insufficient data", detail: kpi.reason || "No samples in window", value: null };
   }
+  if (status === "partial" && (kpi.value === null || kpi.value === undefined)) {
+    // Partial inputs with no computable value show — (never a fabricated 0).
+    return { kind: "partial", label: "Partial", detail: kpi.reason || "Some inputs missing", value: null, display: "—" };
+  }
   if (kpi.value === null || kpi.value === undefined) {
     return { kind: "empty", label: "No value", detail: kpi.reason || "No computed value", value: null };
   }

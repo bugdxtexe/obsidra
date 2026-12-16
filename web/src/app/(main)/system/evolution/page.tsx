@@ -156,7 +156,7 @@ export default function EvolutionCenterPage() {
                   <div key={kpi.metric_key} className="rounded border p-3">
                     <div className="text-xs text-muted-foreground">{kpi.display_name || kpi.metric_key}</div>
                     <div className="mt-1 text-lg font-semibold">
-                      {kind === "ok" || kind === "partial" ? String(kpi.value) : "—"}
+                      {(kind === "ok" || kind === "partial") && kpi.value !== null && kpi.value !== undefined ? String(kpi.value) : "—"}
                     </div>
                     <div className="text-xs">{kpiLabel(kind)}</div>
                     {kpi.reason && <div className="mt-1 text-xs text-muted-foreground">{kpi.reason}</div>}

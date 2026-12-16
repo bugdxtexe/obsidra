@@ -22,6 +22,10 @@ test("KPI states cover ok, partial, insufficient, empty, error, legacy", () => {
   assert.equal(partial.kind, "partial");
   assert.equal(partial.display, "0");
   assert.match(partial.detail, /no cost rows/);
+  const partialNull = kpiState({ status: "partial", value: null, reason: "no cost ledger rows" });
+  assert.equal(partialNull.kind, "partial");
+  assert.equal(partialNull.display, "—");
+  assert.match(partialNull.detail, /no cost ledger/);
   const ins = kpiState({ status: "insufficient_data", value: null, reason: "no samples" });
   assert.equal(ins.kind, "insufficient");
   assert.equal(ins.value, null);
