@@ -19,7 +19,7 @@ of the RSI lesson layer that already runs behind `OBSIDRA_RSI_LESSONS`.
 |---|---|---|
 | A. within a task | planner, worker, retesters / adversarial checks | **exists** |
 | B. across tasks | evidence-gated lessons from closed tasks | **exists**: shadow / inject via the lesson library (`db/lessons.go`, `server/lessons.go`) |
-| C. on the harness | prompts, skills, tool guidance — and any future auto-apply of generated knowledge | **not built**; this file is its contract |
+| C. on the harness | prompts, skills, tool guidance — and any future auto-apply of generated knowledge | **registry + snapshots only** (shadow-only Slice 1) — no candidate generation, benchmark gate, shadow evaluation, promotion automation, or apply path; this file remains its contract |
 
 Loop A produces task gain. Loop B is meant to produce retained gain: a lesson
 must survive a closed task and change a later one. Loop C is the only loop that
@@ -27,11 +27,36 @@ can produce improver gain, and it is the only one that can silently damage the
 product, which is why it goes last — and why it stays unbuilt until the
 contract below can be met in full.
 
+**Update 2026-12-16 (shadow-only foundation, no Loop-C behaviour):** the
+Evolution Plane now has storage and read/record surfaces only —
+`rsi_strategy_candidates` (governed lifecycle:
+`proposed → benchmarked → shadow → promoted | rejected`, `promoted → rolled_back`,
+pending-title dedupe, required `decided_by`) and `rsi_capability_snapshots`
+(funnel counts, Brier/binned calibration over closed hypotheses, lesson usage,
+skill calls, LLM spend). Code: `db/rsi_evolution.go`, `server/rsi_evolution.go`
+(`/api/rsi/capability`, `/api/rsi/candidates`); schema v61. **No production
+code reads either table**, no candidate is generated or evaluated, and no
+prompt/skill/setting changes come from the registry. Plan:
+`docs/superpowers/plans/2026-12-16-rsi-phase5-foundation.md`.
+
+Also landed with this slice: Loop-B extraction is now wired into finding
+status transitions (`SetFindingStatus`, `SetFindingStatusTx`) and completed
+retest verdicts (`FinishFindingRetest`) in the same transaction (the helpers
+previously had no callers); `finding_filed` closes a hypothesis as `confirmed`
+(was mapped to `refuted`) and reopen clears stale `terminal_cause`; worker
+auto-routed skills now honour `agent_skill_visibility`.
+
 ## Loop B in Obsidra: the lesson library
 
 Deterministic, evidence-gated lessons extracted from closed tasks. This is the
 memory layer of the RSI work: it records what earlier tasks proved, not what a
 model guessed, and it never changes a prompt by itself.
+
+Extraction runs automatically inside the status-change transaction
+(`SetFindingStatus` / `SetFindingStatusTx`) and on completed retest verdicts
+(`FinishFindingRetest`); a failed extraction rolls the disposition back.
+Before 2026-12-16 the sync helpers existed with zero callers, so only manual
+extraction and Dreamer advice ever produced lessons.
 
 The admission rule follows the harness2 Library (Google Research, Apache-2.0,
 arXiv 2610.14224): a lesson exists only when it carries a cue, an action, and

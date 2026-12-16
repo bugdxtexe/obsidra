@@ -352,3 +352,26 @@ SELECT count(*) FROM rsi_lesson_usage;
 SELECT enabled, count(*) FROM task_dreamer_state GROUP BY 1;
 SELECT count(*) FROM hypotheses WHERE state NOT IN ('refuted','blocked','confirmed') AND terminal_cause<>'';
 ```
+
+## 9. Implementation status (2026-12-16)
+
+Phase 5 Foundation plan (`docs/superpowers/plans/2026-12-16-rsi-phase5-foundation.md`)
+implemented through Task 7; docs (Task 8) committed with it:
+
+| Task | Commit | What landed |
+|---|---|---|
+| 1 Hypothesis terminal truth | `d04ab2d` | `finding_filed` closes `confirmed`; cause/state mismatch rejected; re-close refused; reopen clears `terminal_cause` |
+| 2 Loop-B trigger | `174b62e` | extraction wired into status/retest transactions; rollback on failure |
+| 3 Skill visibility | `a717ee2` | worker auto-routing filters to `agent_skill_visibility` (per-run resolver; nil = legacy unrestricted, empty = none) |
+| 4 Schema v61 | `fb637e7` | `rsi_strategy_candidates`, `rsi_capability_snapshots`; schemaVersion 60→61 |
+| 5 Candidate registry | `4b25da4` | validated insert/dedupe, exhaustive transitions, list |
+| 6 Capability snapshot | `222c808` | read-only aggregate + Brier/binned calibration + insert/list |
+| 7 HTTP surfaces | `fc9a4e9` | five `/api/rsi/*` endpoints, bounded JSON, 400/404/503 mapping; no consumers |
+
+Verified locally with scratch Postgres: full targeted `db`/`server`/`agent`
+tests for hypotheses, lessons/retests, skill routing, and RSI pass; `go build ./...`
+clean. Known environmental failure unrelated to this slice:
+`TestSetFindingTriageAndReadinessToolEndToEndLivePG` fails identically on the
+baseline commit `c0d1109` because cold review calls a real LLM profile with an
+invalid API key (401) in the local DB. Not yet deployed; next slices S2–S5 and
+the boundary hardening items in §4/G8–G9 remain.
