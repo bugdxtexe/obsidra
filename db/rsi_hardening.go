@@ -174,7 +174,7 @@ func (d *DB) GetColdAcceptanceBinding(ctx context.Context, findingID int64) (Col
 // by every evidence-change write path (T101). It clears an existing binding and
 // records findings_events + audit; unbound findings are untouched. Actor is
 // "system" (or caller) and failure is returned so callers can decide.
-func invalidateColdBindingTx(ctx context.Context, tx *sql.Tx, findingID int64, reason, actor string) error {
+func invalidateColdBindingTx(ctx context.Context, tx *sql.Tx, findingID int64, reason, actor string) (bool, error) {
 	actor = defaultActor(actor)
 	reason = strings.TrimSpace(reason)
 	if len([]rune(reason)) > 500 {
@@ -185,23 +185,51 @@ func invalidateColdBindingTx(ctx context.Context, tx *sql.Tx, findingID int64, r
 	var accepted sql.NullTime
 	err := tx.QueryRowContext(ctx, `SELECT cold_accepted_evidence_version, COALESCE(cold_accepted_packet_hash,''), cold_accepted_at FROM findings WHERE id=$1 FOR UPDATE`, findingID).Scan(&ver, &hash, &accepted)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return err
+		return false, err
 	}
 	if ver == 0 && hash == "" && !accepted.Valid {
-		return nil
+		return false, nil
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE findings SET cold_accepted_evidence_version=0, cold_accepted_packet_hash='', cold_accepted_at=NULL WHERE id=$1`, findingID); err != nil {
-		return err
+		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO findings_events(finding_id,kind,actor,field,old_value,new_value) VALUES($1,'cold_acceptance_invalidated',$2,'cold_accepted_evidence_version',$3,'0')`, findingID, actor, fmt.Sprintf("%d", ver)); err != nil {
-		return err
+		return false, err
 	}
 	_, err = AppendRSIAudit(ctx, tx, RSIAuditEntry{
 		Actor: actor, Action: "finding.cold_acceptance.invalidated", ObjectKind: "finding", ObjectID: fmt.Sprintf("%d", findingID), Reason: reason,
 		Before: map[string]any{"evidence_version": ver, "packet_hash": hash}, After: map[string]any{"evidence_version": 0, "packet_hash": ""},
+	})
+	return err == nil, err
+}
+
+// regradeColdFindingTx is the T101 "re-gate" step for evidence/packet changes:
+// a deliverable finding whose cold acceptance was invalidated moves to
+// needs_evidence (evidence version changed) or needs_review (packet changed),
+// with status event + notification (via SetFindingStatusTx) and audit. Findings
+// in other states are left to their existing lifecycle.
+func regradeColdFindingTx(ctx context.Context, tx *sql.Tx, findingID int64, targetStatus, reason string) error {
+	var status string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM findings WHERE id=$1 FOR UPDATE`, findingID).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	switch status {
+	case FindingConfirmed, FindingResolved, FindingRiskAccepted, FindingFixed:
+	default:
+		return nil
+	}
+	if _, _, _, _, err := SetFindingStatusTx(ctx, tx, findingID, targetStatus); err != nil {
+		return err
+	}
+	_, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
+		Actor: "system", Action: "finding.cold_acceptance.regated", ObjectKind: "finding", ObjectID: fmt.Sprintf("%d", findingID), Reason: reason,
+		Before: map[string]any{"status": status}, After: map[string]any{"status": targetStatus},
 	})
 	return err
 }

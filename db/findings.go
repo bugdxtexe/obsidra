@@ -923,7 +923,7 @@ func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
 	}
 	// T101: status is part of the cold-review packet; clear any prior binding in
 	// the same transaction (event + audit included).
-	if err := invalidateColdBindingTx(context.Background(), tx, id, "finding status changed", "system"); err != nil {
+	if _, err := invalidateColdBindingTx(context.Background(), tx, id, "finding status changed", "system"); err != nil {
 		return 0, err
 	}
 	// Loop-B lesson extraction is part of the disposition: it must commit or
@@ -1115,7 +1115,7 @@ duplicate_of=NULLIF($3,0), missing_evidence=$5::jsonb, triage_actor=$6, triage_a
 		return 0, ErrFindingTransitionConflict
 	}
 	// T101: triage status change clears any prior cold-acceptance binding.
-	if err := invalidateColdBindingTx(context.Background(), tx, id, "finding triage status changed", actor); err != nil {
+	if _, err := invalidateColdBindingTx(context.Background(), tx, id, "finding triage status changed", actor); err != nil {
 		return 0, err
 	}
 	ev := FindingEvent{
@@ -1385,7 +1385,7 @@ func (d *DB) setFindingCol(id int64, col, jsonKey, val string) (int64, error) {
 			return 0, err
 		}
 		// T101: packet-affecting field edits clear a prior cold acceptance binding.
-		if err := invalidateColdBindingTx(context.Background(), tx, id, "finding "+col+" changed", "system"); err != nil {
+		if _, err := invalidateColdBindingTx(context.Background(), tx, id, "finding "+col+" changed", "system"); err != nil {
 			return 0, err
 		}
 	}

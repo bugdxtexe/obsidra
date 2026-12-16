@@ -352,7 +352,7 @@ func (d *DB) ApplyCriticFindingTransition(ctx context.Context, findingID int64, 
 		}
 		if lowered != severity {
 			// T101: the severity change invalidates any prior cold-acceptance binding.
-			if err := invalidateColdBindingTx(ctx, tx, findingID, "critic severity downgrade", actor); err != nil {
+			if _, err := invalidateColdBindingTx(ctx, tx, findingID, "critic severity downgrade", actor); err != nil {
 				return "", "", false, err
 			}
 		}

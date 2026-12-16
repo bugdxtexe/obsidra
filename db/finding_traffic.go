@@ -253,8 +253,16 @@ func bumpEvidenceVersionTx(tx *sql.Tx, findingID int64) error {
 		return err
 	}
 	// T101: any evidence-version change invalidates cold-review acceptance in the
-	// same transaction (clear + event + audit), not just lazily on read.
-	return invalidateColdBindingTx(context.Background(), tx, findingID, "evidence version changed", "system")
+	// same transaction (clear + event + audit), then re-gates deliverable findings
+	// to needs_evidence so stale proof cannot stay deliverable.
+	had, ierr := invalidateColdBindingTx(context.Background(), tx, findingID, "evidence version changed", "system")
+	if ierr != nil {
+		return ierr
+	}
+	if had {
+		return regradeColdFindingTx(context.Background(), tx, findingID, FindingNeedsEvidence, "evidence version changed")
+	}
+	return nil
 }
 
 func FindingTrafficTx(tx *sql.Tx, findingID int64) (*FindingTraffic, error) {
@@ -594,8 +602,14 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 				FindingID: id, Kind: "report", Actor: "system", Field: "report",
 				NewValue: fmt.Sprintf("len=%d", len(report)),
 			}))
-			if ierr := invalidateColdBindingTx(ctx, tx, id, "finding report changed", "system"); ierr != nil {
+			had, ierr := invalidateColdBindingTx(ctx, tx, id, "finding report changed", "system")
+			if ierr != nil {
 				return ierr
+			}
+			if had {
+				if rerr := regradeColdFindingTx(ctx, tx, id, FindingNeedsReview, "finding report changed"); rerr != nil {
+					return rerr
+				}
 			}
 		}
 		return err

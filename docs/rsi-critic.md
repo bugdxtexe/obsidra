@@ -60,3 +60,7 @@ Findings with any critic review at their current evidence version are excluded, 
 
 - Cold-acceptance bindings are now automatically cleared (with `cold_acceptance_invalidated` event + audit) on status changes (`SetFindingStatus`, `SetFindingStatusTx`/notify path, structured triage), packet-affecting field edits (`setFindingCol`), critic severity downgrades, evidence-version bumps, report changes and duplicate merges. A binding is never silently left "valid"; live packet-hash comparison remains the final guard.
 - Lesson outcome association covers disposition changes, structured triage verdicts, completed retests, triage acceptance and critic overturn/downgrade; all hooks run best-effort after the finding transaction commits.
+
+## Re-gate behavior on evidence/packet change (T101)
+
+When a deliverable finding (`confirmed|resolved|risk_accepted|fixed`) carries a cold-acceptance binding, an evidence-version bump clears the binding and re-gates the finding to `needs_evidence`; a report change re-gates it to `needs_review`. Both run inside the mutating transaction, record a `status_change` event + push notification through `SetFindingStatusTx`, and write a `finding.cold_acceptance.regated` audit after the `finding.cold_acceptance.invalidated` event/audit. Status/triage/field/critic changes clear the binding without a second transition because those paths already set the finding's state explicitly.

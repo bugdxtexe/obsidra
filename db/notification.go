@@ -553,7 +553,7 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).
 	}
 	// T101: status is part of the cold-review packet; a status change clears any
 	// prior acceptance binding with event+audit in this same transaction.
-	if err := invalidateColdBindingTx(ctx, tx, id, "finding status changed", "system"); err != nil {
+	if _, err := invalidateColdBindingTx(ctx, tx, id, "finding status changed", "system"); err != nil {
 		return from, true, false, false, err
 	}
 	// Loop-B lesson extraction shares the transaction with the status change:

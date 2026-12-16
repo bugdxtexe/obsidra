@@ -107,4 +107,53 @@ func TestT101AutomaticColdBindingInvalidationOnEvidenceChange(t *testing.T) {
 	if afterCritic.Valid || afterCritic.EvidenceVersion != 0 || !afterCritic.Legacy {
 		t.Fatalf("binding not cleared on critic downgrade: %+v", afterCritic)
 	}
+	// T101 re-gate: with a deliverable (confirmed) finding, an evidence-version
+	// bump moves it to needs_evidence and records a regate audit.
+	fid2, err := d.AddFinding(task.ID, 0, "xss", "t101 regrade finding", "high", "summary", "evidence", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetFindingVerification(fid2, VerificationVerified, 3, "proof"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ExecContext(ctx, `UPDATE findings SET report='## proof report' WHERE id=$1`, fid2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SetFindingStatus(fid2, FindingConfirmed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ExecContext(ctx, `INSERT INTO finding_cold_reviews(finding_id,role,verdict,summary) VALUES($1,'cold_triager','accepted','cold review')`, fid2); err != nil {
+		t.Fatal(err)
+	}
+	if b5, err := d.RecordColdAcceptanceBinding(ctx, fid2, "operator", "bind for regrade"); err != nil || !b5.Valid {
+		t.Fatalf("rebind regrade = %+v err=%v", b5, err)
+	}
+	tx3, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bumpEvidenceVersionTx(tx3, fid2); err != nil {
+		tx3.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx3.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	f2, err := d.GetFinding(fid2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f2.Status != FindingNeedsEvidence {
+		t.Fatalf("deliverable finding after evidence bump status = %q, want needs_evidence", f2.Status)
+	}
+	var regated int
+	_ = d.QueryRowContext(ctx, `SELECT count(*) FROM rsi_audit_log WHERE action='finding.cold_acceptance.regated' AND object_kind='finding' AND object_id=$1`, itoa64(fid2)).Scan(&regated)
+	if regated != 1 {
+		t.Fatalf("regate audit count = %d, want 1", regated)
+	}
+	var statusEvents int
+	_ = d.QueryRowContext(ctx, `SELECT count(*) FROM findings_events WHERE finding_id=$1 AND kind='status_change' AND to_status=$2`, fid2, FindingNeedsEvidence).Scan(&statusEvents)
+	if statusEvents != 1 {
+		t.Fatalf("regrade status event count = %d, want 1", statusEvents)
+	}
 }
