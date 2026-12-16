@@ -338,7 +338,35 @@ func upsertLessonQ(ctx context.Context, q sqlExecQuerier, key, kind, cue, action
 // lessons that still have other live evidence stay active. A non-empty
 // keepAction spares lessons with that action, compared without case as the
 // dedupe key does.
+// lockLessonRowsQ executes a SELECT ... FOR UPDATE and drains the returned ids.
+// All lesson-mutation paths acquire locks in the same order — finding rows,
+// then rsi_lessons rows in ascending id order, then rsi_lesson_evidence rows —
+// so concurrent dispositions/archives cannot deadlock on shared lessons or
+// evidence (CI deadlock 2026-12-16: TestBrowserLeaseArchiveRoundTrip).
+func lockLessonRowsQ(ctx context.Context, q sqlExecQuerier, query string, args ...any) error {
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
 func retractLessonEvidenceQ(ctx context.Context, q sqlExecQuerier, sourceKind string, sourceID int64, fromKind, keepAction string) error {
+	if err := lockLessonRowsQ(ctx, q, `
+SELECT l.id FROM rsi_lessons l
+WHERE l.kind=$1 AND ($4 = '' OR lower(l.action) <> lower($4))
+  AND l.id IN (SELECT e.lesson_id FROM rsi_lesson_evidence e
+               WHERE e.withdrawn_at IS NULL AND e.source_kind=$2 AND e.source_id=$3)
+ORDER BY l.id FOR UPDATE`, fromKind, sourceKind, sourceID, keepAction); err != nil {
+		return err
+	}
 	rows, err := q.QueryContext(ctx, `
 		UPDATE rsi_lesson_evidence e
 		SET withdrawn_at=now()
@@ -363,6 +391,17 @@ func retractLessonEvidenceQ(ctx context.Context, q sqlExecQuerier, sourceKind st
 // retractFindingRetestEvidenceQ withdraws every retest of this finding from
 // lessons of fromKind, not only the latest row.
 func retractFindingRetestEvidenceQ(ctx context.Context, q sqlExecQuerier, findingID int64, fromKind string) error {
+	if err := lockLessonRowsQ(ctx, q, `
+SELECT l.id FROM rsi_lessons l
+WHERE l.kind=$1
+  AND l.id IN (
+      SELECT e.lesson_id FROM rsi_lesson_evidence e
+      JOIN finding_retests r ON e.source_kind='retest' AND e.source_id=r.id
+      WHERE e.withdrawn_at IS NULL AND r.finding_id=$2
+  )
+ORDER BY l.id FOR UPDATE`, fromKind, findingID); err != nil {
+		return err
+	}
 	rows, err := q.QueryContext(ctx, `
 		UPDATE rsi_lesson_evidence e
 		SET withdrawn_at=now()
@@ -424,6 +463,22 @@ func retireLessonsIfEmptyQ(ctx context.Context, q sqlExecQuerier, ids []int64) e
 // sourced from a finding (or any of its retests) before that finding is
 // deleted, then retires lessons with no live evidence left.
 func retractDeletedFindingEvidenceQ(ctx context.Context, tx *sql.Tx, findingID int64) error {
+	// Lock the finding row first (no-op when it is already locked or gone).
+	if err := lockLessonRowsQ(ctx, tx, `SELECT id FROM findings WHERE id=$1 FOR UPDATE`, findingID); err != nil {
+		return err
+	}
+	if err := lockLessonRowsQ(ctx, tx, `
+SELECT l.id FROM rsi_lessons l
+WHERE l.id IN (
+    SELECT e.lesson_id FROM rsi_lesson_evidence e
+    WHERE e.withdrawn_at IS NULL AND (
+        (e.source_kind='finding' AND e.source_id=$1)
+        OR (e.source_kind='retest' AND e.source_id IN (SELECT id FROM finding_retests WHERE finding_id=$1))
+    )
+)
+ORDER BY l.id FOR UPDATE`, findingID); err != nil {
+		return err
+	}
 	rows, err := tx.QueryContext(ctx, `
 WITH retest_ids AS (SELECT id FROM finding_retests WHERE finding_id=$1)
 UPDATE rsi_lesson_evidence e
@@ -447,6 +502,24 @@ RETURNING e.lesson_id`, findingID)
 // retractDeletedTaskEvidenceQ withdraws live lesson evidence sourced from any
 // finding (or retest) of a task before DeleteFindingsByTask removes them.
 func retractDeletedTaskEvidenceQ(ctx context.Context, tx *sql.Tx, taskID int64) error {
+	// Lock all finding rows of the task first, in id order.
+	if err := lockLessonRowsQ(ctx, tx, `SELECT id FROM findings WHERE task_id=$1 ORDER BY id FOR UPDATE`, taskID); err != nil {
+		return err
+	}
+	if err := lockLessonRowsQ(ctx, tx, `
+SELECT l.id FROM rsi_lessons l
+WHERE l.id IN (
+    SELECT e.lesson_id FROM rsi_lesson_evidence e
+    WHERE e.withdrawn_at IS NULL AND (
+        (e.source_kind='finding' AND e.source_id IN (SELECT id FROM findings WHERE task_id=$1))
+        OR (e.source_kind='retest' AND e.source_id IN (
+            SELECT r.id FROM finding_retests r JOIN findings f ON f.id=r.finding_id WHERE f.task_id=$1
+        ))
+    )
+)
+ORDER BY l.id FOR UPDATE`, taskID); err != nil {
+		return err
+	}
 	rows, err := tx.QueryContext(ctx, `
 UPDATE rsi_lesson_evidence e
 SET withdrawn_at=now()
