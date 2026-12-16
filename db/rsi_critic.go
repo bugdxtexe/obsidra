@@ -351,6 +351,12 @@ func (d *DB) ApplyCriticFindingTransition(ctx context.Context, findingID int64, 
 			return "", "", false, err
 		}
 		if lowered != severity {
+			// T101: the severity change invalidates any prior cold-acceptance binding.
+			if err := invalidateColdBindingTx(ctx, tx, findingID, "critic severity downgrade", actor); err != nil {
+				return "", "", false, err
+			}
+		}
+		if lowered != severity {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO findings_events(finding_id,kind,actor,field,old_value,new_value) VALUES($1,'critic_downgrade',$2,'severity',$3,$4)`, findingID, actor, severity, lowered); err != nil {
 				return "", "", false, err
 			}
@@ -383,6 +389,11 @@ VALUES($1,$2,$3,$4,$5,'critic_verdict','',$6)`, findingID, "critic_"+verdict, ac
 	}
 	if err := tx.Commit(); err != nil {
 		return "", "", false, err
+	}
+	// T082: overturn/downgrade verdicts associate an adverse outcome with injected
+	// lessons on the finding's task after commit (best-effort).
+	if verdict == CriticVerdictOverturn || verdict == CriticVerdictDowngrade {
+		d.associateFindingLessonOutcome(ctx, findingID, lessonOutcomeAdverse, "critic_"+verdict, nil, actor)
 	}
 	return previous, newStatus, true, nil
 }

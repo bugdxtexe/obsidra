@@ -76,4 +76,21 @@ func TestT082FindingStatusAndRetestOutcomesAssociateWithInjectedLessons(t *testi
 	if len(rows2) != 1 || rows2[0].Outcome != "adverse" || rows2[0].OutcomeRefKind != "finding_retest" || rows2[0].OutcomeRefID == nil || *rows2[0].OutcomeRefID != r.ID {
 		t.Fatalf("retest hook usage = %+v", rows2)
 	}
+	// Triage verdict hook: structured triage false-positive associates adverse.
+	task3, _ := d.CreateTask("t082 triage hooks", "goal", nil, 0, 0)
+	lid3 := rsiSeedFeedbackLesson(t, d, "fb:t082:3", "caution", "t082 triage lesson", "triage action", 0)
+	if err := d.RecordLessonSelection(ctx, task3.ID, []LessonSelection{{LessonID: lid3, Rank: 1, Basis: "cue"}}, "inject"); err != nil {
+		t.Fatal(err)
+	}
+	fid3, err := d.AddFinding(task3.ID, 0, "xss", "triage hook finding", "medium", "summary", "evidence", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.SetFindingTriageWithEvidence(fid3, FindingFalsePositive, "fixture false positive", nil, "triager", 0); err != nil {
+		t.Fatalf("triage verdict: %v", err)
+	}
+	rows3, _ := d.ListLessonUsage(ctx, lid3, task3.ID, 10)
+	if len(rows3) != 1 || rows3[0].Outcome != "adverse" || rows3[0].OutcomeRefKind != "finding_triage" || rows3[0].OutcomeRefID == nil || *rows3[0].OutcomeRefID != fid3 {
+		t.Fatalf("triage hook usage = %+v", rows3)
+	}
 }

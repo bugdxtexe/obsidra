@@ -14,6 +14,7 @@ import (
 func TestSentinelSecretAbsentFromRSIReadSurfaces(t *testing.T) {
 	s, pg := rsiTestServerWithDB(t)
 	const sentinel = "SENTINEL_ROUND3_SECRET_9f3a7c"
+	t.Setenv("OBSIDRA_RSI_TEST_SENTINEL", sentinel)
 	if err := pg.SetSetting("rsi_test_sentinel_secret", sentinel); err != nil {
 		t.Fatal(err)
 	}
@@ -40,6 +41,21 @@ func TestSentinelSecretAbsentFromRSIReadSurfaces(t *testing.T) {
 		{"automation", s.rsiAutomationGet, "/api/rsi/automation"},
 		{"findings", s.findings, "/api/exploration/findings?limit=20"},
 		{"finding cold reviews", s.listFindingColdReviewsHandler, "/api/rsi/findings/1/cold-reviews"},
+		{"candidates", s.rsiCandidateList, "/api/rsi/candidates"},
+		{"benchmark runs", s.rsiBenchmarkList, "/api/rsi/benchmarks"},
+		{"targets", s.rsiTargetList, "/api/rsi/targets"},
+		{"rollbacks", s.rsiRollbackList, "/api/rsi/rollbacks"},
+		{"evaluations", s.rsiEvaluationList, "/api/rsi/evaluations"},
+		{"capability snapshots", s.rsiCapabilityList, "/api/rsi/capability/snapshots"},
+		{"memory health", s.rsiMemoryHealth, "/api/rsi/memory/health"},
+		{"memory proposals", s.rsiMemoryProposalsList, "/api/rsi/memory/proposals"},
+		{"blindspots", s.rsiBlindspotsList, "/api/rsi/blindspots"},
+		{"learnings", s.rsiLearningsList, "/api/rsi/learnings"},
+		{"legislation", s.rsiLegislationList, "/api/rsi/legislation"},
+		{"kb list", s.rsiKBList, "/api/rsi/kb"},
+		{"skill effectiveness", s.rsiSkillEffectiveness, "/api/rsi/skills/effectiveness"},
+		{"strategy versions", s.rsiStrategyVersionList, "/api/rsi/strategy-versions"},
+		{"dreamer status", s.rsiDreamerStatus, "/api/rsi/dreamer"},
 	}
 	for _, h := range handlers {
 		rec := httptest.NewRecorder()

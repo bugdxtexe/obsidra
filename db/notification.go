@@ -491,11 +491,20 @@ func assetDisplayName(typ, domain, ip, url, appName, bundleID string) string {
 //     RecordNotificationEventTx), so when notified=false the status has already changed and the
 //     caller must not report an error for it.
 func (d *DB) SetFindingStatusWithNotify(ctx context.Context, id int64, status string) (from string, found bool, notified bool, err error) {
+	var changed bool
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
 		var txErr error
-		from, found, _, notified, txErr = SetFindingStatusTx(ctx, tx, id, status)
+		from, found, changed, notified, txErr = SetFindingStatusTx(ctx, tx, id, status)
 		return txErr
 	})
+	if err == nil && changed {
+		// T082: notifying status changes associate with injected lessons after
+		// commit (best-effort; the status change is already durable).
+		if outcome := findingStatusLessonOutcome(status); outcome != "" {
+			ref := id
+			d.associateFindingLessonOutcome(ctx, id, outcome, "finding_status", &ref, "system")
+		}
+	}
 	return from, found, notified, err
 }
 
@@ -540,6 +549,11 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).
 		return from, true, false, false, err
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE findings SET status=$2 WHERE id=$1`, id, status); err != nil {
+		return from, true, false, false, err
+	}
+	// T101: status is part of the cold-review packet; a status change clears any
+	// prior acceptance binding with event+audit in this same transaction.
+	if err := invalidateColdBindingTx(ctx, tx, id, "finding status changed", "system"); err != nil {
 		return from, true, false, false, err
 	}
 	// Loop-B lesson extraction shares the transaction with the status change:

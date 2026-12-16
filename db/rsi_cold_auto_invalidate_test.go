@@ -60,4 +60,51 @@ func TestT101AutomaticColdBindingInvalidationOnEvidenceChange(t *testing.T) {
 	if events != 1 {
 		t.Fatalf("unbound evidence bump added event: %d", events)
 	}
+	// Status change invalidates (packet includes status).
+	if err := d.SetFindingVerification(fid, VerificationVerified, 3, "proof"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ExecContext(ctx, `UPDATE findings SET report='## proof report' WHERE id=$1`, fid); err != nil {
+		t.Fatal(err)
+	}
+	if b2, err := d.RecordColdAcceptanceBinding(ctx, fid, "operator", "rebind for status test"); err != nil || !b2.Valid {
+		t.Fatalf("rebind = %+v err=%v", b2, err)
+	}
+	if _, err := d.SetFindingStatus(fid, FindingConfirmed); err != nil {
+		t.Fatal(err)
+	}
+	afterStatus, _ := d.GetColdAcceptanceBinding(ctx, fid)
+	if afterStatus.Valid || afterStatus.EvidenceVersion != 0 || !afterStatus.Legacy {
+		t.Fatalf("binding not cleared on status change: %+v", afterStatus)
+	}
+	_ = d.QueryRowContext(ctx, `SELECT count(*) FROM findings_events WHERE finding_id=$1 AND kind='cold_acceptance_invalidated'`, fid).Scan(&events)
+	if events != 2 {
+		t.Fatalf("status invalidation event count = %d, want 2", events)
+	}
+	// Packet-affecting field edit (severity) invalidates too.
+	if b3, err := d.RecordColdAcceptanceBinding(ctx, fid, "operator", "rebind for severity test"); err != nil || !b3.Valid {
+		t.Fatalf("rebind severity = %+v err=%v", b3, err)
+	}
+	if _, err := d.SetFindingSeverity(fid, "medium"); err != nil {
+		t.Fatal(err)
+	}
+	afterSev, _ := d.GetColdAcceptanceBinding(ctx, fid)
+	if afterSev.Valid || afterSev.EvidenceVersion != 0 || !afterSev.Legacy {
+		t.Fatalf("binding not cleared on severity change: %+v", afterSev)
+	}
+	_ = d.QueryRowContext(ctx, `SELECT count(*) FROM findings_events WHERE finding_id=$1 AND kind='cold_acceptance_invalidated'`, fid).Scan(&events)
+	if events != 3 {
+		t.Fatalf("severity invalidation event count = %d, want 3", events)
+	}
+	// Critic downgrade clears a binding (severity and status both change).
+	if b4, err := d.RecordColdAcceptanceBinding(ctx, fid, "operator", "rebind for critic test"); err != nil || !b4.Valid {
+		t.Fatalf("rebind critic = %+v err=%v", b4, err)
+	}
+	if _, _, applied, err := d.ApplyCriticFindingTransition(ctx, fid, CriticVerdictDowngrade, "weaker evidence", "critic"); err != nil || !applied {
+		t.Fatalf("critic downgrade applied=%v err=%v", applied, err)
+	}
+	afterCritic, _ := d.GetColdAcceptanceBinding(ctx, fid)
+	if afterCritic.Valid || afterCritic.EvidenceVersion != 0 || !afterCritic.Legacy {
+		t.Fatalf("binding not cleared on critic downgrade: %+v", afterCritic)
+	}
 }

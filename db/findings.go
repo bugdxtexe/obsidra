@@ -921,6 +921,11 @@ func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
 	if n != 1 {
 		return 0, ErrFindingTransitionConflict
 	}
+	// T101: status is part of the cold-review packet; clear any prior binding in
+	// the same transaction (event + audit included).
+	if err := invalidateColdBindingTx(context.Background(), tx, id, "finding status changed", "system"); err != nil {
+		return 0, err
+	}
 	// Loop-B lesson extraction is part of the disposition: it must commit or
 	// roll back with the status change, never leaving a confirmed finding with
 	// stale lessons.
@@ -1075,8 +1080,9 @@ func (d *DB) SetFindingTriageWithEvidence(id int64, status, reason string, missi
 	}
 	defer tx.Rollback() //nolint:errcheck
 	var current, verification, report string
-	err = tx.QueryRow(`SELECT status, COALESCE(verification_status,''), COALESCE(report,'') FROM findings WHERE id=$1 FOR UPDATE`, id).
-		Scan(&current, &verification, &report)
+	var taskID sql.NullInt64
+	err = tx.QueryRow(`SELECT status, COALESCE(verification_status,''), COALESCE(report,''), task_id FROM findings WHERE id=$1 FOR UPDATE`, id).
+		Scan(&current, &verification, &report, &taskID)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
@@ -1108,6 +1114,10 @@ duplicate_of=NULLIF($3,0), missing_evidence=$5::jsonb, triage_actor=$6, triage_a
 	if n != 1 {
 		return 0, ErrFindingTransitionConflict
 	}
+	// T101: triage status change clears any prior cold-acceptance binding.
+	if err := invalidateColdBindingTx(context.Background(), tx, id, "finding triage status changed", actor); err != nil {
+		return 0, err
+	}
 	ev := FindingEvent{
 		FindingID: id, Kind: "triage", Actor: "triager",
 		FromStatus: current, ToStatus: status, Note: reason,
@@ -1129,6 +1139,14 @@ duplicate_of=NULLIF($3,0), missing_evidence=$5::jsonb, triage_actor=$6, triage_a
 	}
 	if current != status {
 		d.emitFindingTriageStatusNotification(id, current, status)
+	}
+	// T082: triage verdicts associate with injected lessons on this task after
+	// commit (best-effort; the verdict is already durable).
+	if taskID.Valid && taskID.Int64 > 0 {
+		if outcome := findingStatusLessonOutcome(status); outcome != "" {
+			ref := id
+			_, _ = d.RecordTaskLessonOutcomes(context.Background(), taskID.Int64, outcome, "finding_triage", &ref, actor, false)
+		}
 	}
 	if duplicateOf > 0 && status == FindingDuplicate {
 		d.mergeDuplicateIntoCanonical(id, duplicateOf)
@@ -1364,6 +1382,10 @@ func (d *DB) setFindingCol(id int64, col, jsonKey, val string) (int64, error) {
 			FindingID: id, Kind: "field_change", Actor: "system", Field: col,
 			OldValue: oldValue, NewValue: val,
 		}); err != nil {
+			return 0, err
+		}
+		// T101: packet-affecting field edits clear a prior cold acceptance binding.
+		if err := invalidateColdBindingTx(context.Background(), tx, id, "finding "+col+" changed", "system"); err != nil {
 			return 0, err
 		}
 	}
