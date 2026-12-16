@@ -127,8 +127,9 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 	}
 	assetJSON, _ := json.Marshal(assetID)
 	intentID, err := tools.addOneIntent(intentItem{
-		Summary:  "test associated company asset",
-		AssetIDs: []json.RawMessage{assetJSON},
+		Summary:    "test associated company asset",
+		AssetIDs:   []json.RawMessage{assetJSON},
+		Experiment: json.RawMessage(`{"expected_outcome":"associated company asset intent proceeds","value_estimate_usd":100,"uncertainty_rationale":"blackboard inheritance test fixture","falsifiers":["asset not visible"],"competing_hypothesis_ids":[]}`),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -165,8 +166,9 @@ func TestGraphOverviewExpandsAssociatedCompanyScope(t *testing.T) {
 		t.Fatalf("coverage-disabled task asset link=%+v err=%v", linked, err)
 	}
 	disabledIntentID, err := disabledTools.addOneIntent(intentItem{
-		Summary:  "test associated company asset without coverage metrics",
-		AssetIDs: []json.RawMessage{assetJSON},
+		Summary:    "test associated company asset without coverage metrics",
+		AssetIDs:   []json.RawMessage{assetJSON},
+		Experiment: json.RawMessage(`{"expected_outcome":"coverage-disabled asset intent proceeds","value_estimate_usd":100,"uncertainty_rationale":"blackboard coverage test fixture","falsifiers":["asset not linked"],"competing_hypothesis_ids":[]}`),
 	})
 	if err != nil {
 		t.Fatal(err)

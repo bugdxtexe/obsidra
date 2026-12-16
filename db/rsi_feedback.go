@@ -331,23 +331,23 @@ SELECT l.id, l.kind, l.cue, l.action, COALESCE(l.category_id,0), COALESCE(l.comp
           ORDER BY e.source_kind, e.source_id)
         FROM rsi_lesson_evidence e WHERE e.lesson_id=l.id AND e.withdrawn_at IS NULL), '[]'::jsonb),
   l.updated_at, COALESCE(l.retired_reason,''), COALESCE(l.retired_by,''),
+  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id),
+  (SELECT COALESCE(MAX(u.last_seen_at), l.updated_at) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id),
   (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected),
-  (SELECT COALESCE(MAX(u.last_seen_at), l.updated_at) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected),
   (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='adverse' AND u.last_seen_at > l.updated_at),
   (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='improved' AND u.last_seen_at > l.updated_at),
   (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.used),
   COALESCE((SELECT MAX(u.outcome) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome <> '' AND u.last_seen_at > l.updated_at), '')
 FROM rsi_lessons l WHERE l.id=$1`, lessonID).Scan(
 		&l.ID, &l.Kind, &l.Cue, &l.Action, &l.CategoryID, &l.CompanyID, &l.Status, &l.Support, &evidenceRaw,
-		&l.UpdatedAt, &l.RetiredReason, &l.RetiredBy, &l.UsedCount, &lastSeen, &l.AdverseCount, &l.ImprovedCount, &usedFlag, &l.Outcome)
+		&l.UpdatedAt, &l.RetiredReason, &l.RetiredBy, &l.UsedCount, &lastSeen, &l.ExposureCount, &l.AdverseCount, &l.ImprovedCount, &usedFlag, &l.Outcome)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Lesson{}, fmt.Errorf("%w: lesson %d", ErrLessonNotFound, lessonID)
 	}
 	if err != nil {
 		return Lesson{}, err
 	}
-	_ = json.Unmarshal(evidenceRaw, &l.Evidence)
-	l.ExposureCount = l.UsedCount
+	logDiscarded("GetLesson evidence unmarshal", json.Unmarshal(evidenceRaw, &l.Evidence))
 	l.Used = usedFlag > 0
 	if !lastSeen.IsZero() {
 		ls := lastSeen

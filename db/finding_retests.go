@@ -301,9 +301,11 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 			return err
 		}
 	}
-	// T100: a downgrading retest retracts lesson evidence sourced from the finding
-	// and its retests (lessons with no live evidence left are retired).
-	if finalStatus == "completed" && downgradeApplied {
+	// T100: a weakening (inconclusive) retest retracts lesson evidence sourced
+	// from the finding and its retests (lessons with no live evidence left are
+	// retired). A fixed verdict confirms the fix and keeps retest-derived caution
+	// lessons, so only inconclusive downgrades retract claims.
+	if finalStatus == "completed" && downgradeApplied && verdict == "inconclusive" {
 		if err := retractDeletedFindingEvidenceQ(context.Background(), tx, findingID); err != nil {
 			return err
 		}

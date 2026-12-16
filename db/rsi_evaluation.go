@@ -1926,7 +1926,7 @@ func (d *DB) RetryRollback(ctx context.Context, rollbackID int64, actor, reason 
 		trigger = RollbackTriggerOperator
 	}
 	var evidence map[string]any
-	_ = json.Unmarshal(old.Evidence, &evidence)
+	logDiscarded("rsi_evaluation old.Evidence unmarshal", json.Unmarshal(old.Evidence, &evidence))
 	if evidence == nil {
 		evidence = map[string]any{}
 	}

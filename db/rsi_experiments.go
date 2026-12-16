@@ -404,7 +404,7 @@ func parseInt64Array(raw []byte) []int64 {
 		return out
 	}
 	if strings.HasPrefix(s, "[") {
-		_ = json.Unmarshal([]byte(s), &out)
+		logDiscarded("experiment string-slice unmarshal", json.Unmarshal([]byte(s), &out))
 		return out
 	}
 	s = strings.TrimPrefix(strings.TrimSuffix(s, "}"), "{")
@@ -447,7 +447,7 @@ WHERE n.id=$1 AND n.kind='intent'`, intentID).Scan(&taskID, &rawPayload, &evScor
 		return ExperimentOutcome{}, err
 	}
 	payloadMap := map[string]any{}
-	_ = json.Unmarshal(rawPayload, &payloadMap)
+	logDiscarded("experiment payload unmarshal", json.Unmarshal(rawPayload, &payloadMap))
 	exp, present, perr := ParseExperimentPayload(payloadMap)
 	if perr != nil || !present {
 		exp = nil
@@ -667,7 +667,7 @@ type ExperimentIntentView struct {
 func experimentIntentViewFromRow(ctx context.Context, d *DB, intentID, taskID, explorationID int64, rawPayload []byte, evScore, voiScore float64, state string, createdAt time.Time) (ExperimentIntentView, error) {
 	v := ExperimentIntentView{IntentID: intentID, TaskID: taskID, ExplorationID: explorationID, State: state, ExpectedValue: evScore, VOIScore: voiScore, TotalScore: math.Round((evScore+voiScore)*100) / 100, CreatedAt: createdAt}
 	m := map[string]any{}
-	_ = json.Unmarshal(rawPayload, &m)
+	logDiscarded("experiment intent view payload unmarshal", json.Unmarshal(rawPayload, &m))
 	if s, ok := m["summary"].(string); ok {
 		v.Summary = s
 	}

@@ -591,8 +591,9 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 		       ), '[]'::jsonb),
 		       l.updated_at,
 		       COALESCE(l.retired_reason,''), COALESCE(l.retired_by,''),
-		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected) AS used_count,
-		       (SELECT COALESCE(MAX(u.last_seen_at), l.updated_at) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected) AS last_seen_at,
+		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id) AS used_count,
+		       (SELECT COALESCE(MAX(u.last_seen_at), l.updated_at) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id) AS last_seen_at,
+		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected) AS exposure_count,
 		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='adverse' AND u.last_seen_at > l.updated_at) AS adverse_count,
 		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='improved' AND u.last_seen_at > l.updated_at) AS improved_count,
 		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.used) AS used_flag
@@ -616,17 +617,17 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 		var l Lesson
 		var evidence []byte
 		var lastSeen time.Time
-		var usedFlag int
+		var usedFlag, exposureCount int
 		if err := rows.Scan(&l.ID, &l.Kind, &l.Cue, &l.Action,
 			&l.CategoryID, &l.CompanyID, &l.Status, &l.Support, &evidence,
 			&l.UpdatedAt, &l.RetiredReason, &l.RetiredBy, &l.UsedCount,
-			&lastSeen, &l.AdverseCount, &l.ImprovedCount, &usedFlag); err != nil {
+			&lastSeen, &exposureCount, &l.AdverseCount, &l.ImprovedCount, &usedFlag); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(evidence, &l.Evidence); err != nil {
 			return nil, err
 		}
-		l.ExposureCount = l.UsedCount
+		l.ExposureCount = exposureCount
 		l.Used = usedFlag > 0
 		if !lastSeen.IsZero() {
 			ls := lastSeen

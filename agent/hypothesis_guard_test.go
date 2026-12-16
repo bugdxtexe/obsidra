@@ -100,6 +100,7 @@ func TestCheckClosedHypothesisGuardEndToEnd(t *testing.T) {
 		RouteID:      json.RawMessage(strconv.FormatInt(routeID, 10)),
 		NewEvidence:  "exchange 77 shows 200 for foreign order",
 		ReopenReason: "earlier probes missed the tenant header",
+		Experiment:   json.RawMessage(`{"expected_outcome":"reopened hypothesis intent proceeds","value_estimate_usd":100,"uncertainty_rationale":"hypothesis guard test fixture","falsifiers":["header variant still rejected"],"competing_hypothesis_ids":[]}`),
 	})
 	if err != nil || intentID == 0 {
 		t.Fatalf("addOneIntent with reopen fields must create the intent: id=%d err=%v", intentID, err)

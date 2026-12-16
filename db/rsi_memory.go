@@ -187,7 +187,7 @@ func normalizeFactConfidence(c string) string {
 func decodeFactPayload(raw []byte) map[string]any {
 	m := map[string]any{}
 	if len(raw) > 0 {
-		_ = json.Unmarshal(raw, &m)
+		logDiscarded("memory payload unmarshal", json.Unmarshal(raw, &m))
 	}
 	if m == nil {
 		m = map[string]any{}
@@ -1493,8 +1493,10 @@ func applyFactProposalTx(ctx context.Context, tx *sql.Tx, p MemoryProposal, acto
 	conf = FactConfidenceInferred
 	var evidenceRefs []string
 	if raw, ok := m["evidence_refs"]; ok {
-		if b, err := json.Marshal(raw); err == nil {
-			_ = json.Unmarshal(b, &evidenceRefs)
+		if b, err := json.Marshal(raw); err != nil {
+			logDiscarded("evidence_refs marshal", err)
+		} else if uerr := json.Unmarshal(b, &evidenceRefs); uerr != nil {
+			logDiscarded("evidence_refs unmarshal", uerr)
 		}
 	}
 	var evidence string
@@ -2275,7 +2277,11 @@ func storeDreamerMemoryProposalsTx(ctx context.Context, tx *sql.Tx, taskID, expI
 		if index < len(recordIDs) && recordIDs[index] > 0 {
 			// Recorded node ids are kept in proposal payload for provenance.
 			payloadMap["writeback_node_id"] = recordIDs[index]
-			rawPayload, _ = json.Marshal(payloadMap)
+			marshaled, merr := json.Marshal(payloadMap)
+			if merr != nil {
+				return merr
+			}
+			rawPayload = marshaled
 		}
 		p, created, err := createMemoryProposalQ(ctx, tx, MemoryProposalInput{
 			TaskID: taskID, ExplorationID: expID, BatchID: batchID, ProposalIndex: index, Kind: kind,

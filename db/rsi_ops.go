@@ -346,7 +346,9 @@ func (d *DB) RunSchedule(ctx context.Context, id int64, now time.Time, actor str
 		return res, nil
 	} else if paused {
 		res.Skipped = true
-		_, _ = d.ExecContext(ctx, `UPDATE rsi_schedules SET next_run_at=$2 WHERE id=$1`, id, next)
+		if _, uerr := d.ExecContext(ctx, `UPDATE rsi_schedules SET next_run_at=$2 WHERE id=$1`, id, next); uerr != nil {
+			logDiscarded("RunSchedule advance paused next_run_at", uerr)
+		}
 		return res, nil
 	}
 	fail := func(cause error) (ScheduleRunResult, error) {
@@ -354,7 +356,9 @@ func (d *DB) RunSchedule(ctx context.Context, id int64, now time.Time, actor str
 		if len(res.Error) > 500 {
 			res.Error = res.Error[:500]
 		}
-		_, _ = d.ExecContext(ctx, `UPDATE rsi_schedules SET last_run_at=$2, next_run_at=$3, last_error=$4, updated_by=$5 WHERE id=$1`, id, now.UTC(), next, res.Error, defaultActor(actor))
+		if _, uerr := d.ExecContext(ctx, `UPDATE rsi_schedules SET last_run_at=$2, next_run_at=$3, last_error=$4, updated_by=$5 WHERE id=$1`, id, now.UTC(), next, res.Error, defaultActor(actor)); uerr != nil {
+			logDiscarded("RunSchedule record failure", uerr)
+		}
 		_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: defaultActor(actor), Action: "schedule.failed", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id), Reason: res.Error, After: map[string]any{"window_key": res.WindowKey}})
 		return res, cause
 	}

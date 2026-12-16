@@ -617,7 +617,9 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked' AND blocked_reason
 	}
 	n, _ := res.RowsAffected()
 	for _, id := range ids {
-		_, _ = s.db.Exec(`DELETE FROM rsi_experiment_outcomes WHERE intent_id=$1`, id)
+		if _, derr := s.db.Exec(`DELETE FROM rsi_experiment_outcomes WHERE intent_id=$1`, id); derr != nil {
+			logDiscarded("ReopenIntentsByBlockedReason clear outcome", derr)
+		}
 	}
 	return n, nil
 }

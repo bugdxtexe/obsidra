@@ -642,7 +642,9 @@ WHERE id=$1 AND exploration_id=$2 AND kind='intent'
 	if n > 0 {
 		// R2: a reopened intent is pending again; clear the prior settled outcome so
 		// rerun settlement records the new result instead of a stale one.
-		_, _ = s.db.Exec(`DELETE FROM rsi_experiment_outcomes WHERE intent_id=$1`, id)
+		if _, derr := s.db.Exec(`DELETE FROM rsi_experiment_outcomes WHERE intent_id=$1`, id); derr != nil {
+			logDiscarded("ReopenIntent clear outcome", derr)
+		}
 	}
 	return n > 0, nil
 }
@@ -669,7 +671,9 @@ WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
 	}
 	n, _ := res.RowsAffected()
 	for _, id := range ids {
-		_, _ = s.db.Exec(`DELETE FROM rsi_experiment_outcomes WHERE intent_id=$1`, id)
+		if _, derr := s.db.Exec(`DELETE FROM rsi_experiment_outcomes WHERE intent_id=$1`, id); derr != nil {
+			logDiscarded("ReopenBlockedIntents clear outcome", derr)
+		}
 	}
 	return n, nil
 }

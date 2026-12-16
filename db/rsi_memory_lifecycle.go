@@ -613,7 +613,7 @@ func scanTargetLearning(sc interface{ Scan(...any) error }) (TargetLearning, err
 	if err != nil {
 		return l, err
 	}
-	_ = json.Unmarshal(dcRaw, &l.DeathCondition)
+	logDiscarded("lesson death_condition unmarshal", json.Unmarshal(dcRaw, &l.DeathCondition))
 	if expiredAt.Valid {
 		t := expiredAt.Time
 		l.ExpiredAt = &t
