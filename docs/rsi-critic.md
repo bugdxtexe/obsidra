@@ -33,3 +33,7 @@ Status: **Slice 6 (US6) partially implemented** — schema v68 (`finding_critic_
 - `GetColdAcceptanceBinding` computes `valid` live: version mismatch → `valid=false, reason=evidence_version_changed`; packet hash mismatch → `packet_hash_changed`; never-bound accepted finding → `legacy_unbound` (valid=false); binding at evidence_version 0 with `accepted_at` is valid when hash matches.
 - `InvalidateColdAcceptance` clears the binding, records `findings_events(kind=cold_acceptance_invalidated)` + audit `finding.cold_acceptance.invalidated`, retains history, and is idempotent. Endpoint: `GET /api/rsi/findings/{id}/acceptance` returns `{finding_id, evidence_version, acceptance, reviews}`.
 - Automatic invalidation from every traffic/evidence-reconciliation write path and existing finding list/detail additive fields are follow-ups (DB helpers + endpoint implemented/tested).
+
+## Review hardening notes (slice 3-4 fixes)
+
+- Dreamer mode setting+audit is transactional (`SetRSIModeSettingAudited`); `effectiveDreamerMode` fails closed (off) when the pause state is unreadable. Cold-review acceptance binding is recorded by acceptance when cold reviews exist; explicit invalidation helper + audit are implemented; automatic invalidation from every evidence-traffic path remains a follow-up (DB helper + acceptance endpoint tested).

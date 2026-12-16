@@ -37,3 +37,12 @@ Status: **Slice 5 (US5) implemented** — schema v67 (`skill_routing_decisions`,
 
 - Existing `skill_usage` rows remain readable; `decision_id` defaults NULL; `skill_usage` metrics (`SkillCalls`, per-skill call counts, skill-gap backlog, archives) count the same rows as before; new routing-decision `RecordUsage` rows are normal skill usage rows.
 - Worker prompt rendering currently uses the base catalog routing (`routeWorkerSkillsBlockWithOverlays`); the feedback-adjusted selection helper and decision recording are available to routing callers and are covered by `agent/rsi_feedback_test.go`. Wiring the helper into every worker prompt build remains a documented follow-up (see `tasks.md` T084 note).
+
+## Review hardening (slice-5 fixes)
+
+- Caller-provided `ContextFingerprint` must be `ctx:<32 hex>`; raw context text is refused.
+- Rejected-skill lists reject duplicates and NUL; selected list rejects duplicates/empty.
+- `UpdateSkillRoutingDecisionOutcome` is transactional with `skill_routing.outcome` audit.
+- `LinkSkillUsageToDecision` requires matching task/agent context and refuses re-linking to a different decision.
+- `ListSkillRoutingDecisionsForAgent` powers `GET /api/rsi/skill-routing-decisions?agent_key=`; the old helper remains for all-agent views.
+- `SkillFeedbackAdjustmentsChecked` surfaces read errors; the agent selection helper marks `Fallback=true` and uses base relevance ordering on feedback-read or decision-write failure.

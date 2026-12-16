@@ -409,3 +409,12 @@ Mode invariants are unchanged: `off` selects/logs/injects nothing; `shadow` logs
 - Existing conflict suppression (positive vs negative same cue), company/category scope filtering and `RenderLessons` shape are unchanged; `rsi_capability_snapshots` metrics read `rsi_lesson_usage` row counts unchanged (new columns are inclusive).
 - Operator endpoints: `GET /api/rsi/lessons?status=&kind=&company_id=&limit=&before_id=` (with `usage`/`effectiveness`/`retirement` aggregates), `POST /api/rsi/lessons/{id}/retire`, `POST /api/rsi/lessons/{id}/restore`. Existing `GET /api/tasks/{id}/lessons` returns the additive lesson fields unchanged in shape.
 - Scope note: outcome association API/DB is implemented and tested; automatic hooks from every finding/retest write path are not all wired in this slice (see `tasks.md` T082 note).
+
+## Review hardening (slice-5 review fixes, commit 50695ab)
+
+- **Injected-only feedback/baseline**: only `mode='inject' AND injected` usage rows count toward ranking/effectiveness/auto-retirement; shadow rows (`injected` forced false in shadow mode) are logged for comparison only. Outcomes count only after the lesson's `updated_at` baseline, and `RestoreLesson` sets a fresh baseline so neutral/improved outcomes never re-retire a restored lesson; fresh post-restore adverse outcomes can retire it again.
+- **Live-evidence gate**: `RestoreLesson` is refused without at least one live `rsi_lesson_evidence` row; `TaskLessons` requires live evidence and `RenderLessons` skips zero-support lessons.
+- **No silent auto-unretire**: `upsertLessonQ` never changes a retired lesson back to candidate; operator restore is required.
+- **Selection metadata preserved**: outcome-only updates keep the original `selection_rank`/`relevance_score`/`selection_basis`; batches are atomic; shadow `Injected:true` is ignored; `outcome_ref_kind`/reasons are bounded and control-free (NUL rejected).
+- **Skill routing**: `context_fingerprint` must match `ctx:<32 hex>` (caller cannot store raw context), duplicate rejected skills refused, outcome updates are audited (`skill_routing.outcome`), `LinkSkillUsageToDecision` rejects cross-task/cross-agent links and re-linking, `GET /api/rsi/skill-routing-decisions` accepts `agent_key`, and feedback read errors set `Fallback=true` via `SkillFeedbackAdjustmentsChecked`.
+- Remaining follow-ups: DB-layer caller trust for caller-supplied basis/outcome authority/fingerprint remains (the feedback APIs are operator-only today; T082/T084 worker hooks pending); worker prompt still uses base catalog routing.

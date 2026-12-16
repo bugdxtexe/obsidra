@@ -59,3 +59,10 @@ Status: **Slice 7 (US7) implemented (backend + minimal console)** — schema v69
 3. Roll back: unpause, roll back the active target via existing rollback endpoint; scheduled snapshots resume idempotently (no duplicate for the same window key).
 4. Alerts: check `GET /api/rsi/alerts?status=firing`; retry failed delivery (`POST .../retry`, cap 10 attempts); resolve with reason after remediation. Sentinel/secret values are dropped by context allowlisting.
 5. KPIs showing `insufficient_data` mean zero samples in the window — do not read them as 0; `partial` shows the computed value plus missing-input reason.
+
+## Verification notes
+
+- `go test ./db/ -run 'TestSchedule|TestAlert|TestMetric|TestEvolutionDashboard|TestRSIOpsUpgrade'` and `go test ./server/ -run 'TestRSIOps'` pass.
+- Console model: `node --test web/src/components/rsi/evolution-center-model.test.mjs` passes (3/3).
+- Full web `npm run check`/`build:static` are not green due the pre-existing 84-error baseline (see validation report); the new page/API additions were not verified by a full Next build in this environment.
+- Alert event hooks (snapshot/eval/rollback/task) and channel dispatch are DB/API primitives only; schedules and alert rules default disabled.

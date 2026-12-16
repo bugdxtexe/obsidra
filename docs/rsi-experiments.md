@@ -73,3 +73,13 @@ Schema v66 is additive: existing intents keep `voi_score=0` and EV ordering; leg
 
 - All budget/experiment endpoints are authenticated under `/api`; operator mutations audit with actor `obsidra`; no secrets/credentials are stored in budget, refusal, or outcome fields (only ids, amounts, scores, and bounded reasons/notes).
 - Inputs are bounded and validated before DB; SQL is parameterized; `pg_advisory_xact_lock` serializes concurrent reservations per task, and FK constraints keep reservations/intents/goals/tasks consistent.
+
+
+## Review hardening (slice-4 review fixes, commit 50695ab)
+
+- **Terminal settlement is wired into production paths**: `SettleIntentClaim` (`done|blocked|exhausted|stopped`), `SettleIntentClaimBlocked`, `StopOpenIntents`, `SoftDeleteIntent`, `SetIntentState`, `CompareAndSetIntentState`, `SetNodeState` all settle outcome + reservations. `CancelIntent` releases the removed intents' `reserved` reservations inside the deletion transaction (before `DELETE`, avoiding FK `SET NULL` orphans). Settlement order is budget first, then outcome: `done` consumes intent + cost reservations and the outcome reports the consumed cost (or cost estimate only when successful and no consumed row exists); every other terminal state releases reservations and reports `actual_cost_usd=0`.
+- **Cost caps require explicit cost estimates**: when the task budget or experiment budget sets `max_cost_usd > 0`, `AddIntent` refuses without a positive `cost_estimate_usd` before any node/reservation write.
+- **Goal cap attribution**: an intent without explicit `goal_id` is attributed to the task's single open goal (if one exists); explicit `goal_id` still wins. Goal-level `budget_max_intents` counts reserved goal-scoped intents.
+- **Narrowed unenforced caps**: `max_tool_calls` and `max_wall_seconds` are rejected by `SetTaskBudget`/`PUT /budget` and `budget.max_tool_calls > 0` is rejected in experiment metadata (tool-call/wall-time execution metering is not wired; accepting these caps would be a bypass). `tool_call`/`wall_seconds` reservation rows remain internal bookkeeping primitives.
+- `PUT /api/tasks/{id}/budget` uses strict JSON validation (no unknown keys, `null`, duplicate keys, non-integer numbers, or trailing data); `SetTaskBudget` takes the per-task advisory lock; `AddIntent` task lookup fails closed on query errors.
+- `GET /api/rsi/experiments?status=` filters in SQL before `LIMIT`/cursor (no empty page with `has_more`); pre-v66/unflagged intents are listed and flagged `legacy_unstructured`; empty `competing_hypothesis_ids` cannot satisfy the alternatives rule and duplicate ids are rejected; VOI math is finite-guarded.

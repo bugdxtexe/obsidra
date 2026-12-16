@@ -450,3 +450,10 @@ that validates `benchmark_refs` against actual evaluator/bench report artifacts
 - **Slice 6 / US6 hardening (v68, this wave)**: deterministic edge classifier + persistence/aggregates and unchanged access classification; advisory-only R0–R4 risk tiers with audited explicit classification; continuous critic core (off/shadow/on, idempotent reviews, fail-closed blocked, on-mode overturn/downgrade transitions); retest downgrade propagation; cold-review acceptance binding/invalidation with legacy flagging; operator endpoints and docs. See `docs/rsi-edge.md`, `docs/rsi-risk-tiers.md`, `docs/rsi-critic.md`.
 - **Slice 7 / US7 Evolution Center and operating cadence (v69, this wave)**: idempotent timezone/day/weekly schedules with unique window-keyed capability snapshots and pause-suppressed scheduler ticker; alert rules/events with allowlisted context, dedupe/cooldown/refire/resolve and delivery retry tracking; versioned metric definitions and honest `ok|partial|insufficient_data` KPIs; dashboard composite, audit action filtering and transactional automation pause; operator endpoints; minimal Evolution Center console model/tests/page/sidebar. See `docs/rsi-ops.md`.
 - Remaining work: Polish & cross-cutting (T128–T137), Slice 3 security-review High fixes (F1–F4), independent reviewer closure for slices 4–7, and partial follow-ups recorded in `tasks.md`.
+
+## Security review status (2026-12-17)
+
+- Slice 1: approved after fixes. Slice 2: approved on re-review (`f1fc846`; R1 fixed in `8facd28`).
+- Slices 3, 4, 5: independent reviews returned change-request; fixes landed in `50695ab` (see `validation-report.md` and `security-review-slice{3,4,5}.md`), re-reviews requested.
+- Slices 6, 7: independent reviews requested (`security-review-slice{6,7}.md`).
+- Residual risks and partial follow-ups (critic/cold/tool-metering/console/web-gates) are documented in `tasks.md` and `validation-report.md`; no open High/Critical remains known at handoff pending re-review verdicts.
