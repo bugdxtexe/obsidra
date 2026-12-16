@@ -136,3 +136,53 @@ func TestSelectSkillsWithFeedbackRecordsDecisionAndFallsBack(t *testing.T) {
 		t.Fatalf("legacy nil-visible selection empty: %+v", legacy)
 	}
 }
+
+// T084: worker prompt routing uses the feedback-aware path, records a routing
+// decision with visibility pre-filtering, and respects overlays only for
+// visible skills.
+func TestRouteWorkerSkillsBlockWithFeedbackRecordsDecision(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { _ = d.Close() })
+	task, err := d.CreateTask("feedback prompt routing", "probe account api idor export", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	base := SelectSkillsForIntent("idor", "cross-tenant account export idor", 8)
+	if len(base) == 0 {
+		t.Skip("skill catalog unavailable")
+	}
+	// Build an intent node payload matching what workers receive.
+	intentID, err := d.Exploration(task.ExplorationID).AddIntent(map[string]any{
+		"summary": "cross-tenant account export idor", "vuln_class": "idor",
+		"experiment": map[string]any{"expected_outcome": "x", "value_estimate_usd": 10, "uncertainty_rationale": "y", "falsifiers": []any{"f"}, "competing_hypothesis_ids": []any{}},
+	}, 5, nil, "planner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, _ := d.Exploration(task.ExplorationID).GetNode(intentID)
+	tsx := NewToolSet(d.Exploration(task.ExplorationID), "work#route")
+	tsx.SetTaskID(task.ID)
+	visible := map[string]bool{}
+	for i, slug := range base {
+		if i < len(base)-1 {
+			visible[slug] = true
+		}
+	}
+	tsx.SetVisibleSkills(func() map[string]bool { return visible })
+	hidden := base[len(base)-1]
+	// Overlay for the hidden skill must never be rendered.
+	block := routeWorkerSkillsBlockWithFeedback(context.Background(), intent, visible, map[string]string{hidden: "HIDDEN_OVERLAY_SECRET"}, tsx)
+	if strings.Contains(block, hidden) || strings.Contains(block, "HIDDEN_OVERLAY_SECRET") {
+		t.Fatalf("hidden skill/overlay leaked into prompt block: %s", block)
+	}
+	decisions, _, err := d.ListSkillRoutingDecisionsForAgent(context.Background(), task.ID, "work#route", 10, 0)
+	if err != nil || len(decisions) != 1 {
+		t.Fatalf("worker routing decisions = %+v err=%v", decisions, err)
+	}
+	// nil tsx/DB keeps legacy base routing unchanged.
+	legacy := routeWorkerSkillsBlockWithFeedback(context.Background(), intent, visible, nil, nil)
+	if strings.Contains(legacy, hidden) {
+		t.Fatalf("legacy base routing included hidden skill: %s", legacy)
+	}
+}

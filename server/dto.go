@@ -359,6 +359,14 @@ type FindingDTO struct {
 	DuplicateName    string   `json:"duplicate_of_name,omitempty"`
 	Report           string   `json:"report,omitempty"` // detailed report (Markdown); returned only by the detail endpoint, empty in lists
 
+	// US6/U7 additive hardening fields (advisory only; shown in detail and list).
+	RiskTier                    string `json:"risk_tier,omitempty"`
+	ColdAcceptedEvidenceVersion int64  `json:"cold_accepted_evidence_version"`
+	ColdAcceptedPacketHash      string `json:"cold_accepted_packet_hash,omitempty"`
+	ColdAcceptedAt              string `json:"cold_accepted_at,omitempty"`
+	ColdAcceptanceValid         bool   `json:"cold_acceptance_valid"`
+	ColdAcceptanceLegacy        bool   `json:"cold_acceptance_legacy_unbound"`
+
 	IntentID        string            `json:"intent_id,omitempty"`
 	ParamID         string            `json:"param_id,omitempty"`
 	TaskID          string            `json:"task_id,omitempty"`

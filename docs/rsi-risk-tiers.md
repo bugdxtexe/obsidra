@@ -24,3 +24,7 @@ The definitions live in `db/risk_tiers.go` (`RiskTiers()`) and are returned by `
 ## Cold-review acceptance binding (same slice)
 
 Findings also gain `cold_accepted_evidence_version`, `cold_accepted_packet_hash`, `cold_accepted_at` (see `docs/rsi-critic.md`). Acceptance binds the current evidence version + deterministic packet hash when cold review exists; evidence/packet changes invalidate the binding (`valid=false`, `reason=evidence_version_changed|packet_hash_changed`) until re-reviewed. Accepted findings without a binding are flagged `legacy_unbound` and are never treated as valid.
+
+## Finding response projection (T098/T102)
+
+`GET /api/exploration/findings` (list/export) and `GET /api/exploration/findings/{id}` add advisory fields on every finding DTO: `risk_tier` (empty = unclassified), `cold_accepted_evidence_version`, `cold_accepted_packet_hash`, `cold_accepted_at`, `cold_acceptance_valid` (live validity against current packet) and `cold_acceptance_legacy_unbound`. Values come from the stored finding columns/binding read model and are additive; existing clients are unaffected. Coverage/capability/prioritization projections remain listed as follow-ups in `tasks.md`.

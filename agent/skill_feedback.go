@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"sort"
 	"strings"
 
@@ -145,4 +146,31 @@ func (t *ToolSet) SelectSkillsForIntentWithFeedback(ctx context.Context, vulnCla
 		}
 	}
 	return res
+}
+
+// routeWorkerSkillsBlockWithFeedback is the worker-prompt integration (T084):
+// it selects skills through the feedback-aware, visibility-filtered path (which
+// records a skill routing decision when a DB is available), renders the same
+// digest block as routeWorkerSkillsBlockWithOverlays, and falls back to base
+// catalog routing when no DB/feedback is available. Overlays are applied only
+// after selection, so invisible/disabled skills are never routed or overlaid.
+func routeWorkerSkillsBlockWithFeedback(ctx context.Context, intent *db.Node, visible map[string]bool, overlays map[string]string, tsx *ToolSet) string {
+	if intent == nil {
+		return ""
+	}
+	var payload struct {
+		Summary string `json:"summary"`
+		EV      struct {
+			Class string `json:"class"`
+		} `json:"ev"`
+	}
+	_ = json.Unmarshal(intent.Payload, &payload)
+	var slugs []string
+	if tsx != nil && tsx.ts != nil && tsx.ts.DB() != nil {
+		res := tsx.SelectSkillsForIntentWithFeedback(ctx, payload.EV.Class, payload.Summary, 2)
+		slugs = res.Selected
+	} else {
+		slugs = filterVisibleSkills(SelectSkillsForIntent(payload.EV.Class, payload.Summary, 2), visible)
+	}
+	return renderWorkerSkillsBlock(slugs, overlays)
 }

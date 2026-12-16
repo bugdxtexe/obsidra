@@ -357,6 +357,13 @@ func routeWorkerSkillsBlockWithOverlays(intent *db.Node, visible map[string]bool
 	_ = json.Unmarshal(intent.Payload, &payload)
 	slugs := SelectSkillsForIntent(payload.EV.Class, payload.Summary, 2)
 	slugs = filterVisibleSkills(slugs, visible)
+	return renderWorkerSkillsBlock(slugs, overlays)
+}
+
+// renderWorkerSkillsBlock renders the auto-routed skill digest block for an
+// already-selected (and visibility-filtered) slug list, applying overlays only
+// after selection. Shared by base routing and feedback-adjusted routing (T084).
+func renderWorkerSkillsBlock(slugs []string, overlays map[string]string) string {
 	root := currentSkillRoot()
 
 	var sb strings.Builder

@@ -37,3 +37,10 @@ Status: **Slice 6 (US6) partially implemented** — schema v68 (`finding_critic_
 ## Review hardening notes (slice 3-4 fixes)
 
 - Dreamer mode setting+audit is transactional (`SetRSIModeSettingAudited`); `effectiveDreamerMode` fails closed (off) when the pause state is unreadable. Cold-review acceptance binding is recorded by acceptance when cold reviews exist; explicit invalidation helper + audit are implemented; automatic invalidation from every evidence-traffic path remains a follow-up (DB helper + acceptance endpoint tested).
+
+## Later wiring (goal round 1)
+
+- Gateway probes now record edge classification columns (`RecordSurfaceAccessEdge`) so `/api/rsi/edge/stats` reflects production traffic.
+- On-mode operator challenges require a wired critic provider (`Server.criticChallengeFn`); without one they record a `blocked` review with `provider_unconfigured` and never mutate findings. The deterministic fallback is negation-aware and returns `blocked` for negated/ambiguous wording.
+- Operator challenge replay idempotency is keyed by a request fingerprint (finding + evidence version + reason + evidence); identical retries return the existing review with `idempotent_replay:true`, different requests append history.
+- Automatic cold-acceptance invalidation covers evidence-version bumps (traffic/evidence mutation), report changes and duplicate merges (clear + `cold_acceptance_invalidated` event + audit); status/severity-only changes invalidate live via packet hash instead of auto-clearing.

@@ -823,7 +823,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// Intent block → auto-routed offensive skill digest → tier contract → intent-anchored asset block → startup instruction.
 	sysBody += renderIntentTask(intent)
-	sysBody += routeWorkerSkillsBlockWithOverlays(intent, w.currentVisibleSkills(), w.strategySkillOverlays)
+	sysBody += routeWorkerSkillsBlockWithFeedback(ctx, intent, w.currentVisibleSkills(), w.strategySkillOverlays, tsx)
 	sysBody += tierGuidanceBlock(tier)
 	if ts != nil {
 		if cpBlock := renderContinuationCheckpointBlockWithHandoff(ts, intent, w.workDir, taskID, runDir); cpBlock != "" {
