@@ -40,6 +40,7 @@ type RSIAuditEntry struct {
 // filter. BeforeID pages strictly older rows (id < BeforeID).
 type RSIAuditFilter struct {
 	Actor      string
+	Action     string
 	ObjectKind string
 	ObjectID   string
 	Since      time.Time
@@ -168,6 +169,9 @@ func (d *DB) ListRSIAudit(ctx context.Context, f RSIAuditFilter) ([]RSIAuditRow,
 	}
 	if v := strings.TrimSpace(f.Actor); v != "" {
 		add("actor=$%d", v)
+	}
+	if v := strings.TrimSpace(f.Action); v != "" {
+		add("action=$%d", v)
 	}
 	if v := strings.TrimSpace(f.ObjectKind); v != "" {
 		add("object_kind=$%d", v)

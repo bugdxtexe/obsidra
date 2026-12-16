@@ -3966,3 +3966,88 @@ DROP INDEX IF EXISTS uq_finding_critic_reviews_trigger;
 CREATE UNIQUE INDEX uq_finding_critic_reviews_trigger
     ON finding_critic_reviews(finding_id, trigger, evidence_version)
     WHERE verdict <> 'blocked' AND trigger <> 'operator';
+
+-- =====================================================================
+-- RSI Evolution Center / operating cadence (schema v69).
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS rsi_schedules (
+    id             BIGSERIAL PRIMARY KEY,
+    name           TEXT NOT NULL CHECK (name <> ''),
+    kind           TEXT NOT NULL DEFAULT 'capability_snapshot'
+                   CHECK (kind IN ('capability_snapshot','alert_eval','metric_recompute')),
+    cadence        TEXT NOT NULL CHECK (cadence IN ('daily','weekly')),
+    at_time        TEXT NOT NULL DEFAULT '00:00' CHECK (at_time ~ '^([01][0-9]|2[0-3]):[0-5][0-9]$'),
+    day_of_week    INTEGER NOT NULL DEFAULT 0 CHECK (day_of_week BETWEEN 0 AND 6),
+    timezone       TEXT NOT NULL DEFAULT 'UTC',
+    window_days    INTEGER NOT NULL DEFAULT 1 CHECK (window_days BETWEEN 1 AND 90),
+    enabled        BOOLEAN NOT NULL DEFAULT false,
+    last_run_at    TIMESTAMPTZ,
+    next_run_at    TIMESTAMPTZ,
+    last_error     TEXT NOT NULL DEFAULT '',
+    created_by     TEXT NOT NULL DEFAULT '',
+    updated_by     TEXT NOT NULL DEFAULT '',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_schedules_due ON rsi_schedules(enabled, next_run_at) WHERE enabled;
+DROP TRIGGER IF EXISTS trg_rsi_schedules_upd ON rsi_schedules;
+CREATE TRIGGER trg_rsi_schedules_upd BEFORE UPDATE ON rsi_schedules FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+ALTER TABLE rsi_capability_snapshots ADD COLUMN IF NOT EXISTS schedule_id BIGINT REFERENCES rsi_schedules(id) ON DELETE SET NULL;
+ALTER TABLE rsi_capability_snapshots ADD COLUMN IF NOT EXISTS window_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE rsi_capability_snapshots ADD COLUMN IF NOT EXISTS trigger TEXT NOT NULL DEFAULT 'manual' CHECK (trigger IN ('manual','schedule','retry','api'));
+DROP INDEX IF EXISTS uq_rsi_capability_snapshots_schedule_window;
+CREATE UNIQUE INDEX uq_rsi_capability_snapshots_schedule_window
+    ON rsi_capability_snapshots(schedule_id, window_key)
+    WHERE schedule_id IS NOT NULL AND window_key <> '';
+
+CREATE TABLE IF NOT EXISTS rsi_alert_rules (
+    id               BIGSERIAL PRIMARY KEY,
+    name             TEXT NOT NULL CHECK (name <> ''),
+    kind             TEXT NOT NULL CHECK (kind IN ('capability_drop','rollback','evaluation_regressed','budget_exhausted','schedule_failed','task_failed')),
+    severity         TEXT NOT NULL DEFAULT 'warning' CHECK (severity IN ('info','warning','critical')),
+    config           JSONB NOT NULL DEFAULT '{}'::jsonb,
+    cooldown_seconds INTEGER NOT NULL DEFAULT 3600 CHECK (cooldown_seconds BETWEEN 0 AND 86400),
+    channel_ids      BIGINT[] NOT NULL DEFAULT '{}',
+    enabled          BOOLEAN NOT NULL DEFAULT false,
+    created_by       TEXT NOT NULL DEFAULT '',
+    updated_by       TEXT NOT NULL DEFAULT '',
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+DROP TRIGGER IF EXISTS trg_rsi_alert_rules_upd ON rsi_alert_rules;
+CREATE TRIGGER trg_rsi_alert_rules_upd BEFORE UPDATE ON rsi_alert_rules FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS rsi_alert_events (
+    id                   BIGSERIAL PRIMARY KEY,
+    rule_id              BIGINT NOT NULL REFERENCES rsi_alert_rules(id) ON DELETE CASCADE,
+    dedupe_key           TEXT NOT NULL CHECK (dedupe_key <> ''),
+    severity             TEXT NOT NULL DEFAULT 'warning' CHECK (severity IN ('info','warning','critical')),
+    status               TEXT NOT NULL DEFAULT 'firing' CHECK (status IN ('firing','resolved')),
+    context              JSONB NOT NULL DEFAULT '{}'::jsonb,
+    first_fired_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_fired_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    resolved_at          TIMESTAMPTZ,
+    notification_status  TEXT NOT NULL DEFAULT 'pending' CHECK (notification_status IN ('pending','sent','failed','skipped')),
+    notification_error   TEXT NOT NULL DEFAULT '',
+    delivery_attempts    INTEGER NOT NULL DEFAULT 0 CHECK (delivery_attempts >= 0),
+    created_at           TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+DROP INDEX IF EXISTS uq_rsi_alert_events_firing;
+CREATE UNIQUE INDEX uq_rsi_alert_events_firing ON rsi_alert_events(rule_id, dedupe_key) WHERE status = 'firing';
+CREATE INDEX IF NOT EXISTS idx_rsi_alert_events_status ON rsi_alert_events(status, last_fired_at DESC);
+DROP TRIGGER IF EXISTS trg_rsi_alert_events_upd ON rsi_alert_events;
+CREATE TRIGGER trg_rsi_alert_events_upd BEFORE UPDATE ON rsi_alert_events FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS rsi_metric_definitions (
+    metric_key   TEXT PRIMARY KEY CHECK (metric_key <> ''),
+    display_name TEXT NOT NULL CHECK (display_name <> ''),
+    description  TEXT NOT NULL DEFAULT '',
+    numerator    TEXT NOT NULL DEFAULT '',
+    denominator  TEXT NOT NULL DEFAULT '',
+    window_rule  TEXT NOT NULL DEFAULT 'window',
+    version      INTEGER NOT NULL DEFAULT 1 CHECK (version >= 1),
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);

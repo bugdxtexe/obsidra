@@ -370,6 +370,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		go s.reconcileProviderCosts()         // one-shot: fill any missing OpenRouter charge from the provider's generation record
 		go s.runHuntMemoryGC(s.ctx)           // hunt memory is a prior, not a record: pruned by age and volume
 		go s.runDreamer(s.ctx)                // P1-16 dreamer consolidation; OBSIDRA_DREAMER=off|shadow|on (off = no passes claimed)
+		go s.runRSIScheduler(s.ctx)           // US7: idempotent scheduled capability snapshots (pause-aware)
 		go s.runMemoryGC(s.ctx)               // stale hint TTL + working-control last-confirmed expiry
 		go s.runLegislationGenerator(s.ctx)   // P6: draft KB proposals from hunt-memory clusters (pending review, never auto-applied)
 		go s.captureHealthLoop()              // warn if capture is off while intents run (evidence unverifiable)
@@ -1257,6 +1258,24 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/rsi/critic/reviews", s.rsiCriticReviewsList)
 	mux.HandleFunc("POST /api/rsi/findings/{id}/challenge", s.rsiFindingChallenge)
 	mux.HandleFunc("GET /api/rsi/findings/{id}/acceptance", s.rsiFindingAcceptance)
+	mux.HandleFunc("GET /api/rsi/dashboard", s.rsiDashboard)
+	mux.HandleFunc("GET /api/rsi/schedules", s.rsiSchedules)
+	mux.HandleFunc("POST /api/rsi/schedules", s.rsiSchedules)
+	mux.HandleFunc("PUT /api/rsi/schedules/{id}", s.rsiScheduleItem)
+	mux.HandleFunc("DELETE /api/rsi/schedules/{id}", s.rsiScheduleItem)
+	mux.HandleFunc("POST /api/rsi/schedules/{id}/run", s.rsiScheduleRun)
+	mux.HandleFunc("GET /api/rsi/alert-rules", s.rsiAlertRules)
+	mux.HandleFunc("POST /api/rsi/alert-rules", s.rsiAlertRules)
+	mux.HandleFunc("PUT /api/rsi/alert-rules/{id}", s.rsiAlertRuleItem)
+	mux.HandleFunc("DELETE /api/rsi/alert-rules/{id}", s.rsiAlertRuleItem)
+	mux.HandleFunc("GET /api/rsi/alerts", s.rsiAlertsList)
+	mux.HandleFunc("POST /api/rsi/alerts/{id}/retry", s.rsiAlertRetry)
+	mux.HandleFunc("POST /api/rsi/alerts/{id}/resolve", s.rsiAlertResolve)
+	mux.HandleFunc("GET /api/rsi/metrics/definitions", s.rsiMetricDefinitions)
+	mux.HandleFunc("GET /api/rsi/audit", s.rsiAuditList)
+	mux.HandleFunc("GET /api/rsi/automation", s.rsiAutomationGet)
+	mux.HandleFunc("POST /api/rsi/automation/pause", s.rsiAutomationPause)
+	mux.HandleFunc("PUT /api/rsi/automation/pause", s.rsiAutomationPause)
 	mux.HandleFunc("GET /api/skills/{name}/usage", s.fsSkillUsage) // recent calls for a single skill
 	mux.HandleFunc("PUT /api/skills/{name}/meta", s.fsUpdateSkillMeta)
 	mux.HandleFunc("POST /api/skills/{name}/dirs", s.fsCreateDir)

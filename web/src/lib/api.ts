@@ -2161,4 +2161,51 @@ export const api = {
     remove: (id: string) => del<{ deleted: string }>(`/mailboxes/${encodeURIComponent(id)}`),
     test: (id: string) => post<MailProfileTestResult>(`/mailboxes/${encodeURIComponent(id)}/test`, {}),
   },
+  // Evolution Center / operating cadence (US7). Additive methods; shapes are
+  // validated by the pure mapping in components/rsi/evolution-center-model.mjs.
+  rsiOps: {
+    dashboard: (from?: string, to?: string) => {
+      const q = new URLSearchParams();
+      if (from) q.set("from", from);
+      if (to) q.set("to", to);
+      const qs = q.toString();
+      return get<Record<string, unknown>>(`/rsi/dashboard${qs ? `?${qs}` : ""}`);
+    },
+    schedules: () => get<{ schedules: Record<string, unknown>[] }>("/rsi/schedules"),
+    createSchedule: (payload: Record<string, unknown>) => post<Record<string, unknown>>("/rsi/schedules", payload),
+    updateSchedule: (id: number, payload: Record<string, unknown>) =>
+      put<Record<string, unknown>>(`/rsi/schedules/${id}`, payload),
+    deleteSchedule: (id: number) => del<{ ok: boolean; deleted: number }>(`/rsi/schedules/${id}`),
+    runSchedule: (id: number) => post<{ result: Record<string, unknown> }>(`/rsi/schedules/${id}/run`, {}),
+    alertRules: () => get<{ alert_rules: Record<string, unknown>[] }>("/rsi/alert-rules"),
+    createAlertRule: (payload: Record<string, unknown>) => post<Record<string, unknown>>("/rsi/alert-rules", payload),
+    updateAlertRule: (id: number, payload: Record<string, unknown>) =>
+      put<Record<string, unknown>>(`/rsi/alert-rules/${id}`, payload),
+    deleteAlertRule: (id: number) => del<{ ok: boolean; deleted: number }>(`/rsi/alert-rules/${id}`),
+    alerts: (params?: { status?: string; rule_id?: number; limit?: number }) => {
+      const q = new URLSearchParams();
+      if (params?.status) q.set("status", params.status);
+      if (params?.rule_id) q.set("rule_id", String(params.rule_id));
+      if (params?.limit) q.set("limit", String(params.limit));
+      const qs = q.toString();
+      return get<{ alerts: Record<string, unknown>[]; has_more: boolean }>(`/rsi/alerts${qs ? `?${qs}` : ""}`);
+    },
+    retryAlert: (id: number) => post<{ alert: Record<string, unknown> }>(`/rsi/alerts/${id}/retry`, {}),
+    resolveAlert: (id: number, reason?: string) => post<{ alert: Record<string, unknown> }>(`/rsi/alerts/${id}/resolve`, { reason: reason || "" }),
+    metricDefinitions: () => get<{ metric_definitions: Record<string, unknown>[] }>("/rsi/metrics/definitions"),
+    audit: (params?: { actor?: string; action?: string; object_kind?: string; limit?: number }) => {
+      const q = new URLSearchParams();
+      if (params?.actor) q.set("actor", params.actor);
+      if (params?.action) q.set("action", params.action);
+      if (params?.object_kind) q.set("object_kind", params.object_kind);
+      if (params?.limit) q.set("limit", String(params.limit));
+      const qs = q.toString();
+      return get<{ audit: Record<string, unknown>[]; has_more: boolean }>(`/rsi/audit${qs ? `?${qs}` : ""}`);
+    },
+    automation: () => get<{ paused: boolean; effective_paused: boolean }>("/rsi/automation"),
+    setPaused: (paused: boolean, reason?: string) =>
+      post<{ paused: boolean; effective_paused: boolean }>("/rsi/automation/pause", { paused, reason: reason || "" }),
+    manualSnapshot: (days = 1, generatedBy = "operator") =>
+      post<Record<string, unknown>>("/rsi/capability/snapshot", { days, generated_by: generatedBy }),
+  },
 };

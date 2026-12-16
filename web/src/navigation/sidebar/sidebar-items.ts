@@ -117,6 +117,7 @@ export const sidebarItems: NavGroup[] = [
       { id: "logs", title: "Logs", url: "/system/logs", icon: ScrollText },
       { id: "monitor", title: "System Monitor", url: "/system/monitor", icon: Gauge },
       { id: "settings", title: "Settings", url: "/system/settings", icon: Settings2 },
+      { id: "evolution", title: "Evolution Center", url: "/system/evolution", icon: Sparkles },
     ],
   },
 ];

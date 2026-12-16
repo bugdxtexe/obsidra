@@ -1,0 +1,1260 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+// RSI Evolution Center / operating cadence (US7 / schema v69): idempotent
+// schedules + window-keyed snapshots, deduplicated alerts with cooldown/retry,
+// versioned metric definitions + derived KPIs with insufficient-data semantics,
+// automation pause state and dashboard composition.
+
+var (
+	ErrScheduleInvalid = errors.New("invalid schedule")
+	ErrAlertInvalid    = errors.New("invalid alert input")
+	ErrAlertDisabled   = errors.New("alert rule is disabled")
+)
+
+const (
+	scheduleKindCapabilitySnapshot = "capability_snapshot"
+	scheduleKindAlertEval          = "alert_eval"
+	scheduleKindMetricRecompute    = "metric_recompute"
+)
+
+var atTimeRE = regexp.MustCompile(`^([01][0-9]|2[0-3]):[0-5][0-9]$`)
+
+// RSISchedule is one operating-cadence schedule.
+type RSISchedule struct {
+	ID         int64      `json:"id"`
+	Name       string     `json:"name"`
+	Kind       string     `json:"kind"`
+	Cadence    string     `json:"cadence"`
+	AtTime     string     `json:"at_time"`
+	DayOfWeek  int        `json:"day_of_week"`
+	Timezone   string     `json:"timezone"`
+	WindowDays int        `json:"window_days"`
+	Enabled    bool       `json:"enabled"`
+	LastRunAt  *time.Time `json:"last_run_at,omitempty"`
+	NextRunAt  *time.Time `json:"next_run_at,omitempty"`
+	LastError  string     `json:"last_error,omitempty"`
+	CreatedBy  string     `json:"created_by,omitempty"`
+	UpdatedBy  string     `json:"updated_by,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
+	UpdatedAt  time.Time  `json:"updated_at"`
+}
+
+// RSIScheduleInput is validated schedule input for create/update.
+type RSIScheduleInput struct {
+	Name       string `json:"name"`
+	Kind       string `json:"kind"`
+	Cadence    string `json:"cadence"`
+	AtTime     string `json:"at_time"`
+	DayOfWeek  int    `json:"day_of_week"`
+	Timezone   string `json:"timezone"`
+	WindowDays int    `json:"window_days"`
+	Enabled    bool   `json:"enabled"`
+}
+
+func validateScheduleInput(in *RSIScheduleInput) error {
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" || utf8.RuneCountInString(in.Name) > 120 {
+		return fmt.Errorf("%w: name must be 1..120 characters", ErrScheduleInvalid)
+	}
+	in.Kind = strings.TrimSpace(in.Kind)
+	if in.Kind == "" {
+		in.Kind = scheduleKindCapabilitySnapshot
+	}
+	switch in.Kind {
+	case scheduleKindCapabilitySnapshot, scheduleKindAlertEval, scheduleKindMetricRecompute:
+	default:
+		return fmt.Errorf("%w: kind must be capability_snapshot, alert_eval or metric_recompute", ErrScheduleInvalid)
+	}
+	in.Cadence = strings.ToLower(strings.TrimSpace(in.Cadence))
+	if in.Cadence == "" {
+		in.Cadence = "daily"
+	}
+	if in.Cadence != "daily" && in.Cadence != "weekly" {
+		return fmt.Errorf("%w: cadence must be daily or weekly", ErrScheduleInvalid)
+	}
+	if in.AtTime == "" {
+		in.AtTime = "00:00"
+	}
+	if !atTimeRE.MatchString(in.AtTime) {
+		return fmt.Errorf("%w: at_time must be HH:MM (00:00-23:59)", ErrScheduleInvalid)
+	}
+	if in.DayOfWeek < 0 || in.DayOfWeek > 6 {
+		return fmt.Errorf("%w: day_of_week must be 0..6", ErrScheduleInvalid)
+	}
+	in.Timezone = strings.TrimSpace(in.Timezone)
+	if in.Timezone == "" {
+		in.Timezone = "UTC"
+	}
+	if _, err := time.LoadLocation(in.Timezone); err != nil {
+		return fmt.Errorf("%w: unknown timezone %q", ErrScheduleInvalid, in.Timezone)
+	}
+	if in.WindowDays == 0 {
+		in.WindowDays = 1
+	}
+	if in.WindowDays < 1 || in.WindowDays > 90 {
+		return fmt.Errorf("%w: window_days must be 1..90", ErrScheduleInvalid)
+	}
+	return nil
+}
+
+func parseAtTime(at string) (hour, min int) {
+	var h, m int
+	fmt.Sscanf(at, "%02d:%02d", &h, &m)
+	return h, m
+}
+
+// ComputeNextRun returns the next occurrence strictly after now in the
+// schedule's timezone (daily at_time; weekly on day_of_week at_time).
+func ComputeNextRun(cadence, atTime, timezone string, dayOfWeek int, now time.Time) (time.Time, error) {
+	loc, err := time.LoadLocation(timezone)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("%w: unknown timezone %q", ErrScheduleInvalid, timezone)
+	}
+	if timezone == "" {
+		loc = time.UTC
+	}
+	h, m := parseAtTime(atTime)
+	localNow := now.In(loc)
+	cand := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), h, m, 0, 0, loc)
+	if cadence == "weekly" {
+		delta := (dayOfWeek - int(localNow.Weekday()) + 7) % 7
+		cand = cand.AddDate(0, 0, delta)
+	}
+	if !cand.After(localNow) {
+		if cadence == "weekly" {
+			cand = cand.AddDate(0, 0, 7)
+		} else {
+			cand = cand.AddDate(0, 0, 1)
+		}
+	}
+	return cand.UTC(), nil
+}
+
+// ScheduleWindowKey returns the idempotency key for one scheduled occurrence:
+// YYYY-MM-DD for daily, ISO week YYYY-Www for weekly, in the schedule timezone.
+func ScheduleWindowKey(cadence string, t time.Time, timezone string) string {
+	loc, err := time.LoadLocation(timezone)
+	if err != nil || timezone == "" {
+		loc = time.UTC
+	}
+	local := t.In(loc)
+	if cadence == "weekly" {
+		y, w := local.ISOWeek()
+		return fmt.Sprintf("%04d-W%02d", y, w)
+	}
+	return local.Format("2006-01-02")
+}
+
+const scheduleCols = `id,name,kind,cadence,at_time,day_of_week,timezone,window_days,enabled,last_run_at,next_run_at,last_error,created_by,updated_by,created_at,updated_at`
+
+func scanSchedule(sc interface{ Scan(...any) error }) (RSISchedule, error) {
+	var s RSISchedule
+	var lastRun, nextRun sql.NullTime
+	err := sc.Scan(&s.ID, &s.Name, &s.Kind, &s.Cadence, &s.AtTime, &s.DayOfWeek, &s.Timezone, &s.WindowDays, &s.Enabled,
+		&lastRun, &nextRun, &s.LastError, &s.CreatedBy, &s.UpdatedBy, &s.CreatedAt, &s.UpdatedAt)
+	if err != nil {
+		return s, err
+	}
+	if lastRun.Valid {
+		t := lastRun.Time
+		s.LastRunAt = &t
+	}
+	if nextRun.Valid {
+		t := nextRun.Time
+		s.NextRunAt = &t
+	}
+	return s, nil
+}
+
+// CreateRSISchedule validates and inserts a schedule with computed next_run_at.
+func (d *DB) CreateRSISchedule(ctx context.Context, in RSIScheduleInput, actor string) (RSISchedule, error) {
+	if d == nil {
+		return RSISchedule{}, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := validateScheduleInput(&in); err != nil {
+		return RSISchedule{}, err
+	}
+	actor = defaultActor(actor)
+	next, err := ComputeNextRun(in.Cadence, in.AtTime, in.Timezone, in.DayOfWeek, time.Now())
+	if err != nil {
+		return RSISchedule{}, err
+	}
+	var id int64
+	if err := d.QueryRowContext(ctx, `INSERT INTO rsi_schedules(name,kind,cadence,at_time,day_of_week,timezone,window_days,enabled,next_run_at,created_by,updated_by)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10) RETURNING id`,
+		in.Name, in.Kind, in.Cadence, in.AtTime, in.DayOfWeek, in.Timezone, in.WindowDays, in.Enabled, next, actor).Scan(&id); err != nil {
+		return RSISchedule{}, err
+	}
+	sch, err := d.GetRSISchedule(ctx, id)
+	if err != nil {
+		return RSISchedule{}, err
+	}
+	_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: actor, Action: "schedule.create", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id), After: map[string]any{"name": in.Name, "cadence": in.Cadence, "enabled": in.Enabled}})
+	return sch, nil
+}
+
+// GetRSISchedule returns one schedule.
+func (d *DB) GetRSISchedule(ctx context.Context, id int64) (RSISchedule, error) {
+	sch, err := scanSchedule(d.QueryRowContext(ctx, `SELECT `+scheduleCols+` FROM rsi_schedules WHERE id=$1`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return RSISchedule{}, sql.ErrNoRows
+	}
+	return sch, err
+}
+
+// UpdateRSISchedule replaces a schedule's fields and recomputes next_run_at.
+func (d *DB) UpdateRSISchedule(ctx context.Context, id int64, in RSIScheduleInput, actor string) (RSISchedule, error) {
+	if d == nil {
+		return RSISchedule{}, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := validateScheduleInput(&in); err != nil {
+		return RSISchedule{}, err
+	}
+	actor = defaultActor(actor)
+	next, err := ComputeNextRun(in.Cadence, in.AtTime, in.Timezone, in.DayOfWeek, time.Now())
+	if err != nil {
+		return RSISchedule{}, err
+	}
+	res, err := d.ExecContext(ctx, `UPDATE rsi_schedules SET name=$2,kind=$3,cadence=$4,at_time=$5,day_of_week=$6,timezone=$7,window_days=$8,enabled=$9,next_run_at=$10,updated_by=$11,last_error=CASE WHEN $9 THEN last_error ELSE '' END WHERE id=$1`,
+		id, in.Name, in.Kind, in.Cadence, in.AtTime, in.DayOfWeek, in.Timezone, in.WindowDays, in.Enabled, next, actor)
+	if err != nil {
+		return RSISchedule{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return RSISchedule{}, sql.ErrNoRows
+	}
+	sch, err := d.GetRSISchedule(ctx, id)
+	if err != nil {
+		return RSISchedule{}, err
+	}
+	_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: actor, Action: "schedule.update", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id), After: map[string]any{"name": in.Name, "enabled": in.Enabled, "cadence": in.Cadence}})
+	return sch, nil
+}
+
+// DeleteRSISchedule removes a schedule (snapshots keep schedule_id NULL via FK).
+func (d *DB) DeleteRSISchedule(ctx context.Context, id int64, actor string) error {
+	res, err := d.ExecContext(ctx, `DELETE FROM rsi_schedules WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: defaultActor(actor), Action: "schedule.delete", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id)})
+	return nil
+}
+
+// ListRSISchedules lists schedules ordered by id.
+func (d *DB) ListRSISchedules(ctx context.Context, limit int) ([]RSISchedule, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := d.QueryContext(ctx, `SELECT `+scheduleCols+` FROM rsi_schedules ORDER BY id DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []RSISchedule{}
+	for rows.Next() {
+		s, err := scanSchedule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// DueRSISchedules returns enabled schedules whose next_run_at is due at now.
+func (d *DB) DueRSISchedules(ctx context.Context, now time.Time, limit int) ([]RSISchedule, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := d.QueryContext(ctx, `SELECT `+scheduleCols+` FROM rsi_schedules WHERE enabled AND next_run_at IS NOT NULL AND next_run_at <= $1 ORDER BY next_run_at ASC, id ASC LIMIT $2`, now, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []RSISchedule{}
+	for rows.Next() {
+		s, err := scanSchedule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// ScheduleRunResult summarizes one RunSchedule call.
+type ScheduleRunResult struct {
+	ScheduleID int64     `json:"schedule_id"`
+	WindowKey  string    `json:"window_key"`
+	SnapshotID int64     `json:"snapshot_id,omitempty"`
+	Created    bool      `json:"created"`
+	Skipped    bool      `json:"skipped,omitempty"`
+	Error      string    `json:"error,omitempty"`
+	RanAt      time.Time `json:"ran_at"`
+}
+
+// RunSchedule executes one enabled schedule idempotently: one capability
+// snapshot per (schedule_id, window_key) even across restarts/retries. Failures
+// record last_error and advance next_run_at; automation pause suppresses runs.
+func (d *DB) RunSchedule(ctx context.Context, id int64, now time.Time, actor string) (ScheduleRunResult, error) {
+	res := ScheduleRunResult{ScheduleID: id, RanAt: now.UTC()}
+	if d == nil {
+		return res, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	sch, err := d.GetRSISchedule(ctx, id)
+	if err != nil {
+		return res, err
+	}
+	res.WindowKey = ScheduleWindowKey(sch.Cadence, now, sch.Timezone)
+	next, nerr := ComputeNextRun(sch.Cadence, sch.AtTime, sch.Timezone, sch.DayOfWeek, now)
+	if nerr != nil {
+		return res, nerr
+	}
+	if !sch.Enabled {
+		res.Skipped = true
+		return res, nil
+	}
+	if paused, perr := d.RSIAutomationPaused(ctx); perr != nil {
+		res.Skipped = true
+		res.Error = "pause state unreadable; non-safety automation suppressed"
+		return res, nil
+	} else if paused {
+		res.Skipped = true
+		_, _ = d.ExecContext(ctx, `UPDATE rsi_schedules SET next_run_at=$2 WHERE id=$1`, id, next)
+		return res, nil
+	}
+	fail := func(cause error) (ScheduleRunResult, error) {
+		res.Error = cause.Error()
+		if len(res.Error) > 500 {
+			res.Error = res.Error[:500]
+		}
+		_, _ = d.ExecContext(ctx, `UPDATE rsi_schedules SET last_run_at=$2, next_run_at=$3, last_error=$4, updated_by=$5 WHERE id=$1`, id, now.UTC(), next, res.Error, defaultActor(actor))
+		_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: defaultActor(actor), Action: "schedule.failed", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id), Reason: res.Error, After: map[string]any{"window_key": res.WindowKey}})
+		return res, cause
+	}
+	windowEnd := now.UTC()
+	windowStart := windowEnd.Add(-time.Duration(sch.WindowDays) * 24 * time.Hour)
+	metrics, err := d.ComputeCapabilitySnapshot(ctx, windowStart, windowEnd, "schedule:"+sch.Name)
+	if err != nil {
+		return fail(fmt.Errorf("compute capability snapshot: %w", err))
+	}
+	raw, err := json.Marshal(metrics)
+	if err != nil {
+		return fail(err)
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return res, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var snapID int64
+	err = tx.QueryRowContext(ctx, `INSERT INTO rsi_capability_snapshots(window_start,window_end,generated_by,metrics,schedule_id,window_key,trigger)
+VALUES($1,$2,$3,$4,$5,$6,'schedule')
+ON CONFLICT (schedule_id, window_key) WHERE schedule_id IS NOT NULL AND window_key <> '' DO NOTHING
+RETURNING id`, windowStart, windowEnd, "schedule:"+sch.Name, string(raw), sch.ID, res.WindowKey).Scan(&snapID)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Already created for this window (restart/retry/idempotent replay): return the existing snapshot, no duplicate.
+		if qerr := tx.QueryRowContext(ctx, `SELECT id FROM rsi_capability_snapshots WHERE schedule_id=$1 AND window_key=$2`, sch.ID, res.WindowKey).Scan(&snapID); qerr != nil {
+			return res, qerr
+		}
+		res.SnapshotID = snapID
+		res.Created = false
+		if _, err := tx.ExecContext(ctx, `UPDATE rsi_schedules SET last_run_at=$2, next_run_at=$3, last_error='', updated_by=$4 WHERE id=$1`, id, now.UTC(), next, defaultActor(actor)); err != nil {
+			return res, err
+		}
+		if err := tx.Commit(); err != nil {
+			return res, err
+		}
+		return res, nil
+	}
+	if err != nil {
+		return fail(err)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE rsi_schedules SET last_run_at=$2, next_run_at=$3, last_error='', updated_by=$4 WHERE id=$1`, id, now.UTC(), next, defaultActor(actor)); err != nil {
+		return res, err
+	}
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
+		Actor: defaultActor(actor), Action: "schedule.run", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id),
+		After: map[string]any{"window_key": res.WindowKey, "snapshot_id": snapID, "trigger": "schedule"},
+	}); err != nil {
+		return res, err
+	}
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+	res.SnapshotID = snapID
+	res.Created = true
+	return res, nil
+}
+
+// RunDueSchedules runs every enabled due schedule once at now.
+func (d *DB) RunDueSchedules(ctx context.Context, now time.Time, actor string) ([]ScheduleRunResult, error) {
+	due, err := d.DueRSISchedules(ctx, now, 20)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]ScheduleRunResult, 0, len(due))
+	for _, sch := range due {
+		res, rerr := d.RunSchedule(ctx, sch.ID, now, actor)
+		if rerr != nil {
+			res.Error = rerr.Error()
+		}
+		out = append(out, res)
+	}
+	return out, nil
+}
+
+// --- Alerts ---
+
+// RSIAlertRule is one alert rule.
+type RSIAlertRule struct {
+	ID              int64           `json:"id"`
+	Name            string          `json:"name"`
+	Kind            string          `json:"kind"`
+	Severity        string          `json:"severity"`
+	Config          json.RawMessage `json:"config"`
+	CooldownSeconds int             `json:"cooldown_seconds"`
+	ChannelIDs      []int64         `json:"channel_ids"`
+	Enabled         bool            `json:"enabled"`
+	CreatedBy       string          `json:"created_by,omitempty"`
+	UpdatedBy       string          `json:"updated_by,omitempty"`
+	CreatedAt       time.Time       `json:"created_at"`
+	UpdatedAt       time.Time       `json:"updated_at"`
+}
+
+// RSIAlertRuleInput is validated alert rule input.
+type RSIAlertRuleInput struct {
+	Name            string         `json:"name"`
+	Kind            string         `json:"kind"`
+	Severity        string         `json:"severity"`
+	Config          map[string]any `json:"config"`
+	CooldownSeconds int            `json:"cooldown_seconds"`
+	ChannelIDs      []int64        `json:"channel_ids"`
+	Enabled         bool           `json:"enabled"`
+}
+
+var validAlertKinds = map[string]bool{
+	"capability_drop": true, "rollback": true, "evaluation_regressed": true,
+	"budget_exhausted": true, "schedule_failed": true, "task_failed": true,
+}
+
+func validateAlertRuleInput(in *RSIAlertRuleInput) error {
+	in.Name = strings.TrimSpace(in.Name)
+	if in.Name == "" || utf8.RuneCountInString(in.Name) > 120 {
+		return fmt.Errorf("%w: name must be 1..120 characters", ErrAlertInvalid)
+	}
+	in.Kind = strings.TrimSpace(in.Kind)
+	if !validAlertKinds[in.Kind] {
+		return fmt.Errorf("%w: unknown alert kind %q", ErrAlertInvalid, in.Kind)
+	}
+	in.Severity = strings.ToLower(strings.TrimSpace(in.Severity))
+	if in.Severity == "" {
+		in.Severity = "warning"
+	}
+	if in.Severity != "info" && in.Severity != "warning" && in.Severity != "critical" {
+		return fmt.Errorf("%w: severity must be info, warning or critical", ErrAlertInvalid)
+	}
+	if in.CooldownSeconds < 0 || in.CooldownSeconds > 86400 {
+		return fmt.Errorf("%w: cooldown_seconds must be 0..86400", ErrAlertInvalid)
+	}
+	if len(in.ChannelIDs) > 20 {
+		return fmt.Errorf("%w: at most 20 channel ids", ErrAlertInvalid)
+	}
+	for _, id := range in.ChannelIDs {
+		if id <= 0 {
+			return fmt.Errorf("%w: channel ids must be positive", ErrAlertInvalid)
+		}
+	}
+	if in.Config == nil {
+		in.Config = map[string]any{}
+	}
+	raw, err := json.Marshal(in.Config)
+	if err != nil || len(raw) > 8<<10 {
+		return fmt.Errorf("%w: config must be a JSON object <= 8KB", ErrAlertInvalid)
+	}
+	for k := range in.Config {
+		switch k {
+		case "metric", "threshold", "min_samples", "window_minutes", "max_drop", "max_error_rate", "min_verified_findings", "reason":
+		default:
+			return fmt.Errorf("%w: unsupported config key %q", ErrAlertInvalid, k)
+		}
+	}
+	return nil
+}
+
+const alertRuleCols = `id,name,kind,severity,config,cooldown_seconds,channel_ids,enabled,created_by,updated_by,created_at,updated_at`
+
+func scanAlertRule(sc interface{ Scan(...any) error }) (RSIAlertRule, error) {
+	var r RSIAlertRule
+	var cfg []byte
+	var chans []byte
+	err := sc.Scan(&r.ID, &r.Name, &r.Kind, &r.Severity, &cfg, &r.CooldownSeconds, &chans, &r.Enabled, &r.CreatedBy, &r.UpdatedBy, &r.CreatedAt, &r.UpdatedAt)
+	if err != nil {
+		return r, err
+	}
+	r.Config = json.RawMessage(cfg)
+	r.ChannelIDs = parseInt64Array(chans)
+	return r, nil
+}
+
+// CreateRSIAlertRule validates and inserts an alert rule.
+func (d *DB) CreateRSIAlertRule(ctx context.Context, in RSIAlertRuleInput, actor string) (RSIAlertRule, error) {
+	if d == nil {
+		return RSIAlertRule{}, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := validateAlertRuleInput(&in); err != nil {
+		return RSIAlertRule{}, err
+	}
+	actor = defaultActor(actor)
+	cfg, _ := json.Marshal(in.Config)
+	var id int64
+	if err := d.QueryRowContext(ctx, `INSERT INTO rsi_alert_rules(name,kind,severity,config,cooldown_seconds,channel_ids,enabled,created_by,updated_by)
+VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$8) RETURNING id`,
+		in.Name, in.Kind, in.Severity, string(cfg), in.CooldownSeconds, int64ArrayLiteral(in.ChannelIDs), in.Enabled, actor).Scan(&id); err != nil {
+		return RSIAlertRule{}, err
+	}
+	r, err := d.GetRSIAlertRule(ctx, id)
+	if err != nil {
+		return RSIAlertRule{}, err
+	}
+	_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: actor, Action: "alert_rule.create", ObjectKind: "alert_rule", ObjectID: fmt.Sprintf("%d", id), After: map[string]any{"name": in.Name, "kind": in.Kind, "severity": in.Severity, "enabled": in.Enabled}})
+	return r, nil
+}
+
+// GetRSIAlertRule returns one rule.
+func (d *DB) GetRSIAlertRule(ctx context.Context, id int64) (RSIAlertRule, error) {
+	r, err := scanAlertRule(d.QueryRowContext(ctx, `SELECT `+alertRuleCols+` FROM rsi_alert_rules WHERE id=$1`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return RSIAlertRule{}, sql.ErrNoRows
+	}
+	return r, err
+}
+
+// UpdateRSIAlertRule replaces a rule's fields.
+func (d *DB) UpdateRSIAlertRule(ctx context.Context, id int64, in RSIAlertRuleInput, actor string) (RSIAlertRule, error) {
+	if d == nil {
+		return RSIAlertRule{}, fmt.Errorf("no database")
+	}
+	if err := validateAlertRuleInput(&in); err != nil {
+		return RSIAlertRule{}, err
+	}
+	actor = defaultActor(actor)
+	cfg, _ := json.Marshal(in.Config)
+	res, err := d.ExecContext(ctx, `UPDATE rsi_alert_rules SET name=$2,kind=$3,severity=$4,config=$5::jsonb,cooldown_seconds=$6,channel_ids=$7,enabled=$8,updated_by=$9 WHERE id=$1`,
+		id, in.Name, in.Kind, in.Severity, string(cfg), in.CooldownSeconds, int64ArrayLiteral(in.ChannelIDs), in.Enabled, actor)
+	if err != nil {
+		return RSIAlertRule{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return RSIAlertRule{}, sql.ErrNoRows
+	}
+	r, err := d.GetRSIAlertRule(ctx, id)
+	if err != nil {
+		return RSIAlertRule{}, err
+	}
+	_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: actor, Action: "alert_rule.update", ObjectKind: "alert_rule", ObjectID: fmt.Sprintf("%d", id), After: map[string]any{"name": in.Name, "enabled": in.Enabled}})
+	return r, nil
+}
+
+// DeleteRSIAlertRule removes a rule (events cascade).
+func (d *DB) DeleteRSIAlertRule(ctx context.Context, id int64, actor string) error {
+	res, err := d.ExecContext(ctx, `DELETE FROM rsi_alert_rules WHERE id=$1`, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: defaultActor(actor), Action: "alert_rule.delete", ObjectKind: "alert_rule", ObjectID: fmt.Sprintf("%d", id)})
+	return nil
+}
+
+// ListRSIAlertRules lists rules ordered by id.
+func (d *DB) ListRSIAlertRules(ctx context.Context, limit int) ([]RSIAlertRule, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	rows, err := d.QueryContext(ctx, `SELECT `+alertRuleCols+` FROM rsi_alert_rules ORDER BY id DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []RSIAlertRule{}
+	for rows.Next() {
+		r, err := scanAlertRule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// RSIAlertEvent is one firing/resolved alert event.
+type RSIAlertEvent struct {
+	ID                 int64           `json:"id"`
+	RuleID             int64           `json:"rule_id"`
+	DedupeKey          string          `json:"dedupe_key"`
+	Severity           string          `json:"severity"`
+	Status             string          `json:"status"`
+	Context            json.RawMessage `json:"context"`
+	FirstFiredAt       time.Time       `json:"first_fired_at"`
+	LastFiredAt        time.Time       `json:"last_fired_at"`
+	ResolvedAt         *time.Time      `json:"resolved_at,omitempty"`
+	NotificationStatus string          `json:"notification_status"`
+	NotificationError  string          `json:"notification_error,omitempty"`
+	DeliveryAttempts   int             `json:"delivery_attempts"`
+	CreatedAt          time.Time       `json:"created_at"`
+	UpdatedAt          time.Time       `json:"updated_at"`
+}
+
+const alertEventCols = `id,rule_id,dedupe_key,severity,status,context,first_fired_at,last_fired_at,resolved_at,notification_status,notification_error,delivery_attempts,created_at,updated_at`
+
+func scanAlertEvent(sc interface{ Scan(...any) error }) (RSIAlertEvent, error) {
+	var e RSIAlertEvent
+	var ctxRaw []byte
+	var resolved sql.NullTime
+	err := sc.Scan(&e.ID, &e.RuleID, &e.DedupeKey, &e.Severity, &e.Status, &ctxRaw, &e.FirstFiredAt, &e.LastFiredAt, &resolved, &e.NotificationStatus, &e.NotificationError, &e.DeliveryAttempts, &e.CreatedAt, &e.UpdatedAt)
+	if err != nil {
+		return e, err
+	}
+	e.Context = json.RawMessage(ctxRaw)
+	if resolved.Valid {
+		t := resolved.Time
+		e.ResolvedAt = &t
+	}
+	return e, nil
+}
+
+// allowlistedAlertContext keeps only allowlisted scalar keys, truncates strings,
+// and never stores raw target payloads/secrets.
+var allowlistedAlertContext = map[string]bool{
+	"task_id": true, "finding_id": true, "evaluation_id": true, "rollback_id": true,
+	"schedule_id": true, "metric": true, "value": true, "threshold": true, "reason": true, "status": true, "count": true,
+}
+
+// SanitizeAlertContext filters/truncates an alert context map.
+func SanitizeAlertContext(in map[string]any) map[string]any {
+	out := map[string]any{}
+	for k, v := range in {
+		if !allowlistedAlertContext[k] {
+			continue
+		}
+		switch x := v.(type) {
+		case string:
+			if utf8.RuneCountInString(x) > 300 {
+				x = string([]rune(x)[:300])
+			}
+			out[k] = x
+		case bool, int, int64, float64:
+			out[k] = x
+		case json.Number:
+			out[k] = x.String()
+		}
+	}
+	return out
+}
+
+// FireAlertEvent fires (or suppresses within cooldown) an alert event. The
+// dedupe key scopes one firing event per rule; a cooldown suppresses re-firing
+// until resolved/cooldown elapses. Returns suppressed=true when an existing
+// firing event was kept because it is still within cooldown.
+func (d *DB) FireAlertEvent(ctx context.Context, ruleID int64, dedupeKey string, contextMap map[string]any, now time.Time, actor string) (RSIAlertEvent, bool, error) {
+	if d == nil {
+		return RSIAlertEvent{}, false, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	dedupeKey = strings.TrimSpace(dedupeKey)
+	if ruleID <= 0 || dedupeKey == "" || utf8.RuneCountInString(dedupeKey) > 200 {
+		return RSIAlertEvent{}, false, fmt.Errorf("%w: rule_id and dedupe_key (<=200 chars) are required", ErrAlertInvalid)
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return RSIAlertEvent{}, false, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var enabled bool
+	var severity string
+	var cooldown int
+	var kind string
+	if err := tx.QueryRowContext(ctx, `SELECT enabled,severity,cooldown_seconds,kind FROM rsi_alert_rules WHERE id=$1 FOR UPDATE`, ruleID).Scan(&enabled, &severity, &cooldown, &kind); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return RSIAlertEvent{}, false, sql.ErrNoRows
+		}
+		return RSIAlertEvent{}, false, err
+	}
+	if !enabled {
+		return RSIAlertEvent{}, false, ErrAlertDisabled
+	}
+	sanitized := SanitizeAlertContext(contextMap)
+	sanitized["kind"] = kind
+	ctxJSON, _ := json.Marshal(sanitized)
+	var existing RSIAlertEvent
+	var ctxRaw []byte
+	var resolved sql.NullTime
+	err = tx.QueryRowContext(ctx, `SELECT `+alertEventCols+` FROM rsi_alert_events WHERE rule_id=$1 AND dedupe_key=$2 AND status='firing' FOR UPDATE`, ruleID, dedupeKey).Scan(
+		&existing.ID, &existing.RuleID, &existing.DedupeKey, &existing.Severity, &existing.Status, &ctxRaw, &existing.FirstFiredAt, &existing.LastFiredAt, &resolved, &existing.NotificationStatus, &existing.NotificationError, &existing.DeliveryAttempts, &existing.CreatedAt, &existing.UpdatedAt)
+	if err == nil {
+		existing.Context = json.RawMessage(ctxRaw)
+		// Within cooldown: suppress (keep event; no new notification attempt).
+		if cooldown > 0 && now.Sub(existing.LastFiredAt) < time.Duration(cooldown)*time.Second {
+			if err := tx.Commit(); err != nil {
+				return RSIAlertEvent{}, false, err
+			}
+			return existing, true, nil
+		}
+		// After cooldown: refresh the existing firing event (single firing event per dedupe key).
+		if _, err := tx.ExecContext(ctx, `UPDATE rsi_alert_events SET severity=$2, context=$3::jsonb, last_fired_at=$4, notification_status='pending', notification_error='', updated_at=now() WHERE id=$1`, existing.ID, severity, string(ctxJSON), now.UTC()); err != nil {
+			return RSIAlertEvent{}, false, err
+		}
+		if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{Actor: defaultActor(actor), Action: "alert.fired", ObjectKind: "alert_event", ObjectID: fmt.Sprintf("%d", existing.ID), After: map[string]any{"rule_id": ruleID, "dedupe_key": dedupeKey, "refired": true}}); err != nil {
+			return RSIAlertEvent{}, false, err
+		}
+		if err := tx.Commit(); err != nil {
+			return RSIAlertEvent{}, false, err
+		}
+		ev, gerr := d.GetAlertEvent(ctx, existing.ID)
+		return ev, false, gerr
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return RSIAlertEvent{}, false, err
+	}
+	var id int64
+	err = tx.QueryRowContext(ctx, `INSERT INTO rsi_alert_events(rule_id,dedupe_key,severity,status,context,first_fired_at,last_fired_at)
+VALUES($1,$2,$3,'firing',$4::jsonb,$5,$5) RETURNING id`, ruleID, dedupeKey, severity, string(ctxJSON), now.UTC()).Scan(&id)
+	if err != nil {
+		return RSIAlertEvent{}, false, err
+	}
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{Actor: defaultActor(actor), Action: "alert.fired", ObjectKind: "alert_event", ObjectID: fmt.Sprintf("%d", id), After: map[string]any{"rule_id": ruleID, "dedupe_key": dedupeKey, "severity": severity}}); err != nil {
+		return RSIAlertEvent{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return RSIAlertEvent{}, false, err
+	}
+	ev, gerr := d.GetAlertEvent(ctx, id)
+	return ev, false, gerr
+}
+
+// GetAlertEvent returns one alert event.
+func (d *DB) GetAlertEvent(ctx context.Context, id int64) (RSIAlertEvent, error) {
+	e, err := scanAlertEvent(d.QueryRowContext(ctx, `SELECT `+alertEventCols+` FROM rsi_alert_events WHERE id=$1`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return RSIAlertEvent{}, sql.ErrNoRows
+	}
+	return e, err
+}
+
+// ListAlertEvents lists alert events newest-first, optionally filtered by
+// status/rule.
+func (d *DB) ListAlertEvents(ctx context.Context, status string, ruleID int64, limit int, beforeID int64) ([]RSIAlertEvent, bool, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	where := []string{"1=1"}
+	args := []any{}
+	if status != "" {
+		if status != "firing" && status != "resolved" {
+			return nil, false, fmt.Errorf("%w: status must be firing or resolved", ErrAlertInvalid)
+		}
+		args = append(args, status)
+		where = append(where, fmt.Sprintf("status=$%d", len(args)))
+	}
+	if ruleID > 0 {
+		args = append(args, ruleID)
+		where = append(where, fmt.Sprintf("rule_id=$%d", len(args)))
+	}
+	if beforeID > 0 {
+		args = append(args, beforeID)
+		where = append(where, fmt.Sprintf("id < $%d", len(args)))
+	}
+	args = append(args, limit+1)
+	rows, err := d.QueryContext(ctx, fmt.Sprintf(`SELECT `+alertEventCols+` FROM rsi_alert_events WHERE %s ORDER BY id DESC LIMIT $%d`, strings.Join(where, " AND "), len(args)), args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	out := []RSIAlertEvent{}
+	for rows.Next() {
+		e, err := scanAlertEvent(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, nil
+}
+
+// ResolveAlertEvent marks a firing event resolved with audit.
+func (d *DB) ResolveAlertEvent(ctx context.Context, id int64, reason, actor string) (RSIAlertEvent, error) {
+	if d == nil {
+		return RSIAlertEvent{}, fmt.Errorf("no database")
+	}
+	reason = strings.TrimSpace(reason)
+	if utf8.RuneCountInString(reason) > 300 {
+		reason = string([]rune(reason)[:300])
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return RSIAlertEvent{}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var status string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM rsi_alert_events WHERE id=$1 FOR UPDATE`, id).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return RSIAlertEvent{}, sql.ErrNoRows
+		}
+		return RSIAlertEvent{}, err
+	}
+	if status != "resolved" {
+		if _, err := tx.ExecContext(ctx, `UPDATE rsi_alert_events SET status='resolved', resolved_at=now(), updated_at=now(), notification_status=CASE WHEN notification_status='pending' THEN 'skipped' ELSE notification_status END WHERE id=$1`, id); err != nil {
+			return RSIAlertEvent{}, err
+		}
+		if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{Actor: defaultActor(actor), Action: "alert.resolved", ObjectKind: "alert_event", ObjectID: fmt.Sprintf("%d", id), Reason: reason}); err != nil {
+			return RSIAlertEvent{}, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return RSIAlertEvent{}, err
+	}
+	return d.GetAlertEvent(ctx, id)
+}
+
+// MarkAlertDelivery records one delivery attempt outcome (sent/failed) with
+// bounded error text; used by channel delivery and retry paths.
+func (d *DB) MarkAlertDelivery(ctx context.Context, eventID int64, status, errMsg string) (RSIAlertEvent, error) {
+	if d == nil {
+		return RSIAlertEvent{}, fmt.Errorf("no database")
+	}
+	if status != "sent" && status != "failed" && status != "pending" && status != "skipped" {
+		return RSIAlertEvent{}, fmt.Errorf("%w: notification status must be sent, failed, pending or skipped", ErrAlertInvalid)
+	}
+	errMsg = strings.TrimSpace(errMsg)
+	if utf8.RuneCountInString(errMsg) > 500 {
+		errMsg = string([]rune(errMsg)[:500])
+	}
+	res, err := d.ExecContext(ctx, `UPDATE rsi_alert_events SET notification_status=$2, notification_error=$3, delivery_attempts=delivery_attempts+1, updated_at=now() WHERE id=$1`, eventID, status, errMsg)
+	if err != nil {
+		return RSIAlertEvent{}, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return RSIAlertEvent{}, sql.ErrNoRows
+	}
+	return d.GetAlertEvent(ctx, eventID)
+}
+
+// RetryAlertEvent retries notification delivery for an alert event, resetting
+// notification state to pending with bounded attempts and audit.
+func (d *DB) RetryAlertEvent(ctx context.Context, eventID int64, actor string) (RSIAlertEvent, error) {
+	if d == nil {
+		return RSIAlertEvent{}, fmt.Errorf("no database")
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return RSIAlertEvent{}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var status string
+	var attempts int
+	if err := tx.QueryRowContext(ctx, `SELECT status, delivery_attempts FROM rsi_alert_events WHERE id=$1 FOR UPDATE`, eventID).Scan(&status, &attempts); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return RSIAlertEvent{}, sql.ErrNoRows
+		}
+		return RSIAlertEvent{}, err
+	}
+	if status == "resolved" {
+		return RSIAlertEvent{}, fmt.Errorf("%w: resolved alert cannot be retried", ErrAlertInvalid)
+	}
+	if attempts >= 10 {
+		return RSIAlertEvent{}, fmt.Errorf("%w: delivery attempt cap reached (10)", ErrAlertInvalid)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE rsi_alert_events SET notification_status='pending', notification_error='', delivery_attempts=delivery_attempts+1, updated_at=now() WHERE id=$1`, eventID); err != nil {
+		return RSIAlertEvent{}, err
+	}
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{Actor: defaultActor(actor), Action: "alert.retry", ObjectKind: "alert_event", ObjectID: fmt.Sprintf("%d", eventID), After: map[string]any{"delivery_attempts": attempts + 1}}); err != nil {
+		return RSIAlertEvent{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return RSIAlertEvent{}, err
+	}
+	return d.GetAlertEvent(ctx, eventID)
+}
+
+// --- Metric definitions and derived KPIs ---
+
+// RSIMetricDefinition is one versioned metric definition.
+type RSIMetricDefinition struct {
+	MetricKey   string    `json:"metric_key"`
+	DisplayName string    `json:"display_name"`
+	Description string    `json:"description"`
+	Numerator   string    `json:"numerator"`
+	Denominator string    `json:"denominator"`
+	WindowRule  string    `json:"window_rule"`
+	Version     int       `json:"version"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+var seededMetricDefinitions = []RSIMetricDefinition{
+	{MetricKey: "cost_per_verified_finding", DisplayName: "Cost per verified finding", Description: "Consumed cost ledger USD in the window divided by verified findings created in the window.", Numerator: "sum(consumed budget_reservations.amount where kind='cost_usd')", Denominator: "count(findings where verification_status='verified')", WindowRule: "window"},
+	{MetricKey: "calibration_brier", DisplayName: "Calibration residual (MAE)", Description: "Mean absolute calibration residual over settled experiment outcomes in the window (lower is better).", Numerator: "sum(abs(calibration_signal))", Denominator: "count(settled rsi_experiment_outcomes)", WindowRule: "window"},
+	{MetricKey: "benchmark_lift", DisplayName: "Benchmark lift (acceptance delta)", Description: "Mean acceptance-rate delta across completed shadow evaluations with delta metrics in the window.", Numerator: "sum(metrics.delta.acceptance_rate)", Denominator: "count(completed shadow evaluations with numeric delta)", WindowRule: "window"},
+	{MetricKey: "shadow_acceptance_rate", DisplayName: "Shadow acceptance rate", Description: "Improved completed shadow evaluations divided by all completed shadow evaluations in the window.", Numerator: "count(verdict='improved')", Denominator: "count(completed shadow evaluations)", WindowRule: "window"},
+	{MetricKey: "lesson_hit_rate", DisplayName: "Lesson hit rate", Description: "Lesson usage rows marked used divided by all lesson usage rows in the window.", Numerator: "count(rsi_lesson_usage where used)", Denominator: "count(rsi_lesson_usage)", WindowRule: "window"},
+}
+
+// SeedMetricDefinitions upserts the seeded definitions idempotently (new
+// definitions inserted; version stays at latest seeded version).
+func (d *DB) SeedMetricDefinitions(ctx context.Context) error {
+	if d == nil {
+		return fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for _, def := range seededMetricDefinitions {
+		ver := def.Version
+		if ver <= 0 {
+			ver = 1
+		}
+		if _, err := d.ExecContext(ctx, `INSERT INTO rsi_metric_definitions(metric_key,display_name,description,numerator,denominator,window_rule,version)
+VALUES($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (metric_key) DO NOTHING`, def.MetricKey, def.DisplayName, def.Description, def.Numerator, def.Denominator, def.WindowRule, ver); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ListMetricDefinitions lists definitions ordered by metric_key.
+func (d *DB) ListMetricDefinitions(ctx context.Context) ([]RSIMetricDefinition, error) {
+	rows, err := d.QueryContext(ctx, `SELECT metric_key,display_name,description,numerator,denominator,window_rule,version,created_at,updated_at FROM rsi_metric_definitions ORDER BY metric_key`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []RSIMetricDefinition{}
+	for rows.Next() {
+		var m RSIMetricDefinition
+		if err := rows.Scan(&m.MetricKey, &m.DisplayName, &m.Description, &m.Numerator, &m.Denominator, &m.WindowRule, &m.Version, &m.CreatedAt, &m.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, m)
+	}
+	return out, rows.Err()
+}
+
+// RSIMetricValue is a computed KPI with explicit status.
+type RSIMetricValue struct {
+	MetricKey   string    `json:"metric_key"`
+	DisplayName string    `json:"display_name"`
+	Value       *float64  `json:"value"`
+	Numerator   float64   `json:"numerator"`
+	Denominator float64   `json:"denominator"`
+	Status      string    `json:"status"` // ok | insufficient_data | partial
+	Reason      string    `json:"reason,omitempty"`
+	WindowStart time.Time `json:"window_start"`
+	WindowEnd   time.Time `json:"window_end"`
+	Version     int       `json:"version"`
+}
+
+func metricPtr(v float64) *float64 { return &v }
+
+// ComputeDerivedKPIs computes the seeded KPIs over [from,to) with explicit
+// ok|partial|insufficient_data semantics (never zero-filled as if real).
+func (d *DB) ComputeDerivedKPIs(ctx context.Context, from, to time.Time) ([]RSIMetricValue, error) {
+	if d == nil {
+		return nil, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if to.IsZero() {
+		to = time.Now().UTC()
+	}
+	if from.IsZero() {
+		from = to.Add(-24 * time.Hour)
+	}
+	if !to.After(from) {
+		return nil, fmt.Errorf("window_end must be after window_start")
+	}
+	defs, err := d.ListMetricDefinitions(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(defs) == 0 {
+		if err := d.SeedMetricDefinitions(ctx); err != nil {
+			return nil, err
+		}
+		defs, err = d.ListMetricDefinitions(ctx)
+		if err != nil {
+			return nil, err
+		}
+	}
+	byKey := map[string]RSIMetricDefinition{}
+	for _, def := range defs {
+		byKey[def.MetricKey] = def
+	}
+	vals := []RSIMetricValue{}
+	mk := func(key string, num, den float64, status, reason string) {
+		def := byKey[key]
+		mv := RSIMetricValue{MetricKey: key, DisplayName: def.DisplayName, Numerator: roundTo(num, 6), Denominator: den, Status: status, Reason: reason, WindowStart: from.UTC(), WindowEnd: to.UTC(), Version: def.Version}
+		if status == "ok" || status == "partial" {
+			if den > 0 {
+				v := roundTo(num/den, 6)
+				mv.Value = metricPtr(v)
+			}
+		}
+		vals = append(vals, mv)
+	}
+	// cost_per_verified_finding
+	var verified int
+	var cost, costRows float64
+	_ = d.QueryRowContext(ctx, `SELECT COUNT(*) FROM findings WHERE verification_status='verified' AND created_at >= $1 AND created_at < $2`, from, to).Scan(&verified)
+	_ = d.QueryRowContext(ctx, `SELECT COALESCE(SUM(amount),0), COUNT(*) FROM budget_reservations WHERE kind='cost_usd' AND state='consumed' AND settled_at >= $1 AND settled_at < $2`, from, to).Scan(&cost, &costRows)
+	if verified == 0 {
+		mk("cost_per_verified_finding", cost, 0, "insufficient_data", "no verified findings in window")
+	} else if costRows == 0 {
+		mk("cost_per_verified_finding", cost, float64(verified), "partial", "no consumed cost ledger rows in window; cost treated as 0")
+	} else {
+		mk("cost_per_verified_finding", cost, float64(verified), "ok", "")
+	}
+	// calibration_brier
+	var calSum, calN float64
+	_ = d.QueryRowContext(ctx, `SELECT COALESCE(SUM(ABS(calibration_signal)),0), COUNT(*) FROM rsi_experiment_outcomes WHERE status='settled' AND settled_at >= $1 AND settled_at < $2`, from, to).Scan(&calSum, &calN)
+	if calN == 0 {
+		mk("calibration_brier", 0, 0, "insufficient_data", "no settled experiment outcomes in window")
+	} else {
+		mk("calibration_brier", calSum, calN, "ok", "")
+	}
+	// benchmark_lift
+	var liftSum, liftN, completedEval float64
+	_ = d.QueryRowContext(ctx, `SELECT
+  COALESCE(SUM(CASE WHEN jsonb_typeof(metrics->'delta'->'acceptance_rate')='number' THEN (metrics->'delta'->>'acceptance_rate')::double precision ELSE 0 END),0),
+  COUNT(*) FILTER (WHERE jsonb_typeof(metrics->'delta'->'acceptance_rate')='number'),
+  COUNT(*)
+FROM rsi_shadow_evaluations WHERE status='completed' AND created_at >= $1 AND created_at < $2`, from, to).Scan(&liftSum, &liftN, &completedEval)
+	switch {
+	case liftN == 0:
+		mk("benchmark_lift", 0, 0, "insufficient_data", "no completed shadow evaluations with delta acceptance_rate in window")
+	case liftN < completedEval:
+		mk("benchmark_lift", liftSum, liftN, "partial", "some completed evaluations lack delta acceptance_rate")
+	default:
+		mk("benchmark_lift", liftSum, liftN, "ok", "")
+	}
+	// shadow_acceptance_rate
+	var improved, completed float64
+	_ = d.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE verdict='improved'), COUNT(*) FROM rsi_shadow_evaluations WHERE status='completed' AND created_at >= $1 AND created_at < $2`, from, to).Scan(&improved, &completed)
+	if completed == 0 {
+		mk("shadow_acceptance_rate", 0, 0, "insufficient_data", "no completed shadow evaluations in window")
+	} else {
+		mk("shadow_acceptance_rate", improved, completed, "ok", "")
+	}
+	// lesson_hit_rate
+	var usedRows, totalRows float64
+	_ = d.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE used), COUNT(*) FROM rsi_lesson_usage WHERE last_seen_at >= $1 AND last_seen_at < $2`, from, to).Scan(&usedRows, &totalRows)
+	if totalRows == 0 {
+		mk("lesson_hit_rate", 0, 0, "insufficient_data", "no lesson usage exposures in window")
+	} else {
+		mk("lesson_hit_rate", usedRows, totalRows, "ok", "")
+	}
+	// Deterministic order matches seeded definition keys.
+	order := []string{"benchmark_lift", "calibration_brier", "cost_per_verified_finding", "lesson_hit_rate", "shadow_acceptance_rate"}
+	sortMetricValues(vals, order)
+	return vals, nil
+}
+
+func sortMetricValues(vals []RSIMetricValue, order []string) {
+	rank := map[string]int{}
+	for i, k := range order {
+		rank[k] = i
+	}
+	for i := 1; i < len(vals); i++ {
+		for j := i; j > 0; j-- {
+			a, b := vals[j-1], vals[j]
+			ra, oka := rank[a.MetricKey]
+			if !oka {
+				ra = 999
+			}
+			rb, okb := rank[b.MetricKey]
+			if !okb {
+				rb = 999
+			}
+			if ra <= rb {
+				break
+			}
+			vals[j-1], vals[j] = vals[j], vals[j-1]
+		}
+	}
+}
+
+// --- Automation pause + dashboard ---
+
+// RSIAutomationPaused reads the persisted pause switch; a read error is
+// returned so callers fail closed (suppress non-safety automation).
+func (d *DB) RSIAutomationPaused(ctx context.Context) (bool, error) {
+	if d == nil {
+		return true, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var raw string
+	err := d.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1`, SettingRSIAutomationPaused).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return true, err
+	}
+	return ParseRSIAutomationPaused(raw), nil
+}
+
+// EvolutionDashboard is the composite Evolution Center payload.
+type EvolutionDashboard struct {
+	GeneratedAt  time.Time             `json:"generated_at"`
+	WindowStart  time.Time             `json:"window_start"`
+	WindowEnd    time.Time             `json:"window_end"`
+	Automation   map[string]any        `json:"automation"`
+	Snapshots    []CapabilitySnapshot  `json:"snapshots"`
+	KPIs         []RSIMetricValue      `json:"kpis"`
+	RiskTiers    RiskTierProjection    `json:"risk_tiers"`
+	Schedules    []RSISchedule         `json:"schedules"`
+	AlertRules   []RSIAlertRule        `json:"alert_rules"`
+	FiringAlerts []RSIAlertEvent       `json:"firing_alerts"`
+	MetricDefs   []RSIMetricDefinition `json:"metric_definitions"`
+	RecentAudit  []RSIAuditRow         `json:"recent_audit"`
+	Counts       map[string]int        `json:"counts"`
+}
+
+// EvolutionDashboardData composes the dashboard from stored records; it never
+// fabricates values (missing data yields explicit empty lists/insufficient KPIs).
+func (d *DB) EvolutionDashboardData(ctx context.Context, from, to time.Time) (EvolutionDashboard, error) {
+	if d == nil {
+		return EvolutionDashboard{}, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if to.IsZero() {
+		to = time.Now().UTC()
+	}
+	if from.IsZero() {
+		from = to.Add(-24 * time.Hour)
+	}
+	if err := d.SeedMetricDefinitions(ctx); err != nil {
+		return EvolutionDashboard{}, err
+	}
+	dash := EvolutionDashboard{GeneratedAt: time.Now().UTC(), WindowStart: from.UTC(), WindowEnd: to.UTC()}
+	paused, perr := d.RSIAutomationPaused(ctx)
+	auto := map[string]any{"paused": paused, "pause_read_error": ""}
+	if perr != nil {
+		auto["paused"] = true
+		auto["pause_read_error"] = "pause state unreadable; automation fails closed"
+	}
+	if raw, ok, err := d.GetSetting(SettingRSIDreamerMode); err == nil {
+		mode := "off"
+		if ok && raw != "" {
+			mode = NormalizeRSIDreamerMode(raw)
+		}
+		auto["dreamer_mode"] = mode
+	}
+	if raw, ok, err := d.GetSetting(SettingRSICriticMode); err == nil {
+		mode := "shadow"
+		if ok && raw != "" {
+			mode = NormalizeRSICriticMode(raw)
+		}
+		auto["critic_mode"] = mode
+	}
+	dash.Automation = auto
+	snaps, err := d.ListCapabilitySnapshots(ctx, 10)
+	if err != nil {
+		return dash, err
+	}
+	dash.Snapshots = snaps
+	kpis, err := d.ComputeDerivedKPIs(ctx, from, to)
+	if err != nil {
+		return dash, err
+	}
+	dash.KPIs = kpis
+	risk, err := d.RiskTierProjection(ctx)
+	if err != nil {
+		return dash, err
+	}
+	dash.RiskTiers = risk
+	scheds, err := d.ListRSISchedules(ctx, 50)
+	if err != nil {
+		return dash, err
+	}
+	dash.Schedules = scheds
+	rules, err := d.ListRSIAlertRules(ctx, 50)
+	if err != nil {
+		return dash, err
+	}
+	dash.AlertRules = rules
+	firing, _, err := d.ListAlertEvents(ctx, "firing", 0, 20, 0)
+	if err != nil {
+		return dash, err
+	}
+	dash.FiringAlerts = firing
+	defs, err := d.ListMetricDefinitions(ctx)
+	if err != nil {
+		return dash, err
+	}
+	dash.MetricDefs = defs
+	audits, _, err := d.ListRSIAudit(ctx, RSIAuditFilter{Limit: 20})
+	if err != nil {
+		return dash, err
+	}
+	dash.RecentAudit = audits
+	counts := map[string]int{"schedules": len(scheds), "alert_rules": len(rules), "firing_alerts": len(firing), "snapshots": len(snaps)}
+	for _, k := range []string{"rsi_strategy_candidates", "rsi_benchmark_runs", "rsi_shadow_evaluations", "rsi_memory_proposals", "rsi_blindspots", "kb_entries", "legislation_proposals"} {
+		var n int
+		if qerr := d.QueryRowContext(ctx, `SELECT count(*) FROM `+k).Scan(&n); qerr == nil {
+			counts[k] = n
+		}
+	}
+	dash.Counts = counts
+	return dash, nil
+}
+
+var _ = math.Abs
