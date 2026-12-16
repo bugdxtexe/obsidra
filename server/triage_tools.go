@@ -392,6 +392,11 @@ func (s *Server) notifyTaskFindingAccepted(ctx context.Context, f *db.DBFinding,
 	if s == nil || s.m == nil || s.m.pg == nil || f == nil || f.TaskID == nil || *f.TaskID <= 0 {
 		return
 	}
+	// T082: acceptance is an improved outcome for lessons injected on this task.
+	if f.TaskID != nil && *f.TaskID > 0 {
+		ref := f.ID
+		_, _ = s.m.pg.RecordTaskLessonOutcomes(ctx, *f.TaskID, db.LessonOutcomeImproved, "finding_accepted", &ref, "triager", false)
+	}
 	// Cold-review evidence binding: bind acceptance to the current evidence
 	// version + packet hash when cold review exists; accepted findings without a
 	// cold review remain legacy_unbound (flagged, never silently valid).

@@ -295,7 +295,18 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// T082: completed retest verdicts associate with injected lesson exposures
+	// after commit (fixed/reproduced improved, inconclusive adverse).
+	if finalStatus == "completed" {
+		if outcome := retestVerdictLessonOutcome(verdict); outcome != "" {
+			ref := id
+			d.associateFindingLessonOutcome(context.Background(), findingID, outcome, "finding_retest", &ref, "retester")
+		}
+	}
+	return nil
 }
 
 func (d *DB) RecoverFindingRetests() error {

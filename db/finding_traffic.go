@@ -249,8 +249,12 @@ VALUES($1,$2,$3,$4,$5) ON CONFLICT(finding_id,snapshot_id) DO NOTHING`, findingI
 }
 
 func bumpEvidenceVersionTx(tx *sql.Tx, findingID int64) error {
-	_, err := tx.Exec(`UPDATE findings SET evidence_version=evidence_version+1 WHERE id=$1`, findingID)
-	return err
+	if _, err := tx.Exec(`UPDATE findings SET evidence_version=evidence_version+1 WHERE id=$1`, findingID); err != nil {
+		return err
+	}
+	// T101: any evidence-version change invalidates cold-review acceptance in the
+	// same transaction (clear + event + audit), not just lazily on read.
+	return invalidateColdBindingTx(context.Background(), tx, findingID, "evidence version changed", "system")
 }
 
 func FindingTrafficTx(tx *sql.Tx, findingID int64) (*FindingTraffic, error) {
@@ -590,6 +594,9 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 				FindingID: id, Kind: "report", Actor: "system", Field: "report",
 				NewValue: fmt.Sprintf("len=%d", len(report)),
 			}))
+			if ierr := invalidateColdBindingTx(ctx, tx, id, "finding report changed", "system"); ierr != nil {
+				return ierr
+			}
 		}
 		return err
 	})

@@ -355,6 +355,14 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 			}
 			ids, rerr := s.db.ReserveForIntent(context.Background(), taskID, exp, goalID, int(goalMaxIntents))
 			if rerr != nil {
+				// T116: service alert rules from a durable audit row; best-effort, the
+				// refusal itself is unchanged and no node/reservation is written.
+				if be := new(BudgetExhaustedError); errors.As(rerr, &be) {
+					_, _ = AppendRSIAudit(context.Background(), s.db, RSIAuditEntry{
+						Actor: defaultActor(origin), Action: "budget.exhausted", ObjectKind: "task", ObjectID: fmt.Sprintf("%d", taskID), Reason: be.Error(),
+						After: map[string]any{"kind": be.Kind, "scope": be.Scope, "cap": be.Cap, "used": be.Used, "requested": be.Requested, "origin": origin},
+					})
+				}
 				return 0, rerr
 			}
 			reservationIDs = ids

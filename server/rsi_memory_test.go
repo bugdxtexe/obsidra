@@ -161,12 +161,17 @@ func TestRSIMemoryEndpointsWithDB(t *testing.T) {
 	t.Cleanup(func() { _ = pg.DeleteTask(task.ID) })
 
 	// Blindspots: create + dedupe + transition.
+	// T130: inject a synthetic sentinel into DB settings; operator responses must not echo it.
+	_ = pg.SetSetting("rsi_test_sentinel", "SENTINEL_MEMORY_SECRET_130")
+	t.Cleanup(func() {
+		_, _ = pg.ExecContext(context.Background(), `DELETE FROM settings WHERE key='rsi_test_sentinel'`)
+	})
 	rec = rsiMemoryCall(s.rsiBlindspotCreate, http.MethodPost, "/api/rsi/blindspots",
 		fmt.Sprintf(`{"summary":"missing replay evidence","category":"missing_evidence","task_id":%d}`, task.ID), nil)
 	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"occurrences":1`) {
 		t.Fatalf("blindspot create = %d body=%s", rec.Code, rec.Body.String())
 	}
-	rsiAssertNoSentinel(t, rec.Body.String())
+	rsiAssertNoSentinel(t, rec.Body.String(), "SENTINEL_MEMORY_SECRET_130")
 	var bsOut struct {
 		Blindspot db.Blindspot `json:"blindspot"`
 	}
@@ -233,7 +238,7 @@ func TestRSIMemoryEndpointsWithDB(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"proposals_rejected":1`) || !strings.Contains(rec.Body.String(), `"blindspots_total":1`) {
 		t.Fatalf("memory health = %d body=%s", rec.Code, rec.Body.String())
 	}
-	rsiAssertNoSentinel(t, rec.Body.String())
+	rsiAssertNoSentinel(t, rec.Body.String(), "SENTINEL_MEMORY_SECRET_130")
 	rec = rsiMemoryCall(s.rsiMemoryHealth, http.MethodGet, "/api/rsi/memory/health", "", nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"kb_active"`) {
 		t.Fatalf("global memory health = %d body=%s", rec.Code, rec.Body.String())

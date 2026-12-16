@@ -47,6 +47,14 @@ func (s *Server) runRSISchedulerTick(ctx context.Context, now time.Time) []db.Sc
 			log.Printf("[rsi] schedule %d (%s) failed: %s", res.ScheduleID, res.WindowKey, res.Error)
 		}
 	}
+	// T116: evaluate alert rules against durable sources on the same bounded tick.
+	// Evaluation failures are logged; alert incidents already recorded in the
+	// audit ledger remain available on the next tick.
+	if fired, aerr := pg.EvaluateAlertRules(ctx, now, "scheduler"); aerr != nil {
+		log.Printf("[rsi] alert evaluation failed: %v", aerr)
+	} else if len(fired) > 0 {
+		log.Printf("[rsi] alert evaluation fired %d event(s)", len(fired))
+	}
 	return results
 }
 

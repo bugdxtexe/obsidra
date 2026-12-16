@@ -170,6 +170,42 @@ func (d *DB) GetColdAcceptanceBinding(ctx context.Context, findingID int64) (Col
 	return b, nil
 }
 
+// invalidateColdBindingTx is the transaction-scoped automatic invalidation used
+// by every evidence-change write path (T101). It clears an existing binding and
+// records findings_events + audit; unbound findings are untouched. Actor is
+// "system" (or caller) and failure is returned so callers can decide.
+func invalidateColdBindingTx(ctx context.Context, tx *sql.Tx, findingID int64, reason, actor string) error {
+	actor = defaultActor(actor)
+	reason = strings.TrimSpace(reason)
+	if len([]rune(reason)) > 500 {
+		reason = string([]rune(reason)[:500])
+	}
+	var ver int64
+	var hash string
+	var accepted sql.NullTime
+	err := tx.QueryRowContext(ctx, `SELECT cold_accepted_evidence_version, COALESCE(cold_accepted_packet_hash,''), cold_accepted_at FROM findings WHERE id=$1 FOR UPDATE`, findingID).Scan(&ver, &hash, &accepted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if ver == 0 && hash == "" && !accepted.Valid {
+		return nil
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET cold_accepted_evidence_version=0, cold_accepted_packet_hash='', cold_accepted_at=NULL WHERE id=$1`, findingID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO findings_events(finding_id,kind,actor,field,old_value,new_value) VALUES($1,'cold_acceptance_invalidated',$2,'cold_accepted_evidence_version',$3,'0')`, findingID, actor, fmt.Sprintf("%d", ver)); err != nil {
+		return err
+	}
+	_, err = AppendRSIAudit(ctx, tx, RSIAuditEntry{
+		Actor: actor, Action: "finding.cold_acceptance.invalidated", ObjectKind: "finding", ObjectID: fmt.Sprintf("%d", findingID), Reason: reason,
+		Before: map[string]any{"evidence_version": ver, "packet_hash": hash}, After: map[string]any{"evidence_version": 0, "packet_hash": ""},
+	})
+	return err
+}
+
 // InvalidateColdAcceptance clears a binding when evidence/packet changes and
 // records findings_events + audit (history kept in events/audit, never silently
 // dropped). Returns whether a live binding was invalidated.

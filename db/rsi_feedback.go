@@ -37,6 +37,8 @@ const (
 	lessonOutcomeNeutral         = "neutral"
 	lessonOutcomeAdverse         = "adverse"
 	lessonOutcomeUnknown         = "unknown"
+	// LessonOutcomeImproved is the exported improved outcome label (T082 callers).
+	LessonOutcomeImproved = lessonOutcomeImproved
 
 	skillOutcomeImproved = "improved"
 	skillOutcomeNeutral  = "neutral"
@@ -1107,4 +1109,47 @@ func (d *DB) SkillFeedbackAdjustmentsChecked(ctx context.Context, agentKey strin
 		return map[string]float64{}, err
 	}
 	return out, nil
+}
+
+// findingStatusLessonOutcome maps a finding disposition status to a lesson
+// outcome for T082 association. Unknown/unclassified states return "" (no-op).
+func findingStatusLessonOutcome(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case FindingConfirmed, FindingFixed, FindingResolved:
+		return lessonOutcomeImproved
+	case FindingFalsePositive, FindingIgnored, FindingDuplicate:
+		return lessonOutcomeAdverse
+	case FindingNeedsEvidence, FindingNeedsReview:
+		return lessonOutcomeAdverse
+	default:
+		return ""
+	}
+}
+
+// retestVerdictLessonOutcome maps a completed retest verdict to a lesson
+// outcome: fixed/reproduced support the lesson; inconclusive weakens it.
+func retestVerdictLessonOutcome(verdict string) string {
+	switch strings.ToLower(strings.TrimSpace(verdict)) {
+	case "fixed", "reproduced":
+		return lessonOutcomeImproved
+	case "inconclusive":
+		return lessonOutcomeAdverse
+	default:
+		return ""
+	}
+}
+
+// associateFindingLessonOutcome best-effort associates a finding/retest outcome
+// with the injected lessons of its task (T082). It runs after the finding write
+// commits (never inside the finding transaction) and failures are logged, never
+// rolled back into the finding decision.
+func (d *DB) associateFindingLessonOutcome(ctx context.Context, findingID int64, outcome, refKind string, refID *int64, actor string) {
+	if d == nil || findingID <= 0 || outcome == "" {
+		return
+	}
+	var taskID sql.NullInt64
+	if err := d.QueryRowContext(ctx, `SELECT task_id FROM findings WHERE id=$1`, findingID).Scan(&taskID); err != nil || !taskID.Valid || taskID.Int64 <= 0 {
+		return
+	}
+	_, _ = d.RecordTaskLessonOutcomes(ctx, taskID.Int64, outcome, refKind, refID, actor, false)
 }

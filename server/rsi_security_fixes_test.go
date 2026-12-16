@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"obsidra/db"
@@ -61,5 +62,62 @@ func TestSlice5LessonRetireNULReasonRejectedAndSentinelAbsent(t *testing.T) {
 	_ = json.Unmarshal(rec.Body.Bytes(), &body)
 	if _, ok := body["lessons"]; !ok {
 		t.Fatalf("lessons response shape = %s", rec.Body.String())
+	}
+}
+
+// T130/review-gap: every new RSI route is wrapped by the existing requireAuth
+// middleware; unauthenticated and bogus-token requests must be rejected before
+// any handler runs (401), with no body/DB side effects.
+func TestNewRSIRoutesRequireAuth(t *testing.T) {
+	s := &Server{}
+	type route struct {
+		name string
+		h    http.HandlerFunc
+	}
+	routes := []route{
+		{"budget get", s.rsiTaskBudgetGet},
+		{"budget put", s.rsiTaskBudgetPut},
+		{"experiments list", s.rsiExperimentsList},
+		{"experiment get", s.rsiExperimentGet},
+		{"lessons list", s.rsiLessonsList},
+		{"lesson retire", s.rsiLessonLifecycle("retire")},
+		{"lesson restore", s.rsiLessonLifecycle("restore")},
+		{"skill effectiveness", s.rsiSkillEffectiveness},
+		{"routing decisions", s.rsiSkillRoutingDecisions},
+		{"edge stats", s.rsiEdgeStats},
+		{"risk tiers", s.rsiRiskTiers},
+		{"finding risk tier", s.rsiFindingRiskTier},
+		{"critic mode get", s.rsiCriticModeGet},
+		{"critic mode put", s.rsiCriticModePut},
+		{"critic reviews", s.rsiCriticReviewsList},
+		{"finding challenge", s.rsiFindingChallenge},
+		{"finding acceptance", s.rsiFindingAcceptance},
+		{"dashboard", s.rsiDashboard},
+		{"schedules", s.rsiSchedules},
+		{"schedule item", s.rsiScheduleItem},
+		{"schedule run", s.rsiScheduleRun},
+		{"alert rules", s.rsiAlertRules},
+		{"alert rule item", s.rsiAlertRuleItem},
+		{"alerts list", s.rsiAlertsList},
+		{"alert retry", s.rsiAlertRetry},
+		{"alert resolve", s.rsiAlertResolve},
+		{"metric definitions", s.rsiMetricDefinitions},
+		{"audit list", s.rsiAuditList},
+		{"automation get", s.rsiAutomationGet},
+		{"automation pause", s.rsiAutomationPause},
+	}
+	for _, rt := range routes {
+		for _, token := range []string{"", "bogus-token"} {
+			h := s.requireAuth(rt.h)
+			req := httptest.NewRequest(http.MethodGet, "/api/rsi/test", nil)
+			if token != "" {
+				req.Header.Set("Authorization", "Bearer "+token)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("%s (token=%q) = %d, want 401", rt.name, token, rec.Code)
+			}
+		}
 	}
 }

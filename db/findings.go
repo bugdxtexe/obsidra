@@ -895,8 +895,9 @@ func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
 	}
 	defer tx.Rollback() //nolint:errcheck
 	var current, verification, report string
-	err = tx.QueryRow(`SELECT status, COALESCE(verification_status,''), COALESCE(report,'') FROM findings WHERE id=$1 FOR UPDATE`, id).
-		Scan(&current, &verification, &report)
+	var taskID sql.NullInt64
+	err = tx.QueryRow(`SELECT status, COALESCE(verification_status,''), COALESCE(report,''), task_id FROM findings WHERE id=$1 FOR UPDATE`, id).
+		Scan(&current, &verification, &report, &taskID)
 	if err == sql.ErrNoRows {
 		return 0, nil
 	}
@@ -934,6 +935,14 @@ func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
+	}
+	// T082: associate the disposition outcome with lessons injected on this task
+	// after commit (best-effort; the status decision is already durable).
+	if taskID.Valid && taskID.Int64 > 0 {
+		if outcome := findingStatusLessonOutcome(status); outcome != "" {
+			ref := id
+			_, _ = d.RecordTaskLessonOutcomes(context.Background(), taskID.Int64, outcome, "finding_status", &ref, "system", false)
+		}
 	}
 	return n, nil
 }
@@ -1284,6 +1293,8 @@ WHERE id=$1`, canonicalID, c.desc, c.impact, c.remediation, c.report, c.summary,
 		c.severity, c.verification, c.verificationNote, c.poe); err != nil {
 		return
 	}
+	// T101: merged report/evidence/severity invalidates a prior cold acceptance.
+	_, _ = d.InvalidateColdAcceptance(context.Background(), canonicalID, "duplicate finding merged into canonical", "system")
 	// Preserve proof attribution when consolidating duplicates: copy any bound traffic
 	// snapshots from the duplicate onto the canonical finding so an inherited verified
 	// status never sits on a canonical row with zero proof traffic bindings.

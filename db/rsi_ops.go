@@ -1313,3 +1313,174 @@ func ValidateAlertRuleInputForHTTP(in RSIAlertRuleInput) error {
 	cp := in
 	return validateAlertRuleInput(&cp)
 }
+
+// EvaluateAlertRules evaluates every enabled alert rule against durable sources
+// (audit rows, completed regressed shadow evaluations, failed tasks) and fires
+// deduplicated event(s) for new matches. It is the scheduler/periodic-tick
+// evaluation path (T116); actual channel delivery remains represented by the
+// event notification_status/attempts state. While automation is paused, or when
+// the pause state is unreadable, evaluation is suppressed (fail closed).
+func (d *DB) EvaluateAlertRules(ctx context.Context, now time.Time, actor string) ([]RSIAlertEvent, error) {
+	if d == nil {
+		return nil, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	paused, perr := d.RSIAutomationPaused(ctx)
+	if perr != nil {
+		return nil, fmt.Errorf("pause state unreadable; alert evaluation suppressed: %w", perr)
+	}
+	if paused {
+		return nil, nil
+	}
+	rules, err := d.ListRSIAlertRules(ctx, 100)
+	if err != nil {
+		return nil, err
+	}
+	var fired []RSIAlertEvent
+	for _, rule := range rules {
+		if !rule.Enabled {
+			continue
+		}
+		windowMinutes := 60
+		if len(rule.Config) > 0 {
+			var cfg map[string]any
+			if json.Unmarshal(rule.Config, &cfg) == nil {
+				if v, ok := cfg["window_minutes"].(float64); ok && v >= 1 && v <= 1440 {
+					windowMinutes = int(v)
+				}
+			}
+		}
+		lookback := now.UTC().Add(-time.Duration(windowMinutes) * time.Minute)
+		type candidate struct {
+			dedupe string
+			ctx    map[string]any
+		}
+		var cands []candidate
+		switch rule.Kind {
+		case "rollback":
+			rows, qerr := d.QueryContext(ctx, `SELECT id, action, object_id, reason FROM rsi_audit_log
+WHERE action IN ('strategy.rollback','strategy.rollback.failed') AND created_at >= $1 ORDER BY id DESC LIMIT 20`, lookback)
+			if qerr != nil {
+				return nil, qerr
+			}
+			for rows.Next() {
+				var id int64
+				var action, obj, reason string
+				if err := rows.Scan(&id, &action, &obj, &reason); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				c := map[string]any{"status": action, "reason": reason}
+				if rid, perr := strconvParseInt64(obj); perr == nil && rid > 0 {
+					c["rollback_id"] = rid
+				}
+				cands = append(cands, candidate{dedupe: fmt.Sprintf("rollback:%d", id), ctx: c})
+			}
+			rows.Close()
+		case "evaluation_regressed":
+			rows, qerr := d.QueryContext(ctx, `SELECT id, candidate_id FROM rsi_shadow_evaluations
+WHERE status='completed' AND verdict='regressed' AND COALESCE(completed_at,created_at) >= $1 ORDER BY id DESC LIMIT 20`, lookback)
+			if qerr != nil {
+				return nil, qerr
+			}
+			for rows.Next() {
+				var id, cid int64
+				if err := rows.Scan(&id, &cid); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				cands = append(cands, candidate{dedupe: fmt.Sprintf("evaluation:%d", id), ctx: map[string]any{"evaluation_id": id, "metric": "verdict", "reason": "shadow evaluation regressed", "status": "regressed"}})
+			}
+			rows.Close()
+		case "schedule_failed":
+			rows, qerr := d.QueryContext(ctx, `SELECT id, object_id, reason FROM rsi_audit_log WHERE action='schedule.failed' AND created_at >= $1 ORDER BY id DESC LIMIT 20`, lookback)
+			if qerr != nil {
+				return nil, qerr
+			}
+			for rows.Next() {
+				var id int64
+				var obj, reason string
+				if err := rows.Scan(&id, &obj, &reason); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				c := map[string]any{"reason": reason, "status": "failed"}
+				if sid, perr := strconvParseInt64(obj); perr == nil && sid > 0 {
+					c["schedule_id"] = sid
+				}
+				cands = append(cands, candidate{dedupe: fmt.Sprintf("schedule_failure:%d", id), ctx: c})
+			}
+			rows.Close()
+		case "budget_exhausted":
+			rows, qerr := d.QueryContext(ctx, `SELECT id, object_id, reason FROM rsi_audit_log WHERE action='budget.exhausted' AND created_at >= $1 ORDER BY id DESC LIMIT 20`, lookback)
+			if qerr != nil {
+				return nil, qerr
+			}
+			for rows.Next() {
+				var id int64
+				var obj, reason string
+				if err := rows.Scan(&id, &obj, &reason); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				c := map[string]any{"reason": reason, "status": "budget_exhausted"}
+				if tid, perr := strconvParseInt64(obj); perr == nil && tid > 0 {
+					c["task_id"] = tid
+				}
+				cands = append(cands, candidate{dedupe: fmt.Sprintf("budget:%d", id), ctx: c})
+			}
+			rows.Close()
+		case "task_failed":
+			rows, qerr := d.QueryContext(ctx, `SELECT id, COALESCE(name,'') FROM tasks WHERE status='failed' AND created_at >= $1 ORDER BY id DESC LIMIT 20`, lookback)
+			if qerr != nil {
+				return nil, qerr
+			}
+			for rows.Next() {
+				var id int64
+				var name string
+				if err := rows.Scan(&id, &name); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				cands = append(cands, candidate{dedupe: fmt.Sprintf("task:%d", id), ctx: map[string]any{"task_id": id, "status": "failed", "reason": "task failed"}})
+			}
+			rows.Close()
+		case "capability_drop":
+			// No durable capability-drop signal is wired yet; leave without firing
+			// rather than fabricating an alert.
+			continue
+		default:
+			continue
+		}
+		for _, cand := range cands {
+			// A source event fires at most once per rule (including after resolve).
+			var prior int
+			if err := d.QueryRowContext(ctx, `SELECT count(*) FROM rsi_alert_events WHERE rule_id=$1 AND dedupe_key=$2`, rule.ID, cand.dedupe).Scan(&prior); err != nil {
+				return nil, err
+			}
+			if prior > 0 {
+				continue
+			}
+			ev, _, ferr := d.FireAlertEvent(ctx, rule.ID, cand.dedupe, cand.ctx, now, actor)
+			if ferr != nil {
+				if errors.Is(ferr, ErrAlertDisabled) || errors.Is(ferr, ErrAlertInvalid) {
+					continue
+				}
+				return nil, ferr
+			}
+			fired = append(fired, ev)
+		}
+	}
+	return fired, nil
+}
+
+func strconvParseInt64(s string) (int64, error) {
+	var n int64
+	_, err := fmt.Sscanf(strings.TrimSpace(s), "%d", &n)
+	return n, err
+}
