@@ -24,6 +24,8 @@ import type {
   BrowserImportResult,
   CanonicalSurfaceData,
   ChatAttachment,
+  ChatBridge,
+  ChatBridgeIdentity,
   CommandRecord,
   Company,
   CompanyProgramDetail,
@@ -34,10 +36,6 @@ import type {
   ConvTokenSummary,
   CoverageAssetRefs,
   CoverageGraphData,
-  H1Gateway,
-  H1GatewayList,
-  MailProfilePublic,
-  MailProfileTestResult,
   DailyTokenBucket,
   DeleteTaskOptions,
   DeleteTaskResult,
@@ -57,6 +55,8 @@ import type {
   FindingsPage,
   FindingTraffic,
   FindingTrafficDetail,
+  H1Gateway,
+  H1GatewayList,
   InsightConfig,
   InsightStatus,
   IntentAsset,
@@ -75,6 +75,8 @@ import type {
   LLMRetryPolicy,
   LLMTask,
   LogLine,
+  MailProfilePublic,
+  MailProfileTestResult,
   MailSettings,
   MailSettingsPatch,
   MCPServer,
@@ -118,8 +120,6 @@ import type {
   TaskArchivePage,
   TaskAssetMutation,
   TaskAssetScopeMutation,
-  ChatBridge,
-  ChatBridgeIdentity,
   TaskCategory,
   TaskConstraint,
   TaskFileEntry,
@@ -1309,11 +1309,7 @@ export const api = {
   },
   // Attach an artifact already reachable server-side: a pasted http(s) URL or an
   // absolute path under the Obsidra data dir (avoids slow browser uploads over a tunnel).
-  chatImport: async (
-    scope: "task" | "session" | "staging",
-    id: string,
-    input: { url?: string; path?: string },
-  ) => {
+  chatImport: async (scope: "task" | "session" | "staging", id: string, input: { url?: string; path?: string }) => {
     if (MOCK) {
       return {
         attachments: [
@@ -1580,17 +1576,23 @@ export const api = {
   msDatasource: (body: { url?: string; api_key?: string }) =>
     post<{ id: number; enabled: boolean }>("/sync/mosaic/datasource", body),
   msTargets: () =>
-    get<{ targets: { root: string; program?: string; verified?: number; rules?: unknown[] }[] }>("/sync/mosaic/targets").then((r) => ({
+    get<{ targets: { root: string; program?: string; verified?: number; rules?: unknown[] }[] }>(
+      "/sync/mosaic/targets",
+    ).then((r) => ({
       targets: arr(r.targets),
     })),
-  msSync: (body: { targets: string[]; create_company?: boolean; page_size?: number; asset_types?: string[]; only_new?: boolean }) =>
+  msSync: (body: {
+    targets: string[];
+    create_company?: boolean;
+    page_size?: number;
+    asset_types?: string[];
+    only_new?: boolean;
+  }) =>
     post<{
       synced: Record<string, number>;
       companies: string[] | null;
       programs?: string[] | null;
-      scope:
-        | { company: string; roots: number; added: number; skipped: number; invalid: number }[]
-        | null;
+      scope: { company: string; roots: number; added: number; skipped: number; invalid: number }[] | null;
       warnings: string[] | null;
       errors: string[] | null;
     }>("/sync/mosaic/sync", body),
@@ -1605,12 +1607,18 @@ export const api = {
         attrs: { title?: string | null; status?: number | null; tech?: string[]; url?: string };
       }[];
       total: number;
-    }>(
-      `/sync/mosaic/hosts?target_root=${encodeURIComponent(targetRoot)}&offset=${offset}&limit=${limit}&sort=${sort}`,
-    ),
+    }>(`/sync/mosaic/hosts?target_root=${encodeURIComponent(targetRoot)}&offset=${offset}&limit=${limit}&sort=${sort}`),
   msFindings: (targetRoot = "", findingType = "endpoint", offset = 0, limit = 100) =>
     get<{
-      findings: { value: string; host: string; finding_type: string; source_url?: string; pattern?: string; port?: number; params?: string[] }[];
+      findings: {
+        value: string;
+        host: string;
+        finding_type: string;
+        source_url?: string;
+        pattern?: string;
+        port?: number;
+        params?: string[];
+      }[];
       total: number;
     }>(
       `/sync/mosaic/findings?target_root=${encodeURIComponent(targetRoot)}&finding_type=${findingType}&offset=${offset}&limit=${limit}${findingType === "secret-candidate" ? "&include_secrets=true" : ""}`,
@@ -1645,25 +1653,32 @@ export const api = {
     ),
 
   msServiceStatus: () =>
-    get<Record<string, { service: string; unit: string; active: boolean; state: string; pid?: number | null; since?: string }>>(
-      "/sync/mosaic/service",
-    ),
+    get<
+      Record<
+        string,
+        { service: string; unit: string; active: boolean; state: string; pid?: number | null; since?: string }
+      >
+    >("/sync/mosaic/service"),
   msServiceControl: (service: string, action: string) =>
     post<{ service: string; action: string; scheduled?: boolean }>(`/sync/mosaic/service`, { service, action }),
   msAddTarget: (body: { root?: string; program?: string; rules?: { kind: string; pattern: string }[] }) =>
     post<{ root: string; rules: number }>("/sync/mosaic/targets", body),
-  msDeleteTarget: (root: string) =>
-    del<{ deleted: boolean }>(`/sync/mosaic/targets/${encodeURIComponent(root)}`),
+  msDeleteTarget: (root: string) => del<{ deleted: boolean }>(`/sync/mosaic/targets/${encodeURIComponent(root)}`),
 
   msDiff: (targetRoot: string) =>
     get<{ new_hosts: string[]; dead_hosts: string[]; flapping: string[]; persistent_count: number; scan_id: string }>(
       `/sync/mosaic/diff?target_root=${encodeURIComponent(targetRoot)}`,
     ),
   msDiffIngest: (targetRoot: string) =>
-    post<{ new: number; dead: number; flapping: number; events_created: number; program: string; linked: boolean; warning?: string }>(
-      "/sync/mosaic/diff/ingest",
-      { target_root: targetRoot },
-    ),
+    post<{
+      new: number;
+      dead: number;
+      flapping: number;
+      events_created: number;
+      program: string;
+      linked: boolean;
+      warning?: string;
+    }>("/sync/mosaic/diff/ingest", { target_root: targetRoot }),
 
   // ---- skills (filesystem) ----
   skills: () => get<{ skills: SkillItem[] }>("/skills").then((r) => arr(r.skills)),
@@ -1934,7 +1949,13 @@ export const api = {
     insightConfig: () => get<InsightConfig>("/programs/insight/config"),
     saveInsightConfig: (body: InsightConfig) => put<InsightConfig>("/programs/insight/config", body),
     config: () => get<ProgramConfigResponse>("/programs/config"),
-    saveCredentials: (body: { platform: string; username: string; token: string; api_token?: string; public_only?: boolean }) =>
+    saveCredentials: (body: {
+      platform: string;
+      username: string;
+      token: string;
+      api_token?: string;
+      public_only?: boolean;
+    }) =>
       put<{ ok: boolean; poll_started: boolean; poll: Record<string, PlatformStatus> }>("/programs/credentials", body),
     clearCredentials: (platform: string) =>
       del<{ ok: boolean; poll: Record<string, PlatformStatus> }>(
@@ -2001,12 +2022,7 @@ export const api = {
         "/mobile/cloud/vsphone/installed-apps",
         { pad_code: padCode },
       ),
-    vsphoneSwitchRoot: (body: {
-      pad_code: string;
-      root_status: 0 | 1;
-      global_root: boolean;
-      packages?: string[];
-    }) =>
+    vsphoneSwitchRoot: (body: { pad_code: string; root_status: 0 | 1; global_root: boolean; packages?: string[] }) =>
       post<{ ok: boolean; pad_codes: string[]; root_status: number; global_root: boolean; packages?: string[] }>(
         "/mobile/cloud/vsphone/switch-root",
         body,
@@ -2085,7 +2101,9 @@ export const api = {
       keycode?: string;
     }) => post<{ ok: boolean }>("/mobile/device/input", body),
     apps: (serial: string) =>
-      get<{ ok: boolean; serial: string; packages: string[] }>(`/mobile/device/apps?serial=${encodeURIComponent(serial)}`),
+      get<{ ok: boolean; serial: string; packages: string[] }>(
+        `/mobile/device/apps?serial=${encodeURIComponent(serial)}`,
+      ),
     appAction: (serial: string, pkg: string, action: "launch" | "stop" | "clear" | "uninstall") =>
       post<{ ok: boolean }>("/mobile/device/app-action", { serial, package: pkg, action }),
     installApk: async (serial: string, file: File) => {
@@ -2106,11 +2124,14 @@ export const api = {
       return (await resp.json()) as { ok: boolean; filename: string; bytes: number };
     },
     saveEvidence: (serial: string, taskId: string, label?: string) =>
-      post<{ ok: boolean; path: string; bytes: number; width: number; height: number }>("/mobile/device/save-evidence", {
-        serial,
-        task_id: taskId,
-        label,
-      }),
+      post<{ ok: boolean; path: string; bytes: number; width: number; height: number }>(
+        "/mobile/device/save-evidence",
+        {
+          serial,
+          task_id: taskId,
+          label,
+        },
+      ),
     streamUrl: (serial: string) => sseUrl(`/api/mobile/device/stream?serial=${encodeURIComponent(serial)}`),
     h264StreamUrl: (serial: string) => sseUrl(`/api/mobile/device/h264?serial=${encodeURIComponent(serial)}`),
     screenshotUrl: (serial: string, fmt: "jpeg" | "png" = "jpeg") =>
@@ -2191,7 +2212,8 @@ export const api = {
       return get<{ alerts: Record<string, unknown>[]; has_more: boolean }>(`/rsi/alerts${qs ? `?${qs}` : ""}`);
     },
     retryAlert: (id: number) => post<{ alert: Record<string, unknown> }>(`/rsi/alerts/${id}/retry`, {}),
-    resolveAlert: (id: number, reason?: string) => post<{ alert: Record<string, unknown> }>(`/rsi/alerts/${id}/resolve`, { reason: reason || "" }),
+    resolveAlert: (id: number, reason?: string) =>
+      post<{ alert: Record<string, unknown> }>(`/rsi/alerts/${id}/resolve`, { reason: reason || "" }),
     metricDefinitions: () => get<{ metric_definitions: Record<string, unknown>[] }>("/rsi/metrics/definitions"),
     audit: (params?: { actor?: string; action?: string; object_kind?: string; limit?: number }) => {
       const q = new URLSearchParams();
@@ -2207,5 +2229,20 @@ export const api = {
       post<{ paused: boolean; effective_paused: boolean }>("/rsi/automation/pause", { paused, reason: reason || "" }),
     manualSnapshot: (days = 1, generatedBy = "operator") =>
       post<Record<string, unknown>>("/rsi/capability/snapshot", { days, generated_by: generatedBy }),
+    setCriticMode: (mode: string, reason: string) => put<Record<string, unknown>>("/rsi/critic/mode", { mode, reason }),
+    classifyRisk: (findingId: number, riskTier: string, reason: string) =>
+      post<Record<string, unknown>>(`/rsi/findings/${findingId}/risk-tier`, { risk_tier: riskTier, reason }),
+    challengeFinding: (findingId: number, reason: string, evidence: string) =>
+      post<Record<string, unknown>>(`/rsi/findings/${findingId}/challenge`, { reason, evidence }),
+    rollbackTarget: (target: string, reason: string) =>
+      post<Record<string, unknown>>(`/rsi/targets/${encodeURIComponent(target)}/rollback`, { reason }),
+    promoteCandidate: (candidateId: number, payload: Record<string, unknown>) =>
+      post<Record<string, unknown>>(`/rsi/candidates/${candidateId}/transition`, payload),
+    memoryProposals: (status = "pending") =>
+      get<{ proposals: Record<string, unknown>[]; has_more?: boolean }>(
+        `/rsi/memory/proposals?status=${encodeURIComponent(status)}`,
+      ),
+    memoryProposalAction: (id: number, action: "approve" | "reject" | "withdraw", reason: string) =>
+      post<Record<string, unknown>>(`/rsi/memory/proposals/${id}/${action}`, { reason }),
   },
 };
