@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -291,4 +292,345 @@ WHERE id=$1 AND status=$5`, id, to, decidedBy, note, from)
 		return fmt.Errorf("%w: %s -> %s (row changed concurrently)", ErrInvalidCandidateTransition, from, to)
 	}
 	return tx.Commit()
+}
+
+// ---------------------------------------------------------------------------
+// Capability snapshots
+// ---------------------------------------------------------------------------
+
+// CapabilityMetrics is the payload stored in rsi_capability_snapshots.metrics.
+// Creation counts use the half-open window [from, to) on created_at; calibration
+// uses hypotheses whose terminal state was written in the window (updated_at),
+// so a hypothesis created earlier and closed now is scored here but not counted
+// as newly created.
+type CapabilityMetrics struct {
+	TasksCreated           int                `json:"tasks_created"`
+	TasksByStatus          map[string]int     `json:"tasks_by_status"`
+	FindingsCreated        int                `json:"findings_created"`
+	FindingsByVerification map[string]int     `json:"findings_by_verification"`
+	FindingsBySeverity     map[string]int     `json:"findings_by_severity"`
+	HypothesesCreated      int                `json:"hypotheses_created"`
+	HypothesesByState      map[string]int     `json:"hypotheses_by_state"`
+	HypothesesClosed       int                `json:"hypotheses_closed"`
+	HypothesesWithSiblings int                `json:"hypotheses_with_siblings"`
+	IntentsWithHypotheses  int                `json:"intents_with_hypotheses"`
+	Calibration            CalibrationMetrics `json:"calibration"`
+	LessonsCreated         int                `json:"lessons_created"`
+	LessonUsage            map[string]int     `json:"lesson_usage"`
+	SkillCalls             int                `json:"skill_calls"`
+	TopSkills              map[string]int     `json:"top_skills"`
+	LLMCalls               int                `json:"llm_calls"`
+	LLMCostUSD             float64            `json:"llm_cost_usd"`
+	LLMInputTokens         int64              `json:"llm_input_tokens"`
+	LLMOutputTokens        int64              `json:"llm_output_tokens"`
+}
+
+// CalibrationMetrics scores stated confidence against observed outcomes for
+// hypotheses closed in the window. Blocked hypotheses are excluded (they were
+// never really tested); non-terminal rows are excluded too.
+type CalibrationMetrics struct {
+	Scored int                 `json:"scored"`
+	Brier  *float64            `json:"brier"` // mean((confidence-outcome)^2); nil when Scored==0
+	Bins   map[string]BinStats `json:"bins"`
+}
+
+// BinStats summarizes one confidence bucket. Buckets are [lower, upper) except
+// the last which includes 1.0: "0.0-0.2", "0.2-0.4", "0.4-0.6", "0.6-0.8", "0.8-1.0".
+type BinStats struct {
+	N              int     `json:"n"`
+	MeanConfidence float64 `json:"mean_confidence"`
+	OutcomeRate    float64 `json:"outcome_rate"`
+}
+
+// CapabilitySnapshot is one stored aggregate row.
+type CapabilitySnapshot struct {
+	ID          int64           `json:"id"`
+	WindowStart time.Time       `json:"window_start"`
+	WindowEnd   time.Time       `json:"window_end"`
+	GeneratedBy string          `json:"generated_by"`
+	Metrics     json.RawMessage `json:"metrics"`
+	CreatedAt   time.Time       `json:"created_at"`
+}
+
+var calibrationBinLabels = []string{"0.0-0.2", "0.2-0.4", "0.4-0.6", "0.6-0.8", "0.8-1.0"}
+
+type calibrationSample struct {
+	Confidence float64
+	Outcome    float64 // 1 = confirmed, 0 = refuted
+}
+
+func roundTo(v float64, places int) float64 {
+	p := math.Pow(10, float64(places))
+	return math.Round(v*p) / p
+}
+
+func computeCalibration(samples []calibrationSample) CalibrationMetrics {
+	m := CalibrationMetrics{Scored: len(samples), Bins: map[string]BinStats{}}
+	if len(samples) == 0 {
+		return m
+	}
+	type acc struct {
+		n       int
+		conf    float64
+		outcome float64
+	}
+	accs := make([]acc, len(calibrationBinLabels))
+	var sumSq float64
+	for _, s := range samples {
+		conf := s.Confidence
+		if conf < 0 {
+			conf = 0
+		}
+		if conf > 1 {
+			conf = 1
+		}
+		out := 0.0
+		if s.Outcome == 1 {
+			out = 1
+		}
+		idx := 4
+		switch {
+		case conf < 0.2:
+			idx = 0
+		case conf < 0.4:
+			idx = 1
+		case conf < 0.6:
+			idx = 2
+		case conf < 0.8:
+			idx = 3
+		}
+		accs[idx].n++
+		accs[idx].conf += conf
+		accs[idx].outcome += out
+		diff := conf - out
+		sumSq += diff * diff
+	}
+	brier := roundTo(sumSq/float64(len(samples)), 6)
+	m.Brier = &brier
+	for i, a := range accs {
+		if a.n == 0 {
+			continue
+		}
+		m.Bins[calibrationBinLabels[i]] = BinStats{
+			N:              a.n,
+			MeanConfidence: roundTo(a.conf/float64(a.n), 4),
+			OutcomeRate:    roundTo(a.outcome/float64(a.n), 4),
+		}
+	}
+	return m
+}
+
+// ComputeCapabilitySnapshot aggregates existing research tables over the
+// half-open window [from, to) inside one read-only transaction. All maps are
+// non-nil so the JSON is stable (empty objects, never null maps); Brier is nil
+// when no hypotheses were closed in the window.
+func (d *DB) ComputeCapabilitySnapshot(ctx context.Context, from, to time.Time, generatedBy string) (CapabilityMetrics, error) {
+	m := CapabilityMetrics{
+		TasksByStatus:          map[string]int{},
+		FindingsByVerification: map[string]int{},
+		FindingsBySeverity:     map[string]int{},
+		HypothesesByState:      map[string]int{},
+		Calibration:            CalibrationMetrics{Bins: map[string]BinStats{}},
+		LessonUsage:            map[string]int{},
+		TopSkills:              map[string]int{},
+	}
+	if d == nil {
+		return m, fmt.Errorf("no database")
+	}
+	from, to = from.UTC(), to.UTC()
+	if !to.After(from) {
+		return m, fmt.Errorf("snapshot window must end after it starts")
+	}
+	_ = strings.TrimSpace(generatedBy) // provenance is recorded on insert; not part of metrics
+
+	tx, err := d.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return m, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+
+	groupCount := func(query string, dst map[string]int) (int, error) {
+		rows, err := tx.QueryContext(ctx, query, from, to)
+		if err != nil {
+			return 0, err
+		}
+		defer rows.Close()
+		total := 0
+		for rows.Next() {
+			var k string
+			var n int
+			if err := rows.Scan(&k, &n); err != nil {
+				return 0, err
+			}
+			dst[k] = n
+			total += n
+		}
+		return total, rows.Err()
+	}
+
+	if m.TasksCreated, err = groupCount(
+		`SELECT status, count(*) FROM tasks WHERE created_at >= $1 AND created_at < $2 GROUP BY status`, m.TasksByStatus); err != nil {
+		return m, fmt.Errorf("tasks metrics: %w", err)
+	}
+	if m.FindingsCreated, err = groupCount(
+		`SELECT COALESCE(verification_status,''), count(*) FROM findings WHERE created_at >= $1 AND created_at < $2 GROUP BY 1`, m.FindingsByVerification); err != nil {
+		return m, fmt.Errorf("findings verification metrics: %w", err)
+	}
+	if _, err = groupCount(
+		`SELECT COALESCE(severity,''), count(*) FROM findings WHERE created_at >= $1 AND created_at < $2 GROUP BY 1`, m.FindingsBySeverity); err != nil {
+		return m, fmt.Errorf("findings severity metrics: %w", err)
+	}
+	if m.HypothesesCreated, err = groupCount(
+		`SELECT state, count(*) FROM hypotheses WHERE created_at >= $1 AND created_at < $2 GROUP BY state`, m.HypothesesByState); err != nil {
+		return m, fmt.Errorf("hypotheses metrics: %w", err)
+	}
+	m.HypothesesClosed = m.HypothesesByState["confirmed"] + m.HypothesesByState["refuted"] + m.HypothesesByState["blocked"]
+
+	// Sibling structure is a property of the current graph, not the window.
+	if err := tx.QueryRowContext(ctx, `
+SELECT count(*), count(*) FILTER (WHERE n > 1)
+FROM (SELECT parent_intent_id, count(*) AS n FROM hypotheses
+      WHERE parent_intent_id IS NOT NULL GROUP BY parent_intent_id) s`).
+		Scan(&m.IntentsWithHypotheses, &m.HypothesesWithSiblings); err != nil {
+		return m, fmt.Errorf("hypothesis sibling metrics: %w", err)
+	}
+
+	calRows, err := tx.QueryContext(ctx, `
+SELECT confidence, state FROM hypotheses
+WHERE state IN ('confirmed','refuted') AND updated_at >= $1 AND updated_at < $2`, from, to)
+	if err != nil {
+		return m, fmt.Errorf("calibration cohort: %w", err)
+	}
+	var samples []calibrationSample
+	for calRows.Next() {
+		var conf float64
+		var state string
+		if err := calRows.Scan(&conf, &state); err != nil {
+			calRows.Close()
+			return m, fmt.Errorf("calibration scan: %w", err)
+		}
+		out := 0.0
+		if state == "confirmed" {
+			out = 1
+		}
+		samples = append(samples, calibrationSample{Confidence: conf, Outcome: out})
+	}
+	if err := calRows.Err(); err != nil {
+		calRows.Close()
+		return m, fmt.Errorf("calibration rows: %w", err)
+	}
+	calRows.Close()
+	m.Calibration = computeCalibration(samples)
+
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM rsi_lessons WHERE created_at >= $1 AND created_at < $2`, from, to).Scan(&m.LessonsCreated); err != nil {
+		return m, fmt.Errorf("lessons metrics: %w", err)
+	}
+	if _, err := groupCount(`SELECT mode, count(*) FROM rsi_lesson_usage WHERE shown_at >= $1 AND shown_at < $2 GROUP BY mode`, m.LessonUsage); err != nil {
+		return m, fmt.Errorf("lesson usage metrics: %w", err)
+	}
+
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM skill_usage WHERE ts >= $1 AND ts < $2`, from, to).Scan(&m.SkillCalls); err != nil {
+		return m, fmt.Errorf("skill call metrics: %w", err)
+	}
+	skillRows, err := tx.QueryContext(ctx, `
+SELECT skill, count(*) AS n FROM skill_usage
+WHERE ts >= $1 AND ts < $2 GROUP BY skill ORDER BY n DESC, skill ASC LIMIT 5`, from, to)
+	if err != nil {
+		return m, fmt.Errorf("top skills metrics: %w", err)
+	}
+	for skillRows.Next() {
+		var skill string
+		var n int
+		if err := skillRows.Scan(&skill, &n); err != nil {
+			skillRows.Close()
+			return m, fmt.Errorf("top skills scan: %w", err)
+		}
+		m.TopSkills[skill] = n
+	}
+	if err := skillRows.Err(); err != nil {
+		skillRows.Close()
+		return m, fmt.Errorf("top skills rows: %w", err)
+	}
+	skillRows.Close()
+
+	// llm_usage is ensured on demand at server start, so a fresh database may
+	// not have it yet; treat an absent table as zero spend rather than failing.
+	var hasLLM bool
+	if err := tx.QueryRowContext(ctx, `SELECT to_regclass('llm_usage') IS NOT NULL`).Scan(&hasLLM); err != nil {
+		return m, fmt.Errorf("llm_usage presence: %w", err)
+	}
+	if hasLLM {
+		var cost float64
+		if err := tx.QueryRowContext(ctx, `
+SELECT count(*), COALESCE(SUM(cost_usd),0)::float8, COALESCE(SUM(input_tokens),0)::bigint, COALESCE(SUM(output_tokens),0)::bigint
+FROM llm_usage WHERE ts >= $1 AND ts < $2`, from, to).
+			Scan(&m.LLMCalls, &cost, &m.LLMInputTokens, &m.LLMOutputTokens); err != nil {
+			return m, fmt.Errorf("llm usage metrics: %w", err)
+		}
+		m.LLMCostUSD = roundTo(cost, 6)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return m, err
+	}
+	return m, nil
+}
+
+// InsertCapabilitySnapshot stores one computed snapshot. The metrics JSON is
+// the marshaled CapabilityMetrics; callers should pass the value returned by
+// ComputeCapabilitySnapshot so the stored metrics match the window.
+func (d *DB) InsertCapabilitySnapshot(ctx context.Context, windowStart, windowEnd time.Time, generatedBy string, m CapabilityMetrics) (int64, error) {
+	if d == nil {
+		return 0, fmt.Errorf("no database")
+	}
+	if !windowEnd.After(windowStart) {
+		return 0, fmt.Errorf("snapshot window must end after it starts")
+	}
+	generatedBy = strings.TrimSpace(generatedBy)
+	if utf8.RuneCountInString(generatedBy) > candidateActorMax {
+		return 0, fmt.Errorf("generated_by must be at most %d characters", candidateActorMax)
+	}
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return 0, fmt.Errorf("marshal capability metrics: %w", err)
+	}
+	var id int64
+	if err := d.QueryRowContext(ctx, `
+INSERT INTO rsi_capability_snapshots(window_start, window_end, generated_by, metrics)
+VALUES($1,$2,$3,$4) RETURNING id`, windowStart.UTC(), windowEnd.UTC(), generatedBy, string(raw)).Scan(&id); err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
+// ListCapabilitySnapshots returns snapshots newest first. limit is clamped to
+// 1..100 (default 10).
+func (d *DB) ListCapabilitySnapshots(ctx context.Context, limit int) ([]CapabilitySnapshot, error) {
+	if d == nil {
+		return nil, fmt.Errorf("no database")
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT id, window_start, window_end, generated_by, metrics, created_at
+FROM rsi_capability_snapshots ORDER BY created_at DESC, id DESC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CapabilitySnapshot{}
+	for rows.Next() {
+		var s CapabilitySnapshot
+		var metrics []byte
+		if err := rows.Scan(&s.ID, &s.WindowStart, &s.WindowEnd, &s.GeneratedBy, &metrics, &s.CreatedAt); err != nil {
+			return nil, err
+		}
+		s.Metrics = json.RawMessage(metrics)
+		out = append(out, s)
+	}
+	return out, rows.Err()
 }
