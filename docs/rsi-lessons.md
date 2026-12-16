@@ -69,8 +69,12 @@ improver) comes from the awesome-rsi list (lobehub). See *Credits* below.
 
 ### Modes
 
-`OBSIDRA_RSI_LESSONS` is read when a task's agent bundle is built
-(`server/lessons.go: rsiLessonsMode`):
+Resolution order (`server/lessons.go: rsiLessonsMode`):
+
+1. `OBSIDRA_RSI_LESSONS` env var when non-empty (deploy-time pinning), else
+2. the persisted `settings` row `rsi_lessons_mode` (operator toggle, no
+   container recreate; read at task-bundle build), else
+3. `off`.
 
 | value | behavior |
 |---|---|
@@ -82,6 +86,31 @@ The block is code-owned: it is appended after the rendered prompt
 (`SetLessonsBlock` on planner/worker), so editing the agent prompt in the UI
 cannot remove it. Changing the flag affects new tasks (or tasks whose agent
 bundle is invalidated), not a restart.
+
+**Live status (2026-12-16 evening):** after Loop-B retrieval was improved
+(below) and the 35 legacy Dreamer meta lessons ("task records are incomplete…")
+were retired + their evidence withdrawn, `rsi_lessons_mode` was set to
+`inject` on the panel. New lessons accrue from finding disposition transitions
+and are selected by relevance/scope; set the setting to `shadow` or `off` to
+pause injection without a redeploy.
+
+### Selection
+
+`TaskLessons` applies the company/category scope filter and then ranks
+contextually against the task's `name`/`description`/`goal`:
+
+- **Relevance:** shared cue tokens weigh 3, action tokens 1, an exact cue
+  phrase +5. When the task has context text, zero-relevance lessons are not
+  selected at all.
+- **Conflict suppression:** a positive and a negative lesson with the same cue
+  in the same company scope are never co-injected; the side with stronger live
+  evidence wins (support, then recency, negative on a tie).
+- **Tie-breaks:** scope match (company, then category), kind
+  (positive > negative > caution), support, fewer prior uses read back from
+  `rsi_lesson_usage`, recency (`updated_at`), then id.
+
+Only rendered lessons (those fitting the character budget) are logged as
+usage.
 
 ### Admission gate
 

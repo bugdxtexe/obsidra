@@ -392,4 +392,23 @@ deleted afterward (`candidates_left=0`). CI run `49782517763` for `f88402d`:
 `traffic-windows` job failure (pre-existing `wal_space.go` syscall.Statfs_t)
 is fixed in `0d79a05`.
 
-Next slices S2–S5 and the boundary hardening items in §4/G8–G9 remain.
+#### Follow-up wave (2026-12-16 evening)
+
+| Change | Commit | What landed |
+|---|---|---|
+| Loop-B triage + deletion sync | `e927b18` | `SetFindingTriageWithEvidence` syncs lessons in-tx; `DeleteFinding`/`DeleteFindingsByTask` withdraw evidence and retire empty lessons |
+| Remaining delete sweep | `e5a4953` | `CancelIntent`, `DeleteTaskCascadePrepared`, `CompleteTaskArchivePrepared` withdraw evidence before deleting findings |
+| Loop B retrieval + mode | `a088be8` | contextual relevance, conflict suppression, usage-feedback read-back, recency tie-breaks; `rsi_lessons_mode` DB setting (env still wins). Live: 35 legacy Dreamer meta lessons retired/withdrawn; mode set to `inject` |
+| P0.4 capability proof gate | `1a6bf77` | auto-mint of verified capabilities now requires a deliverable finding carrying proof refs (traffic snapshots / artifact receipts); facts and unreferenced findings mint nothing |
+| Cold review fail-closed (G9) | `2ac4b80` | unreadable/unavailable review or any missing required role vetoes acceptance instead of failing open; tests stubbed where acceptance mechanics are under test |
+| S2 benchmark gate | `1ee3c41` | `POST /api/rsi/candidates/{id}/benchmark`; shadow/promotion require recorded benchmark refs (`ErrBenchmarkEvidenceRequired` → 400); promoted rows immutable for refs |
+
+Remaining after this wave: **S3** shadow strategy evaluation (versioned
+prompt/skill artifacts, offline comparison, rollback automation), **S4** memory
+correctness (fact supersession/expiry, Dreamer inferred-write/supersedes edges,
+KB usage/retirement, legislation dismiss/expiry/rollback), **S5** experiment
+value (EV rescore, VOI, budget enforcement, falsifier fields), edge-layer
+classifier/behavior model, unified risk taxonomy, continuous critic with
+overturn authority, retester downgrade, RSI UI/scheduling, and a **S2 follow-up**
+that validates `benchmark_refs` against actual evaluator/bench report artifacts
+(today the gate checks presence, not the content of those refs).
