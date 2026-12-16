@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 // T130 sentinel sweep across the new operator read surfaces: a synthetic secret
@@ -81,10 +82,10 @@ func TestSentinelSecretAbsentFromRSIReadSurfaces(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		_, _ = pg.ExecContext(context.Background(), `DELETE FROM rsi_shadow_evaluations WHERE candidate_id=$1`, candID)
-		_, _ = pg.ExecContext(context.Background(), `DELETE FROM rsi_benchmark_runs WHERE candidate_id=$1`, candID)
-		_, _ = pg.ExecContext(context.Background(), `DELETE FROM rsi_strategy_candidates WHERE id=$1`, candID)
+		// rsi_benchmark_runs is append-only by trigger, so the run and candidate
+		// rows are intentionally left in place; unique keys keep repeat runs clean.
 	})
-	const runKey = "sentinel-bench-run-1"
+	runKey := fmt.Sprintf("sentinel-bench-%d", time.Now().UnixNano())
 	const digest = "0000000000000000000000000000000000000000000000000000000000000000"
 	if _, err := pg.ExecContext(context.Background(), `INSERT INTO rsi_benchmark_runs(run_key,target,subject_kind,candidate_id,subject_version,subject_sha256,evaluator,suite_key,suite_version,fixture_version,baseline_version,metrics,result_summary,verdict,status,artifact_ref,artifact_sha256,completed_at,created_by)
 VALUES($1,'tool-guidance:sentinel','candidate',$2,'v1',$3,'fixture-runner/1','rsi-fixture-suite','1.0','fx-1.0','builtin','{"acceptance_rate":0.9}'::jsonb,'fixture summary','improved','completed','artifact://fixture/sentinel-report',$3,now(),'test')`, runKey, candID, digest); err != nil {
