@@ -903,6 +903,36 @@ func (s *Server) invalidateTaskAgents() {
 	s.taskAgentMu.Unlock()
 }
 
+// workerVisibleSkills resolves the skill directories enabled for the worker
+// agent so auto-routing cannot inject skills the operator disabled. It is read
+// per run by the worker's prompt build, so visibility toggles apply without
+// rebuilding cached task agents. A lookup/read failure returns nil, which keeps
+// the router's legacy unrestricted behavior rather than silently starving every
+// worker prompt.
+func (s *Server) workerVisibleSkills() map[string]bool {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	a, err := s.m.pg.GetAgentByKey("worker")
+	if err != nil {
+		log.Printf("[skills] worker visibility agent lookup failed: %v", err)
+		return nil
+	}
+	if a == nil {
+		return nil
+	}
+	names, err := s.m.pg.AgentSkillNames(a.ID)
+	if err != nil {
+		log.Printf("[skills] worker visibility load failed: %v", err)
+		return nil
+	}
+	visible := make(map[string]bool, len(names))
+	for _, n := range names {
+		visible[n] = true
+	}
+	return visible
+}
+
 // agentsForTask returns the cached agent bundle for a task, building it on first
 // use. The build is expensive (it dials the jump host, resolves the egress pool,
 // reads settings and wires MCP tools), so it must not run under a lock shared by
@@ -1001,6 +1031,7 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 		log.Printf("[policy] task %s: program-required User-Agent suffix %s applied to all agents", t.ID, uaSuffix)
 	}
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
+	wk.SetVisibleSkillsResolver(s.workerVisibleSkills)
 	wk.SetVisionAnalyzer(visionAnalyze)
 	wk.SetOOB(s.oobCollaborator())                                                  // oob_create/oob_hits: prove a blind class by the target calling back
 	wk.SetHuntMemory(s.huntMemory())                                                // hunt_memory: what earlier tasks learned about these hosts

@@ -39,7 +39,7 @@ func TestSkillRouterMatchesRealSkillsOnDisk(t *testing.T) {
 			"summary": tc.summary,
 			"ev":      map[string]any{"class": tc.class},
 		})
-		block := routeWorkerSkillsBlock(&db.Node{Payload: payload})
+		block := routeWorkerSkillsBlock(&db.Node{Payload: payload}, nil)
 		if !strings.Contains(block, "[Skill: "+tc.want+"]") {
 			t.Fatalf("routeWorkerSkillsBlock did not load real SKILL.md for %q (got len=%d)", tc.want, len(block))
 		}

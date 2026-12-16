@@ -93,6 +93,10 @@ type Worker struct {
 	learningStore    TargetLearningStore
 	exchangeVerifier ExchangeVerifier
 	lessonsBlock     string // code-owned RSI lesson block; empty = off
+	// visibleSkillsFn resolves the skill directories this worker may auto-route
+	// from; nil = unrestricted (legacy). Read per run so visibility toggles take
+	// effect without rebuilding cached task agents.
+	visibleSkillsFn func() map[string]bool
 	// injectConstraints resolves whether this task's operation constraints get
 	// injected into the worker system prompt. Read per run so the settings toggle
 	// takes effect without rebuilding the agent. nil = inject (default).
@@ -299,6 +303,38 @@ const settleWrapUpPrompt = "You are about to be terminated because the budget ra
 
 // SetLessonsBlock attaches the code-owned RSI lesson block to the worker system prompt.
 func (w *Worker) SetLessonsBlock(block string) { w.lessonsBlock = block }
+
+// SetVisibleSkills pins the skill directories this worker may auto-route from.
+// nil restores the legacy unrestricted route; an empty slice enables none.
+func (w *Worker) SetVisibleSkills(names []string) {
+	if names == nil {
+		w.SetVisibleSkillsResolver(nil)
+		return
+	}
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	w.SetVisibleSkillsResolver(func() map[string]bool { return m })
+}
+
+// SetVisibleSkillsResolver reads the allowed skill directories at prompt-build
+// time so operator visibility changes apply to already-cached task agents.
+func (w *Worker) SetVisibleSkillsResolver(fn func() map[string]bool) {
+	w.cfgMu.Lock()
+	w.visibleSkillsFn = fn
+	w.cfgMu.Unlock()
+}
+
+func (w *Worker) currentVisibleSkills() map[string]bool {
+	w.cfgMu.RLock()
+	fn := w.visibleSkillsFn
+	w.cfgMu.RUnlock()
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
 
 func NewWorker(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int, extra ...actool.CoreTool) *Worker {
 	return &Worker{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, extraTools: extra}
@@ -740,7 +776,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// Intent block → auto-routed offensive skill digest → tier contract → intent-anchored asset block → startup instruction.
 	sysBody += renderIntentTask(intent)
-	sysBody += routeWorkerSkillsBlock(intent)
+	sysBody += routeWorkerSkillsBlock(intent, w.currentVisibleSkills())
 	sysBody += tierGuidanceBlock(tier)
 	if ts != nil {
 		if cpBlock := renderContinuationCheckpointBlockWithHandoff(ts, intent, w.workDir, taskID, runDir); cpBlock != "" {

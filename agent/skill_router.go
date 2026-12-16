@@ -317,10 +317,27 @@ func loadSkillDigest(root, slug string, maxChars int) string {
 // keeping the two-skill block bounded; the full playbook stays one Skill call away.
 const workerSkillDigestChars = 4000
 
+// filterVisibleSkills keeps only the skill directories the worker agent is
+// allowed to use. A nil map means visibility could not be loaded and preserves
+// the legacy unrestricted route; an empty non-nil map means nothing is enabled
+// and routes nothing.
+func filterVisibleSkills(slugs []string, visible map[string]bool) []string {
+	if visible == nil {
+		return slugs
+	}
+	out := make([]string, 0, len(slugs))
+	for _, slug := range slugs {
+		if visible[slug] {
+			out = append(out, slug)
+		}
+	}
+	return out
+}
+
 // routeWorkerSkillsBlock resolves the intent's class + text cues into auto-loaded
 // tactical skill digests from Obsidra's local skill catalog, plus concise chaining
 // discipline so workers systematically convert partial findings into Critical chains.
-func routeWorkerSkillsBlock(intent *db.Node) string {
+func routeWorkerSkillsBlock(intent *db.Node, visible map[string]bool) string {
 	if intent == nil {
 		return ""
 	}
@@ -332,6 +349,7 @@ func routeWorkerSkillsBlock(intent *db.Node) string {
 	}
 	_ = json.Unmarshal(intent.Payload, &payload)
 	slugs := SelectSkillsForIntent(payload.EV.Class, payload.Summary, 2)
+	slugs = filterVisibleSkills(slugs, visible)
 	root := currentSkillRoot()
 
 	var sb strings.Builder
