@@ -252,6 +252,9 @@ func ParseExperimentPayload(payload map[string]any) (exp *Experiment, present bo
 			if !ok || n < 0 {
 				return nil, true, fmt.Errorf("%w: budget.max_tool_calls must be an integer >= 0", ErrExperimentInvalid)
 			}
+			if n > 0 {
+				return nil, true, fmt.Errorf("%w: budget.max_tool_calls is not yet enforced; omit it or set 0", ErrExperimentInvalid)
+			}
 			exp.Budget.MaxToolCalls = n
 		}
 	}
@@ -288,16 +291,23 @@ func ValidateExperiment(exp *Experiment, required, alternativesExist bool) error
 			return fmt.Errorf("%w: falsifiers must be non-empty and <=%d characters", ErrExperimentInvalid, experimentFalsifierMax)
 		}
 	}
-	if exp.CompetingHypothesisIDs == nil && alternativesExist {
-		return fmt.Errorf("%w: competing_hypothesis_ids is required when alternatives exist", ErrExperimentInvalid)
+	// F3 (slice-4 review): an empty array cannot satisfy "alternatives exist";
+	// duplicate ids are rejected so the same id cannot inflate distinguishing power.
+	if alternativesExist && len(exp.CompetingHypothesisIDs) == 0 {
+		return fmt.Errorf("%w: competing_hypothesis_ids must be non-empty when alternatives exist", ErrExperimentInvalid)
 	}
 	if len(exp.CompetingHypothesisIDs) > experimentHypothesesMax {
 		return fmt.Errorf("%w: at most %d competing_hypothesis_ids", ErrExperimentInvalid, experimentHypothesesMax)
 	}
+	seenComp := map[int64]bool{}
 	for _, id := range exp.CompetingHypothesisIDs {
 		if id <= 0 {
 			return fmt.Errorf("%w: competing_hypothesis_ids must be positive", ErrExperimentInvalid)
 		}
+		if seenComp[id] {
+			return fmt.Errorf("%w: duplicate competing_hypothesis_ids entry %d", ErrExperimentInvalid, id)
+		}
+		seenComp[id] = true
 	}
 	return nil
 }
@@ -488,7 +498,10 @@ WHERE n.id=$1 AND n.kind='intent'`, intentID).Scan(&taskID, &rawPayload, &evScor
 		cost = *actualCostUSD
 	} else {
 		_ = d.QueryRowContext(ctx, `SELECT COALESCE(SUM(amount),0) FROM budget_reservations WHERE intent_id=$1 AND kind='cost_usd' AND state='consumed'`, intentID).Scan(&cost)
-		if cost == 0 && exp != nil {
+		// F5 (slice-4 review): only a successful/done experiment may report the
+		// pre-run estimate as actual cost when no consumed settlement exists;
+		// released/blocked runs cost 0.
+		if cost == 0 && exp != nil && actualSuccess == 1 {
 			cost = exp.CostEstimateUSD
 		}
 	}
@@ -649,11 +662,10 @@ func experimentIntentViewFromRow(ctx context.Context, d *DB, intentID, taskID, e
 	if s, ok := m["summary"].(string); ok {
 		v.Summary = s
 	}
-	if b, ok := m["legacy_unstructured"].(bool); ok {
-		v.LegacyUnstructured = b
-	}
+	v.LegacyUnstructured = true
 	if exp, present, err := ParseExperimentPayload(m); err == nil && present {
 		v.Experiment = exp
+		v.LegacyUnstructured = false
 	}
 	if ev, ok := m["ev"].(map[string]any); ok {
 		v.EV = ev
@@ -664,9 +676,14 @@ func experimentIntentViewFromRow(ctx context.Context, d *DB, intentID, taskID, e
 	return v, nil
 }
 
-// ListExperimentIntents lists structured and legacy-flagged experiment intents
-// for a task (or all tasks when taskID=0), newest first.
+// ListExperimentIntents lists experiment intents newest first.
 func (d *DB) ListExperimentIntents(ctx context.Context, taskID int64, limit int, beforeID int64) ([]ExperimentIntentView, bool, error) {
+	return d.ListExperimentIntentsByStatus(ctx, taskID, "", limit, beforeID)
+}
+
+// ListExperimentIntentsByStatus applies the outcomes status filter (pending|
+// settled) before LIMIT so pagination/cursors are correct (F8 slice-4 review).
+func (d *DB) ListExperimentIntentsByStatus(ctx context.Context, taskID int64, status string, limit int, beforeID int64) ([]ExperimentIntentView, bool, error) {
 	if d == nil {
 		return nil, false, fmt.Errorf("no database")
 	}
@@ -679,7 +696,9 @@ func (d *DB) ListExperimentIntents(ctx context.Context, taskID int64, limit int,
 	if limit > 200 {
 		limit = 200
 	}
-	where := []string{"n.kind='intent'", "(n.payload ? 'experiment' OR n.payload->>'legacy_unstructured'='true')"}
+	// F4: every intent is listed; those without an experiment object (including
+	// pre-v66 rows written before legacy_unstructured existed) are flagged legacy.
+	where := []string{"n.kind='intent'"}
 	args := []any{}
 	if taskID > 0 {
 		args = append(args, taskID)
@@ -688,6 +707,18 @@ func (d *DB) ListExperimentIntents(ctx context.Context, taskID int64, limit int,
 	if beforeID > 0 {
 		args = append(args, beforeID)
 		where = append(where, fmt.Sprintf("n.id < $%d", len(args)))
+	}
+	// F8: status filter in SQL before LIMIT.
+	status = strings.ToLower(strings.TrimSpace(status))
+	if status != "" {
+		if status != "pending" && status != "settled" {
+			return nil, false, fmt.Errorf("%w: status must be pending or settled", ErrExperimentInvalid)
+		}
+		if status == "settled" {
+			where = append(where, `EXISTS (SELECT 1 FROM rsi_experiment_outcomes o WHERE o.intent_id=n.id)`)
+		} else {
+			where = append(where, `NOT EXISTS (SELECT 1 FROM rsi_experiment_outcomes o WHERE o.intent_id=n.id)`)
+		}
 	}
 	args = append(args, limit+1)
 	rows, err := d.QueryContext(ctx, fmt.Sprintf(`

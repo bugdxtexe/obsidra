@@ -191,7 +191,13 @@ func (v *IntentValue) applyVOI(voi *VOIInput) {
 		cost = 1
 	}
 	raw := value * unc * dpRaw / cost
+	if math.IsNaN(raw) || math.IsInf(raw, 0) || raw < 0 {
+		raw = 0
+	}
 	v.VOIScore = math.Round(raw*100) / 100
+	if math.IsNaN(v.Score) || math.IsInf(v.Score, 0) {
+		v.Score = 0
+	}
 	v.TotalScore = math.Round((v.Score+v.VOIScore)*100) / 100
 	if v.VOIScore > 0 {
 		v.Basis = append(v.Basis, fmt.Sprintf("VOI: value %.2f x uncertainty %.2f x distinguishing_power %.4f / cost %.2f = %.2f", value, unc, dpRaw, cost, v.VOIScore))

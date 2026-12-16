@@ -26,8 +26,8 @@ var (
 	pngMagicBytes       = []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}
 	pngCRLFCorruptMagic = []byte{0x89, 'P', 'N', 'G', '\r', '\r', '\n', 0x1a, '\r', '\n'}
 	mobileSerialRe      = regexp.MustCompile(`^[A-Za-z0-9.:_-]{2,80}$`)
-	wmSizeRe        = regexp.MustCompile(`(\d+)x(\d+)`)
-	allowedKeycodes = map[string]string{
+	wmSizeRe            = regexp.MustCompile(`(\d+)x(\d+)`)
+	allowedKeycodes     = map[string]string{
 		"back":    "4",
 		"home":    "3",
 		"recents": "187",
@@ -49,11 +49,11 @@ type mobileStreamHub struct {
 }
 
 type mobileFrame struct {
-	JPEG      []byte
-	PNG       []byte
-	Hash      [32]byte
-	Width     int
-	Height    int
+	JPEG       []byte
+	PNG        []byte
+	Hash       [32]byte
+	Width      int
+	Height     int
 	CapturedAt time.Time
 }
 

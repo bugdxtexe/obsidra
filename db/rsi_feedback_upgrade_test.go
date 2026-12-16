@@ -36,7 +36,7 @@ func TestRSIFeedbackUpgradeCompatV67(t *testing.T) {
 	}
 	// Existing lesson readable with aggregates and additive retirement fields.
 	l, err := d.GetLesson(ctx, lessonID)
-	if err != nil || l.ID != lessonID || l.Status != "candidate" || l.RetiredReason != "" || l.UsedCount != 1 {
+	if err != nil || l.ID != lessonID || l.Status != "candidate" || l.RetiredReason != "" || l.UsedCount != 0 {
 		t.Fatalf("legacy lesson = %+v err=%v", l, err)
 	}
 	// Pre-existing skill_usage rows readable and decision_id null.

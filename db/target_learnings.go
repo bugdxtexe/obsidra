@@ -193,7 +193,9 @@ func (d *DB) AdmitTargetLearning(ctx context.Context, l TargetLearning) (TargetL
 	// company for provenance/backfill parity, never widening selection.
 	var taskCompany sql.NullInt64
 	if l.ScopeKind == LearningScopeTask {
-		_ = d.QueryRowContext(ctx, `SELECT company_id FROM tasks WHERE id=$1`, l.TaskID).Scan(&taskCompany)
+		// F4: company provenance comes from task_scope (tasks.company_id is legacy
+		// and unpopulated for real tasks); selection below uses task_scope too.
+		_ = d.QueryRowContext(ctx, `SELECT company_id FROM task_scope WHERE task_id=$1 AND kind='company' AND company_id IS NOT NULL ORDER BY id LIMIT 1`, l.TaskID).Scan(&taskCompany)
 		if taskCompany.Valid {
 			l.CompanyID = taskCompany.Int64
 		}
@@ -219,11 +221,14 @@ SELECT id, task_id, host, kind, line, evidence_exchange_id, control_exchange_id,
 FROM target_learnings l
 WHERE status = 'active' AND (
     (scope_kind = 'task' AND task_id = $1)
-    OR (scope_kind = 'company' AND company_id IS NOT NULL AND company_id = (SELECT company_id FROM tasks WHERE id=$1))
+    OR (scope_kind = 'company' AND company_id IS NOT NULL AND company_id IN (
+        SELECT company_id FROM task_scope WHERE task_id=$1 AND kind='company' AND company_id IS NOT NULL))
     OR (scope_kind = 'program' AND program_id IS NOT NULL AND program_id IN (
-        SELECT id FROM bounty_programs WHERE company_id = (SELECT company_id FROM tasks WHERE id=$1)
+        SELECT id FROM bounty_programs WHERE company_id IN (
+            SELECT company_id FROM task_scope WHERE task_id=$1 AND kind='company' AND company_id IS NOT NULL)
         UNION
-        SELECT program_id FROM company_programs WHERE company_id = (SELECT company_id FROM tasks WHERE id=$1)
+        SELECT cp.program_id FROM company_programs cp WHERE cp.company_id IN (
+            SELECT company_id FROM task_scope WHERE task_id=$1 AND kind='company' AND company_id IS NOT NULL)
     ))
 )`
 	args := []any{taskID}

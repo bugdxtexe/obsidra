@@ -2833,6 +2833,12 @@ func (t *ToolSet) recordOneFactResult(it factItem, defaultIntent int64) (db.Fact
 		if conf == "" {
 			conf = db.FactConfidenceObserved
 		}
+		// F3 (slice-3 review): agents may record observed/inferred facts only.
+		// "verified" is reserved for operator/evidence-gated writes and cannot be
+		// minted through record_fact.
+		if strings.EqualFold(conf, db.FactConfidenceVerified) {
+			return res, fmt.Errorf("confidence \"verified\" is reserved for operator/evidence-gated writes; agents may record observed or inferred facts")
+		}
 		var err error
 		res, err = t.ts.DB().RecordFactMemory(context.Background(), db.FactMemoryInput{
 			ExplorationID: t.ts.ID(), Summary: it.Summary, Detail: it.Detail, Evidence: strings.TrimSpace(it.Evidence),
@@ -2894,7 +2900,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			"intent_id":     idp("intent id that produced this fact (the intent you claimed; the default for all entries in a batch)"),
 			"detail":        str("Related details of this fact: write all the observations of this exploration here"),
 			"evidence":      str("[One line of] key evidence: the command + the one or two output lines that best prove the conclusion. Keep it brief; do not paste large output (details belong in detail)."),
-			"confidence":    str("observed (seen directly in the output) | inferred (inferred from symptoms) | verified. Negative conclusions must be labeled honestly."),
+			"confidence":    str("observed (seen directly in the output) | inferred (inferred from symptoms). Verified is reserved for operator/evidence-gated writes and is refused here. Negative conclusions must be labeled honestly."),
 			"asset_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Related asset ids (optional, 0/1/several): which assets this fact involves"},
 			"claim_key":     str("optional normalized claim key for dedupe/supersession (defaults to the normalized summary)"),
 			"supersedes":    idp("optional prior fact id this fact supersedes (inferred writes never override observed/verified evidence; they record a conflict instead)"),

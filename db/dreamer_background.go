@@ -238,6 +238,7 @@ func insertDreamerWritebacks(ctx context.Context, tx *sql.Tx, expID int64, write
 			payload = map[string]any{}
 		}
 		var supersede []int64
+		var observedConflicts []int64
 		claim := ""
 		if wb.Kind == KindFact {
 			if s, ok := payload["summary"].(string); ok && strings.TrimSpace(s) != "" {
@@ -249,6 +250,34 @@ func insertDreamerWritebacks(ctx context.Context, tx *sql.Tx, expID int64, write
 						continue
 					}
 					payload["claim_key"] = claim
+					// Observed/verified facts with the same claim are never
+					// superseded; record a conflict edge instead (F9).
+					orows, oerr := tx.QueryContext(ctx, `
+SELECT id FROM exploration_nodes n
+WHERE n.exploration_id=$1 AND n.kind='fact' AND n.state <> 'origin'
+  AND COALESCE(n.payload->>'claim_key','')=$2
+  AND COALESCE(n.payload->>'superseded_by','')=''
+  AND COALESCE(n.payload->>'retracted','false')<>'true'
+  AND COALESCE(n.payload->>'confidence','inferred') IN ('observed','verified')
+ORDER BY n.id DESC LIMIT 4`, expID, claim)
+					if oerr != nil {
+						return oerr
+					}
+					for orows.Next() {
+						var id int64
+						if err := orows.Scan(&id); err != nil {
+							orows.Close()
+							return err
+						}
+						observedConflicts = append(observedConflicts, id)
+					}
+					orows.Close()
+					if err := orows.Err(); err != nil {
+						return err
+					}
+					if len(observedConflicts) > 0 {
+						payload["conflicts_with"] = observedConflicts
+					}
 					// Only supersede inferred/unknown current facts; observed/verified
 					// evidence is never overridden by Dreamer writebacks.
 					rows, qerr := tx.QueryContext(ctx, `
@@ -291,6 +320,19 @@ VALUES($1,$2,$3,$4,$5,'dreamer') RETURNING id`, expID, wb.Kind, string(raw), pri
 			return err
 		}
 		recordIDs[i] = node
+		if wb.Kind == KindFact && len(observedConflicts) > 0 {
+			for _, oldID := range observedConflicts {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id)
+VALUES($1,$2,$3,$4) ON CONFLICT (exploration_id,src_id,rel,dst_id) DO NOTHING`, expID, node, EdgeRelContradicts, oldID); err != nil {
+					return err
+				}
+				if err := annotateFactPayloadTx(ctx, tx, oldID, map[string]any{
+					"contradicted_by": appendUniqueInt64(existingPayloadField(ctx, tx, oldID, "contradicted_by"), node),
+				}); err != nil {
+					return err
+				}
+			}
+		}
 		if wb.Kind == KindFact && len(supersede) > 0 {
 			now := time.Now().UTC()
 			for _, oldID := range supersede {
@@ -305,39 +347,10 @@ VALUES($1,$2,'supersedes',$3) ON CONFLICT (exploration_id,src_id,rel,dst_id) DO 
 				}
 			}
 		}
-		if wb.Kind == KindFact {
-			// Relation writebacks carry from/to facts: record the typed edge
-			// rather than dropping the proposed relation (derive/supersede/
-			// contradict). Observed/verified targets are never annotated.
-			from := payloadInt64(payload, "from_fact_id")
-			to := payloadInt64(payload, "to_fact_id")
-			if from > 0 && to > 0 && from != to {
-				rel := strings.ToLower(strings.TrimSpace(fmt.Sprint(payload["relation"])))
-				edgeRel := ""
-				switch rel {
-				case "supersedes":
-					edgeRel = EdgeRelSupersedes
-				case "contradicts":
-					edgeRel = EdgeRelContradicts
-				case "supports", "duplicates", "derived_from":
-					edgeRel = EdgeRelDerivedFrom
-				}
-				if edgeRel != "" {
-					if _, err := tx.ExecContext(ctx, `INSERT INTO exploration_edges(exploration_id,src_id,rel,dst_id)
-VALUES($1,$2,$3,$4) ON CONFLICT (exploration_id,src_id,rel,dst_id) DO NOTHING`, expID, from, edgeRel, to); err != nil {
-						return err
-					}
-					if edgeRel == EdgeRelSupersedes {
-						// Never supersede observed/verified facts; annotate only inferred.
-						var toConf string
-						_ = tx.QueryRowContext(ctx, `SELECT COALESCE(payload->>'confidence','') FROM exploration_nodes WHERE id=$1`, to).Scan(&toConf)
-						if factConfidenceRank(toConf) < factConfidenceRank(FactConfidenceObserved) {
-							_ = annotateFactPayloadTx(ctx, tx, to, map[string]any{"superseded_by": from, "superseded_at": time.Now().UTC().Format(time.RFC3339)})
-						}
-					}
-				}
-			}
-		}
+		// F1 (slice-3 review): published relation writebacks never write edges
+		// directly. Relation effects go through applyRelationProposalTx, which
+		// validates current/non-retracted endpoints and confidence ranks; a
+		// relation payload carried on a fact writeback is ignored here.
 		if wb.Kind != KindIntent {
 			continue
 		}

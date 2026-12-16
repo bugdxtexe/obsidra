@@ -380,6 +380,11 @@ func (d *DB) RecordFactMemory(ctx context.Context, in FactMemoryInput) (FactMemo
 		return res, err
 	}
 	defer tx.Rollback() //nolint:errcheck
+	// F8: serialize same-claim fact writes per exploration so concurrent identical
+	// records cannot both pass the check-then-insert dedupe.
+	if _, lerr := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, fmt.Sprintf("factmem:%d:%s", in.ExplorationID, claim)); lerr != nil {
+		return res, lerr
+	}
 
 	// Candidate current facts for dedupe/supersession: explicit supersedes target
 	// plus current facts sharing the claim key (or near-duplicate).
@@ -468,12 +473,20 @@ ORDER BY id DESC LIMIT 40`, in.ExplorationID)
 	}
 
 	newRank := factConfidenceRank(conf)
+	nonOperatorWrite := in.Origin != "" && in.Origin != "operator" && in.Origin != "obsidra"
 	var supersede []int64
 	var conflicts []int64
 	var blocked []int64
 	for _, old := range candidates {
 		oldRank := factConfidenceRank(old.Conf)
 		if old.State == "origin" || old.Origin == "origin" {
+			continue
+		}
+		// F3 defense-in-depth: non-operator writers may never override a verified
+		// fact at equal rank (they cannot mint verified through agent paths anyway).
+		if nonOperatorWrite && newRank == factConfidenceRank(FactConfidenceVerified) && oldRank == factConfidenceRank(FactConfidenceVerified) {
+			conflicts = append(conflicts, old.ID)
+			blocked = append(blocked, old.ID)
 			continue
 		}
 		if in.SupersedesFactID > 0 && old.ID == in.SupersedesFactID && in.SupersedesReason == "" {
@@ -1395,34 +1408,67 @@ func memoryProposalSummary(p MemoryProposal) string {
 // rejectedProposalLikeTx checks whether an operator already rejected a fact
 // proposal for the same/near claim in this task; rejected proposals never
 // auto-reapply.
-func rejectedProposalLikeTx(ctx context.Context, tx *sql.Tx, taskID int64, claim string) (bool, error) {
-	if taskID <= 0 || claim == "" {
+func relationSuppressionKey(m map[string]any) string {
+	from := firstInt64(m, "from_fact_id")
+	to := firstInt64(m, "to_fact_id")
+	rel := strings.ToLower(strings.TrimSpace(firstString(m, "relation")))
+	if rel == "" {
+		rel = "derived_from"
+	}
+	if from <= 0 || to <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("relation|%s|%d|%d", rel, from, to)
+}
+
+// proposalSuppressionKey derives the stable suppression key for an auto-applicable
+// proposal (fact/advice claim or relation endpoints).
+func proposalSuppressionKey(kind string, m map[string]any) string {
+	if kind == MemoryProposalKindRelation {
+		return relationSuppressionKey(m)
+	}
+	if k, _ := m["claim_key"].(string); strings.TrimSpace(k) != "" {
+		return NormalizeClaimKey(k)
+	}
+	for _, f := range []string{"summary", "text"} {
+		if s, ok := m[f].(string); ok && strings.TrimSpace(s) != "" {
+			return NormalizeClaimKey(s)
+		}
+	}
+	return ""
+}
+
+func memoryProposalSuppressionKey(p MemoryProposal) string {
+	return proposalSuppressionKey(p.Kind, decodeFactPayload(p.Payload))
+}
+
+// rejectedProposalLikeTx checks whether an operator already rejected a
+// fact/relation/advice proposal with the same/near claim or relation endpoints
+// in this task; rejected proposals never auto-reapply (F2).
+func rejectedProposalLikeTx(ctx context.Context, tx *sql.Tx, taskID int64, key string) (bool, error) {
+	if taskID <= 0 || key == "" {
 		return false, nil
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT payload FROM rsi_memory_proposals
-WHERE task_id=$1 AND status='rejected' AND kind='fact' ORDER BY id DESC LIMIT 100`, taskID)
+	rows, err := tx.QueryContext(ctx, `SELECT kind, payload FROM rsi_memory_proposals
+WHERE task_id=$1 AND status='rejected' AND kind IN ('fact','relation','blindspot','caution') ORDER BY id DESC LIMIT 100`, taskID)
 	if err != nil {
 		return false, err
 	}
 	defer rows.Close()
 	for rows.Next() {
+		var kind string
 		var raw []byte
-		if err := rows.Scan(&raw); err != nil {
+		if err := rows.Scan(&kind, &raw); err != nil {
 			return false, err
 		}
-		m := decodeFactPayload(raw)
-		other := ""
-		if k, _ := m["claim_key"].(string); strings.TrimSpace(k) != "" {
-			other = NormalizeClaimKey(k)
-		} else {
-			for _, f := range []string{"summary", "text"} {
-				if s, ok := m[f].(string); ok && strings.TrimSpace(s) != "" {
-					other = NormalizeClaimKey(s)
-					break
-				}
-			}
+		other := proposalSuppressionKey(kind, decodeFactPayload(raw))
+		if other == "" {
+			continue
 		}
-		if ClaimKeysNearDuplicate(claim, other) {
+		if other == key {
+			return true, nil
+		}
+		if kind != MemoryProposalKindRelation && !strings.HasPrefix(key, "relation|") && !strings.HasPrefix(other, "relation|") && ClaimKeysNearDuplicate(other, key) {
 			return true, nil
 		}
 	}
@@ -1535,6 +1581,10 @@ func recordFactMemoryTx(ctx context.Context, tx *sql.Tx, in FactMemoryInput, aut
 	if claim == "" {
 		claim = NormalizeClaimKey(in.Summary)
 	}
+	// F8: serialize same-claim fact writes per exploration (outer tx).
+	if _, lerr := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, fmt.Sprintf("factmem:%d:%s", in.ExplorationID, claim)); lerr != nil {
+		return res, lerr
+	}
 	// Find current facts same claim / explicit supersedes target.
 	candidates := []currentFactRow{}
 	seen := map[int64]bool{}
@@ -1559,9 +1609,15 @@ func recordFactMemoryTx(ctx context.Context, tx *sql.Tx, in FactMemoryInput, aut
 		}
 	}
 	newRank := factConfidenceRank(conf)
+	nonOperatorWrite := in.Origin != "" && in.Origin != "operator" && in.Origin != "obsidra"
 	var supersede, conflicts, blocked []int64
 	for _, old := range candidates {
 		oldRank := factConfidenceRank(old.Conf)
+		if nonOperatorWrite && newRank == factConfidenceRank(FactConfidenceVerified) && oldRank == factConfidenceRank(FactConfidenceVerified) {
+			conflicts = append(conflicts, old.ID)
+			blocked = append(blocked, old.ID)
+			continue
+		}
 		if newRank < oldRank {
 			conflicts = append(conflicts, old.ID)
 			blocked = append(blocked, old.ID)
@@ -1661,12 +1717,32 @@ func applyRelationProposalTx(ctx context.Context, tx *sql.Tx, p MemoryProposal, 
 	if fromRow == nil || toRow == nil {
 		return 0, 0, fmt.Errorf("%w: relation endpoints must be facts in the same exploration", ErrMemoryProposalInvalid)
 	}
+	// F1: relation endpoints must be current/non-retracted; stale (superseded or
+	// retracted) facts cannot be sources/targets of new relation effects.
+	stale := func(row *currentFactRow) bool {
+		if row == nil {
+			return true
+		}
+		if factSupersededBy(row.Payload) != 0 {
+			return true
+		}
+		if r, _ := row.Payload["retracted"].(bool); r {
+			return true
+		}
+		return false
+	}
+	if stale(fromRow) || stale(toRow) {
+		return 0, 0, fmt.Errorf("%w: relation endpoints must be current non-retracted facts", ErrMemoryProposalInvalid)
+	}
 	rel, _ := m["relation"].(string)
 	var edgeRel string
 	switch strings.ToLower(strings.TrimSpace(rel)) {
 	case "supersedes":
 		if factConfidenceRank(toRow.Conf) >= factConfidenceRank(FactConfidenceObserved) {
 			return 0, 0, fmt.Errorf("%w: cannot supersede observed/verified fact %d", ErrFactSupersedeForbidden, to)
+		}
+		if factConfidenceRank(fromRow.Conf) < factConfidenceRank(toRow.Conf) {
+			return 0, 0, fmt.Errorf("%w: source rank must be >= target rank for supersedes", ErrFactSupersedeForbidden)
 		}
 		edgeRel = EdgeRelSupersedes
 	case "contradicts":
@@ -1838,22 +1914,12 @@ reviewed_by=$6, reviewed_at=$7, review_reason=$8 WHERE id=$1`,
 			return MemoryProposal{}, ErrInvalidMemoryProposalTransition
 		}
 		if p.Status == MemoryProposalStatusApplied {
-			// Retract the applied inferred fact/annotation without deleting history.
-			if p.AppliedFactNodeID != nil && p.Kind == MemoryProposalKindFact {
-				fact, ferr := getFactRowTx(ctx, tx, p.ExplorationID, *p.AppliedFactNodeID)
-				if ferr != nil {
-					return MemoryProposal{}, ferr
-				}
-				if fact != nil {
-					if factConfidenceRank(fact.Conf) >= factConfidenceRank(FactConfidenceObserved) {
-						return MemoryProposal{}, fmt.Errorf("%w: applied fact %d is %s and cannot be retracted by proposal rejection", ErrFactSupersedeForbidden, fact.ID, fact.Conf)
-					}
-					if err := annotateFactPayloadTx(ctx, tx, fact.ID, map[string]any{
-						"retracted": true, "retracted_by_proposal": id, "retracted_at": now.Format(time.RFC3339), "retracted_reason": reason,
-					}); err != nil {
-						return MemoryProposal{}, err
-					}
-				}
+			// Reverse every graph effect of the applied proposal (F2): retract the
+			// applied fact/writeback node, restore facts it superseded, remove
+			// contradiction annotations and relation edges. History is retained;
+			// observed/verified facts are never retracted by rejection.
+			if err := retractAppliedProposalEffectsTx(ctx, tx, p, id, reason, now); err != nil {
+				return MemoryProposal{}, err
 			}
 		}
 		updated, uerr := updateProposal(MemoryProposalStatusRejected, p.AutoApplied, p.AppliedFactNodeID, p.SupersedesFactID, actor, reason)
@@ -1893,6 +1959,200 @@ reviewed_by=$6, reviewed_at=$7, review_reason=$8 WHERE id=$1`,
 	}
 }
 
+// clearFactPayloadKeysTx removes keys from a fact payload (used to restore
+// facts whose superseded_by/contradicted_by annotation is reversed on rejection).
+func clearFactPayloadKeysTx(ctx context.Context, tx *sql.Tx, nodeID int64, keys ...string) error {
+	var raw []byte
+	if err := tx.QueryRowContext(ctx, `SELECT payload FROM exploration_nodes WHERE id=$1 FOR UPDATE`, nodeID).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	m := map[string]any{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return err
+	}
+	for _, k := range keys {
+		delete(m, k)
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE exploration_nodes SET payload=$2 WHERE id=$1`, nodeID, string(out))
+	return err
+}
+
+func removeInt64FromPayloadTx(ctx context.Context, tx *sql.Tx, nodeID int64, key string, removeID int64) error {
+	var raw []byte
+	if err := tx.QueryRowContext(ctx, `SELECT payload FROM exploration_nodes WHERE id=$1 FOR UPDATE`, nodeID).Scan(&raw); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	m := map[string]any{}
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return err
+	}
+	cur, _ := m[key].([]any)
+	next := []any{}
+	for _, v := range cur {
+		switch x := v.(type) {
+		case float64:
+			if int64(x) != removeID {
+				next = append(next, x)
+			}
+		case int64:
+			if x != removeID {
+				next = append(next, float64(x))
+			}
+		}
+	}
+	if len(next) == 0 {
+		delete(m, key)
+	} else {
+		m[key] = next
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE exploration_nodes SET payload=$2 WHERE id=$1`, nodeID, string(out))
+	return err
+}
+
+// retractAppliedProposalEffectsTx reverses an applied proposal's graph effects
+// transactionally (F2): retract inferred applied fact/writeback nodes, restore
+// superseded predecessors, remove contradiction annotations and relation edges.
+func retractAppliedProposalEffectsTx(ctx context.Context, tx *sql.Tx, p MemoryProposal, proposalID int64, reason string, now time.Time) error {
+	m := decodeFactPayload(p.Payload)
+	if p.AppliedFactNodeID != nil && *p.AppliedFactNodeID > 0 {
+		appliedID := *p.AppliedFactNodeID
+		fact, ferr := getFactRowTx(ctx, tx, p.ExplorationID, appliedID)
+		if ferr != nil {
+			return ferr
+		}
+		if fact != nil {
+			if factConfidenceRank(fact.Conf) >= factConfidenceRank(FactConfidenceObserved) {
+				return fmt.Errorf("%w: applied fact %d is %s and cannot be retracted by proposal rejection", ErrFactSupersedeForbidden, fact.ID, fact.Conf)
+			}
+			rows, qerr := tx.QueryContext(ctx, `SELECT dst_id FROM exploration_edges WHERE exploration_id=$1 AND src_id=$2 AND rel=$3`, p.ExplorationID, appliedID, EdgeRelSupersedes)
+			if qerr != nil {
+				return qerr
+			}
+			var restored []int64
+			for rows.Next() {
+				var oldID int64
+				if err := rows.Scan(&oldID); err != nil {
+					rows.Close()
+					return err
+				}
+				restored = append(restored, oldID)
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			if p.SupersedesFactID != nil && *p.SupersedesFactID > 0 {
+				found := false
+				for _, rid := range restored {
+					if rid == *p.SupersedesFactID {
+						found = true
+					}
+				}
+				if !found {
+					restored = append(restored, *p.SupersedesFactID)
+				}
+			}
+			for _, oldID := range restored {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_edges WHERE exploration_id=$1 AND src_id=$2 AND rel=$3 AND dst_id=$4`, p.ExplorationID, appliedID, EdgeRelSupersedes, oldID); err != nil {
+					return err
+				}
+				oldFact, oerr := getFactRowTx(ctx, tx, p.ExplorationID, oldID)
+				if oerr != nil {
+					return oerr
+				}
+				if oldFact != nil && factSupersededBy(oldFact.Payload) == appliedID {
+					if err := clearFactPayloadKeysTx(ctx, tx, oldID, "superseded_by", "superseded_at", "supersedes_reason"); err != nil {
+						return err
+					}
+				}
+			}
+			crows, cerr := tx.QueryContext(ctx, `SELECT dst_id FROM exploration_edges WHERE exploration_id=$1 AND src_id=$2 AND rel=$3`, p.ExplorationID, appliedID, EdgeRelContradicts)
+			if cerr != nil {
+				return cerr
+			}
+			var contradicted []int64
+			for crows.Next() {
+				var oldID int64
+				if err := crows.Scan(&oldID); err != nil {
+					crows.Close()
+					return err
+				}
+				contradicted = append(contradicted, oldID)
+			}
+			crows.Close()
+			for _, oldID := range contradicted {
+				if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_edges WHERE exploration_id=$1 AND src_id=$2 AND rel=$3 AND dst_id=$4`, p.ExplorationID, appliedID, EdgeRelContradicts, oldID); err != nil {
+					return err
+				}
+				if err := removeInt64FromPayloadTx(ctx, tx, oldID, "contradicted_by", appliedID); err != nil {
+					return err
+				}
+			}
+			if err := annotateFactPayloadTx(ctx, tx, appliedID, map[string]any{
+				"retracted": true, "retracted_by_proposal": proposalID, "retracted_at": now.Format(time.RFC3339), "retracted_reason": reason,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	rel := strings.ToLower(strings.TrimSpace(firstString(m, "relation")))
+	from := firstInt64(m, "from_fact_id")
+	to := firstInt64(m, "to_fact_id")
+	if from > 0 && to > 0 && from != to && rel != "" {
+		edgeRel := ""
+		switch rel {
+		case "supersedes":
+			edgeRel = EdgeRelSupersedes
+		case "contradicts":
+			edgeRel = EdgeRelContradicts
+		case "supports", "duplicates", "derived_from":
+			edgeRel = EdgeRelDerivedFrom
+		}
+		if edgeRel != "" {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM exploration_edges WHERE exploration_id=$1 AND src_id=$2 AND rel=$3 AND dst_id=$4`, p.ExplorationID, from, edgeRel, to); err != nil {
+				return err
+			}
+			switch edgeRel {
+			case EdgeRelSupersedes:
+				toFact, terr := getFactRowTx(ctx, tx, p.ExplorationID, to)
+				if terr != nil {
+					return terr
+				}
+				if toFact != nil && factSupersededBy(toFact.Payload) == from {
+					if err := clearFactPayloadKeysTx(ctx, tx, to, "superseded_by", "superseded_at", "supersedes_reason"); err != nil {
+						return err
+					}
+				}
+				if err := removeInt64FromPayloadTx(ctx, tx, from, "supersedes", to); err != nil {
+					return err
+				}
+			case EdgeRelContradicts:
+				if err := removeInt64FromPayloadTx(ctx, tx, to, "contradicted_by", from); err != nil {
+					return err
+				}
+				if err := removeInt64FromPayloadTx(ctx, tx, from, "conflicts_with", to); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
 // autoApplyMemoryProposalTx auto-applies an eligible fact/relation proposal for
 // Dreamer "on" writebacks. Blindspot proposals are always queued (pending) so
 // operators see them; rejected same-claim fact proposals are never reapplied.
@@ -1900,16 +2160,13 @@ func autoApplyMemoryProposalTx(ctx context.Context, tx *sql.Tx, p MemoryProposal
 	now := time.Now().UTC()
 	switch p.Kind {
 	case MemoryProposalKindFact, MemoryProposalKindRelation:
-		claim := memoryProposalClaimKey(p)
-		if p.Kind == MemoryProposalKindFact {
-			rejected, err := rejectedProposalLikeTx(ctx, tx, p.TaskID, claim)
-			if err != nil {
-				return p, err
-			}
-			if rejected {
-				// Leave pending (never auto-reapply a rejected claim).
-				return p, nil
-			}
+		rejected, err := rejectedProposalLikeTx(ctx, tx, p.TaskID, memoryProposalSuppressionKey(p))
+		if err != nil {
+			return p, err
+		}
+		if rejected {
+			// Leave pending (never auto-reapply a rejected claim/relation).
+			return p, nil
 		}
 		var appliedFact, supersedes *int64
 		switch p.Kind {
@@ -2044,6 +2301,12 @@ func storeDreamerMemoryProposalsTx(ctx context.Context, tx *sql.Tx, taskID, expI
 			case MemoryProposalKindFact:
 				// Linked directly to the writeback fact node.
 			case MemoryProposalKindRelation:
+				if rejected, rerr := rejectedProposalLikeTx(ctx, tx, p.TaskID, memoryProposalSuppressionKey(p)); rerr != nil {
+					return rerr
+				} else if rejected {
+					// Rejected relations never re-apply in later batches.
+					continue
+				}
 				_, sup, aerr := applyRelationProposalTx(ctx, tx, p, "dreamer", "auto-applied by Dreamer (on mode)")
 				if aerr != nil {
 					// Unsupported/invalid relation stays pending for operator review.

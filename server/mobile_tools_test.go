@@ -13,10 +13,22 @@ func TestMobileToolsRegisteredWithValidSchemas(t *testing.T) {
 	s := &Server{}
 	for _, tool := range []struct {
 		name string
-		fn   func() interface{ Name() string; Description() string; InputSchema() map[string]any }
+		fn   func() interface {
+			Name() string
+			Description() string
+			InputSchema() map[string]any
+		}
 	}{
-		{mobilePipelineToolName, func() interface{ Name() string; Description() string; InputSchema() map[string]any } { return s.toolMobilePipeline() }},
-		{mobileDoctorToolName, func() interface{ Name() string; Description() string; InputSchema() map[string]any } { return s.toolMobileDoctor() }},
+		{mobilePipelineToolName, func() interface {
+			Name() string
+			Description() string
+			InputSchema() map[string]any
+		} { return s.toolMobilePipeline() }},
+		{mobileDoctorToolName, func() interface {
+			Name() string
+			Description() string
+			InputSchema() map[string]any
+		} { return s.toolMobileDoctor() }},
 	} {
 		got := tool.fn()
 		if got.Name() != tool.name {

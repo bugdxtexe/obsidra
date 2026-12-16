@@ -24,16 +24,19 @@ func (t *ToolSet) upsertHypothesis() actool.CoreTool {
 	return t.writeExpTool("upsert_hypothesis",
 		"Create, close, or reopen a planner hypothesis in the task's hypothesis ledger (shared with propose_hypothesis). Closing requires close_reason and marks the hypothesis's canonical route/input tested so variants stop being dispatched; declaring a route space exhausted requires a complete record_coverage discovery_artifact first. Reopening a closed hypothesis requires both new_evidence and reopen_reason.",
 		obj(map[string]any{
-			"id":             idp("optional: existing hypotheses.id to close/reopen"),
-			"hypothesis":     str("concise statement of the hypothesis (required when creating)"),
-			"vuln_class":     str("optional: normalized vulnerability class (e.g. idor, ssrf, auth-bypass)"),
-			"route_id":       intp("optional canonical_routes.id the hypothesis targets"),
-			"input_id":       intp("optional canonical_inputs.id the hypothesis targets"),
-			"status":         map[string]any{"type": "string", "enum": []string{"open", "closed"}, "description": "hypothesis status (default open)"},
-			"close_reason":   str("required when status=closed: why this hypothesis is closed"),
-			"terminal_cause": map[string]any{"type": "string", "enum": []string{"", "clean_negative", "waf_filtered", "auth_expired", "rate_limited", "tool_error", "budget_exhausted", "finding_filed", "edge_rate_limited", "edge_challenge", "edge_soft_404", "edge_waf_block", "edge_gateway_error", "edge_timeout", "edge_ambiguous", "genuine"}, "description": "optional structured stop cause; blocking causes close as blocked, anything else as refuted"},
-			"new_evidence":   str("required when reopening a closed hypothesis: new fact/finding summary"),
-			"reopen_reason":  str("required when reopening a closed hypothesis: why the close_reason no longer holds"),
+			"id":                idp("optional: existing hypotheses.id to close/reopen"),
+			"hypothesis":        str("concise statement of the hypothesis (required when creating)"),
+			"vuln_class":        str("optional: normalized vulnerability class (e.g. idor, ssrf, auth-bypass)"),
+			"route_id":          intp("optional canonical_routes.id the hypothesis targets"),
+			"input_id":          intp("optional canonical_inputs.id the hypothesis targets"),
+			"status":            map[string]any{"type": "string", "enum": []string{"open", "closed"}, "description": "hypothesis status (default open)"},
+			"close_reason":      str("required when status=closed: why this hypothesis is closed"),
+			"terminal_cause":    map[string]any{"type": "string", "enum": []string{"", "clean_negative", "waf_filtered", "auth_expired", "rate_limited", "tool_error", "budget_exhausted", "finding_filed", "edge_rate_limited", "edge_challenge", "edge_soft_404", "edge_waf_block", "edge_gateway_error", "edge_timeout", "edge_ambiguous", "genuine"}, "description": "optional structured stop cause; blocking causes close as blocked, anything else as refuted"},
+			"new_evidence":      str("required when reopening a closed hypothesis: new fact/finding summary"),
+			"reopen_reason":     str("required when reopening a closed hypothesis: why the close_reason no longer holds"),
+			"falsifier":         str("optional experiment metadata: observable result that would falsify this hypothesis (<=500 chars)"),
+			"question_key":      str("optional experiment metadata: grouping key shared by competing hypotheses for the same question (<=200 chars)"),
+			"predicted_outcome": str("optional experiment metadata: expected observable outcome if the hypothesis holds (<=500 chars)"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a hypothesisArgs
@@ -61,16 +64,19 @@ func (t *ToolSet) upsertHypothesis() actool.CoreTool {
 
 // hypothesisArgs carries the upsert_hypothesis fields the create/update paths share.
 type hypothesisArgs struct {
-	ID            json.RawMessage `json:"id"`
-	Hypothesis    string          `json:"hypothesis"`
-	VulnClass     string          `json:"vuln_class"`
-	RouteID       int64           `json:"route_id"`
-	InputID       int64           `json:"input_id"`
-	Status        string          `json:"status"`
-	CloseReason   string          `json:"close_reason"`
-	TerminalCause string          `json:"terminal_cause"`
-	NewEvidence   string          `json:"new_evidence"`
-	ReopenReason  string          `json:"reopen_reason"`
+	ID               json.RawMessage `json:"id"`
+	Hypothesis       string          `json:"hypothesis"`
+	VulnClass        string          `json:"vuln_class"`
+	RouteID          int64           `json:"route_id"`
+	InputID          int64           `json:"input_id"`
+	Status           string          `json:"status"`
+	CloseReason      string          `json:"close_reason"`
+	TerminalCause    string          `json:"terminal_cause"`
+	NewEvidence      string          `json:"new_evidence"`
+	ReopenReason     string          `json:"reopen_reason"`
+	Falsifier        string          `json:"falsifier"`
+	QuestionKey      string          `json:"question_key"`
+	PredictedOutcome string          `json:"predicted_outcome"`
 }
 
 func (t *ToolSet) createHypothesis(ctx context.Context, status string, a hypothesisArgs) (actool.Result, error) {
@@ -91,9 +97,12 @@ func (t *ToolSet) createHypothesis(ctx context.Context, status string, a hypothe
 		vc = strings.TrimSpace(a.VulnClass)
 	}
 	h := db.Hypothesis{
-		TaskID:       t.taskID,
-		VulnClass:    vc,
-		ClaimSummary: hypText,
+		TaskID:           t.taskID,
+		VulnClass:        vc,
+		ClaimSummary:     hypText,
+		Falsifier:        a.Falsifier,
+		QuestionKey:      a.QuestionKey,
+		PredictedOutcome: a.PredictedOutcome,
 	}
 	h.ExplorationID = t.ts.ID()
 	if a.RouteID > 0 {

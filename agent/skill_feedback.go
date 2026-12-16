@@ -116,22 +116,17 @@ func (t *ToolSet) SelectSkillsForIntentWithFeedback(ctx context.Context, vulnCla
 	if t != nil {
 		visible = t.currentVisibleSkills()
 	}
-	if visible == nil {
-		// Worker visibility resolver may be nil in legacy callers: honour
-		// build-time visibility when available, else the catalog is unrestricted.
-		if visible == nil && t != nil && t.worker != "" && t.worker != "planner" && t.worker != "human" {
-			visible = nil
-		}
-	}
 	feedback := map[string]float64{}
 	fallback := false
 	var rawDB *db.DB
 	if t != nil && t.ts != nil && t.ts.DB() != nil {
 		rawDB = t.ts.DB()
-		if f := rawDB.SkillFeedbackAdjustments(ctx, t.worker); f != nil {
-			feedback = f
-		} else {
+		f, ferr := rawDB.SkillFeedbackAdjustmentsChecked(ctx, t.worker)
+		if ferr != nil {
+			// F9: a feedback read error is an explicit base-relevance fallback.
 			fallback = true
+		} else {
+			feedback = f
 		}
 	}
 	selected, detail, rejected := RankSkillCandidates(base, visible, feedback, maxSkills)

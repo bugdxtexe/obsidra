@@ -80,17 +80,11 @@ func (s *Server) rsiDreamerSetMode(w http.ResponseWriter, r *http.Request) {
 		writeRSINoDB(w)
 		return
 	}
-	old, _, _ := pg.GetSetting(db.SettingRSIDreamerMode)
-	if err := pg.SetSetting(db.SettingRSIDreamerMode, mode); err != nil {
+	// F6: setting + audit update atomically; an audit failure rolls back the mode.
+	if _, err := pg.SetRSIModeSettingAudited(r.Context(), db.SettingRSIDreamerMode, mode, rsiOperatorActor(), reason, "dreamer.mode.set"); err != nil {
 		log.Printf("[rsi] set dreamer mode failed: %v", err)
 		writeErr(w, http.StatusInternalServerError, "set dreamer mode failed")
 		return
-	}
-	if _, err := db.AppendRSIAudit(r.Context(), pg, db.RSIAuditEntry{
-		Actor: rsiOperatorActor(), Action: "dreamer.mode.set", ObjectKind: "setting", ObjectID: db.SettingRSIDreamerMode, Reason: reason,
-		Before: map[string]any{"mode": old}, After: map[string]any{"mode": mode},
-	}); err != nil {
-		log.Printf("[rsi] audit dreamer mode failed: %v", err)
 	}
 	s.rsiDreamerStatusData(w, r)
 }

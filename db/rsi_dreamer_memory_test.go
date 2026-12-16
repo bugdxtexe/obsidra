@@ -106,7 +106,7 @@ func TestDreamerOnAutoAppliesEligibleProposalsAndNeverOverridesEvidence(t *testi
 	if err != nil {
 		t.Fatal(err)
 	}
-	bRes, err := d.RecordFactMemory(ctx, FactMemoryInput{ExplorationID: expID, Summary: "new inferred route behavior", ClaimKey: "old route", Confidence: "inferred"})
+	bRes, err := d.RecordFactMemory(ctx, FactMemoryInput{ExplorationID: expID, Summary: "new inferred route behavior", ClaimKey: "new route", Confidence: "inferred"})
 	if err != nil {
 		t.Fatal(err)
 	}

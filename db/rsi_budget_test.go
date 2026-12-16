@@ -36,8 +36,16 @@ func TestTaskBudgetCRUDAndAudit(t *testing.T) {
 	if _, err := d.SetTaskBudget(ctx, TaskBudget{TaskID: 99999999, MaxIntents: 1}, "operator", ""); !errors.Is(err, ErrBudgetInvalid) {
 		t.Fatalf("missing task budget err = %v", err)
 	}
-	set, err := d.SetTaskBudget(ctx, TaskBudget{TaskID: task.ID, MaxIntents: 10, MaxCostUSD: 5.5, MaxToolCalls: 20, MaxWallSeconds: 600}, "operator", "initial budget")
-	if err != nil || set.MaxIntents != 10 || set.MaxCostUSD != 5.5 || set.MaxToolCalls != 20 || set.MaxWallSeconds != 600 || set.UpdatedBy != "operator" {
+	// F2 narrowing: caps without execution metering (tool calls / wall seconds)
+	// are refused explicitly rather than silently bypassed.
+	if _, err := d.SetTaskBudget(ctx, TaskBudget{TaskID: task.ID, MaxToolCalls: 20}, "operator", ""); !errors.Is(err, ErrBudgetInvalid) {
+		t.Fatalf("tool call cap accepted: %v", err)
+	}
+	if _, err := d.SetTaskBudget(ctx, TaskBudget{TaskID: task.ID, MaxWallSeconds: 60}, "operator", ""); !errors.Is(err, ErrBudgetInvalid) {
+		t.Fatalf("wall cap accepted: %v", err)
+	}
+	set, err := d.SetTaskBudget(ctx, TaskBudget{TaskID: task.ID, MaxIntents: 10, MaxCostUSD: 5.5}, "operator", "initial budget")
+	if err != nil || set.MaxIntents != 10 || set.MaxCostUSD != 5.5 || set.MaxToolCalls != 0 || set.MaxWallSeconds != 0 || set.UpdatedBy != "operator" {
 		t.Fatalf("set budget = %+v err=%v", set, err)
 	}
 	got, _ := d.GetTaskBudget(ctx, task.ID)
@@ -65,7 +73,7 @@ func TestReserveBudgetCapsSettlementAndRefusal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.SetTaskBudget(ctx, TaskBudget{TaskID: task.ID, MaxIntents: 2, MaxCostUSD: 1.0, MaxToolCalls: 2, MaxWallSeconds: 30}, "operator", "caps"); err != nil {
+	if _, err := d.SetTaskBudget(ctx, TaskBudget{TaskID: task.ID, MaxIntents: 2, MaxCostUSD: 1.0}, "operator", "caps"); err != nil {
 		t.Fatal(err)
 	}
 	// Reserve within caps.
@@ -99,21 +107,16 @@ func TestReserveBudgetCapsSettlementAndRefusal(t *testing.T) {
 	if !errors.Is(err, ErrBudgetExhausted) || !errors.As(err, &be) || be.Kind != "cost_usd" || be.Used != 0.6 || be.Requested != 0.5 {
 		t.Fatalf("cost refusal = %v / %+v", err, be)
 	}
-	// Tool call cap 2: two succeed, third refused; wall cap 30 similarly.
+	// Tool/wall reservations remain bookkeeping primitives (no task cap accepted);
+	// they settle normally without enforcing execution caps.
 	if _, err := d.ReserveBudget(ctx, BudgetReservationRequest{TaskID: task.ID, Kind: "tool_call"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.ReserveBudget(ctx, BudgetReservationRequest{TaskID: task.ID, Kind: "tool_call"}); err != nil {
 		t.Fatal(err)
-	}
-	if _, err := d.ReserveBudget(ctx, BudgetReservationRequest{TaskID: task.ID, Kind: "tool_call"}); !errors.Is(err, ErrBudgetExhausted) {
-		t.Fatalf("tool cap err = %v", err)
 	}
 	if _, err := d.ReserveBudget(ctx, BudgetReservationRequest{TaskID: task.ID, Kind: "wall_seconds", Amount: 30}); err != nil {
 		t.Fatalf("wall reserve 30: %v", err)
-	}
-	if _, err := d.ReserveBudget(ctx, BudgetReservationRequest{TaskID: task.ID, Kind: "wall_seconds", Amount: 1}); !errors.Is(err, ErrBudgetExhausted) {
-		t.Fatalf("wall cap err = %v", err)
 	}
 	// Settlement: consume with actual cost; usage moves from reserved to consumed.
 	settled, err := d.SettleBudgetReservation(ctx, r1.ID, "consumed", nil, "done")
@@ -151,12 +154,12 @@ func TestBudgetGoalAndPerIntentTighterCaps(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.SetTaskBudget(ctx, TaskBudget{TaskID: task.ID, MaxIntents: 10, MaxCostUSD: 10}, "operator", ""); err != nil {
+	if _, err := d.SetTaskBudget(ctx, TaskBudget{TaskID: task.ID, MaxIntents: 10}, "operator", ""); err != nil {
 		t.Fatal(err)
 	}
 	// Goal-level cap 2 wins over task max_intents 10 (counted against this goal only).
 	store := d.Exploration(task.ExplorationID)
-	goalID, err := store.AddNode(KindGoal, map[string]any{"text": "capped goal", "budget_max_intents": 2}, 0, "open", "planner", nil)
+	goalID, err := store.AddNode(KindGoal, map[string]any{"text": "capped goal", "budget_max_intents": 4}, 0, "open", "planner", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -251,7 +254,7 @@ func TestAddIntentEnforcesBudgetsAndPreExistingCounts(t *testing.T) {
 	if _, err := store.AddIntent(map[string]any{"summary": "pre two"}, 5, nil, "planner"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.SetTaskBudget(ctx, TaskBudget{TaskID: task.ID, MaxIntents: 2, MaxCostUSD: 1.0}, "operator", ""); err != nil {
+	if _, err := d.SetTaskBudget(ctx, TaskBudget{TaskID: task.ID, MaxIntents: 2}, "operator", ""); err != nil {
 		t.Fatal(err)
 	}
 	_, err = store.AddIntent(rsiStructuredIntentPayload("over budget intent", 10, []int64{1}), 5, nil, "planner")
@@ -301,11 +304,13 @@ func TestAddIntentEnforcesBudgetsAndPreExistingCounts(t *testing.T) {
 	}
 	g1 := rsiStructuredIntentPayload("goal intent one", 0, []int64{1})
 	g1["goal_id"] = goalID
+	g1["experiment"].(map[string]any)["cost_estimate_usd"] = 0.1
 	if _, err := store.AddIntent(g1, 5, nil, "planner"); err != nil {
 		t.Fatalf("first goal intent: %v", err)
 	}
 	g2 := rsiStructuredIntentPayload("goal intent two", 0, []int64{1})
 	g2["goal_id"] = goalID
+	g2["experiment"].(map[string]any)["cost_estimate_usd"] = 0.1
 	_, err = store.AddIntent(g2, 5, nil, "planner")
 	if !errors.Is(err, ErrBudgetExhausted) || !errors.As(err, &be) || be.Scope != "goal" {
 		t.Fatalf("goal cap AddIntent err = %v / %+v", err, be)

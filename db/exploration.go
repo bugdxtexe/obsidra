@@ -299,17 +299,39 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 	var taskID, goalMaxIntents int64
 	var reservationIDs []int64
 	if s.db != nil {
-		if err := s.db.QueryRow(`SELECT id FROM tasks WHERE exploration_id=$1`, s.expID).Scan(&taskID); err == nil && taskID > 0 {
-			if gid := payloadInt64(payload, "goal_id"); gid > 0 {
+		// F9 (slice-4 review): task lookup errors fail closed; only "no task row"
+		// (taskless exploration) means unlimited.
+		terr := s.db.QueryRow(`SELECT id FROM tasks WHERE exploration_id=$1`, s.expID).Scan(&taskID)
+		if terr != nil && !errors.Is(terr, sql.ErrNoRows) {
+			return 0, fmt.Errorf("budget task lookup failed: %w", terr)
+		}
+		if taskID > 0 {
+			goalID := payloadInt64(payload, "goal_id")
+			// F2: when no explicit goal_id is supplied, attribute to the task's
+			// single open goal so its budget_max_intents remains a tighter cap.
+			if goalID == 0 {
+				_ = s.db.QueryRow(`SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal' AND state='open' ORDER BY id LIMIT 1`, s.expID).Scan(&goalID)
+			}
+			if goalID > 0 {
 				var goalRaw []byte
-				if gerr := s.db.QueryRow(`SELECT payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='goal'`, gid, s.expID).Scan(&goalRaw); gerr == nil {
+				if gerr := s.db.QueryRow(`SELECT payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='goal'`, goalID, s.expID).Scan(&goalRaw); gerr == nil {
 					gm := map[string]any{}
 					if json.Unmarshal(goalRaw, &gm) == nil {
 						goalMaxIntents = int64(numberFromPayload(gm, "budget_max_intents"))
 					}
 				}
 			}
-			ids, rerr := s.db.ReserveForIntent(context.Background(), taskID, exp, int64(payloadInt64(payload, "goal_id")), int(goalMaxIntents))
+			// F2: a configured cost cap requires an explicit cost estimate so the
+			// reservation bounds the spend before side effects.
+			tb, berr := s.db.GetTaskBudget(context.Background(), taskID)
+			if berr != nil {
+				return 0, berr
+			}
+			costCapped := (tb != nil && tb.MaxCostUSD > 0) || (exp != nil && exp.Budget.MaxCostUSD > 0)
+			if costCapped && (exp == nil || exp.CostEstimateUSD <= 0) {
+				return 0, fmt.Errorf("%w: cost_estimate_usd is required when a cost cap is configured", ErrExperimentInvalid)
+			}
+			ids, rerr := s.db.ReserveForIntent(context.Background(), taskID, exp, goalID, int(goalMaxIntents))
 			if rerr != nil {
 				return 0, rerr
 			}
@@ -545,6 +567,19 @@ WHERE exploration_id=$1 AND kind='intent' AND state='running'
 // 'stopped' with reason. Used when the task completes (all goals proven):
 // leftover queued directions must not remain open on a terminal task.
 func (s *ExplorationStore) StopOpenIntents(reason string) (int64, error) {
+	// Capture ids first so terminal settlement (outcome + reservations) runs for
+	// every stopped intent (F1 slice-4 review).
+	rows, qerr := s.db.Query(`SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND state='open'`, s.expID)
+	var ids []int64
+	if qerr == nil {
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err == nil {
+				ids = append(ids, id)
+			}
+		}
+		rows.Close()
+	}
 	res, err := s.db.Exec(`UPDATE exploration_nodes
 SET state='stopped', blocked_reason=$2, content_version=content_version+1, completed_at=now(), updated_at=now()
 WHERE exploration_id=$1 AND kind='intent' AND state='open'`, s.expID, reason)
@@ -552,6 +587,9 @@ WHERE exploration_id=$1 AND kind='intent' AND state='open'`, s.expID, reason)
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
+	for _, id := range ids {
+		s.settleExperimentForIntentState(id, "stopped")
+	}
 	return n, nil
 }
 
@@ -594,6 +632,9 @@ func (s *ExplorationStore) SetIntentState(id int64, state string) error {
 	_, err := s.db.Exec(`UPDATE exploration_nodes
 SET state=$1, blocked_reason=NULL, content_version=content_version+1, completed_at = CASE WHEN $4 THEN now() ELSE NULL END
 WHERE id=$2 AND exploration_id=$3 AND kind='intent'`, state, id, s.expID, terminal)
+	if err == nil && terminal {
+		s.settleExperimentForIntentState(id, state)
+	}
 	return err
 }
 
@@ -646,8 +687,15 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4 AND unclaim_tok
 // expected-state CAS as the state half of the fence.)
 func (s *ExplorationStore) SettleIntentClaim(id int64, token, state string) error {
 	changed, err := s.CompareAndSetIntentStateClaimed(id, token, "running", state)
-	if err != nil || changed {
+	if err != nil {
 		return err
+	}
+	if changed {
+		switch state {
+		case "done", "blocked", "exhausted", "stopped":
+			s.settleExperimentForIntentState(id, state)
+		}
+		return nil
 	}
 	return s.settleIntentClaimResult(id, token)
 }
@@ -663,6 +711,7 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state='running' AND uncl
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 1 {
+		s.settleExperimentForIntentState(id, "blocked")
 		return nil
 	}
 	return s.settleIntentClaimResult(id, token)
@@ -710,7 +759,11 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state=$4`, state, id, s.
 		return false, err
 	}
 	n, err := res.RowsAffected()
-	return n == 1, err
+	changed := err == nil && n == 1
+	if changed && terminal {
+		s.settleExperimentForIntentState(id, state)
+	}
+	return changed, err
 }
 
 // IntentCleanup summarizes the blackboard records removed when a user cancels
@@ -765,7 +818,11 @@ func (s *ExplorationStore) SoftDeleteIntent(id int64, reason string) (string, er
 			summary = sm
 		}
 	}
-	return summary, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	s.settleExperimentForIntentState(id, "deleted")
+	return summary, nil
 }
 
 // CancelIntent physically deletes one intent plus every exclusive descendant that only it supports —
@@ -930,6 +987,16 @@ WHERE e.exploration_id = $1
 		}
 		if _, err := tx.Exec(`DELETE FROM findings WHERE node_id=$1`, fid); err != nil {
 			return out, err
+		}
+	}
+
+	// F1: release every removed intent's budget reservations inside this tx before
+	// DELETE (intent_id FK would otherwise SET NULL and orphan them; a separate
+	// connection would deadlock on the FK row locks held by this tx).
+	if len(delArr) > 0 {
+		if _, rerr := tx.Exec(`UPDATE budget_reservations SET state='released', settled_at=now(), reason='intent canceled'
+WHERE intent_id = ANY($1::bigint[]) AND state='reserved'`, delArr); rerr != nil {
+			return out, rerr
 		}
 	}
 

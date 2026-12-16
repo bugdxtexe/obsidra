@@ -15,8 +15,9 @@ import (
 
 // h264Packet is one length-framed Annex-B Access Unit pushed to browser WebCodecs VideoDecoder.
 // Wire format: [1 byte flags][4 bytes big-endian length][N bytes Annex-B NAL payload]
-//   flags & 0x01 = keyframe (IDR, preceded by SPS+PPS)
-//   flags & 0x02 = config packet (SPS+PPS only)
+//
+//	flags & 0x01 = keyframe (IDR, preceded by SPS+PPS)
+//	flags & 0x02 = config packet (SPS+PPS only)
 type h264Packet struct {
 	Flags   byte
 	Payload []byte

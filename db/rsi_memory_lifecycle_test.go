@@ -209,11 +209,9 @@ func TestTargetLearningScopeSelectionAndIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	mkTask := func(desc string, company int64) *Task {
-		task, err := d.CreateTask(desc, "goal", nil, 0, 0)
+		// F4: use the real creation path (task_scope), not legacy tasks.company_id.
+		task, err := d.CreateTaskWithOptions(desc, "goal", TaskCreateOptions{CompanyIDs: []int64{company}})
 		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := d.Exec(`UPDATE tasks SET company_id=$2 WHERE id=$1`, task.ID, company); err != nil {
 			t.Fatal(err)
 		}
 		return task

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -97,53 +98,67 @@ func (d *DB) RecordLessonSelection(ctx context.Context, taskID int64, selections
 	if mode != "shadow" && mode != "inject" {
 		return fmt.Errorf("unknown lesson mode %q", mode)
 	}
-	for i, s := range selections {
-		if s.LessonID <= 0 {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	for i, sel := range selections {
+		if sel.LessonID <= 0 {
 			continue
 		}
-		rank := s.Rank
+		rank := sel.Rank
 		if rank <= 0 {
 			rank = i + 1
 		}
-		basis := strings.TrimSpace(s.Basis)
+		basis := strings.TrimSpace(sel.Basis)
 		if basis == "" {
 			basis = "selection"
+		}
+		if strings.ContainsRune(basis, 0) {
+			return fmt.Errorf("%w: selection_basis must not contain NUL", ErrLessonFeedbackInvalid)
 		}
 		if utf8.RuneCountInString(basis) > 200 {
 			basis = string([]rune(basis)[:200])
 		}
-		rel := s.Relevance
+		rel := sel.Relevance
 		if math.IsNaN(rel) || math.IsInf(rel, 0) {
 			rel = 0
 		}
-		injected := s.Injected || mode == "inject"
-		outcome := strings.ToLower(strings.TrimSpace(s.Outcome))
+		// F6: shadow rows are never injected; only inject-mode rows count as
+		// exposures for ranking/retirement (F3).
+		injected := mode == "inject"
+		outcome := strings.ToLower(strings.TrimSpace(sel.Outcome))
 		switch outcome {
 		case "", lessonOutcomeImproved, lessonOutcomeNeutral, lessonOutcomeAdverse, lessonOutcomeUnknown:
 		default:
-			return fmt.Errorf("%w: invalid outcome %q", ErrLessonFeedbackInvalid, s.Outcome)
+			return fmt.Errorf("%w: invalid outcome %q", ErrLessonFeedbackInvalid, sel.Outcome)
 		}
-		refKind := strings.TrimSpace(s.OutcomeRefKind)
-		if len(refKind) > 80 {
-			refKind = refKind[:80]
+		refKind := strings.TrimSpace(sel.OutcomeRefKind)
+		if strings.ContainsRune(refKind, 0) || utf8.RuneCountInString(refKind) > 80 {
+			return fmt.Errorf("%w: outcome_ref_kind must be control-free and <=80 characters", ErrLessonFeedbackInvalid)
 		}
 		used := outcome != ""
-		if _, err := d.ExecContext(ctx, `
+		preserveSelection := basis == "outcome"
+		if _, err := tx.ExecContext(ctx, `
 INSERT INTO rsi_lesson_usage(lesson_id,task_id,mode,first_seen_at,last_seen_at,selection_rank,relevance_score,selection_basis,injected,used,outcome,outcome_ref_kind,outcome_ref_id,updated_at)
 VALUES($1,$2,$3,now(),now(),$4,$5,$6,$7,$8,$9,$10,$11,now())
 ON CONFLICT (lesson_id,task_id,mode) DO UPDATE SET
-  last_seen_at=now(), selection_rank=EXCLUDED.selection_rank, relevance_score=EXCLUDED.relevance_score,
-  selection_basis=EXCLUDED.selection_basis, injected=EXCLUDED.injected,
+  last_seen_at=now(),
+  selection_rank=CASE WHEN $12 THEN rsi_lesson_usage.selection_rank ELSE EXCLUDED.selection_rank END,
+  relevance_score=CASE WHEN $12 THEN rsi_lesson_usage.relevance_score ELSE EXCLUDED.relevance_score END,
+  selection_basis=CASE WHEN $12 THEN rsi_lesson_usage.selection_basis ELSE EXCLUDED.selection_basis END,
+  injected=rsi_lesson_usage.injected OR EXCLUDED.injected,
   used=rsi_lesson_usage.used OR EXCLUDED.used,
   outcome=CASE WHEN EXCLUDED.outcome <> '' THEN EXCLUDED.outcome ELSE rsi_lesson_usage.outcome END,
   outcome_ref_kind=CASE WHEN EXCLUDED.outcome <> '' THEN EXCLUDED.outcome_ref_kind ELSE rsi_lesson_usage.outcome_ref_kind END,
   outcome_ref_id=CASE WHEN EXCLUDED.outcome <> '' THEN EXCLUDED.outcome_ref_id ELSE rsi_lesson_usage.outcome_ref_id END,
   updated_at=now()`,
-			s.LessonID, taskID, mode, rank, rel, basis, injected, used, outcome, refKind, s.OutcomeRefID); err != nil {
+			sel.LessonID, taskID, mode, rank, rel, basis, injected, used, outcome, refKind, sel.OutcomeRefID, preserveSelection); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // RecordLessonOutcome records a task outcome for a lesson (used=true + outcome +
@@ -173,8 +188,8 @@ func (d *DB) RecordLessonOutcome(ctx context.Context, taskID, lessonID int64, mo
 	}
 	actor = defaultActor(actor)
 	refKind = strings.TrimSpace(refKind)
-	if len(refKind) > 80 {
-		return Lesson{}, fmt.Errorf("%w: outcome_ref_kind too long", ErrLessonFeedbackInvalid)
+	if strings.ContainsRune(refKind, 0) || utf8.RuneCountInString(refKind) > 80 {
+		return Lesson{}, fmt.Errorf("%w: outcome_ref_kind must be control-free and <=80 characters", ErrLessonFeedbackInvalid)
 	}
 	var exists int64
 	if err := d.QueryRowContext(ctx, `SELECT id FROM rsi_lessons WHERE id=$1`, lessonID).Scan(&exists); err != nil {
@@ -184,10 +199,15 @@ func (d *DB) RecordLessonOutcome(ctx context.Context, taskID, lessonID int64, mo
 		return Lesson{}, err
 	}
 	if err := d.RecordLessonSelection(ctx, taskID, []LessonSelection{{
-		LessonID: lessonID, Rank: 1, Basis: "outcome", Injected: mode == "inject",
+		LessonID: lessonID, Rank: 1, Basis: "outcome",
 		Outcome: outcome, OutcomeRefKind: refKind, OutcomeRefID: refID,
 	}}, mode); err != nil {
 		return Lesson{}, err
+	}
+	if mode == "shadow" {
+		// F3: shadow outcomes are recorded for comparison only; they never drive
+		// inject ranking or auto-retirement.
+		return d.GetLesson(ctx, lessonID)
 	}
 	return d.evaluateLessonFeedback(ctx, lessonID, actor)
 }
@@ -202,18 +222,22 @@ func (d *DB) evaluateLessonFeedback(ctx context.Context, lessonID int64, actor s
 	}
 	defer tx.Rollback() //nolint:errcheck
 	var status string
-	err = tx.QueryRowContext(ctx, `SELECT status FROM rsi_lessons WHERE id=$1 FOR UPDATE`, lessonID).Scan(&status)
+	var baseline time.Time
+	err = tx.QueryRowContext(ctx, `SELECT status, updated_at FROM rsi_lessons WHERE id=$1 FOR UPDATE`, lessonID).Scan(&status, &baseline)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Lesson{}, fmt.Errorf("%w: lesson %d", ErrLessonNotFound, lessonID)
 	}
 	if err != nil {
 		return Lesson{}, err
 	}
+	// F1/F3/F4 baseline: only injected outcomes recorded after the lesson's last
+	// review/restore/update count. Shadow rows never retire a lesson, and a
+	// restored lesson starts from a fresh baseline (history retained for audit).
 	var adverse, improved int
 	if err := tx.QueryRowContext(ctx, `SELECT
   COUNT(*) FILTER (WHERE outcome='adverse'),
   COUNT(*) FILTER (WHERE outcome='improved')
-FROM rsi_lesson_usage WHERE lesson_id=$1`, lessonID).Scan(&adverse, &improved); err != nil {
+FROM rsi_lesson_usage WHERE lesson_id=$1 AND injected AND mode='inject' AND last_seen_at > $2`, lessonID, baseline).Scan(&adverse, &improved); err != nil {
 		return Lesson{}, err
 	}
 	if status != "retired" && adverse >= lessonAdverseRetireThreshold && adverse > improved {
@@ -251,11 +275,11 @@ func (d *DB) RecordTaskLessonOutcomes(ctx context.Context, taskID int64, outcome
 		return 0, fmt.Errorf("%w: invalid outcome %q", ErrLessonFeedbackInvalid, outcome)
 	}
 	refKind = strings.TrimSpace(refKind)
-	if len(refKind) > 80 {
-		return 0, fmt.Errorf("%w: outcome_ref_kind too long", ErrLessonFeedbackInvalid)
+	if strings.ContainsRune(refKind, 0) || utf8.RuneCountInString(refKind) > 80 {
+		return 0, fmt.Errorf("%w: outcome_ref_kind must be control-free and <=80 characters", ErrLessonFeedbackInvalid)
 	}
 	actor = defaultActor(actor)
-	rows, err := d.QueryContext(ctx, `SELECT DISTINCT lesson_id FROM rsi_lesson_usage WHERE task_id=$1 AND ($2 OR outcome='')`, taskID, overwrite)
+	rows, err := d.QueryContext(ctx, `SELECT DISTINCT lesson_id FROM rsi_lesson_usage WHERE task_id=$1 AND injected AND ($2 OR outcome='')`, taskID, overwrite)
 	if err != nil {
 		return 0, err
 	}
@@ -276,8 +300,8 @@ func (d *DB) RecordTaskLessonOutcomes(ctx context.Context, taskID int64, outcome
 		return 0, nil
 	}
 	if _, err := d.ExecContext(ctx, `
-UPDATE rsi_lesson_usage SET outcome=$2, outcome_ref_kind=$3, outcome_ref_id=$4, used=true, updated_at=now()
-WHERE task_id=$1 AND ($5 OR outcome='')`, taskID, outcome, refKind, refID, overwrite); err != nil {
+UPDATE rsi_lesson_usage SET outcome=$2, outcome_ref_kind=$3, outcome_ref_id=$4, used=true, last_seen_at=now(), updated_at=now()
+WHERE task_id=$1 AND injected AND ($5 OR outcome='')`, taskID, outcome, refKind, refID, overwrite); err != nil {
 		return 0, err
 	}
 	for _, id := range lessonIDs {
@@ -305,12 +329,12 @@ SELECT l.id, l.kind, l.cue, l.action, COALESCE(l.category_id,0), COALESCE(l.comp
           ORDER BY e.source_kind, e.source_id)
         FROM rsi_lesson_evidence e WHERE e.lesson_id=l.id AND e.withdrawn_at IS NULL), '[]'::jsonb),
   l.updated_at, COALESCE(l.retired_reason,''), COALESCE(l.retired_by,''),
-  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id),
-  (SELECT COALESCE(MAX(u.last_seen_at), l.updated_at) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id),
-  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.outcome='adverse'),
-  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.outcome='improved'),
-  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.used),
-  COALESCE((SELECT MAX(u.outcome) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.outcome <> ''), '')
+  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected),
+  (SELECT COALESCE(MAX(u.last_seen_at), l.updated_at) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected),
+  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='adverse' AND u.last_seen_at > l.updated_at),
+  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='improved' AND u.last_seen_at > l.updated_at),
+  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.used),
+  COALESCE((SELECT MAX(u.outcome) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome <> '' AND u.last_seen_at > l.updated_at), '')
 FROM rsi_lessons l WHERE l.id=$1`, lessonID).Scan(
 		&l.ID, &l.Kind, &l.Cue, &l.Action, &l.CategoryID, &l.CompanyID, &l.Status, &l.Support, &evidenceRaw,
 		&l.UpdatedAt, &l.RetiredReason, &l.RetiredBy, &l.UsedCount, &lastSeen, &l.AdverseCount, &l.ImprovedCount, &usedFlag, &l.Outcome)
@@ -341,8 +365,8 @@ func (d *DB) RetireLesson(ctx context.Context, lessonID int64, actor, reason str
 	}
 	actor = defaultActor(actor)
 	reason = strings.TrimSpace(reason)
-	if reason == "" || utf8.RuneCountInString(reason) > 500 {
-		return Lesson{}, fmt.Errorf("%w: reason is required (<=500 chars)", ErrLessonFeedbackInvalid)
+	if strings.ContainsRune(reason, 0) || reason == "" || utf8.RuneCountInString(reason) > 500 {
+		return Lesson{}, fmt.Errorf("%w: reason is required (control-free, <=500 chars)", ErrLessonFeedbackInvalid)
 	}
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
@@ -384,8 +408,8 @@ func (d *DB) RestoreLesson(ctx context.Context, lessonID int64, actor, reason st
 	}
 	actor = defaultActor(actor)
 	reason = strings.TrimSpace(reason)
-	if utf8.RuneCountInString(reason) > 500 {
-		return Lesson{}, fmt.Errorf("%w: reason too long", ErrLessonFeedbackInvalid)
+	if strings.ContainsRune(reason, 0) || utf8.RuneCountInString(reason) > 500 {
+		return Lesson{}, fmt.Errorf("%w: reason must be control-free and <=500 characters", ErrLessonFeedbackInvalid)
 	}
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
@@ -402,6 +426,17 @@ func (d *DB) RestoreLesson(ctx context.Context, lessonID int64, actor, reason st
 	if status != "retired" {
 		return Lesson{}, fmt.Errorf("%w: lesson %d is not retired", ErrLessonFeedbackInvalid, lessonID)
 	}
+	// F2: restore requires live evidence; a lesson whose evidence was withdrawn
+	// cannot be re-admitted until fresh evidence exists.
+	var liveEvidence int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM rsi_lesson_evidence WHERE lesson_id=$1 AND withdrawn_at IS NULL`, lessonID).Scan(&liveEvidence); err != nil {
+		return Lesson{}, err
+	}
+	if liveEvidence == 0 {
+		return Lesson{}, fmt.Errorf("%w: lesson %d has no live evidence and cannot be restored", ErrLessonFeedbackInvalid, lessonID)
+	}
+	// updated_at becomes the feedback baseline: prior adverse/improved history is
+	// retained for audit but no longer pins the restored lesson at score -1 (F1).
 	if _, err := tx.ExecContext(ctx, `UPDATE rsi_lessons SET status='candidate', retired_reason='', retired_by='', updated_at=now() WHERE id=$1`, lessonID); err != nil {
 		return Lesson{}, err
 	}
@@ -599,6 +634,8 @@ type SkillRoutingDecisionInput struct {
 	RecordUsage        bool
 }
 
+var skillFingerprintRE = regexp.MustCompile(`^ctx:[0-9a-f]{32}$`)
+
 // SkillContextFingerprint hashes normalized routing context (class/host/route/
 // summary) so raw context text is never stored in decisions.
 func SkillContextFingerprint(context string) string {
@@ -650,6 +687,7 @@ func (d *DB) RecordSkillRoutingDecision(ctx context.Context, in SkillRoutingDeci
 			return SkillRoutingDecision{}, fmt.Errorf("%w: selected skill score must be finite", ErrSkillFeedbackInvalid)
 		}
 	}
+	seenRej := map[string]bool{}
 	for i := range in.Rejected {
 		r := &in.Rejected[i]
 		r.Skill = strings.TrimSpace(r.Skill)
@@ -657,12 +695,21 @@ func (d *DB) RecordSkillRoutingDecision(ctx context.Context, in SkillRoutingDeci
 		if r.Skill == "" || len(r.Skill) > 160 || r.Reason == "" || len(r.Reason) > 120 {
 			return SkillRoutingDecision{}, fmt.Errorf("%w: rejected skill entries require skill and reason (<=120 chars)", ErrSkillFeedbackInvalid)
 		}
+		if strings.ContainsRune(r.Reason, 0) || strings.ContainsRune(r.Skill, 0) {
+			return SkillRoutingDecision{}, fmt.Errorf("%w: rejected skill entries must not contain NUL", ErrSkillFeedbackInvalid)
+		}
+		if seenRej[r.Skill] {
+			return SkillRoutingDecision{}, fmt.Errorf("%w: duplicate rejected skill %q", ErrSkillFeedbackInvalid, r.Skill)
+		}
+		seenRej[r.Skill] = true
 	}
 	if in.ContextFingerprint == "" {
 		in.ContextFingerprint = SkillContextFingerprint(in.Context)
 	}
-	if len(in.ContextFingerprint) > 120 {
-		return SkillRoutingDecision{}, fmt.Errorf("%w: context fingerprint too long", ErrSkillFeedbackInvalid)
+	// F8: caller-supplied fingerprints must be hashed ctx: values, never raw
+	// context text (prevents sentinel/raw context persistence).
+	if in.ContextFingerprint != "" && !skillFingerprintRE.MatchString(in.ContextFingerprint) {
+		return SkillRoutingDecision{}, fmt.Errorf("%w: context_fingerprint must be a hashed ctx:<32 hex> value", ErrSkillFeedbackInvalid)
 	}
 	agentKey := strings.TrimSpace(in.AgentKey)
 	if len(agentKey) > 120 {
@@ -730,8 +777,14 @@ func (d *DB) GetSkillRoutingDecision(ctx context.Context, id int64) (SkillRoutin
 	return dec, err
 }
 
-// ListSkillRoutingDecisions lists decisions newest first.
+// ListSkillRoutingDecisions lists decisions newest first (all agents).
 func (d *DB) ListSkillRoutingDecisions(ctx context.Context, taskID int64, limit int, beforeID int64) ([]SkillRoutingDecision, bool, error) {
+	return d.ListSkillRoutingDecisionsForAgent(ctx, taskID, "", limit, beforeID)
+}
+
+// ListSkillRoutingDecisionsForAgent lists decisions newest first, optionally
+// filtered by task and/or agent_key (F10).
+func (d *DB) ListSkillRoutingDecisionsForAgent(ctx context.Context, taskID int64, agentKey string, limit int, beforeID int64) ([]SkillRoutingDecision, bool, error) {
 	if d == nil {
 		return nil, false, fmt.Errorf("no database")
 	}
@@ -746,6 +799,10 @@ func (d *DB) ListSkillRoutingDecisions(ctx context.Context, taskID int64, limit 
 	if taskID > 0 {
 		args = append(args, taskID)
 		where = append(where, fmt.Sprintf("task_id=$%d", len(args)))
+	}
+	if ak := strings.TrimSpace(agentKey); ak != "" {
+		args = append(args, ak)
+		where = append(where, fmt.Sprintf("agent_key=$%d", len(args)))
 	}
 	if beforeID > 0 {
 		args = append(args, beforeID)
@@ -784,7 +841,8 @@ func (d *DB) ListSkillRoutingDecisions(ctx context.Context, taskID int64, limit 
 	return out, hasMore, nil
 }
 
-// UpdateSkillRoutingDecisionOutcome attaches an outcome to a decision.
+// UpdateSkillRoutingDecisionOutcome attaches an outcome to a decision with
+// audit (F8) in one transaction; an audit failure rolls back the change.
 func (d *DB) UpdateSkillRoutingDecisionOutcome(ctx context.Context, id int64, outcome string) (SkillRoutingDecision, error) {
 	if d == nil {
 		return SkillRoutingDecision{}, fmt.Errorf("no database")
@@ -796,12 +854,26 @@ func (d *DB) UpdateSkillRoutingDecisionOutcome(ctx context.Context, id int64, ou
 	if outcome == "" {
 		return SkillRoutingDecision{}, fmt.Errorf("%w: outcome is required", ErrSkillFeedbackInvalid)
 	}
-	res, err := d.ExecContext(ctx, `UPDATE skill_routing_decisions SET outcome=$2, updated_at=now() WHERE id=$1`, id, outcome)
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return SkillRoutingDecision{}, err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return SkillRoutingDecision{}, fmt.Errorf("%w: decision %d not found", ErrSkillFeedbackInvalid, id)
+	defer tx.Rollback() //nolint:errcheck
+	var prev string
+	if err := tx.QueryRowContext(ctx, `SELECT outcome FROM skill_routing_decisions WHERE id=$1 FOR UPDATE`, id).Scan(&prev); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return SkillRoutingDecision{}, fmt.Errorf("%w: decision %d not found", ErrSkillFeedbackInvalid, id)
+		}
+		return SkillRoutingDecision{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE skill_routing_decisions SET outcome=$2, updated_at=now() WHERE id=$1`, id, outcome); err != nil {
+		return SkillRoutingDecision{}, err
+	}
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{Actor: defaultActor(""), Action: "skill_routing.outcome", ObjectKind: "skill_routing_decision", ObjectID: fmt.Sprintf("%d", id), Before: map[string]any{"outcome": prev}, After: map[string]any{"outcome": outcome}}); err != nil {
+		return SkillRoutingDecision{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return SkillRoutingDecision{}, err
 	}
 	return d.GetSkillRoutingDecision(ctx, id)
 }
@@ -812,14 +884,45 @@ func (d *DB) LinkSkillUsageToDecision(ctx context.Context, usageID, decisionID i
 	if d == nil || usageID <= 0 || decisionID <= 0 {
 		return fmt.Errorf("%w: usage_id and decision_id must be positive", ErrSkillFeedbackInvalid)
 	}
-	res, err := d.ExecContext(ctx, `UPDATE skill_usage SET decision_id=$2 WHERE id=$1`, usageID, decisionID)
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return fmt.Errorf("%w: skill usage %d not found", ErrSkillFeedbackInvalid, usageID)
+	defer tx.Rollback() //nolint:errcheck
+	var uTask, uDecision sql.NullInt64
+	var uAgent string
+	if err := tx.QueryRowContext(ctx, `SELECT task_id, agent_key, decision_id FROM skill_usage WHERE id=$1 FOR UPDATE`, usageID).Scan(&uTask, &uAgent, &uDecision); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: skill usage %d not found", ErrSkillFeedbackInvalid, usageID)
+		}
+		return err
 	}
-	return nil
+	if uDecision.Valid && uDecision.Int64 != decisionID {
+		return fmt.Errorf("%w: skill usage %d is already linked to decision %d", ErrSkillFeedbackInvalid, usageID, uDecision.Int64)
+	}
+	var dTask sql.NullInt64
+	var dAgent string
+	if err := tx.QueryRowContext(ctx, `SELECT task_id, agent_key FROM skill_routing_decisions WHERE id=$1`, decisionID).Scan(&dTask, &dAgent); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: routing decision %d not found", ErrSkillFeedbackInvalid, decisionID)
+		}
+		return err
+	}
+	// F7: usage and decision must belong to the same task/agent context; reject
+	// cross-task/cross-agent linking and never overwrite a different link.
+	if uTask.Valid && dTask.Valid && uTask.Int64 != dTask.Int64 {
+		return fmt.Errorf("%w: skill usage task does not match decision task", ErrSkillFeedbackInvalid)
+	}
+	if uTask.Valid != dTask.Valid {
+		return fmt.Errorf("%w: skill usage and decision task context mismatch", ErrSkillFeedbackInvalid)
+	}
+	if strings.TrimSpace(uAgent) != "" && strings.TrimSpace(dAgent) != "" && strings.TrimSpace(uAgent) != strings.TrimSpace(dAgent) {
+		return fmt.Errorf("%w: skill usage agent does not match decision agent", ErrSkillFeedbackInvalid)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE skill_usage SET decision_id=$2 WHERE id=$1`, usageID, decisionID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SkillEffectiveness is the per-skill operator aggregate.
@@ -943,13 +1046,21 @@ WHERE ($1 = '' OR agent_key=$1) GROUP BY skill`, agentKey)
 // derived from decision outcomes; missing/corrupt data yields an empty map so
 // callers fall back to base relevance.
 func (d *DB) SkillFeedbackAdjustments(ctx context.Context, agentKey string) map[string]float64 {
+	out, _ := d.SkillFeedbackAdjustmentsChecked(ctx, agentKey)
+	return out
+}
+
+// SkillFeedbackAdjustmentsChecked is SkillFeedbackAdjustments with the read
+// error surfaced so callers can mark fallback (F9) instead of silently treating
+// a DB error as "no feedback".
+func (d *DB) SkillFeedbackAdjustmentsChecked(ctx context.Context, agentKey string) (map[string]float64, error) {
 	out := map[string]float64{}
 	if d == nil {
-		return out
+		return out, fmt.Errorf("no database")
 	}
 	rows, err := d.QueryContext(ctx, `SELECT selected_skills, outcome FROM skill_routing_decisions WHERE outcome <> '' AND ($1 = '' OR agent_key=$1) ORDER BY id DESC LIMIT 1000`, strings.TrimSpace(agentKey))
 	if err != nil {
-		return out
+		return out, err
 	}
 	defer rows.Close()
 	type agg struct{ improved, adverse, total int }
@@ -992,5 +1103,8 @@ func (d *DB) SkillFeedbackAdjustments(ctx context.Context, agentKey string) map[
 		}
 		out[skill] = math.Round(adj*1000) / 1000
 	}
-	return out
+	if err := rows.Err(); err != nil {
+		return map[string]float64{}, err
+	}
+	return out, nil
 }

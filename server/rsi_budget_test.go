@@ -30,6 +30,11 @@ func TestRSIExperimentBudgetHandlersValidateBeforeDB(t *testing.T) {
 		`{"max_intents":1.5}`,
 		`{"max_tool_calls":"many"}`,
 		`{"max_wall_seconds":1.2}`,
+		`{"max_cost_usd":null}`,
+		`{"max_intents":1,"max_intents":2}`,
+		`{"max_intents":1} {"extra":1}`,
+		`{"max_tool_calls":2}`,
+		`{"max_wall_seconds":30}`,
 	} {
 		if rec := rsiMemoryCall(s.rsiTaskBudgetPut, http.MethodPut, "/api/tasks/5/budget", body, map[string]string{"id": "5"}); rec.Code != http.StatusBadRequest {
 			t.Fatalf("bad budget body %s = %d, want 400", body, rec.Code)
@@ -64,7 +69,7 @@ func rsiServerStructuredPayload(summary string, competing []int64) map[string]an
 		"experiment": map[string]any{
 			"expected_outcome": "cross-tenant diff", "value_estimate_usd": 1000.0,
 			"uncertainty_rationale": "tenant boundary unclear", "falsifiers": []any{"403"},
-			"competing_hypothesis_ids": competing, "uncertainty": 0.5,
+			"competing_hypothesis_ids": competing, "uncertainty": 0.5, "cost_estimate_usd": 0.5,
 		},
 	}
 }
@@ -99,11 +104,11 @@ func TestRSIExperimentBudgetEndpointsWithDB(t *testing.T) {
 	}
 	// PUT budget; audited.
 	rec = rsiMemoryCall(s.rsiTaskBudgetPut, http.MethodPut, fmt.Sprintf("/api/tasks/%d/budget", task1.ID),
-		`{"max_intents":5,"max_cost_usd":100,"max_tool_calls":20,"max_wall_seconds":300,"reason":"fixture budget"}`, map[string]string{"id": fmt.Sprint(task1.ID)})
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"max_intents":5`) || !strings.Contains(rec.Body.String(), `"max_cost_usd":100`) {
+		`{"max_intents":5,"reason":"fixture budget SENTINEL_BUDGET_SECRET"}`, map[string]string{"id": fmt.Sprint(task1.ID)})
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"max_intents":5`) || !strings.Contains(rec.Body.String(), `"max_cost_usd":0`) {
 		t.Fatalf("put budget = %d body=%s", rec.Code, rec.Body.String())
 	}
-	rsiAssertNoSentinel(t, rec.Body.String())
+	rsiAssertNoSentinel(t, rec.Body.String(), "SENTINEL_BUDGET_SECRET")
 	auditRows, _, err := pg.ListRSIAudit(ctx, db.RSIAuditFilter{ObjectKind: "task", ObjectID: fmt.Sprint(task1.ID)})
 	if err != nil {
 		t.Fatal(err)
@@ -118,7 +123,7 @@ func TestRSIExperimentBudgetEndpointsWithDB(t *testing.T) {
 		t.Fatalf("budget audit missing: %+v", auditRows)
 	}
 	rec = rsiMemoryCall(s.rsiTaskBudgetGet, http.MethodGet, fmt.Sprintf("/api/tasks/%d/budget", task1.ID), "", map[string]string{"id": fmt.Sprint(task1.ID)})
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"max_intents":5`) || !strings.Contains(rec.Body.String(), `"max_wall_seconds":300`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"max_intents":5`) || !strings.Contains(rec.Body.String(), `"max_wall_seconds":0`) {
 		t.Fatalf("get budget = %d body=%s", rec.Code, rec.Body.String())
 	}
 

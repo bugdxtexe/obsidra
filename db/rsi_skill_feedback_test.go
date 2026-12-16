@@ -66,15 +66,21 @@ func TestSkillRoutingDecisionRecordingAndLinkage(t *testing.T) {
 	if _, err := d.UpdateSkillRoutingDecisionOutcome(ctx, 99999999, "improved"); !errors.Is(err, ErrSkillFeedbackInvalid) {
 		t.Fatalf("missing decision err = %v", err)
 	}
-	// Link an existing usage row to the decision.
+	// Link an existing unlinked usage row (same task/agent) to another decision.
 	var usageID int64
-	_ = d.QueryRow(`SELECT id FROM skill_usage WHERE decision_id=$1 LIMIT 1`, dec.ID).Scan(&usageID)
+	if err := d.QueryRow(`INSERT INTO skill_usage(skill,agent_key,task_id,found) VALUES('idor','work#1',$1,true) RETURNING id`, task.ID).Scan(&usageID); err != nil {
+		t.Fatal(err)
+	}
 	otherDec, err := d.RecordSkillRoutingDecision(ctx, SkillRoutingDecisionInput{TaskID: task.ID, Context: "other", Selected: []SelectedSkill{{Skill: "xss"}}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := d.LinkSkillUsageToDecision(ctx, usageID, otherDec.ID); err != nil {
 		t.Fatalf("link usage: %v", err)
+	}
+	// Already-linked usage cannot be re-linked to a different decision.
+	if err := d.LinkSkillUsageToDecision(ctx, usageID, dec.ID); !errors.Is(err, ErrSkillFeedbackInvalid) {
+		t.Fatalf("relink usage err = %v", err)
 	}
 	if err := d.LinkSkillUsageToDecision(ctx, 99999999, otherDec.ID); !errors.Is(err, ErrSkillFeedbackInvalid) {
 		t.Fatalf("missing usage link err = %v", err)

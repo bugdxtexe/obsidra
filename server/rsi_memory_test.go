@@ -323,6 +323,10 @@ func TestRSIMemoryEndpointsWithDB(t *testing.T) {
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "endpoint learning line") {
 		t.Fatalf("learnings list = %d body=%s", rec.Code, rec.Body.String())
 	}
+	// F4/F11: real task_scope must authorize the company before a task learning can move.
+	if _, err := pg.ExecContext(ctx, `INSERT INTO task_scope(task_id,kind,company_id,source) VALUES($1,'company',$2,'manual')`, task.ID, companyID); err != nil {
+		t.Fatal(err)
+	}
 	rec = rsiMemoryCall(s.rsiLearningScope, http.MethodPost, fmt.Sprintf("/api/rsi/learnings/%d/scope", l.ID),
 		fmt.Sprintf(`{"scope_kind":"company","company_id":%d,"reason":"share with company"}`, companyID), map[string]string{"id": fmt.Sprint(l.ID)})
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"scope_kind":"company"`) {

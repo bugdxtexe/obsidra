@@ -742,6 +742,56 @@ func (d *DB) SetTargetLearningScope(ctx context.Context, id int64, scopeKind str
 	default:
 		return TargetLearning{}, fmt.Errorf("%w: unknown scope_kind %q", ErrTargetLearningLifecycle, scopeKind)
 	}
+	// F11: learnings must not transfer across companies/programs. Existing
+	// company/program learnings may only keep their scope; a task learning may
+	// move to a company/program already authorized by its task_scope.
+	taskCompaniesTx := func(taskID int64) (map[int64]bool, error) {
+		out := map[int64]bool{}
+		rows, qerr := tx.QueryContext(ctx, `SELECT company_id FROM task_scope WHERE task_id=$1 AND kind='company' AND company_id IS NOT NULL`, taskID)
+		if qerr != nil {
+			return nil, qerr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var cid int64
+			if err := rows.Scan(&cid); err != nil {
+				return nil, err
+			}
+			out[cid] = true
+		}
+		return out, rows.Err()
+	}
+	programCompany := func(programID int64) int64 {
+		var cid int64
+		_ = tx.QueryRowContext(ctx, `SELECT company_id FROM bounty_programs WHERE id=$1`, programID).Scan(&cid)
+		return cid
+	}
+	switch old.ScopeKind {
+	case LearningScopeTask:
+		if scopeKind != LearningScopeTask {
+			allowed, terr := taskCompaniesTx(old.TaskID)
+			if terr != nil {
+				return TargetLearning{}, terr
+			}
+			if scopeKind == LearningScopeCompany && !allowed[newCompany] {
+				return TargetLearning{}, fmt.Errorf("%w: task learning cannot transfer to company %d outside its task_scope", ErrTargetLearningLifecycle, newCompany)
+			}
+			if scopeKind == LearningScopeProgram {
+				pc := programCompany(newProgram)
+				if pc <= 0 || !allowed[pc] {
+					return TargetLearning{}, fmt.Errorf("%w: task learning cannot transfer to program %d outside its task_scope companies", ErrTargetLearningLifecycle, newProgram)
+				}
+			}
+		}
+	case LearningScopeCompany:
+		if scopeKind != LearningScopeCompany || newCompany != old.CompanyID {
+			return TargetLearning{}, fmt.Errorf("%w: company learning %d cannot be transferred to another company or program", ErrTargetLearningLifecycle, id)
+		}
+	case LearningScopeProgram:
+		if scopeKind != LearningScopeProgram || newProgram != old.ProgramID {
+			return TargetLearning{}, fmt.Errorf("%w: program learning %d cannot be transferred to another program or company", ErrTargetLearningLifecycle, id)
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE target_learnings SET scope_kind=$2, company_id=NULLIF($3,0), program_id=NULLIF($4,0) WHERE id=$1`,
 		id, scopeKind, newCompany, newProgram); err != nil {
 		return TargetLearning{}, err

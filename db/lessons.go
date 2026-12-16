@@ -328,15 +328,9 @@ func upsertLessonQ(ctx context.Context, q sqlExecQuerier, key, kind, cue, action
 		VALUES($1,$2,$3,$4,NULLIF($5,0),NULLIF($6,0))
 		ON CONFLICT (dedupe_key) DO UPDATE SET
 			updated_at=now(),
-			status=CASE
-				WHEN rsi_lessons.status='retired'
-				 AND NOT EXISTS (
-				     SELECT 1 FROM rsi_lesson_evidence e
-				     WHERE e.lesson_id=rsi_lessons.id AND e.withdrawn_at IS NULL
-				 )
-				THEN 'candidate'
-				ELSE rsi_lessons.status
-			END
+			-- F4 (slice-5 review): a retired lesson is never auto-un-retired by
+			-- extraction; re-admission requires an explicit operator restore.
+			status=rsi_lessons.status
 		RETURNING id`, key, kind, cue, action, categoryID, companyID).Scan(&id)
 	return id, err
 }
@@ -597,13 +591,14 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 		       ), '[]'::jsonb),
 		       l.updated_at,
 		       COALESCE(l.retired_reason,''), COALESCE(l.retired_by,''),
-		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id) AS used_count,
-		       (SELECT COALESCE(MAX(u.last_seen_at), l.updated_at) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id) AS last_seen_at,
-		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.outcome='adverse') AS adverse_count,
-		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.outcome='improved') AS improved_count,
-		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.used) AS used_flag
+		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected) AS used_count,
+		       (SELECT COALESCE(MAX(u.last_seen_at), l.updated_at) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected) AS last_seen_at,
+		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='adverse' AND u.last_seen_at > l.updated_at) AS adverse_count,
+		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='improved' AND u.last_seen_at > l.updated_at) AS improved_count,
+		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.used) AS used_flag
 		FROM rsi_lessons l
 		WHERE l.status <> 'retired'
+		  AND EXISTS (SELECT 1 FROM rsi_lesson_evidence e WHERE e.lesson_id=l.id AND e.withdrawn_at IS NULL)
 		  AND (
 		        ($3::bool AND l.company_id IS NULL)
 		        OR l.company_id = ANY($1::bigint[])
@@ -928,6 +923,10 @@ func RenderLessons(lessons []Lesson, maxChars int) (block string, renderedIDs []
 	var b strings.Builder
 	b.WriteString(header)
 	for _, l := range lessons {
+		// F2: never render a lesson without live evidence into a prompt block.
+		if l.Support <= 0 {
+			continue
+		}
 		entry := fmt.Sprintf("- [%s, %d evidence] %s: %s", l.Kind, l.Support,
 			lessonText(l.Cue, lessonCueMax), lessonText(l.Action, lessonActionMax))
 		if len(l.Evidence) > 0 {

@@ -117,6 +117,10 @@ func (s *Server) rsiLessonLifecycle(action string) http.HandlerFunc {
 			writeErr(w, http.StatusBadRequest, "reason is required to retire a lesson")
 			return
 		}
+		if strings.ContainsRune(reason, 0) {
+			writeErr(w, http.StatusBadRequest, "reason must not contain NUL")
+			return
+		}
 		if utf8.RuneCountInString(reason) > 500 {
 			writeErr(w, http.StatusBadRequest, "reason must be at most 500 characters")
 			return
@@ -197,12 +201,17 @@ func (s *Server) rsiSkillRoutingDecisions(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "before_id must be a positive integer")
 		return
 	}
+	agentKey := strings.TrimSpace(q.Get("agent_key"))
+	if utf8.RuneCountInString(agentKey) > 120 {
+		writeErr(w, http.StatusBadRequest, "agent_key too long")
+		return
+	}
 	pg := s.rsiDB()
 	if pg == nil {
 		writeRSINoDB(w)
 		return
 	}
-	decisions, hasMore, err := pg.ListSkillRoutingDecisions(r.Context(), taskID, limit, beforeID)
+	decisions, hasMore, err := pg.ListSkillRoutingDecisionsForAgent(r.Context(), taskID, agentKey, limit, beforeID)
 	if err != nil {
 		log.Printf("[rsi] list skill routing decisions failed: %v", err)
 		writeErr(w, http.StatusInternalServerError, "list skill routing decisions failed")

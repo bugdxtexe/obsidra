@@ -108,7 +108,8 @@ func TestRSIFeedbackEndpointsWithDB(t *testing.T) {
 	if !found {
 		t.Fatalf("seeded lesson %d missing from list: %s", lessonID, rec.Body.String())
 	}
-	rsiAssertNoSentinel(t, rec.Body.String())
+	t.Setenv("OBSIDRA_RSI_TEST_SENTINEL", "SENTINEL_FEEDBACK_SECRET")
+	rsiAssertNoSentinel(t, rec.Body.String(), "SENTINEL_FEEDBACK_SECRET")
 	// Existing task-lessons handler keeps its shape with additive fields.
 	req := httptest.NewRequest(http.MethodGet, "/api/tasks/"+fmt.Sprint(task.ID)+"/lessons", nil)
 	req.SetPathValue("id", fmt.Sprint(task.ID))
@@ -143,19 +144,20 @@ func TestRSIFeedbackEndpointsWithDB(t *testing.T) {
 	}
 
 	// Skill routing decision + effectiveness endpoints.
+	agentKey := fmt.Sprintf("work#fb%d", time.Now().UnixNano())
 	dec, err := pg.RecordSkillRoutingDecision(ctx, db.SkillRoutingDecisionInput{
-		TaskID: task.ID, ExplorationID: task.ExplorationID, AgentKey: "work#1", Context: "idor api",
+		TaskID: task.ID, ExplorationID: task.ExplorationID, AgentKey: agentKey, Context: "idor api",
 		Selected: []db.SelectedSkill{{Skill: "idor", Score: 0.9}}, Rejected: []db.RejectedSkill{{Skill: "xss", Reason: "lower_rank"}},
 		Outcome: "improved", RecordUsage: true,
 	})
 	if err != nil {
 		t.Fatalf("record routing decision: %v", err)
 	}
-	rec = rsiMemoryCall(s.rsiSkillRoutingDecisions, http.MethodGet, fmt.Sprintf("/api/rsi/skill-routing-decisions?task_id=%d", task.ID), "", nil)
+	rec = rsiMemoryCall(s.rsiSkillRoutingDecisions, http.MethodGet, fmt.Sprintf("/api/rsi/skill-routing-decisions?task_id=%d&agent_key=%s", task.ID, strings.ReplaceAll(agentKey, "#", "%23")), "", nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"decisions"`) || !strings.Contains(rec.Body.String(), fmt.Sprintf(`"id":%d`, dec.ID)) {
 		t.Fatalf("routing decisions = %d body=%s", rec.Code, rec.Body.String())
 	}
-	rec = rsiMemoryCall(s.rsiSkillEffectiveness, http.MethodGet, "/api/rsi/skills/effectiveness?agent_key=work%231", "", nil)
+	rec = rsiMemoryCall(s.rsiSkillEffectiveness, http.MethodGet, "/api/rsi/skills/effectiveness?agent_key="+strings.ReplaceAll(agentKey, "#", "%23"), "", nil)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"skill":"idor"`) || !strings.Contains(rec.Body.String(), `"selected":1`) || !strings.Contains(rec.Body.String(), `"improved":1`) || !strings.Contains(rec.Body.String(), `"score":1`) {
 		t.Fatalf("skill effectiveness = %d body=%s", rec.Code, rec.Body.String())
 	}

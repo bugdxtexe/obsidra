@@ -176,11 +176,21 @@ func (d *DB) SetTaskBudget(ctx context.Context, b TaskBudget, actor, reason stri
 	if err := validateTaskBudget(b); err != nil {
 		return TaskBudget{}, err
 	}
+	// F2 (slice-4 review): only caps with real enforcement are accepted. Tool-call
+	// and wall-time metering are not wired into execution yet, so accepting those
+	// caps would be a silent bypass; reject them explicitly.
+	if b.MaxToolCalls > 0 || b.MaxWallSeconds > 0 {
+		return TaskBudget{}, fmt.Errorf("%w: max_tool_calls and max_wall_seconds are not yet enforced; set them to 0 (unlimited)", ErrBudgetInvalid)
+	}
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return TaskBudget{}, err
 	}
 	defer tx.Rollback() //nolint:errcheck
+	// F9: serialize budget creation/lowering with reservation checks for this task.
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, b.TaskID); err != nil {
+		return TaskBudget{}, err
+	}
 	var taskExists int64
 	if err := tx.QueryRowContext(ctx, `SELECT id FROM tasks WHERE id=$1`, b.TaskID).Scan(&taskExists); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

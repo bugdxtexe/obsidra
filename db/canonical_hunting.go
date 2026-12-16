@@ -607,6 +607,17 @@ func (d *DB) ProposeHypothesis(ctx context.Context, h Hypothesis) (int64, error)
 	if conf <= 0 || conf > 1 {
 		conf = 0.5
 	}
+	// F6 (slice-4 review): experiment metadata on hypotheses is bounded and
+	// control-free; overlong/NUL values are refused rather than silently stored.
+	if strings.ContainsRune(h.Falsifier, 0) || len([]rune(strings.TrimSpace(h.Falsifier))) > 500 {
+		return 0, fmt.Errorf("falsifier must be control-free and <=500 characters")
+	}
+	if strings.ContainsRune(h.QuestionKey, 0) || len([]rune(strings.TrimSpace(h.QuestionKey))) > 200 {
+		return 0, fmt.Errorf("question_key must be control-free and <=200 characters")
+	}
+	if strings.ContainsRune(h.PredictedOutcome, 0) || len([]rune(strings.TrimSpace(h.PredictedOutcome))) > 500 {
+		return 0, fmt.Errorf("predicted_outcome must be control-free and <=500 characters")
+	}
 	principals := h.RequiredPrincipals
 	if principals == nil {
 		principals = []int64{}

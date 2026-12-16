@@ -236,7 +236,7 @@ func TestLessonTaskOutcomeAssociationAndCorruptFeedbackFallback(t *testing.T) {
 	}
 	l1 := rsiSeedFeedbackLesson(t, d, "fb:task:1", "positive", "task outcome one", "action one", 0)
 	l2 := rsiSeedFeedbackLesson(t, d, "fb:task:2", "caution", "task outcome two", "action two", 0)
-	if err := d.RecordLessonSelection(ctx, task.ID, []LessonSelection{{LessonID: l1, Rank: 1}, {LessonID: l2, Rank: 2}}, "shadow"); err != nil {
+	if err := d.RecordLessonSelection(ctx, task.ID, []LessonSelection{{LessonID: l1, Rank: 1}, {LessonID: l2, Rank: 2}}, "inject"); err != nil {
 		t.Fatal(err)
 	}
 	ref := int64(77)

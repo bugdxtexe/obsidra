@@ -98,7 +98,8 @@ func (t *ToolSet) kbShowTool() actool.CoreTool {
 			if err != nil {
 				return actool.Text(`{"error":` + jsonString(err.Error()) + `}`), nil
 			}
-			if e == nil {
+			if e == nil || e.Status == "retired" {
+				// F13: retired entries are not served by id (history remains in DB).
 				return actool.Text(`{"error":"kb entry not found"}`), nil
 			}
 			raw, _ := json.Marshal(e)

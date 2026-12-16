@@ -646,6 +646,9 @@ type CapabilitySnapshot struct {
 	WindowEnd   time.Time       `json:"window_end"`
 	GeneratedBy string          `json:"generated_by"`
 	Metrics     json.RawMessage `json:"metrics"`
+	ScheduleID  int64           `json:"schedule_id,omitempty"`
+	WindowKey   string          `json:"window_key,omitempty"`
+	Trigger     string          `json:"trigger,omitempty"`
 	CreatedAt   time.Time       `json:"created_at"`
 }
 
@@ -913,7 +916,7 @@ func (d *DB) ListCapabilitySnapshots(ctx context.Context, limit int) ([]Capabili
 		limit = 100
 	}
 	rows, err := d.QueryContext(ctx, `
-SELECT id, window_start, window_end, generated_by, metrics, created_at
+SELECT id, window_start, window_end, generated_by, metrics, COALESCE(schedule_id,0), COALESCE(window_key,''), COALESCE(trigger,'manual'), created_at
 FROM rsi_capability_snapshots ORDER BY created_at DESC, id DESC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
@@ -923,7 +926,7 @@ FROM rsi_capability_snapshots ORDER BY created_at DESC, id DESC LIMIT $1`, limit
 	for rows.Next() {
 		var s CapabilitySnapshot
 		var metrics []byte
-		if err := rows.Scan(&s.ID, &s.WindowStart, &s.WindowEnd, &s.GeneratedBy, &metrics, &s.CreatedAt); err != nil {
+		if err := rows.Scan(&s.ID, &s.WindowStart, &s.WindowEnd, &s.GeneratedBy, &metrics, &s.ScheduleID, &s.WindowKey, &s.Trigger, &s.CreatedAt); err != nil {
 			return nil, err
 		}
 		s.Metrics = json.RawMessage(metrics)

@@ -4,8 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -103,57 +106,125 @@ func (s *Server) rsiTaskBudgetPut(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "request body is required")
 		return
 	}
-	var req struct {
-		MaxIntents     *float64 `json:"max_intents"`
-		MaxCostUSD     *float64 `json:"max_cost_usd"`
-		MaxToolCalls   *float64 `json:"max_tool_calls"`
-		MaxWallSeconds *float64 `json:"max_wall_seconds"`
-		Reason         string   `json:"reason"`
-	}
+	// F7 (slice-4 review): strict JSON object parse: reject unknown keys, null
+	// values, non-numeric/float-integer values, duplicate keys and trailing data.
+	var fields map[string]json.RawMessage
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid budget body: "+err.Error())
+	dec.UseNumber()
+	if err := dec.Decode(&fields); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid budget body")
 		return
 	}
-	b := db.TaskBudget{TaskID: taskID}
-	toInt := func(name string, p *float64) (int, bool) {
-		if p == nil || *p == 0 {
-			return 0, true
-		}
-		if *p < 0 {
-			return 0, false
-		}
-		n := int(*p)
-		if float64(n) != *p || n > 1_000_000 {
-			return 0, false
-		}
-		_ = name
-		return n, true
-	}
-	var ok bool
-	if b.MaxIntents, ok = toInt("max_intents", req.MaxIntents); !ok {
-		writeErr(w, http.StatusBadRequest, "max_intents must be a non-negative integer")
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		writeErr(w, http.StatusBadRequest, "invalid budget body: trailing data")
 		return
 	}
-	if b.MaxToolCalls, ok = toInt("max_tool_calls", req.MaxToolCalls); !ok {
-		writeErr(w, http.StatusBadRequest, "max_tool_calls must be a non-negative integer")
+	// Duplicate keys are collapsed by map decoding; detect them by token walk.
+	seenKeys := map[string]bool{}
+	tokDec := json.NewDecoder(bytes.NewReader(raw))
+	if _, terr := tokDec.Token(); terr != nil {
+		writeErr(w, http.StatusBadRequest, "invalid budget body")
 		return
 	}
-	if b.MaxWallSeconds, ok = toInt("max_wall_seconds", req.MaxWallSeconds); !ok {
-		writeErr(w, http.StatusBadRequest, "max_wall_seconds must be a non-negative integer")
-		return
-	}
-	if req.MaxCostUSD != nil {
-		if *req.MaxCostUSD < 0 {
-			writeErr(w, http.StatusBadRequest, "max_cost_usd must be >= 0")
+	for tokDec.More() {
+		kt, kerr := tokDec.Token()
+		if kerr != nil {
+			writeErr(w, http.StatusBadRequest, "invalid budget body")
 			return
 		}
-		b.MaxCostUSD = *req.MaxCostUSD
+		key, _ := kt.(string)
+		if seenKeys[key] {
+			writeErr(w, http.StatusBadRequest, "invalid budget body: duplicate key "+key)
+			return
+		}
+		seenKeys[key] = true
+		var skip json.RawMessage
+		if derr := tokDec.Decode(&skip); derr != nil {
+			writeErr(w, http.StatusBadRequest, "invalid budget body")
+			return
+		}
 	}
-	reason := strings.TrimSpace(req.Reason)
-	if utf8.RuneCountInString(reason) > 2000 {
-		writeErr(w, http.StatusBadRequest, "reason must be at most 2000 characters")
+	allowed := map[string]bool{"max_intents": true, "max_cost_usd": true, "max_tool_calls": true, "max_wall_seconds": true, "reason": true}
+	for key := range fields {
+		if !allowed[key] {
+			writeErr(w, http.StatusBadRequest, "unknown budget field "+key)
+			return
+		}
+	}
+	rawField := func(key string) (string, bool) {
+		v, ok := fields[key]
+		if !ok {
+			return "", false
+		}
+		trimmed := string(bytes.TrimSpace(v))
+		if trimmed == "null" {
+			writeErr(w, http.StatusBadRequest, key+" must not be null")
+			return "", false
+		}
+		return trimmed, true
+	}
+	parseIntField := func(key string) (int, bool) {
+		t, ok := rawField(key)
+		if !ok {
+			return 0, true
+		}
+		if t == "" || strings.HasPrefix(t, "+") || strings.HasPrefix(t, ".") {
+			writeErr(w, http.StatusBadRequest, key+" must be a non-negative integer")
+			return 0, false
+		}
+		n, perr := strconv.Atoi(t)
+		if perr != nil || n < 0 || n > 1_000_000 {
+			writeErr(w, http.StatusBadRequest, key+" must be a non-negative integer")
+			return 0, false
+		}
+		return n, true
+	}
+	b := db.TaskBudget{TaskID: taskID}
+	var ok bool
+	if b.MaxIntents, ok = parseIntField("max_intents"); !ok {
+		return
+	}
+	if b.MaxToolCalls, ok = parseIntField("max_tool_calls"); !ok {
+		return
+	}
+	if b.MaxWallSeconds, ok = parseIntField("max_wall_seconds"); !ok {
+		return
+	}
+	if t, has := rawField("max_cost_usd"); has {
+		if t == "" {
+			writeErr(w, http.StatusBadRequest, "max_cost_usd must be a number >= 0")
+			return
+		}
+		f, perr := strconv.ParseFloat(t, 64)
+		if perr != nil || f < 0 || math.IsNaN(f) || math.IsInf(f, 0) {
+			writeErr(w, http.StatusBadRequest, "max_cost_usd must be a finite number >= 0")
+			return
+		}
+		b.MaxCostUSD = f
+	}
+	reason := ""
+	if t, has := rawField("reason"); has {
+		if t == "" || t[0] != '"' {
+			writeErr(w, http.StatusBadRequest, "reason must be a string")
+			return
+		}
+		if err := json.Unmarshal([]byte(t), &reason); err != nil {
+			writeErr(w, http.StatusBadRequest, "reason must be a string")
+			return
+		}
+		reason = strings.TrimSpace(reason)
+		if strings.ContainsRune(reason, 0) {
+			writeErr(w, http.StatusBadRequest, "reason must not contain NUL")
+			return
+		}
+		if utf8.RuneCountInString(reason) > 2000 {
+			writeErr(w, http.StatusBadRequest, "reason must be at most 2000 characters")
+			return
+		}
+	}
+	if b.MaxToolCalls > 0 || b.MaxWallSeconds > 0 {
+		writeErr(w, http.StatusBadRequest, "max_tool_calls and max_wall_seconds are not yet enforced; set them to 0 (unlimited)")
 		return
 	}
 	pg := s.rsiDB()
@@ -210,21 +281,11 @@ func (s *Server) rsiExperimentsList(w http.ResponseWriter, r *http.Request) {
 		writeRSINoDB(w)
 		return
 	}
-	items, hasMore, err := pg.ListExperimentIntents(r.Context(), taskID, limit, beforeID)
+	items, hasMore, err := pg.ListExperimentIntentsByStatus(r.Context(), taskID, status, limit, beforeID)
 	if err != nil {
 		log.Printf("[rsi] list experiments failed: %v", err)
 		writeErr(w, http.StatusInternalServerError, "list experiments failed")
 		return
-	}
-	if status != "" {
-		filtered := items[:0]
-		for _, it := range items {
-			hasOutcome := it.Outcome != nil
-			if (status == "settled") == hasOutcome {
-				filtered = append(filtered, it)
-			}
-		}
-		items = filtered
 	}
 	resp := map[string]any{"experiments": items, "has_more": hasMore}
 	if hasMore && len(items) > 0 {

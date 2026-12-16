@@ -40,7 +40,12 @@ import (
 // helper remains for direct env tests.
 func (s *Server) effectiveDreamerMode(ctx context.Context) string {
 	if s != nil && s.m != nil && s.m.pg != nil {
-		if paused, err := s.rsiAutomationPaused(ctx); err == nil && paused {
+		paused, err := s.rsiAutomationPaused(ctx)
+		if err != nil {
+			// F5: an unreadable pause state fails closed (off), never open.
+			return db.RSIDreamerModeOff
+		}
+		if paused {
 			return db.RSIDreamerModeOff
 		}
 		return s.rsiDreamerMode(ctx).Mode
