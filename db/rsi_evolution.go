@@ -67,6 +67,9 @@ var (
 	ErrStrategyCandidateNotFound = errors.New("strategy candidate not found")
 	// ErrInvalidStrategyCandidate marks rejected candidate input (validation).
 	ErrInvalidStrategyCandidate = errors.New("invalid strategy candidate")
+	// ErrBenchmarkEvidenceRequired marks a shadow/promotion move attempted
+	// before any benchmark reference was recorded on the candidate.
+	ErrBenchmarkEvidenceRequired = errors.New("benchmark evidence required")
 )
 
 // ValidCandidateStatus reports whether status is a known candidate state.
@@ -252,7 +255,9 @@ FROM rsi_strategy_candidates`
 // TransitionStrategyCandidate records one governed lifecycle move. decidedBy is
 // required for every transition; note is optional. Missing ids return
 // ErrStrategyCandidateNotFound; forbidden/unknown moves wrap
-// ErrInvalidCandidateTransition.
+// ErrInvalidCandidateTransition. Entering shadow or promoted requires at least
+// one recorded benchmark reference (S2 benchmark gate); without it the call
+// fails with ErrBenchmarkEvidenceRequired and the status is unchanged.
 func (d *DB) TransitionStrategyCandidate(ctx context.Context, id int64, to, decidedBy, note string) error {
 	if d == nil {
 		return fmt.Errorf("no database")
@@ -277,7 +282,8 @@ func (d *DB) TransitionStrategyCandidate(ctx context.Context, id int64, to, deci
 	defer tx.Rollback() //nolint:errcheck
 
 	var from string
-	err = tx.QueryRowContext(ctx, `SELECT status FROM rsi_strategy_candidates WHERE id=$1 FOR UPDATE`, id).Scan(&from)
+	var refsRaw []byte
+	err = tx.QueryRowContext(ctx, `SELECT status, benchmark_refs FROM rsi_strategy_candidates WHERE id=$1 FOR UPDATE`, id).Scan(&from, &refsRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("strategy candidate #%d not found: %w", id, ErrStrategyCandidateNotFound)
 	}
@@ -286,6 +292,10 @@ func (d *DB) TransitionStrategyCandidate(ctx context.Context, id int64, to, deci
 	}
 	if !candidateTransitions[from][to] {
 		return fmt.Errorf("%w: %s -> %s", ErrInvalidCandidateTransition, from, to)
+	}
+	if (to == CandidateStatusShadow || to == CandidateStatusPromoted) && !benchmarkRefsRecorded(refsRaw) {
+		return fmt.Errorf("%w: %s -> %s requires recorded benchmark references; record them with POST /api/rsi/candidates/{id}/benchmark first",
+			ErrBenchmarkEvidenceRequired, from, to)
 	}
 	res, err := tx.ExecContext(ctx, `
 UPDATE rsi_strategy_candidates SET status=$2, decided_by=$3, decision_note=$4
@@ -299,6 +309,97 @@ WHERE id=$1 AND status=$5`, id, to, decidedBy, note, from)
 		return fmt.Errorf("%w: %s -> %s (row changed concurrently)", ErrInvalidCandidateTransition, from, to)
 	}
 	return tx.Commit()
+}
+
+// SetStrategyCandidateBenchmark records the benchmark/evaluation references for
+// a candidate. It is allowed while the candidate is proposed, benchmarked or in
+// shadow; promoted/rejected/rolled-back rows are immutable. refs must be a
+// non-empty JSON array (bench run ids, evaluator report paths, or structured
+// references), and notes are optional.
+func (d *DB) SetStrategyCandidateBenchmark(ctx context.Context, id int64, refs json.RawMessage, notes string) error {
+	if d == nil {
+		return fmt.Errorf("no database")
+	}
+	normRefs, err := normalizeBenchmarkRefs(refs)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrInvalidStrategyCandidate, err)
+	}
+	notes = strings.TrimSpace(notes)
+	if utf8.RuneCountInString(notes) > candidateNotesMax {
+		return fmt.Errorf("%w: benchmark_notes must be at most %d characters", ErrInvalidStrategyCandidate, candidateNotesMax)
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var status string
+	err = tx.QueryRowContext(ctx, `SELECT status FROM rsi_strategy_candidates WHERE id=$1 FOR UPDATE`, id).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("strategy candidate #%d not found: %w", id, ErrStrategyCandidateNotFound)
+	}
+	if err != nil {
+		return err
+	}
+	switch status {
+	case CandidateStatusProposed, CandidateStatusBenchmarked, CandidateStatusShadow:
+	default:
+		return fmt.Errorf("%w: benchmark references cannot be changed in status %q", ErrInvalidStrategyCandidate, status)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE rsi_strategy_candidates SET benchmark_refs=$2, benchmark_notes=$3 WHERE id=$1`,
+		id, string(normRefs), notes); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// NormalizeBenchmarkRefs validates that refs is a non-empty JSON array of
+// non-empty references and returns the trimmed JSON. HTTP handlers use it to
+// reject malformed input before touching the database.
+func NormalizeBenchmarkRefs(raw json.RawMessage) (json.RawMessage, error) {
+	return normalizeBenchmarkRefs(raw)
+}
+
+// normalizeBenchmarkRefs validates that refs is a non-empty JSON array of
+// non-empty references.
+func normalizeBenchmarkRefs(raw json.RawMessage) (json.RawMessage, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, fmt.Errorf("benchmark_refs must contain at least one benchmark reference")
+	}
+	if len(trimmed) > candidateJSONMaxBytes {
+		return nil, fmt.Errorf("benchmark_refs exceeds %d bytes", candidateJSONMaxBytes)
+	}
+	if trimmed[0] != '[' || !json.Valid(trimmed) {
+		return nil, fmt.Errorf("benchmark_refs must be a valid JSON array")
+	}
+	var arr []json.RawMessage
+	if err := json.Unmarshal(trimmed, &arr); err != nil {
+		return nil, fmt.Errorf("benchmark_refs must be a valid JSON array")
+	}
+	if len(arr) == 0 {
+		return nil, fmt.Errorf("benchmark_refs must contain at least one benchmark reference")
+	}
+	for _, el := range arr {
+		e := bytes.TrimSpace(el)
+		if len(e) == 0 || bytes.Equal(e, []byte("null")) {
+			return nil, fmt.Errorf("benchmark_refs entries must not be empty")
+		}
+		if e[0] == '"' {
+			var s string
+			if err := json.Unmarshal(e, &s); err != nil || strings.TrimSpace(s) == "" {
+				return nil, fmt.Errorf("benchmark_refs string entries must not be empty")
+			}
+		}
+	}
+	return json.RawMessage(trimmed), nil
+}
+
+// benchmarkRefsRecorded reports whether stored benchmark_refs contains at least
+// one non-empty reference.
+func benchmarkRefsRecorded(raw []byte) bool {
+	_, err := normalizeBenchmarkRefs(raw)
+	return err == nil
 }
 
 // ---------------------------------------------------------------------------

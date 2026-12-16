@@ -127,8 +127,20 @@ func TestStrategyCandidateRegistry(t *testing.T) {
 		}
 	}
 
-	// Legal walk through the whole lifecycle.
-	for _, to := range []string{CandidateStatusBenchmarked, CandidateStatusShadow, CandidateStatusPromoted, CandidateStatusRolledBack} {
+	// Legal walk through the whole lifecycle. Shadow requires recorded
+	// benchmark evidence (S2 gate), so first prove the gate refuses, then
+	// record references and continue.
+	if err := d.TransitionStrategyCandidate(ctx, id1, CandidateStatusBenchmarked, "operator", "bench selected"); err != nil {
+		t.Fatalf("transition to benchmarked: %v", err)
+	}
+	if err := d.TransitionStrategyCandidate(ctx, id1, CandidateStatusShadow, "operator", "skip benchmark"); !errors.Is(err, ErrBenchmarkEvidenceRequired) {
+		t.Fatalf("shadow without benchmark refs: err=%v want ErrBenchmarkEvidenceRequired", err)
+	}
+	if err := d.SetStrategyCandidateBenchmark(ctx, id1,
+		json.RawMessage(`[{"bench_run":"rsi-bench-2026-12-16","evaluator":"blackboxarena","score":0.42}]`), "bench ref recorded"); err != nil {
+		t.Fatalf("record benchmark refs: %v", err)
+	}
+	for _, to := range []string{CandidateStatusShadow, CandidateStatusPromoted, CandidateStatusRolledBack} {
 		if err := d.TransitionStrategyCandidate(ctx, id1, to, "operator", "note for "+to); err != nil {
 			t.Fatalf("transition to %s: %v", to, err)
 		}
@@ -455,5 +467,64 @@ func TestComputeCapabilitySnapshot(t *testing.T) {
 	}
 	if stored.Calibration.Scored != 0 || stored.Calibration.Brier != nil || stored.Calibration.Bins == nil {
 		t.Fatalf("future-window calibration = %+v, want scored 0, nil brier, empty non-nil bins", stored.Calibration)
+	}
+}
+
+func TestStrategyCandidateBenchmarkGate(t *testing.T) {
+	d := openScratchDB(t, "_rsi_candidate_gate_it")
+	ctx := context.Background()
+	id, inserted, err := d.InsertStrategyCandidate(ctx, StrategyCandidate{
+		Title: "gate-candidate", Target: "planner-prompt", Hypothesis: "bench gate test", CreatedBy: "operator",
+	})
+	if err != nil || !inserted {
+		t.Fatalf("insert: id=%d inserted=%v err=%v", id, inserted, err)
+	}
+
+	// Invalid benchmark inputs are rejected.
+	for _, bad := range []json.RawMessage{nil, json.RawMessage(`[]`), json.RawMessage(`{}`), json.RawMessage(`[""]`), json.RawMessage(`"x"`)} {
+		if err := d.SetStrategyCandidateBenchmark(ctx, id, bad, ""); err == nil {
+			t.Fatalf("benchmark refs %q accepted, want validation error", bad)
+		}
+	}
+	if err := d.TransitionStrategyCandidate(ctx, id, CandidateStatusBenchmarked, "operator", "selected"); err != nil {
+		t.Fatalf("benchmarked: %v", err)
+	}
+	// Shadow without benchmark refs is refused and status is unchanged.
+	if err := d.TransitionStrategyCandidate(ctx, id, CandidateStatusShadow, "operator", "no bench"); !errors.Is(err, ErrBenchmarkEvidenceRequired) {
+		t.Fatalf("shadow gate err=%v want ErrBenchmarkEvidenceRequired", err)
+	}
+	rows, err := d.ListStrategyCandidates(ctx, "", 10)
+	if err != nil || len(rows) != 1 || rows[0].Status != CandidateStatusBenchmarked {
+		t.Fatalf("gate refusal must leave status benchmarked, got %+v err=%v", rows, err)
+	}
+	// Recording refs lets shadow proceed; promotion keeps the refs.
+	if err := d.SetStrategyCandidateBenchmark(ctx, id, json.RawMessage(`["bench-run-1","eval-report-7"]`), "two independent runs"); err != nil {
+		t.Fatalf("set benchmark: %v", err)
+	}
+	if err := d.TransitionStrategyCandidate(ctx, id, CandidateStatusShadow, "operator", "bench recorded"); err != nil {
+		t.Fatalf("shadow after benchmark: %v", err)
+	}
+	if err := d.TransitionStrategyCandidate(ctx, id, CandidateStatusPromoted, "operator", "promote"); err != nil {
+		t.Fatalf("promote after shadow: %v", err)
+	}
+	rows, _ = d.ListStrategyCandidates(ctx, "", 10)
+	if len(rows) != 1 || string(rows[0].BenchmarkRefs) != "[]" && !strings.Contains(string(rows[0].BenchmarkRefs), "bench-run-1") {
+		t.Fatalf("stored benchmark refs = %q", rows[0].BenchmarkRefs)
+	}
+	// Promoted candidates are immutable for benchmark refs.
+	if err := d.SetStrategyCandidateBenchmark(ctx, id, json.RawMessage(`["late"]`), ""); err == nil {
+		t.Fatal("changing benchmark refs after promotion must be rejected")
+	}
+
+	// Rejection does not require benchmark evidence.
+	rid, _, err := d.InsertStrategyCandidate(ctx, StrategyCandidate{Title: "reject-unbenched", Target: "planner-prompt", Hypothesis: "no bench needed", CreatedBy: "operator"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.TransitionStrategyCandidate(ctx, rid, CandidateStatusRejected, "operator", "not worth bench"); err != nil {
+		t.Fatalf("reject without benchmark: %v", err)
+	}
+	if err := d.SetStrategyCandidateBenchmark(ctx, 99999999, json.RawMessage(`["x"]`), ""); !errors.Is(err, ErrStrategyCandidateNotFound) {
+		t.Fatalf("missing id benchmark err=%v want ErrStrategyCandidateNotFound", err)
 	}
 }

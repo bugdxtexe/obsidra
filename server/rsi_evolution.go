@@ -25,9 +25,10 @@ import (
 // status and merely records an operator/agent decision.
 
 const (
-	rsiCandidateCreateMaxBytes  = 256 << 10
-	rsiCandidateTransitionBytes = 64 << 10
-	rsiSnapshotRequestMaxBytes  = 64 << 10
+	rsiCandidateCreateMaxBytes    = 256 << 10
+	rsiCandidateTransitionBytes   = 64 << 10
+	rsiCandidateBenchmarkMaxBytes = 256 << 10
+	rsiSnapshotRequestMaxBytes    = 64 << 10
 )
 
 const (
@@ -195,6 +196,39 @@ func parseCandidateTransitionRequest(r *http.Request) (to, decidedBy, note strin
 	return to, decidedBy, note, nil
 }
 
+type rsiCandidateBenchmarkRequest struct {
+	Refs  json.RawMessage
+	Notes string
+}
+
+func parseCandidateBenchmarkRequest(r *http.Request) (rsiCandidateBenchmarkRequest, error) {
+	var out rsiCandidateBenchmarkRequest
+	raw, err := readRSIBody(r, rsiCandidateBenchmarkMaxBytes)
+	if err != nil {
+		return out, err
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return out, fmt.Errorf("request body is required")
+	}
+	var req struct {
+		BenchmarkRefs  json.RawMessage `json:"benchmark_refs"`
+		BenchmarkNotes string          `json:"benchmark_notes"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return out, fmt.Errorf("invalid JSON body")
+	}
+	refs, err := db.NormalizeBenchmarkRefs(req.BenchmarkRefs)
+	if err != nil {
+		return out, fmt.Errorf("benchmark_refs: %v", err)
+	}
+	out.Refs = refs
+	out.Notes = strings.TrimSpace(req.BenchmarkNotes)
+	if utf8.RuneCountInString(out.Notes) > 2000 {
+		return out, fmt.Errorf("benchmark_notes must be at most 2000 characters")
+	}
+	return out, nil
+}
+
 func writeRSINoDB(w http.ResponseWriter) {
 	writeErr(w, http.StatusServiceUnavailable, "database unavailable")
 }
@@ -309,6 +343,38 @@ func (s *Server) rsiCandidateCreate(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"id": id, "inserted": inserted})
 }
 
+// POST /api/rsi/candidates/{id}/benchmark
+func (s *Server) rsiCandidateBenchmark(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "invalid candidate id")
+		return
+	}
+	req, err := parseCandidateBenchmarkRequest(r)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	pg := s.rsiDB()
+	if pg == nil {
+		writeRSINoDB(w)
+		return
+	}
+	if err := pg.SetStrategyCandidateBenchmark(r.Context(), id, req.Refs, req.Notes); err != nil {
+		switch {
+		case errors.Is(err, db.ErrStrategyCandidateNotFound):
+			writeErr(w, http.StatusNotFound, err.Error())
+		case errors.Is(err, db.ErrInvalidStrategyCandidate):
+			writeErr(w, http.StatusBadRequest, err.Error())
+		default:
+			log.Printf("[rsi] record benchmark for candidate #%d failed: %v", id, err)
+			writeErr(w, http.StatusInternalServerError, "record benchmark references failed")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id})
+}
+
 // POST /api/rsi/candidates/{id}/transition
 func (s *Server) rsiCandidateTransition(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
@@ -330,7 +396,7 @@ func (s *Server) rsiCandidateTransition(w http.ResponseWriter, r *http.Request) 
 		switch {
 		case errors.Is(err, db.ErrStrategyCandidateNotFound):
 			writeErr(w, http.StatusNotFound, err.Error())
-		case errors.Is(err, db.ErrInvalidCandidateTransition):
+		case errors.Is(err, db.ErrInvalidCandidateTransition), errors.Is(err, db.ErrBenchmarkEvidenceRequired):
 			writeErr(w, http.StatusBadRequest, err.Error())
 		default:
 			log.Printf("[rsi] transition strategy candidate #%d failed: %v", id, err)
