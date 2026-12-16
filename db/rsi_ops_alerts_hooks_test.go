@@ -22,7 +22,11 @@ func TestEvaluateAlertRulesFromDurableSourcesAndPause(t *testing.T) {
 	schedRule := rule("schedule failed alert", "schedule_failed")
 	budgetRule := rule("budget alert", "budget_exhausted")
 	taskRule := rule("task failed alert", "task_failed")
-	capRule := rule("capability drop alert", "capability_drop")
+	capRes, err := d.CreateRSIAlertRule(ctx, RSIAlertRuleInput{Name: "capability drop alert", Kind: "capability_drop", Severity: "warning", CooldownSeconds: 60, Config: map[string]any{"metric": "findings_created", "max_drop": 0.2}, Enabled: true}, "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	capRule := capRes.ID
 
 	// Source 1: rollback audit.
 	if _, err := AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: "operator", Action: "strategy.rollback", ObjectKind: "strategy_target", ObjectID: "tool-guidance:rollback-test", Reason: "manual rollback"}); err != nil {
@@ -61,6 +65,13 @@ VALUES($1,'tool-guidance:alert','rsi-fixture-suite','1.0','fx-1.0','test','compl
 	if budgetAudits != 1 {
 		t.Fatalf("budget.exhausted audits = %d, want 1", budgetAudits)
 	}
+	// Source 6: capability drop between the two latest snapshots (10 -> 2 findings).
+	if _, err := d.InsertCapabilitySnapshot(ctx, now.Add(-2*time.Hour), now.Add(-time.Hour), "seed prev", CapabilityMetrics{FindingsCreated: 10}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.InsertCapabilitySnapshot(ctx, now.Add(-time.Hour), now, "seed latest", CapabilityMetrics{FindingsCreated: 2}); err != nil {
+		t.Fatal(err)
+	}
 	// Source 5: failed task created within window.
 	fTask, err := d.CreateTask("alert failed task", "goal", nil, 0, 0)
 	if err != nil {
@@ -80,7 +91,7 @@ VALUES($1,'tool-guidance:alert','rsi-fixture-suite','1.0','fx-1.0','test','compl
 	for _, ev := range fired {
 		byRule[ev.RuleID] = ev
 	}
-	for _, rid := range []int64{rollbackRule, evalRule, schedRule, budgetRule, taskRule} {
+	for _, rid := range []int64{rollbackRule, evalRule, schedRule, budgetRule, taskRule, capRule} {
 		ev, ok := byRule[rid]
 		if !ok {
 			t.Fatalf("rule %d did not fire; fired=%+v", rid, fired)
@@ -89,8 +100,12 @@ VALUES($1,'tool-guidance:alert','rsi-fixture-suite','1.0','fx-1.0','test','compl
 			t.Fatalf("event for rule %d = %+v", rid, ev)
 		}
 	}
-	if _, ok := byRule[capRule]; ok {
-		t.Fatal("capability_drop rule fabricated an alert without a source signal")
+	capEv, ok := byRule[capRule]
+	if !ok {
+		t.Fatal("capability_drop rule did not fire for a configured drop")
+	}
+	if len(capEv.Context) == 0 {
+		t.Fatal("capability_drop event context missing")
 	}
 	// Context is allowlisted and bounded (allowlisted keys present; unknown dropped).
 	rb := byRule[rollbackRule]
@@ -136,7 +151,7 @@ VALUES($1,'tool-guidance:alert','rsi-fixture-suite','1.0','fx-1.0','test','compl
 		t.Fatal(err)
 	}
 	firedAfter, err := d.EvaluateAlertRules(ctx, evalAt.Add(5*time.Minute), "scheduler")
-	if err != nil || len(firedAfter) != 1 {
+	if err != nil || len(firedAfter) != 1 || firedAfter[0].RuleID != schedRule {
 		t.Fatalf("evaluation after resume fired = %+v err=%v", firedAfter, err)
 	}
 }

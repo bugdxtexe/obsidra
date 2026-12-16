@@ -66,3 +66,9 @@ Status: **Slice 7 (US7) implemented (backend + minimal console)** — schema v69
 - Console model: `node --test web/src/components/rsi/evolution-center-model.test.mjs` passes (3/3).
 - Full web `npm run check`/`build:static` are not green due the pre-existing 84-error baseline (see validation report); the new page/API additions were not verified by a full Next build in this environment.
 - Alert event hooks (snapshot/eval/rollback/task) and channel dispatch are DB/API primitives only; schedules and alert rules default disabled.
+
+### Evaluator updates (goal round 2)
+
+- `EvaluateAlertRules` now scans all enabled rules (up to 1000) and supports `capability_drop`: compares the two latest capability snapshots on a configured numeric metric (`config.metric`, default `findings_created`; `config.max_drop` default 0.20) and fires once per latest-snapshot id when the relative drop meets the threshold.
+- Alert evaluation runs on the scheduler tick and suppresses while automation is paused or the pause state is unreadable.
+- `Max`/burst coalescing and channel delivery remain accepted follow-ups (per-source dedupe prevents duplicate incidents; bursts may emit up to 20 events/tick).

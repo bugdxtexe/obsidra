@@ -1,6 +1,13 @@
-import test from "node:test";
+import {
+  actionDescriptors,
+  formatNumber,
+  kpiState,
+  mapDashboard,
+  PERIODS,
+  selectPeriod,
+} from "./evolution-center-model.mjs";
 import assert from "node:assert/strict";
-import { PERIODS, selectPeriod, kpiState, formatNumber, mapDashboard, actionDescriptors } from "./evolution-center-model.mjs";
+import test from "node:test";
 
 test("period selection returns RFC3339 windows for 24h/7d/30d", () => {
   const now = new Date("2026-12-17T12:00:00.000Z");
@@ -17,7 +24,13 @@ test("period selection returns RFC3339 windows for 24h/7d/30d", () => {
 });
 
 test("KPI states cover ok, partial, insufficient, empty, error, legacy", () => {
-  assert.deepEqual(kpiState({ metric_key: "a", status: "ok", value: 12.5, reason: "" }), { kind: "ok", label: "OK", detail: "", value: 12.5, display: "12.5" });
+  assert.deepEqual(kpiState({ metric_key: "a", status: "ok", value: 12.5, reason: "" }), {
+    kind: "ok",
+    label: "OK",
+    detail: "",
+    value: 12.5,
+    display: "12.5",
+  });
   const partial = kpiState({ status: "partial", value: 0, reason: "no cost rows" });
   assert.equal(partial.kind, "partial");
   assert.equal(partial.display, "0");

@@ -1337,7 +1337,7 @@ func (d *DB) EvaluateAlertRules(ctx context.Context, now time.Time, actor string
 	if paused {
 		return nil, nil
 	}
-	rules, err := d.ListRSIAlertRules(ctx, 100)
+	rules, err := d.ListEnabledAlertRules(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1451,9 +1451,73 @@ WHERE status='completed' AND verdict='regressed' AND COALESCE(completed_at,creat
 			}
 			rows.Close()
 		case "capability_drop":
-			// No durable capability-drop signal is wired yet; leave without firing
-			// rather than fabricating an alert.
-			continue
+			// Compare the two latest capability snapshots on a configured numeric
+			// metric (default findings_created); fire when the relative drop exceeds
+			// max_drop (default 0.2). Fewer than two snapshots or a missing metric
+			// yields no alert rather than a fabricated one.
+			metric := "findings_created"
+			maxDrop := 0.2
+			if len(rule.Config) > 0 {
+				var cfg map[string]any
+				if json.Unmarshal(rule.Config, &cfg) == nil {
+					if m, ok := cfg["metric"].(string); ok && strings.TrimSpace(m) != "" {
+						metric = strings.TrimSpace(m)
+					}
+					if v, ok := cfg["max_drop"].(float64); ok && v > 0 && v <= 1 {
+						maxDrop = v
+					}
+				}
+			}
+			srows, qerr := d.QueryContext(ctx, `SELECT id, window_end, metrics FROM rsi_capability_snapshots ORDER BY window_end DESC, id DESC LIMIT 2`)
+			if qerr != nil {
+				return nil, qerr
+			}
+			type snap struct {
+				id     int64
+				end    time.Time
+				values map[string]float64
+			}
+			var snaps []snap
+			for srows.Next() {
+				var id int64
+				var end time.Time
+				var raw []byte
+				if err := srows.Scan(&id, &end, &raw); err != nil {
+					srows.Close()
+					return nil, err
+				}
+				vals := map[string]float64{}
+				var m map[string]any
+				if json.Unmarshal(raw, &m) == nil {
+					for k, v := range m {
+						if f, ok := v.(float64); ok {
+							vals[k] = f
+						}
+					}
+				}
+				snaps = append(snaps, snap{id: id, end: end, values: vals})
+			}
+			srows.Close()
+			if err := srows.Err(); err != nil {
+				return nil, err
+			}
+			if len(snaps) == 2 {
+				latest, prev := snaps[0], snaps[1]
+				cur, okCur := latest.values[metric]
+				oldV, okOld := prev.values[metric]
+				if okCur && okOld && oldV > 0 && !latest.end.Before(lookback) {
+					drop := (oldV - cur) / oldV
+					if drop >= maxDrop {
+						cands = append(cands, candidate{
+							dedupe: fmt.Sprintf("capability_drop:%s:%d", metric, latest.id),
+							ctx: map[string]any{
+								"metric": metric, "value": cur, "threshold": maxDrop, "status": "capability_drop",
+								"reason": fmt.Sprintf("capability metric %s dropped from %.4g to %.4g", metric, oldV, cur),
+							},
+						})
+					}
+				}
+			}
 		default:
 			continue
 		}
@@ -1483,4 +1547,23 @@ func strconvParseInt64(s string) (int64, error) {
 	var n int64
 	_, err := fmt.Sscanf(strings.TrimSpace(s), "%d", &n)
 	return n, err
+}
+
+// ListEnabledAlertRules returns every enabled alert rule (bounded to 1000) for
+// alert evaluation so rules beyond the newest API page are not silently skipped.
+func (d *DB) ListEnabledAlertRules(ctx context.Context) ([]RSIAlertRule, error) {
+	rows, err := d.QueryContext(ctx, `SELECT `+alertRuleCols+` FROM rsi_alert_rules WHERE enabled ORDER BY id ASC LIMIT 1000`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []RSIAlertRule{}
+	for rows.Next() {
+		r, err := scanAlertRule(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }

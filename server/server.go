@@ -371,6 +371,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		go s.runHuntMemoryGC(s.ctx)           // hunt memory is a prior, not a record: pruned by age and volume
 		go s.runDreamer(s.ctx)                // P1-16 dreamer consolidation; OBSIDRA_DREAMER=off|shadow|on (off = no passes claimed)
 		go s.runRSIScheduler(s.ctx)           // US7: idempotent scheduled capability snapshots (pause-aware)
+		go s.runRSICriticSweeper(s.ctx)       // US6: automatic critic triggers (retest downgrade/post-accept evidence; pause-aware)
 		go s.runMemoryGC(s.ctx)               // stale hint TTL + working-control last-confirmed expiry
 		go s.runLegislationGenerator(s.ctx)   // P6: draft KB proposals from hunt-memory clusters (pending review, never auto-applied)
 		go s.captureHealthLoop()              // warn if capture is off while intents run (evidence unverifiable)

@@ -367,6 +367,14 @@ func (d *DB) ApplyCriticFindingTransition(ctx context.Context, findingID int64, 
 VALUES($1,$2,$3,$4,$5,'critic_verdict','',$6)`, findingID, "critic_"+verdict, actor, status, newStatus, verdict); err != nil {
 		return "", "", false, err
 	}
+	// T099/T100: overturn/downgrade retracts lesson claims sourced from this
+	// finding (and its retests); lessons left without live evidence are retired
+	// by the shared retraction helper. Capability nodes remain advisory records.
+	if verdict == CriticVerdictOverturn || verdict == CriticVerdictDowngrade {
+		if err := retractDeletedFindingEvidenceQ(ctx, tx, findingID); err != nil {
+			return "", "", false, err
+		}
+	}
 	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
 		Actor: actor, Action: "critic." + verdict, ObjectKind: "finding", ObjectID: fmt.Sprintf("%d", findingID), Reason: reason,
 		Before: map[string]any{"status": status, "severity": severity}, After: map[string]any{"status": newStatus, "severity": downgradeSeverityIf(severity, verdict)},
@@ -405,4 +413,104 @@ func (d *DB) FindingEvidenceVersion(ctx context.Context, findingID int64) (int64
 	var status, severity string
 	err := d.QueryRowContext(ctx, `SELECT evidence_version, status, severity FROM findings WHERE id=$1`, findingID).Scan(&ev, &status, &severity)
 	return ev, status, severity, err
+}
+
+// CriticSweepCandidate is one finding/trigger pair selected for automatic
+// (sweeper) review. Only triggers with durable evidence sources are selected:
+// retest_downgrade (completed downgrading retest) and post_accept_evidence
+// (cold acceptance invalidated by evidence change). Findings that already have
+// any critic review at their current evidence_version are excluded so repeated
+// ticks are idempotent.
+type CriticSweepCandidate struct {
+	FindingID       int64
+	TaskID          int64
+	EvidenceVersion int64
+	Trigger         string
+	Reason          string
+	Evidence        map[string]any
+}
+
+// CriticSweepCandidates returns up to limit findings needing automatic critic
+// review since the given time (T099/T103).
+func (d *DB) CriticSweepCandidates(ctx context.Context, since time.Time, limit int) ([]CriticSweepCandidate, error) {
+	if d == nil {
+		return nil, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	if since.IsZero() {
+		since = time.Now().UTC().Add(-24 * time.Hour)
+	}
+	var out []CriticSweepCandidate
+	// 1) Retest downgrade: completed downgrading retests without a review at the
+	// current evidence version.
+	rows, err := d.QueryContext(ctx, `
+SELECT f.id, COALESCE(f.task_id,0), f.evidence_version, r.verdict, r.id
+FROM finding_retests r JOIN findings f ON f.id = r.finding_id
+WHERE r.status='completed' AND r.downgrade_applied AND r.finished_at >= $1
+  AND NOT EXISTS (SELECT 1 FROM finding_critic_reviews cr WHERE cr.finding_id=f.id AND cr.evidence_version=f.evidence_version)
+ORDER BY r.finished_at DESC, f.id DESC LIMIT $2`, since, limit)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var c CriticSweepCandidate
+		var verdict string
+		var retestID int64
+		if err := rows.Scan(&c.FindingID, &c.TaskID, &c.EvidenceVersion, &verdict, &retestID); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		c.Trigger = CriticTriggerRetestDowngrade
+		c.Reason = fmt.Sprintf("retest verdict %s downgraded finding #%d", verdict, c.FindingID)
+		c.Evidence = map[string]any{
+			"trigger": c.Trigger, "finding_id": c.FindingID, "task_id": c.TaskID, "evidence_version": c.EvidenceVersion,
+			"retest_id": retestID, "verdict": verdict, "reason": c.Reason,
+		}
+		out = append(out, c)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	// 2) Post-accept evidence: cold acceptance invalidated on a still-deliverable
+	// finding with no review at the current evidence version.
+	if len(out) < limit {
+		rows2, err := d.QueryContext(ctx, `
+SELECT f.id, COALESCE(f.task_id,0), f.evidence_version, MAX(a.reason)
+FROM rsi_audit_log a
+JOIN findings f ON a.object_kind='finding' AND a.object_id = f.id::text
+WHERE a.action='finding.cold_acceptance.invalidated' AND a.created_at >= $1
+  AND f.status IN ('confirmed','resolved','risk_accepted','fixed')
+  AND NOT EXISTS (SELECT 1 FROM finding_critic_reviews cr WHERE cr.finding_id=f.id AND cr.evidence_version=f.evidence_version)
+GROUP BY f.id, f.task_id, f.evidence_version
+ORDER BY f.id DESC LIMIT $2`, since, limit-len(out))
+		if err != nil {
+			return nil, err
+		}
+		for rows2.Next() {
+			var c CriticSweepCandidate
+			var reason string
+			if err := rows2.Scan(&c.FindingID, &c.TaskID, &c.EvidenceVersion, &reason); err != nil {
+				rows2.Close()
+				return nil, err
+			}
+			c.Trigger = CriticTriggerPostAcceptEvidence
+			c.Reason = "post-accept evidence changed"
+			c.Evidence = map[string]any{
+				"trigger": c.Trigger, "finding_id": c.FindingID, "task_id": c.TaskID, "evidence_version": c.EvidenceVersion,
+				"reason": reason,
+			}
+			out = append(out, c)
+		}
+		rows2.Close()
+		if err := rows2.Err(); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
 }

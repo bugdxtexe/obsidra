@@ -44,3 +44,14 @@ Status: **Slice 6 (US6) partially implemented** — schema v68 (`finding_critic_
 - On-mode operator challenges require a wired critic provider (`Server.criticChallengeFn`); without one they record a `blocked` review with `provider_unconfigured` and never mutate findings. The deterministic fallback is negation-aware and returns `blocked` for negated/ambiguous wording.
 - Operator challenge replay idempotency is keyed by a request fingerprint (finding + evidence version + reason + evidence); identical retries return the existing review with `idempotent_replay:true`, different requests append history.
 - Automatic cold-acceptance invalidation covers evidence-version bumps (traffic/evidence mutation), report changes and duplicate merges (clear + `cold_acceptance_invalidated` event + audit); status/severity-only changes invalidate live via packet hash instead of auto-clearing.
+
+## Automatic critic sweeper and claim retraction (T099/T100/T103)
+
+`runRSICriticSweeper` runs every 2 minutes in its own goroutine (started with the other server loops) and executes one bounded pass (`runRSICriticSweeperTick`, max 20 candidates). Durable triggers selected by `DB.CriticSweepCandidates`:
+
+- **`retest_downgrade`**: completed retests with `downgrade_applied` within the last 24h and no critic review at the finding's current `evidence_version`.
+- **`post_accept_evidence`**: findings in deliverable states (`confirmed|resolved|risk_accepted|fixed`) with a `finding.cold_acceptance.invalidated` audit within 24h and no review at the current evidence version.
+
+Findings with any critic review at their current evidence version are excluded, making repeated ticks idempotent. Mode semantics: `off` skips; `shadow` records reviews without mutating findings; `on` applies bounded `downgrade`/`overturn` transitions. Pause (`rsi_automation_paused`) suppresses sweeps and an unreadable pause state fails closed; provider failure records `blocked` (`provider_error`) without mutation; with no provider wired, automatic triggers record a fail-closed `blocked` (`provider_unconfigured`) review once per evidence version. Counterevidence/contradiction/periodic triggers remain manual/operator-triggered or follow-ups.
+
+**Claim retraction**: critic on-mode `overturn`/`downgrade` and retest downgrades (`fixed`/`inconclusive` on deliverable findings) withdraw lesson evidence sourced from the finding and its retests via the shared retraction helper; lessons left with no live evidence are retired. Capability nodes remain advisory records (not deleted); notifications for status transitions flow through the existing `SetFindingStatusTx` channel path.

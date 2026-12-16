@@ -17,22 +17,41 @@ export function selectPeriod(periodId, now = new Date()) {
 
 export function kpiState(kpi, error = null) {
   if (error) return { kind: "error", label: "Unavailable", detail: String(error) };
-  if (!kpi || typeof kpi !== "object") return { kind: "legacy", label: "Legacy / missing", detail: "Metric payload not returned" };
+  if (!kpi || typeof kpi !== "object")
+    return { kind: "legacy", label: "Legacy / missing", detail: "Metric payload not returned" };
   const status = kpi.status || "";
   if (status === "insufficient_data") {
-    return { kind: "insufficient", label: "Insufficient data", detail: kpi.reason || "No samples in window", value: null };
+    return {
+      kind: "insufficient",
+      label: "Insufficient data",
+      detail: kpi.reason || "No samples in window",
+      value: null,
+    };
   }
   if (status === "partial" && (kpi.value === null || kpi.value === undefined)) {
     // Partial inputs with no computable value show — (never a fabricated 0).
-    return { kind: "partial", label: "Partial", detail: kpi.reason || "Some inputs missing", value: null, display: "—" };
+    return {
+      kind: "partial",
+      label: "Partial",
+      detail: kpi.reason || "Some inputs missing",
+      value: null,
+      display: "—",
+    };
   }
   if (kpi.value === null || kpi.value === undefined) {
     return { kind: "empty", label: "No value", detail: kpi.reason || "No computed value", value: null };
   }
   const value = Number(kpi.value);
-  if (Number.isNaN(value)) return { kind: "error", label: "Invalid value", detail: "Metric value is not numeric", value: null };
+  if (Number.isNaN(value))
+    return { kind: "error", label: "Invalid value", detail: "Metric value is not numeric", value: null };
   if (status === "partial") {
-    return { kind: "partial", label: "Partial", detail: kpi.reason || "Some inputs missing", value, display: formatNumber(value) };
+    return {
+      kind: "partial",
+      label: "Partial",
+      detail: kpi.reason || "Some inputs missing",
+      value,
+      display: formatNumber(value),
+    };
   }
   return { kind: "ok", label: "OK", detail: "", value, display: formatNumber(value) };
 }
@@ -92,10 +111,28 @@ export function mapDashboard(raw, error = null) {
 export function actionDescriptors(view) {
   const paused = view?.automation?.effectivePaused === true;
   return [
-    { id: "pause", label: paused ? "Resume automation" : "Pause automation", enabled: true, endpoint: "/api/rsi/automation/pause", confirm: true },
+    {
+      id: "pause",
+      label: paused ? "Resume automation" : "Pause automation",
+      enabled: true,
+      endpoint: "/api/rsi/automation/pause",
+      confirm: true,
+    },
     { id: "schedule", label: "Create schedule", enabled: true, endpoint: "/api/rsi/schedules", confirm: false },
     { id: "alert-rule", label: "Create alert rule", enabled: true, endpoint: "/api/rsi/alert-rules", confirm: false },
-    { id: "retry-alert", label: "Retry alert delivery", enabled: view?.firingAlerts?.length > 0, endpoint: "/api/rsi/alerts/{id}/retry", confirm: false },
-    { id: "manual-snapshot", label: "Take manual snapshot", enabled: true, endpoint: "/api/rsi/capability/snapshot", confirm: false },
+    {
+      id: "retry-alert",
+      label: "Retry alert delivery",
+      enabled: view?.firingAlerts?.length > 0,
+      endpoint: "/api/rsi/alerts/{id}/retry",
+      confirm: false,
+    },
+    {
+      id: "manual-snapshot",
+      label: "Take manual snapshot",
+      enabled: true,
+      endpoint: "/api/rsi/capability/snapshot",
+      confirm: false,
+    },
   ];
 }

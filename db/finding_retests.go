@@ -301,6 +301,13 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 			return err
 		}
 	}
+	// T100: a downgrading retest retracts lesson evidence sourced from the finding
+	// and its retests (lessons with no live evidence left are retired).
+	if finalStatus == "completed" && downgradeApplied {
+		if err := retractDeletedFindingEvidenceQ(context.Background(), tx, findingID); err != nil {
+			return err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return err
 	}
