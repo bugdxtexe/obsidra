@@ -164,3 +164,73 @@ func findingStatus(t *testing.T, d *DB, fid int64) string {
 	}
 	return s
 }
+
+// Triage is the production disposition path (set_finding_triage ->
+// SetFindingTriage -> SetFindingTriageWithEvidence) and writes status directly,
+// bypassing SetFindingStatus; it must sync Loop-B lessons in the same tx too.
+func TestTriageDispositionExtractsLesson(t *testing.T) {
+	d, _, fid := lessonTriggerFixture(t, "_lessons_trig_triage")
+	if _, err := d.SetFindingTriage(fid, "confirmed", "verified by triage"); err != nil {
+		t.Fatalf("triage confirm: %v", err)
+	}
+	if n := liveLessonCount(t, d, "positive", "finding", fid); n != 1 {
+		t.Fatalf("triage confirm must create 1 positive lesson, got %d", n)
+	}
+	if _, err := d.SetFindingTriage(fid, "false_positive", "not reproducible"); err != nil {
+		t.Fatalf("triage false_positive: %v", err)
+	}
+	if n := liveLessonCount(t, d, "positive", "finding", fid); n != 0 {
+		t.Fatalf("false_positive must withdraw positive lesson evidence, got %d live", n)
+	}
+	if n := liveLessonCount(t, d, "negative", "finding", fid); n != 1 {
+		t.Fatalf("false_positive must create 1 negative lesson, got %d", n)
+	}
+}
+
+func TestTriageExtractionRollsBack(t *testing.T) {
+	d, _, fid := lessonTriggerFixture(t, "_lessons_trig_triage_rollback")
+	var before string
+	if err := d.QueryRow(`SELECT status FROM findings WHERE id=$1`, fid).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	orig := lessonSyncTxTestHook
+	t.Cleanup(func() { lessonSyncTxTestHook = orig })
+	lessonSyncTxTestHook = func(ctx context.Context, tx *sql.Tx, taskID int64) error {
+		return errors.New("boom")
+	}
+	if _, err := d.SetFindingTriage(fid, "confirmed", "verified by triage"); err == nil {
+		t.Fatal("triage must fail when lesson extraction fails")
+	}
+	if got := findingStatus(t, d, fid); got != before {
+		t.Fatalf("failed extraction must roll back triage status: got %q want %q", got, before)
+	}
+}
+
+// Deleting a finding must withdraw its lesson evidence (and its retests') and
+// retire lessons left with no live evidence, rather than leaving deleted rows
+// propping up lessons forever.
+func TestDeletingFindingRetractsLesson(t *testing.T) {
+	d, _, fid := lessonTriggerFixture(t, "_lessons_trig_delete")
+	if _, _, _, err := d.SetFindingStatusWithNotify(context.Background(), fid, "confirmed"); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	if n := liveLessonCount(t, d, "positive", "finding", fid); n != 1 {
+		t.Fatalf("precondition: positive lesson=%d, want 1", n)
+	}
+	if _, err := d.DeleteFinding(fid); err != nil {
+		t.Fatalf("delete finding: %v", err)
+	}
+	var live, status string
+	if err := d.QueryRow(`
+SELECT COALESCE(sum(CASE WHEN e.withdrawn_at IS NULL THEN 1 ELSE 0 END),0)::text, COALESCE(min(l.status),'')
+FROM rsi_lesson_evidence e JOIN rsi_lessons l ON l.id=e.lesson_id
+WHERE e.source_kind='finding' AND e.source_id=$1`, fid).Scan(&live, &status); err != nil {
+		t.Fatal(err)
+	}
+	if live != "0" {
+		t.Fatalf("deleted finding left %s live lesson evidence row(s)", live)
+	}
+	if status != "retired" {
+		t.Fatalf("lesson with no live evidence must be retired after finding delete, got %q", status)
+	}
+}

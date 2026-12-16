@@ -829,6 +829,11 @@ func (d *DB) DeleteFinding(id int64) (n int64, err error) {
 			}
 			return err
 		}
+		// Withdraw the deleted finding's lesson evidence (and its retests') and
+		// retire any lesson left with no live support before the rows disappear.
+		if err := retractDeletedFindingEvidenceQ(context.Background(), tx, id); err != nil {
+			return err
+		}
 		var nodeID sql.NullInt64
 		if err := tx.QueryRow(`DELETE FROM findings WHERE id=$1 RETURNING node_id`, id).Scan(&nodeID); err != nil {
 			return err
@@ -848,11 +853,26 @@ func (d *DB) DeleteFinding(id int64) (n int64, err error) {
 // exploration finding nodes are cascade-deleted separately when the task's
 // exploration subgraph is dropped. Returns rows deleted.
 func (d *DB) DeleteFindingsByTask(taskID int64) (int64, error) {
-	res, err := d.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID)
+	tx, err := d.Begin()
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	defer tx.Rollback() //nolint:errcheck
+	if err := retractDeletedTaskEvidenceQ(context.Background(), tx, taskID); err != nil {
+		return 0, err
+	}
+	res, err := tx.Exec(`DELETE FROM findings WHERE task_id=$1`, taskID)
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
 }
 
 // SetFindingStatus updates one finding's triage state. Returns rows affected.
@@ -1088,6 +1108,11 @@ duplicate_of=NULLIF($3,0), missing_evidence=$5::jsonb, triage_actor=$6, triage_a
 		ev.NewValue = strconv.FormatInt(duplicateOf, 10)
 	}
 	if err := appendFindingEventTx(context.Background(), tx, ev); err != nil {
+		return 0, err
+	}
+	// Loop-B lesson extraction shares the triage transaction: the verdict and
+	// any lesson it creates/retracts must land together or roll back together.
+	if err := syncLessonsForFindingTx(context.Background(), tx, id); err != nil {
 		return 0, err
 	}
 	if err := tx.Commit(); err != nil {

@@ -416,6 +416,54 @@ func retireLessonsIfEmptyQ(ctx context.Context, q sqlExecQuerier, ids []int64) e
 	return err
 }
 
+// retractDeletedFindingEvidenceQ withdraws every live lesson evidence row
+// sourced from a finding (or any of its retests) before that finding is
+// deleted, then retires lessons with no live evidence left.
+func retractDeletedFindingEvidenceQ(ctx context.Context, tx *sql.Tx, findingID int64) error {
+	rows, err := tx.QueryContext(ctx, `
+WITH retest_ids AS (SELECT id FROM finding_retests WHERE finding_id=$1)
+UPDATE rsi_lesson_evidence e
+SET withdrawn_at=now()
+WHERE e.withdrawn_at IS NULL
+  AND (
+      (e.source_kind='finding' AND e.source_id=$1)
+      OR (e.source_kind='retest' AND e.source_id IN (SELECT id FROM retest_ids))
+  )
+RETURNING e.lesson_id`, findingID)
+	if err != nil {
+		return err
+	}
+	ids, err := collectLessonIDs(rows)
+	if err != nil {
+		return err
+	}
+	return retireLessonsIfEmptyQ(ctx, tx, ids)
+}
+
+// retractDeletedTaskEvidenceQ withdraws live lesson evidence sourced from any
+// finding (or retest) of a task before DeleteFindingsByTask removes them.
+func retractDeletedTaskEvidenceQ(ctx context.Context, tx *sql.Tx, taskID int64) error {
+	rows, err := tx.QueryContext(ctx, `
+UPDATE rsi_lesson_evidence e
+SET withdrawn_at=now()
+WHERE e.withdrawn_at IS NULL
+  AND (
+      (e.source_kind='finding' AND e.source_id IN (SELECT id FROM findings WHERE task_id=$1))
+      OR (e.source_kind='retest' AND e.source_id IN (
+          SELECT r.id FROM finding_retests r JOIN findings f ON f.id=r.finding_id WHERE f.task_id=$1
+      ))
+  )
+RETURNING e.lesson_id`, taskID)
+	if err != nil {
+		return err
+	}
+	ids, err := collectLessonIDs(rows)
+	if err != nil {
+		return err
+	}
+	return retireLessonsIfEmptyQ(ctx, tx, ids)
+}
+
 // TaskLessons selects lessons visible to one task. A lesson with no company is
 // visible only to a task that also has no company. A task with one or more
 // companies sees only lessons of those companies. Category NULL still matches
