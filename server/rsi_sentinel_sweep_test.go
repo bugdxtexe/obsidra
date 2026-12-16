@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"log"
 	"net/http"
 	"net/http/httptest"
@@ -70,6 +71,52 @@ func TestSentinelSecretAbsentFromRSIReadSurfaces(t *testing.T) {
 		}
 		if containsSubstring(rec.Body.String(), sentinel) {
 			t.Fatalf("%s leaked the DB sentinel secret", h.name)
+		}
+	}
+	// Non-empty benchmark artifact + evaluation reproducibility outputs must also
+	// stay free of the injected sentinel.
+	var candID int64
+	if err := pg.QueryRowContext(context.Background(), `INSERT INTO rsi_strategy_candidates(title,target,hypothesis,status) VALUES('sentinel bench candidate','tool-guidance:sentinel','hypothesis','shadow') RETURNING id`).Scan(&candID); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = pg.ExecContext(context.Background(), `DELETE FROM rsi_shadow_evaluations WHERE candidate_id=$1`, candID)
+		_, _ = pg.ExecContext(context.Background(), `DELETE FROM rsi_benchmark_runs WHERE candidate_id=$1`, candID)
+		_, _ = pg.ExecContext(context.Background(), `DELETE FROM rsi_strategy_candidates WHERE id=$1`, candID)
+	})
+	const runKey = "sentinel-bench-run-1"
+	const digest = "0000000000000000000000000000000000000000000000000000000000000000"
+	if _, err := pg.ExecContext(context.Background(), `INSERT INTO rsi_benchmark_runs(run_key,target,subject_kind,candidate_id,subject_version,subject_sha256,evaluator,suite_key,suite_version,fixture_version,baseline_version,metrics,result_summary,verdict,status,artifact_ref,artifact_sha256,completed_at,created_by)
+VALUES($1,'tool-guidance:sentinel','candidate',$2,'v1',$3,'fixture-runner/1','rsi-fixture-suite','1.0','fx-1.0','builtin','{"acceptance_rate":0.9}'::jsonb,'fixture summary','improved','completed','artifact://fixture/sentinel-report',$3,now(),'test')`, runKey, candID, digest); err != nil {
+		t.Fatal(err)
+	}
+	var evalID int64
+	if err := pg.QueryRowContext(context.Background(), `INSERT INTO rsi_shadow_evaluations(candidate_id,target,baseline_version,candidate_version,suite_key,suite_version,fixture_version,evaluator,status,verdict,metrics,reproducibility,created_by,completed_at)
+VALUES($1,'tool-guidance:sentinel','builtin','v1','rsi-fixture-suite','1.0','fx-1.0','fixture-runner/1','completed','improved','{"acceptance_rate":0.9}'::jsonb,'{"fixture_suite":"rsi-fixture-suite","fixture_version":"fx-1.0","reproducible":true}'::jsonb,'test',now()) RETURNING id`, candID).Scan(&evalID); err != nil {
+		t.Fatal(err)
+	}
+	for _, call := range []struct {
+		name string
+		fn   http.HandlerFunc
+		path string
+		vals map[string]string
+	}{
+		{"benchmark get", s.rsiBenchmarkGet, "/api/rsi/benchmarks/" + runKey, map[string]string{"run_key": runKey}},
+		{"evaluation get", s.rsiEvaluationGet, "/api/rsi/evaluations/1", map[string]string{"id": fmt.Sprint(evalID)}},
+		{"evaluation list", s.rsiEvaluationList, "/api/rsi/evaluations?limit=10", nil},
+		{"benchmark list", s.rsiBenchmarkList, "/api/rsi/benchmarks", nil},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, call.path, nil)
+		for k, v := range call.vals {
+			req.SetPathValue(k, v)
+		}
+		call.fn(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d body=%.200s", call.name, rec.Code, rec.Body.String())
+		}
+		if containsSubstring(rec.Body.String(), sentinel) {
+			t.Fatalf("%s leaked the sentinel secret", call.name)
 		}
 	}
 }
