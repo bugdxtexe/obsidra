@@ -281,6 +281,49 @@ FROM finding_traffic_bindings b JOIN traffic_evidence_snapshots s ON s.id=b.snap
 	return out, rows.Err()
 }
 
+// FindingProofRefs returns the concrete proof references attached to a finding:
+// bound traffic-evidence snapshot ids plus artifact receipt refs. Capability
+// auto-extraction uses this gate so prose keyword mentions without attached
+// proof never mint a verified capability.
+func (d *DB) FindingProofRefs(ctx context.Context, findingID int64) ([]string, error) {
+	if d == nil || findingID <= 0 {
+		return nil, nil
+	}
+	out := []string{}
+	rows, err := d.QueryContext(ctx, `SELECT snapshot_id FROM finding_traffic_bindings WHERE finding_id=$1 ORDER BY position, id`, findingID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		if id != "" {
+			out = append(out, id)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	receipts, err := d.QueryContext(ctx, `SELECT id FROM finding_receipts WHERE finding_id=$1 ORDER BY id`, findingID)
+	if err != nil {
+		return nil, err
+	}
+	defer receipts.Close()
+	for receipts.Next() {
+		var id int64
+		if err := receipts.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, fmt.Sprintf("receipt:%d", id))
+	}
+	return out, receipts.Err()
+}
+
 func (d *DB) GetFindingTraffic(ctx context.Context, findingID int64) (out *FindingTraffic, err error) {
 	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error { var e error; out, e = FindingTrafficTx(tx, findingID); return e })
 	return

@@ -215,7 +215,10 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 					if detail == "" {
 						detail = f.Evidence
 					}
-					agent.AutoRecordCapabilitiesForFinding(s.m.pg.Exploration(ri.ExplorationID), ri.TaskID, *f.NodeID, f.Summary, detail, f.VulnClass)
+					// P0.4: only findings with attached proof refs may auto-mint
+					// verified capabilities; prose keywords alone mint nothing.
+					proofRefs, _ := s.m.pg.FindingProofRefs(ctx, f.ID)
+					agent.AutoRecordCapabilitiesForFinding(s.m.pg.Exploration(ri.ExplorationID), ri.TaskID, *f.NodeID, f.Summary, detail, f.VulnClass, proofRefs)
 				}
 				hypothesis := strings.TrimSpace(a.EscalationHypothesis)
 				severity := strings.ToLower(strings.TrimSpace(f.Severity))

@@ -429,6 +429,14 @@ func (t *ToolSet) autoRecordCapabilities(provingNodeID int64, summary, detail, v
 	if t.ts == nil || provingNodeID <= 0 {
 		return 0
 	}
+	// P0.4 evidence gate: keyword mentions in prose never mint verified
+	// capabilities on their own. Auto-extraction runs only for deliverable
+	// findings that carry real proof refs (traffic snapshots or artifact
+	// receipts). Facts and unreferenced findings must record capabilities
+	// explicitly via record_capability with proving_ids/traffic_refs.
+	if !autoCapabilityProofEligible(isFinding, trafficRefs) {
+		return 0
+	}
 	findingStatus := ""
 	if isFinding {
 		st, found, err := t.ts.FindingStatusForNode(provingNodeID)
@@ -487,10 +495,16 @@ func (t *ToolSet) autoRecordCapabilities(provingNodeID int64, summary, detail, v
 // pending, so the filing-time auto-record intentionally records nothing
 // (AG-1 fail-closed gate); the server triage-confirmation path calls this
 // after marking a finding accepted. Best-effort: returns the count added.
-func AutoRecordCapabilitiesForFinding(ts *db.ExplorationStore, taskID, provingNodeID int64, summary, detail, vulnClass string) int {
+func AutoRecordCapabilitiesForFinding(ts *db.ExplorationStore, taskID, provingNodeID int64, summary, detail, vulnClass string, proofRefs []string) int {
 	if ts == nil || provingNodeID <= 0 {
 		return 0
 	}
 	t := &ToolSet{ts: ts, taskID: taskID}
-	return t.autoRecordCapabilities(provingNodeID, summary, detail, vulnClass, "observed", true, nil, nil)
+	return t.autoRecordCapabilities(provingNodeID, summary, detail, vulnClass, "observed", true, nil, proofRefs)
+}
+
+// autoCapabilityProofEligible is the P0.4 gate: only findings with at least one
+// real proof reference may auto-mint capabilities. Facts (prose-only) never do.
+func autoCapabilityProofEligible(isFinding bool, proofRefs []string) bool {
+	return isFinding && len(proofRefs) > 0
 }
