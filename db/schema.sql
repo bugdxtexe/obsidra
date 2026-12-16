@@ -3806,3 +3806,59 @@ UPDATE target_learnings l SET company_id = t.company_id
 FROM tasks t WHERE l.task_id = t.id AND l.company_id IS NULL AND t.company_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_target_learnings_company ON target_learnings(company_id, status) WHERE company_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_target_learnings_program ON target_learnings(program_id, status) WHERE program_id IS NOT NULL;
+
+-- =====================================================================
+-- RSI experiment value, VOI, and enforced budgets (schema v66).
+-- =====================================================================
+ALTER TABLE hypotheses ADD COLUMN IF NOT EXISTS falsifier TEXT NOT NULL DEFAULT '';
+ALTER TABLE hypotheses ADD COLUMN IF NOT EXISTS question_key TEXT NOT NULL DEFAULT '';
+ALTER TABLE hypotheses ADD COLUMN IF NOT EXISTS predicted_outcome TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_hypotheses_question_key ON hypotheses(question_key) WHERE question_key <> '';
+
+ALTER TABLE exploration_nodes ADD COLUMN IF NOT EXISTS voi_score DOUBLE PRECISION NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_expnodes_frontier_score
+    ON exploration_nodes(exploration_id, (ev_score + voi_score) DESC)
+    WHERE kind='intent' AND state='open';
+
+CREATE TABLE IF NOT EXISTS task_budgets (
+    task_id        BIGINT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+    max_intents    INTEGER NOT NULL DEFAULT 0 CHECK (max_intents >= 0),
+    max_cost_usd   DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (max_cost_usd >= 0),
+    max_tool_calls INTEGER NOT NULL DEFAULT 0 CHECK (max_tool_calls >= 0),
+    max_wall_seconds INTEGER NOT NULL DEFAULT 0 CHECK (max_wall_seconds >= 0),
+    updated_by     TEXT NOT NULL DEFAULT '',
+    updated_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS budget_reservations (
+    id          BIGSERIAL PRIMARY KEY,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    intent_id   BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    goal_id     BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    kind        TEXT NOT NULL CHECK (kind IN ('intent','cost_usd','tool_call','wall_seconds')),
+    amount      DOUBLE PRECISION NOT NULL DEFAULT 0 CHECK (amount >= 0),
+    state       TEXT NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved','consumed','released')),
+    reason      TEXT NOT NULL DEFAULT '',
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    settled_at  TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_task_state ON budget_reservations(task_id, state);
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_intent ON budget_reservations(intent_id);
+CREATE INDEX IF NOT EXISTS idx_budget_reservations_goal ON budget_reservations(task_id, goal_id, state) WHERE goal_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS rsi_experiment_outcomes (
+    id                BIGSERIAL PRIMARY KEY,
+    intent_id         BIGINT NOT NULL UNIQUE REFERENCES exploration_nodes(id) ON DELETE CASCADE,
+    task_id           BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    hypothesis_ids    BIGINT[] NOT NULL DEFAULT '{}',
+    expected_outcome  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    actual_outcome    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    expected_value    DOUBLE PRECISION NOT NULL DEFAULT 0,
+    voi_score         DOUBLE PRECISION NOT NULL DEFAULT 0,
+    actual_cost_usd   DOUBLE PRECISION NOT NULL DEFAULT 0,
+    calibration_signal DOUBLE PRECISION NOT NULL DEFAULT 0,
+    status            TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','settled')),
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    settled_at        TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_experiment_outcomes_task ON rsi_experiment_outcomes(task_id, status, id DESC);

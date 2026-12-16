@@ -1237,6 +1237,10 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/rsi/learnings", s.rsiLearningsList)
 	mux.HandleFunc("POST /api/rsi/learnings/{id}/scope", s.rsiLearningScope)
 	mux.HandleFunc("POST /api/rsi/learnings/{id}/expire", s.rsiLearningExpire)
+	mux.HandleFunc("GET /api/tasks/{id}/budget", s.rsiTaskBudgetGet)
+	mux.HandleFunc("PUT /api/tasks/{id}/budget", s.rsiTaskBudgetPut)
+	mux.HandleFunc("GET /api/rsi/experiments", s.rsiExperimentsList)
+	mux.HandleFunc("GET /api/rsi/experiments/{intent_id}", s.rsiExperimentGet)
 	mux.HandleFunc("GET /api/skills/{name}/usage", s.fsSkillUsage) // recent calls for a single skill
 	mux.HandleFunc("PUT /api/skills/{name}/meta", s.fsUpdateSkillMeta)
 	mux.HandleFunc("POST /api/skills/{name}/dirs", s.fsCreateDir)

@@ -224,14 +224,24 @@ func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority
 	// Expected value is computed for intents only: facts/findings carry no direction to
 	// value, and a score column on them would invite ordering by the wrong thing.
 	evScore := 0.0
+	voiScore := 0.0
 	if kind == KindIntent {
+		if payload == nil {
+			payload = map[string]any{}
+		}
+		// Validate experiment metadata when present; legacy payloads without it
+		// are accepted and flagged legacy_unstructured (planner-path strictness is
+		// enforced at the agent tool boundary).
+		if _, perr := PrepareIntentExperimentPayload(payload, false, false); perr != nil {
+			return 0, perr
+		}
 		ev := IntentValueOf(IntentValueFromPayload(payload))
 		evScore = ev.Score
-		if payload != nil {
-			payload["ev"] = map[string]any{
-				"class": ev.Class, "payout_usd": ev.PayoutUSD, "likelihood": ev.Likelihood,
-				"cost_units": ev.Cost, "score": ev.Score, "basis": ev.Basis,
-			}
+		voiScore = ev.VOIScore
+		payload["ev"] = map[string]any{
+			"class": ev.Class, "payout_usd": ev.PayoutUSD, "likelihood": ev.Likelihood,
+			"cost_units": ev.Cost, "score": ev.Score, "voi_score": ev.VOIScore,
+			"distinguishing_power": ev.DistinguishingPower, "total_score": ev.TotalScore, "basis": ev.Basis,
 		}
 	}
 	raw, _ := json.Marshal(payload)
@@ -242,9 +252,9 @@ func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority
 	defer tx.Rollback()
 	var id int64
 	if err := tx.QueryRow(`
-INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin, ev_score, expires_at)
-VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $2='hint' THEN now()+($8::bigint * interval '1 second') ELSE NULL END) RETURNING id`,
-		s.expID, kind, string(raw), priority, state, origin, evScore, int64(DefaultHintTTL/time.Second)).Scan(&id); err != nil {
+INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin, ev_score, voi_score, expires_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, CASE WHEN $2='hint' THEN now()+($9::bigint * interval '1 second') ELSE NULL END) RETURNING id`,
+		s.expID, kind, string(raw), priority, state, origin, evScore, voiScore, int64(DefaultHintTTL/time.Second)).Scan(&id); err != nil {
 		return 0, err
 	}
 	// Anchors are provenance edges, not content: an asset id can be stale (deleted
@@ -268,9 +278,53 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 	if surface, verdict, closed := s.closedSurfaceForAnchors(anchors); closed {
 		return 0, fmt.Errorf("surface %s is already closed as %s; no new intents until the access state changes or new evidence appears", surface, verdict)
 	}
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	// Optional experiment metadata drives budget caps and VOI scoring. Validation
+	// happens before any budget reservation or node write (no side effects on
+	// refusal).
+	exp, _, perr := ParseExperimentPayload(payload)
+	if perr != nil {
+		return 0, perr
+	}
+	if exp != nil {
+		if verr := ValidateExperiment(exp, true, false); verr != nil {
+			return 0, verr
+		}
+	}
+	// Budget enforcement: reserve intent + experiment cost estimate under one
+	// task advisory lock before creating the node. No-budget tasks are unlimited
+	// and create no reservation rows.
+	var taskID, goalMaxIntents int64
+	var reservationIDs []int64
+	if s.db != nil {
+		if err := s.db.QueryRow(`SELECT id FROM tasks WHERE exploration_id=$1`, s.expID).Scan(&taskID); err == nil && taskID > 0 {
+			if gid := payloadInt64(payload, "goal_id"); gid > 0 {
+				var goalRaw []byte
+				if gerr := s.db.QueryRow(`SELECT payload FROM exploration_nodes WHERE id=$1 AND exploration_id=$2 AND kind='goal'`, gid, s.expID).Scan(&goalRaw); gerr == nil {
+					gm := map[string]any{}
+					if json.Unmarshal(goalRaw, &gm) == nil {
+						goalMaxIntents = int64(numberFromPayload(gm, "budget_max_intents"))
+					}
+				}
+			}
+			ids, rerr := s.db.ReserveForIntent(context.Background(), taskID, exp, int64(payloadInt64(payload, "goal_id")), int(goalMaxIntents))
+			if rerr != nil {
+				return 0, rerr
+			}
+			reservationIDs = ids
+		}
+	}
 	id, err := s.AddNode("intent", payload, priority, "open", origin, anchors)
 	if err != nil {
+		if len(reservationIDs) > 0 {
+			_ = s.db.ReleaseBudgetReservations(context.Background(), reservationIDs, "intent creation failed")
+		}
 		return id, err
+	}
+	if len(reservationIDs) > 0 && s.db != nil {
+		_ = s.db.AttachBudgetReservations(context.Background(), reservationIDs, id)
 	}
 	s.recordIntentSurfaceSpend(anchors)
 	return id, nil
@@ -404,7 +458,15 @@ ON CONFLICT (exploration_id, src_id, rel, dst_id) DO NOTHING`, s.expID, from, re
 // SetNodeState updates any node's state (never deletes). content_version bumps
 // so a folded member's state flip invalidates its digest's cached body (§5.3).
 func (s *ExplorationStore) SetNodeState(id int64, state string) error {
+	var kind string
+	_ = s.db.QueryRow(`SELECT kind FROM exploration_nodes WHERE id=$1 AND exploration_id=$2`, id, s.expID).Scan(&kind)
 	_, err := s.db.Exec(`UPDATE exploration_nodes SET state=$1, blocked_reason=NULL, content_version=content_version+1 WHERE id=$2 AND exploration_id=$3`, state, id, s.expID)
+	if err == nil && kind == KindIntent {
+		switch state {
+		case "done", "blocked", "exhausted", "stopped", "deleted":
+			s.settleExperimentForIntentState(id, state)
+		}
+	}
 	return err
 }
 
@@ -1596,7 +1658,7 @@ ORDER BY CASE
            WHEN origin='human' THEN 0
            WHEN payload->>'dreamer_kind'='blindspot' THEN 1
            ELSE 2
-         END, ev_score DESC, priority DESC, id ASC LIMIT $2`, s.expID, limit)
+         END, (ev_score + voi_score) DESC, ev_score DESC, priority DESC, id ASC LIMIT $2`, s.expID, limit)
 	if err != nil {
 		return nil, err
 	}

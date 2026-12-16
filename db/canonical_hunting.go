@@ -102,6 +102,9 @@ type Hypothesis struct {
 	Confidence             float64 `json:"confidence"`
 	State                  string  `json:"state"`          // proposed|queued|testing|confirmed|refuted|blocked
 	TerminalCause          string  `json:"terminal_cause"` // clean_negative|waf_filtered|auth_expired|rate_limited|tool_error|budget_exhausted|finding_filed
+	Falsifier              string  `json:"falsifier,omitempty"`
+	QuestionKey            string  `json:"question_key,omitempty"`
+	PredictedOutcome       string  `json:"predicted_outcome,omitempty"`
 	CloseReason            string  `json:"close_reason,omitempty"`
 	NewEvidence            string  `json:"new_evidence,omitempty"`
 	ReopenReason           string  `json:"reopen_reason,omitempty"`
@@ -610,13 +613,13 @@ func (d *DB) ProposeHypothesis(ctx context.Context, h Hypothesis) (int64, error)
 	}
 	var id int64
 	err := d.QueryRowContext(ctx, `
-INSERT INTO hypotheses(task_id, exploration_id, parent_intent_id, claimed_intent_id, route_id, input_id, matrix_cell_id, vuln_class, precondition_exchange_id, required_principals, claim_summary, confidence, state, terminal_cause)
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+INSERT INTO hypotheses(task_id, exploration_id, parent_intent_id, claimed_intent_id, route_id, input_id, matrix_cell_id, vuln_class, precondition_exchange_id, required_principals, claim_summary, confidence, state, terminal_cause, falsifier, question_key, predicted_outcome)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
 RETURNING id`,
 		h.TaskID, h.ExplorationID, h.ParentIntentID, h.ClaimedIntentID,
 		h.RouteID, h.InputID, h.MatrixCellID, utf8Clean(h.VulnClass),
 		utf8Clean(h.PreconditionExchangeID), principals, utf8Clean(h.ClaimSummary),
-		conf, state, utf8Clean(h.TerminalCause)).Scan(&id)
+		conf, state, utf8Clean(h.TerminalCause), utf8Clean(h.Falsifier), strings.TrimSpace(h.QuestionKey), utf8Clean(h.PredictedOutcome)).Scan(&id)
 	if err != nil {
 		return 0, err
 	}
@@ -752,11 +755,13 @@ func (d *DB) GetHypothesis(ctx context.Context, id int64) (Hypothesis, error) {
 	err := d.QueryRowContext(ctx, `
 SELECT id, task_id, exploration_id, parent_intent_id, claimed_intent_id, route_id, input_id, matrix_cell_id,
        vuln_class, precondition_exchange_id, claim_summary, confidence, state, terminal_cause,
+       COALESCE(falsifier,''), COALESCE(question_key,''), COALESCE(predicted_outcome,''),
        close_reason, new_evidence, reopen_reason
 FROM hypotheses WHERE id=$1`, id).Scan(
 		&h.ID, &h.TaskID, &h.ExplorationID, &h.ParentIntentID, &h.ClaimedIntentID,
 		&h.RouteID, &h.InputID, &h.MatrixCellID, &h.VulnClass, &h.PreconditionExchangeID,
 		&h.ClaimSummary, &h.Confidence, &h.State, &h.TerminalCause,
+		&h.Falsifier, &h.QuestionKey, &h.PredictedOutcome,
 		&h.CloseReason, &h.NewEvidence, &h.ReopenReason)
 	return h, err
 }
@@ -772,6 +777,7 @@ func (d *DB) TaskHypotheses(ctx context.Context, taskID int64, limit int) ([]Hyp
 	rows, err := d.QueryContext(ctx, `
 SELECT id, task_id, exploration_id, parent_intent_id, claimed_intent_id, route_id, input_id, matrix_cell_id,
        vuln_class, precondition_exchange_id, claim_summary, confidence, state, terminal_cause,
+       COALESCE(falsifier,''), COALESCE(question_key,''), COALESCE(predicted_outcome,''),
        close_reason, new_evidence, reopen_reason
 FROM hypotheses WHERE task_id=$1 ORDER BY id DESC LIMIT $2`, taskID, limit)
 	if err != nil {
@@ -784,6 +790,7 @@ FROM hypotheses WHERE task_id=$1 ORDER BY id DESC LIMIT $2`, taskID, limit)
 		if err := rows.Scan(&h.ID, &h.TaskID, &h.ExplorationID, &h.ParentIntentID, &h.ClaimedIntentID,
 			&h.RouteID, &h.InputID, &h.MatrixCellID, &h.VulnClass, &h.PreconditionExchangeID,
 			&h.ClaimSummary, &h.Confidence, &h.State, &h.TerminalCause,
+			&h.Falsifier, &h.QuestionKey, &h.PredictedOutcome,
 			&h.CloseReason, &h.NewEvidence, &h.ReopenReason); err != nil {
 			return nil, err
 		}
@@ -932,7 +939,7 @@ LIMIT $3`, taskID, idArray, limit*2)
 	}
 
 	hRows, err := d.QueryContext(ctx, `
-SELECT id, task_id, exploration_id, parent_intent_id, route_id, input_id, vuln_class, precondition_exchange_id, claim_summary, confidence, state, terminal_cause
+SELECT id, task_id, exploration_id, parent_intent_id, route_id, input_id, vuln_class, precondition_exchange_id, claim_summary, confidence, state, terminal_cause, COALESCE(falsifier,''), COALESCE(question_key,''), COALESCE(predicted_outcome,'')
 FROM hypotheses WHERE task_id = $1 ORDER BY confidence DESC, id DESC LIMIT $2`, taskID, limit)
 	if err != nil {
 		return routes, inputs, nil, err
@@ -940,7 +947,7 @@ FROM hypotheses WHERE task_id = $1 ORDER BY confidence DESC, id DESC LIMIT $2`, 
 	defer hRows.Close()
 	for hRows.Next() {
 		var h Hypothesis
-		if err := hRows.Scan(&h.ID, &h.TaskID, &h.ExplorationID, &h.ParentIntentID, &h.RouteID, &h.InputID, &h.VulnClass, &h.PreconditionExchangeID, &h.ClaimSummary, &h.Confidence, &h.State, &h.TerminalCause); err != nil {
+		if err := hRows.Scan(&h.ID, &h.TaskID, &h.ExplorationID, &h.ParentIntentID, &h.RouteID, &h.InputID, &h.VulnClass, &h.PreconditionExchangeID, &h.ClaimSummary, &h.Confidence, &h.State, &h.TerminalCause, &h.Falsifier, &h.QuestionKey, &h.PredictedOutcome); err != nil {
 			return routes, inputs, nil, err
 		}
 		hypotheses = append(hypotheses, h)

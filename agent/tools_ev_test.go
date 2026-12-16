@@ -37,6 +37,11 @@ func TestAddIntentCarriesTheScoringInputs(t *testing.T) {
 		"likelihood":          0.5,
 		"cost_units":          2,
 		"grounded":            true,
+		"experiment": map[string]any{
+			"expected_outcome": "account API exposes cross-tenant data", "value_estimate_usd": 6000,
+			"uncertainty_rationale": "ruling out tenant scoping", "falsifiers": []any{"403 on foreign id"},
+			"competing_hypothesis_ids": []any{},
+		},
 	})
 	res, err := tool.Call(context.Background(), raw, nil)
 	if err != nil {

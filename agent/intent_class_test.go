@@ -40,9 +40,25 @@ func intentPayload(t *testing.T, st *db.ExplorationStore, id int64) map[string]a
 	return payload
 }
 
+// defaultExperimentRaw returns valid structured experiment metadata for
+// planner-path add_intent calls in tests (US4 requires it on the planner path).
+func defaultExperimentRaw() json.RawMessage {
+	return json.RawMessage(`{"expected_outcome":"observable target behavior change","value_estimate_usd":1000,"uncertainty_rationale":"test fixture","falsifiers":["control holds"],"competing_hypothesis_ids":[]}`)
+}
+
 // callAddIntent calls add_intent and returns the first created id.
 func callAddIntent(t *testing.T, ts *ToolSet, payload map[string]any) int64 {
 	t.Helper()
+	// Planner-path add_intent requires structured experiment metadata (US4).
+	if ts.worker == "planner" {
+		if _, ok := payload["experiment"]; !ok {
+			payload["experiment"] = map[string]any{
+				"expected_outcome": "observable target behavior changes", "value_estimate_usd": 1000.0,
+				"uncertainty_rationale": "legacy test fixture", "falsifiers": []any{"control holds"},
+				"competing_hypothesis_ids": []any{},
+			}
+		}
+	}
 	raw, _ := json.Marshal(payload)
 	res, err := ts.addIntent().Call(context.Background(), raw, nil)
 	if err != nil {

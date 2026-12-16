@@ -48,8 +48,9 @@ func TestAddIntentRejectsForeignAssetIDs(t *testing.T) {
 		return []json.RawMessage{b}
 	}
 	if _, err := tools.addOneIntent(intentItem{
-		Summary:  "probe the foreign asset copied from another task",
-		AssetIDs: raws(foreignID),
+		Summary:    "probe the foreign asset copied from another task",
+		AssetIDs:   raws(foreignID),
+		Experiment: defaultExperimentRaw(),
 	}); err == nil {
 		t.Fatal("add_intent accepted a foreign asset id; the worker would have probed it")
 	} else if !strings.Contains(err.Error(), "outside this task's authorized scope") {
@@ -68,8 +69,9 @@ func TestAddIntentRejectsForeignAssetIDs(t *testing.T) {
 
 	// The task's own asset is still accepted, so the guard is not a blanket denial.
 	intentID, err := tools.addOneIntent(intentItem{
-		Summary:  "test the asset this task actually owns",
-		AssetIDs: raws(ownID),
+		Summary:    "test the asset this task actually owns",
+		AssetIDs:   raws(ownID),
+		Experiment: defaultExperimentRaw(),
 	})
 	if err != nil {
 		t.Fatalf("own asset rejected: %v", err)

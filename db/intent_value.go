@@ -34,6 +34,10 @@ type IntentValue struct {
 	Likelihood float64 `json:"likelihood"`
 	Cost       float64 `json:"cost_units"`
 	Score      float64 `json:"score"`
+	// VOI extensions (US4, additive): deterministic information-value component.
+	VOIScore            float64 `json:"voi_score"`
+	DistinguishingPower float64 `json:"distinguishing_power"`
+	TotalScore          float64 `json:"total_score"`
 	// Basis explains where each input came from, so the number is auditable in the UI and
 	// the planner can see when its own estimate was ignored.
 	Basis []string `json:"basis,omitempty"`
@@ -121,6 +125,77 @@ type IntentValueInput struct {
 	// Grounded marks an intent anchored on confirmed evidence (a fact or finding) rather
 	// than a guess from the goal; grounded directions are likelier to land.
 	Grounded bool
+	// VOI is the optional structured experiment information-value input. Nil
+	// (legacy/unstructured intents) keeps VOI and distinguishing power at 0 so
+	// legacy EV-only ordering is unchanged.
+	VOI *VOIInput
+}
+
+// VOIInput drives the deterministic value-of-information component. Uncertainty
+// is in [0,1] (default 0.5). CompetingHypotheses is the number of competing
+// hypotheses this experiment distinguishes.
+type VOIInput struct {
+	ValueEstimateUSD    float64
+	Uncertainty         float64
+	CompetingHypotheses int
+}
+
+const (
+	voiMaxDistinguishingHypotheses = 8
+	voiDefaultUncertainty          = 0.5
+)
+
+// DistinguishingPower maps the number of competing hypotheses to a normalized
+// entropy-based value in [0,1]: log2(1+n) / log2(1+maxHypotheses). n<=0 -> 0.
+func DistinguishingPower(competing int) float64 {
+	if competing <= 0 {
+		return 0
+	}
+	dp := math.Log2(1+float64(competing)) / math.Log2(1+float64(voiMaxDistinguishingHypotheses))
+	if dp > 1 {
+		dp = 1
+	}
+	return math.Round(dp*10000) / 10000
+}
+
+// applyVOI computes the deterministic VOI term: value * uncertainty *
+// distinguishing_power / cost. TotalScore = EV + VOI.
+func (v *IntentValue) applyVOI(voi *VOIInput) {
+	if voi == nil {
+		v.DistinguishingPower = 0
+		v.VOIScore = 0
+		v.TotalScore = v.Score
+		return
+	}
+	unc := voi.Uncertainty
+	if unc <= 0 {
+		unc = voiDefaultUncertainty
+	}
+	if unc > 1 {
+		unc = 1
+	}
+	dpRaw := 0.0
+	if voi.CompetingHypotheses > 0 {
+		dpRaw = math.Log2(1+float64(voi.CompetingHypotheses)) / math.Log2(1+float64(voiMaxDistinguishingHypotheses))
+		if dpRaw > 1 {
+			dpRaw = 1
+		}
+	}
+	v.DistinguishingPower = math.Round(dpRaw*10000) / 10000
+	value := voi.ValueEstimateUSD
+	if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+		value = 0
+	}
+	cost := v.Cost
+	if cost <= 0 {
+		cost = 1
+	}
+	raw := value * unc * dpRaw / cost
+	v.VOIScore = math.Round(raw*100) / 100
+	v.TotalScore = math.Round((v.Score+v.VOIScore)*100) / 100
+	if v.VOIScore > 0 {
+		v.Basis = append(v.Basis, fmt.Sprintf("VOI: value %.2f x uncertainty %.2f x distinguishing_power %.4f / cost %.2f = %.2f", value, unc, dpRaw, cost, v.VOIScore))
+	}
 }
 
 // groundedLikelihoodBoost multiplies the likelihood of an intent that is anchored on
@@ -172,6 +247,7 @@ func IntentValueOf(in IntentValueInput) IntentValue {
 		v.Basis = append(v.Basis, "cost supplied by the planner")
 	}
 	v.Score = math.Round((v.PayoutUSD*v.Likelihood/v.Cost)*100) / 100
+	v.applyVOI(in.VOI)
 	return v
 }
 
@@ -188,6 +264,15 @@ func IntentValueFromPayload(payload map[string]any) IntentValueInput {
 	in.Cost = numberFromPayload(payload, "cost_units")
 	if b, ok := payload["grounded"].(bool); ok {
 		in.Grounded = b
+	}
+	if exp, present, err := ParseExperimentPayload(payload); err == nil && present && exp != nil {
+		unc := 0.5
+		if rawVoi, ok := payload["experiment"].(map[string]any); ok {
+			if u, ok := numberFromMap(rawVoi, "uncertainty"); ok {
+				unc = u
+			}
+		}
+		in.VOI = &VOIInput{ValueEstimateUSD: exp.ValueEstimateUSD, Uncertainty: unc, CompetingHypotheses: len(exp.CompetingHypothesisIDs)}
 	}
 	return in
 }

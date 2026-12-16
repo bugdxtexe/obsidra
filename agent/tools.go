@@ -972,6 +972,36 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 	}
 	out["facts"] = factsTotal // current exploration facts/conclusions (including negative conclusions)
+	if t.ts != nil && t.ts.DB() != nil && t.taskID > 0 {
+		if usage, berr := t.ts.DB().BudgetUsageForTask(context.Background(), t.taskID); berr == nil && (usage.Configured || usage.Exhausted) {
+			out["budget"] = map[string]any{
+				"configured": usage.Configured, "max_intents": usage.MaxIntents, "used_intents": usage.UsedIntents,
+				"max_cost_usd": usage.MaxCostUSD, "used_cost_usd": usage.UsedCostUSD,
+				"max_tool_calls": usage.MaxToolCalls, "used_tool_calls": usage.UsedToolCalls,
+				"max_wall_seconds": usage.MaxWallSeconds, "used_wall_seconds": usage.UsedWallSeconds,
+				"exhausted": usage.Exhausted, "exhausted_kinds": usage.ExhaustedKinds,
+			}
+		}
+		if exps, _, eerr := t.ts.DB().ListExperimentIntents(context.Background(), t.taskID, 10, 0); eerr == nil && len(exps) > 0 {
+			rows := make([]map[string]any, 0, len(exps))
+			for _, e := range exps {
+				row := map[string]any{
+					"intent_id": e.IntentID, "state": e.State, "expected_value": e.ExpectedValue,
+					"voi_score": e.VOIScore, "total_score": e.TotalScore, "legacy_unstructured": e.LegacyUnstructured,
+				}
+				if e.Experiment != nil {
+					row["expected_outcome"] = e.Experiment.ExpectedOutcome
+					row["falsifiers"] = e.Experiment.Falsifiers
+					row["distinguishing_power"] = db.DistinguishingPower(len(e.Experiment.CompetingHypothesisIDs))
+				}
+				if e.Outcome != nil {
+					row["calibration_signal"] = e.Outcome.CalibrationSignal
+				}
+				rows = append(rows, row)
+			}
+			out["experiment_intents"] = rows
+		}
+	}
 	// findings are the task's highest-value product → the overview carries the newest window (≤10 entries; vulnNodes is already ordered by id descending, i.e. newest first),
 	// so the planner sees the most recently confirmed vulnerabilities at a glance every round when judging goals; use list_findings for everything/older.
 	// Each entry keeps only {id, summary, from_intent?}: from_intent is the intent that produced this vulnerability.
@@ -1854,6 +1884,10 @@ type intentItem struct {
 	InputID      json.RawMessage `json:"input_id"`
 	NewEvidence  string          `json:"new_evidence"`
 	ReopenReason string          `json:"reopen_reason"`
+	// Structured experiment metadata (US4): required on the planner path,
+	// optional for legacy/worker/human callers (flagged legacy_unstructured).
+	Experiment json.RawMessage `json:"experiment"`
+	GoalID     json.RawMessage `json:"goal_id"`
 }
 
 // addOneIntent creates one intent node and links its upstream lineage, returning the id.
@@ -2006,6 +2040,37 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if it.Grounded {
 		payload["grounded"] = true
 	}
+	if gid := pid(it.GoalID); gid > 0 {
+		payload["goal_id"] = gid
+	}
+	if len(it.Experiment) > 0 && string(it.Experiment) != "null" {
+		var expMap map[string]any
+		if err := json.Unmarshal(it.Experiment, &expMap); err != nil {
+			return 0, fmt.Errorf("experiment must be a JSON object: %v", err)
+		}
+		payload["experiment"] = expMap
+	}
+	// Experiment metadata: planner-path requires the structured fields; legacy
+	// callers may omit them and are accepted+flagged legacy_unstructured.
+	{
+		alternativesExist := false
+		if expMap, ok := payload["experiment"].(map[string]any); ok {
+			if qk, _ := expMap["question_key"].(string); strings.TrimSpace(qk) != "" && t.ts != nil && t.ts.DB() != nil && t.taskID > 0 {
+				var n int
+				if qerr := t.ts.DB().QueryRowContext(context.Background(), `SELECT count(*) FROM hypotheses WHERE task_id=$1 AND question_key=$2`, t.taskID, strings.TrimSpace(qk)).Scan(&n); qerr == nil && n > 1 {
+					alternativesExist = true
+				}
+			}
+			// Hypothesis linkage also implies competing explanations exist.
+			if pid(it.HypothesisID) > 0 {
+				alternativesExist = true
+			}
+		}
+		plannerPath := t.worker == "planner"
+		if _, perr := db.PrepareIntentExperimentPayload(payload, plannerPath, alternativesExist); perr != nil {
+			return 0, perr
+		}
+	}
 	if t.ts != nil && class != "" && len(anchors) > 0 && it.EscalationFindingID <= 0 {
 		if existing, lerr := t.ts.ListByKind(db.KindIntent, 150); lerr == nil {
 			if dupID, isDup := isDuplicateActiveIntent(class, it.Summary, anchors, it.EscalationFindingID, existing); isDup {
@@ -2053,6 +2118,8 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"likelihood":                 map[string]any{"type": "number", "description": "Optional 0..1: your own estimate that this direction yields a valid report (raise it for an authenticated surface or a hunch backed by a fact; keep it honest)."},
 			"cost_units":                 map[string]any{"type": "number", "description": "Optional relative effort: 1 = one probe round, 2 = a multi-step chain, 0.5 = a single cheap request. Higher cost lowers the score."},
 			"grounded":                   map[string]any{"type": "boolean", "description": "Set true when the direction is anchored on a confirmed fact/finding (not a guess from the goal): grounded directions get a modest likelihood boost."},
+			"experiment":                 map[string]any{"type": "object", "description": "REQUIRED on the planner path: structured experiment metadata. {expected_outcome, value_estimate_usd (>=0), uncertainty_rationale, falsifiers:[non-empty...], competing_hypothesis_ids:[...], uncertainty (0..1, optional), cost_estimate_usd (>=0, optional), budget:{max_intents?,max_cost_usd?,max_tool_calls?}, question_key?}. Missing fields are refused before any write; legacy non-planner calls without it are accepted and flagged legacy_unstructured (EV-only, VOI=0).", "properties": map[string]any{"expected_outcome": str("what observable outcome the experiment expects"), "value_estimate_usd": map[string]any{"type": "number"}, "uncertainty_rationale": str("why the value/outcome is uncertain"), "falsifiers": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "competing_hypothesis_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "uncertainty": map[string]any{"type": "number"}, "cost_estimate_usd": map[string]any{"type": "number"}, "budget": map[string]any{"type": "object"}, "question_key": str("optional grouping key for competing hypotheses")}},
+			"goal_id":                    map[string]any{"type": "integer", "description": "Optional goal node id whose budget_max_intents acts as a tighter intent cap."},
 			"summary":                    str("[single] One sentence describing this exploration direction: what to do + why. Make the direction clear; it does not depend on asset ids. 3-layer contract: the summary is a single-line gist of at most 280 runes — anything longer goes in detail."),
 			"detail":                     str("Optional full detail for this direction (longer rationale, exact coordinates, replay notes). Stored on the intent payload and fetched via node_detail; never rendered in overviews. The summary must stay within its 280-rune single-line gist."),
 			"asset_ids":                  map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "The [target asset ids] this direction will test/attack (**prefer to pass them**; 0/1/several; these are asset ids returned by list_assets, not exploration node ids): which assets (site/endpoint/parameter/host etc.) this direction targets. Whenever the direction revolves around specific assets, do pass them - it is the structured marker of \"which targets this exploration hits\", used for coverage dedup and for linking the intent into the asset chain. Leave it empty only for pure global reconnaissance where there really is no specific target asset."},
