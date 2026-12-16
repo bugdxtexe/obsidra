@@ -2257,5 +2257,10 @@ export const api = {
         "/rsi/risk-tiers",
       ),
     capabilitySnapshots: () => get<{ snapshots: Record<string, unknown>[] }>("/rsi/capability/snapshots?limit=10"),
+    kbEntries: () => get<{ entries: Record<string, unknown>[] }>("/rsi/kb?limit=10"),
+    legislation: () => get<{ proposals: Record<string, unknown>[] }>("/rsi/legislation?limit=10"),
+    learnings: () => get<{ learnings: Record<string, unknown>[] }>("/rsi/learnings?limit=10"),
+    candidateEvidence: (id: number) =>
+      get<{ evidence?: Record<string, unknown>; snapshot?: Record<string, unknown> }>(`/rsi/candidates/${id}/evidence`),
   },
 };

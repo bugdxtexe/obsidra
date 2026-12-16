@@ -3,6 +3,7 @@
 import * as React from "react";
 
 import { PageHeader } from "@/components/page-header";
+import EvolutionCapabilityTrend from "@/components/rsi/evolution-capability-trend";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 
@@ -40,6 +41,10 @@ interface PanelData {
   riskCounts: Record<string, number>;
   riskAdvisory: boolean;
   snapshots: Record<string, unknown>[];
+  kbEntries: Record<string, unknown>[];
+  legislation: Record<string, unknown>[];
+  learnings: Record<string, unknown>[];
+  metricDefs: Record<string, unknown>[];
 }
 
 function kpiKind(kpi: KpiView | null | undefined): MetricState {
@@ -113,6 +118,10 @@ export default function EvolutionCenterPage() {
     riskCounts: {},
     riskAdvisory: true,
     snapshots: [],
+    kbEntries: [],
+    legislation: [],
+    learnings: [],
+    metricDefs: [],
   });
 
   // Operator action forms (T122).
@@ -130,6 +139,10 @@ export default function EvolutionCenterPage() {
   const [rollbackTarget, setRollbackTarget] = React.useState("");
   const [rollbackReason, setRollbackReason] = React.useState("operator rollback");
   const [proposalReason, setProposalReason] = React.useState("operator decision");
+  const [candidateEvidence, setCandidateEvidence] = React.useState<{
+    id: number;
+    data: Record<string, unknown>;
+  } | null>(null);
 
   // Schedule / alert rule creation forms.
   const [schedName, setSchedName] = React.useState("");
@@ -155,7 +168,7 @@ export default function EvolutionCenterPage() {
         return fallback;
       }
     };
-    const [c, e, t, r, b, l, sk, rt, snaps] = await Promise.all([
+    const [c, e, t, r, b, l, sk, rt, snaps, kb, leg, lrn, defs] = await Promise.all([
       safe("candidates", api.rsiOps.candidates(), { candidates: [] }),
       safe("evaluations", api.rsiOps.evaluations(), { evaluations: [] }),
       safe("targets", api.rsiOps.targets(), { targets: [] }),
@@ -165,6 +178,10 @@ export default function EvolutionCenterPage() {
       safe("skill effectiveness", api.rsiOps.skillEffectiveness(), { skills: [] }),
       safe("risk tiers", api.rsiOps.riskTiers(), { tiers: [], counts: {}, advisory_only: true }),
       safe("capability snapshots", api.rsiOps.capabilitySnapshots(), { snapshots: [] }),
+      safe("kb", api.rsiOps.kbEntries(), { entries: [] }),
+      safe("legislation", api.rsiOps.legislation(), { proposals: [] }),
+      safe("learnings", api.rsiOps.learnings(), { learnings: [] }),
+      safe("metric definitions", api.rsiOps.metricDefinitions(), { metric_definitions: [] }),
     ]);
     setPanels({
       candidates: c.candidates || [],
@@ -177,6 +194,10 @@ export default function EvolutionCenterPage() {
       riskCounts: rt.counts || {},
       riskAdvisory: rt.advisory_only !== false,
       snapshots: snaps.snapshots || [],
+      kbEntries: kb.entries || [],
+      legislation: leg.proposals || [],
+      learnings: lrn.learnings || [],
+      metricDefs: defs.metric_definitions || [],
     });
     setPanelNote(failures.length ? `Some panels unavailable: ${failures.join(", ")}` : "");
   }, []);
@@ -381,6 +402,29 @@ export default function EvolutionCenterPage() {
 
   const deleteRule = (row: Record<string, unknown>) =>
     run(() => api.rsiOps.deleteAlertRule(integer(row.id)), `Alert rule ${text(row.name)} deleted`);
+
+  const showCandidateEvidence = async (id: number) => {
+    try {
+      const res = await api.rsiOps.candidateEvidence(id);
+      setCandidateEvidence({ id, data: res as Record<string, unknown> });
+    } catch (e) {
+      setMessage(e instanceof Error ? e.message : `Failed to load evidence for candidate ${id}`);
+    }
+  };
+
+  const trendPoints = React.useMemo(
+    () =>
+      [...panels.snapshots].reverse().map((s) => {
+        const m = (s.metrics && typeof s.metrics === "object" ? s.metrics : {}) as Record<string, unknown>;
+        return {
+          label: (text(s.window_key) || text(s.window_end) || `#${integer(s.id)}`).slice(0, 16),
+          findings: integer(m.findings_created),
+          tasks: integer(m.tasks_created),
+          lessons: integer(m.lessons_created),
+        };
+      }),
+    [panels.snapshots],
+  );
 
   return (
     <div className="flex h-full flex-col gap-4 p-4">
@@ -928,6 +972,10 @@ export default function EvolutionCenterPage() {
               </div>
             </div>
             <div className="rounded border p-3">
+              <h2 className="mb-2 text-sm font-semibold">Capability trend</h2>
+              <EvolutionCapabilityTrend points={trendPoints} />
+            </div>
+            <div className="rounded border p-3">
               <h2 className="mb-2 text-sm font-semibold">Capability history ({panels.snapshots.length})</h2>
               {panels.snapshots.map((s, i) => {
                 const metrics = (s.metrics && typeof s.metrics === "object" ? s.metrics : {}) as Record<
@@ -954,12 +1002,34 @@ export default function EvolutionCenterPage() {
             <div className="rounded border p-3">
               <h2 className="mb-2 text-sm font-semibold">Candidate registry ({panels.candidates.length})</h2>
               {panels.candidates.slice(0, 10).map((c, i) => (
-                <div key={String(c.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
-                  #{integer(c.id)} · {text(c.title, "untitled")} · {text(c.status, "proposed")} · {text(c.target, "—")}
+                <div
+                  key={String(c.id ?? i)}
+                  className="flex items-center justify-between gap-2 border-b py-1 text-xs last:border-b-0"
+                >
+                  <span>
+                    #{integer(c.id)} · {text(c.title, "untitled")} · {text(c.status, "proposed")} ·{" "}
+                    {text(c.target, "—")}
+                  </span>
+                  <Button
+                    variant="outline"
+                    className="h-6 px-2 text-xs"
+                    disabled={busy}
+                    onClick={() => void showCandidateEvidence(integer(c.id))}
+                  >
+                    Evidence
+                  </Button>
                 </div>
               ))}
               {panels.candidates.length === 0 && (
                 <div className="text-muted-foreground text-xs">No candidates (empty or unavailable).</div>
+              )}
+              {candidateEvidence && (
+                <div className="mt-2 rounded border p-2">
+                  <div className="mb-1 text-xs font-semibold">Candidate #{candidateEvidence.id} evidence</div>
+                  <pre className="max-h-40 overflow-auto text-[10px] whitespace-pre-wrap">
+                    {JSON.stringify(candidateEvidence.data, null, 2)}
+                  </pre>
+                </div>
               )}
             </div>
             <div className="rounded border p-3">
@@ -1032,6 +1102,54 @@ export default function EvolutionCenterPage() {
               ))}
               {panels.skills.length === 0 && (
                 <div className="text-muted-foreground text-xs">No skill data (empty or unavailable).</div>
+              )}
+            </div>
+            <div className="rounded border p-3">
+              <h2 className="mb-2 text-sm font-semibold">KB entries ({panels.kbEntries.length})</h2>
+              {panels.kbEntries.slice(0, 10).map((e, i) => (
+                <div key={String(e.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                  #{integer(e.id)} · {text(e.title, "untitled")} · {text(e.status, "active")} · {text(e.source, "")}
+                </div>
+              ))}
+              {panels.kbEntries.length === 0 && (
+                <div className="text-muted-foreground text-xs">No KB entries (empty or unavailable).</div>
+              )}
+            </div>
+            <div className="rounded border p-3">
+              <h2 className="mb-2 text-sm font-semibold">Legislation proposals ({panels.legislation.length})</h2>
+              {panels.legislation.slice(0, 10).map((p, i) => (
+                <div key={String(p.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                  #{integer(p.id)} · {text(p.title, "untitled")} · {text(p.status, "pending")} ·{" "}
+                  {text(p.source_url || p.source, "")}
+                </div>
+              ))}
+              {panels.legislation.length === 0 && (
+                <div className="text-muted-foreground text-xs">No legislation proposals (empty or unavailable).</div>
+              )}
+            </div>
+            <div className="rounded border p-3 md:col-span-2">
+              <h2 className="mb-2 text-sm font-semibold">Target learnings ({panels.learnings.length})</h2>
+              {panels.learnings.slice(0, 10).map((l, i) => (
+                <div key={String(l.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                  #{integer(l.id)} · {text(l.scope_kind || l.scope, "scope")} · {text(l.title || l.summary, "")} ·{" "}
+                  {text(l.status, "active")}
+                </div>
+              ))}
+              {panels.learnings.length === 0 && (
+                <div className="text-muted-foreground text-xs">No target learnings (empty or unavailable).</div>
+              )}
+            </div>
+            <div className="rounded border p-3 md:col-span-2">
+              <h2 className="mb-2 text-sm font-semibold">Metric definitions ({panels.metricDefs.length})</h2>
+              {panels.metricDefs.map((m, i) => (
+                <div key={String(m.metric_key ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                  {text(m.display_name || m.metric_key, "—")} ({text(m.metric_key, "—")}) ·{" "}
+                  {text(m.definition || m.description, "")} · {text(m.numerator, "")}
+                  {m.denominator ? ` / ${text(m.denominator)}` : ""} · {text(m.window, "")}
+                </div>
+              ))}
+              {panels.metricDefs.length === 0 && (
+                <div className="text-muted-foreground text-xs">No metric definitions (empty or unavailable).</div>
               )}
             </div>
           </section>

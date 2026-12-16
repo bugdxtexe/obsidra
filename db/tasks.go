@@ -588,6 +588,26 @@ func (d *DB) SetQueued(id int64, queued bool) error {
 // (done/failed/timeout) stamps completed_at once (COALESCE keeps the first stamp
 // stable); moving back to a non-terminal state clears it, so a re-run has no stale
 // finish time.
+// associateTaskTerminalLessonOutcome best-effort associates a terminal task
+// status with injected lesson exposures (done -> improved; failed/timeout ->
+// adverse). It runs after the status write commits and never blocks it.
+func (d *DB) associateTaskTerminalLessonOutcome(taskID int64, status string) {
+	if d == nil || taskID <= 0 {
+		return
+	}
+	outcome := ""
+	switch status {
+	case "done":
+		outcome = lessonOutcomeImproved
+	case "failed", "timeout":
+		outcome = lessonOutcomeAdverse
+	}
+	if outcome == "" {
+		return
+	}
+	_, _ = d.RecordTaskLessonOutcomes(context.Background(), taskID, outcome, "task_terminal", nil, "engine", false)
+}
+
 func (d *DB) SetStatus(id int64, status string) error {
 	_, err := d.Exec(`
 UPDATE tasks
@@ -598,6 +618,9 @@ UPDATE tasks
                              ELSE active_seconds END,
        active_since = CASE WHEN $1 IN ('done','failed','timeout') THEN NULL ELSE COALESCE(active_since, now()) END
  WHERE id = $2`, status, id)
+	if err == nil && IsTerminal(status) {
+		d.associateTaskTerminalLessonOutcome(id, status)
+	}
 	return err
 }
 
@@ -617,6 +640,9 @@ UPDATE tasks
 		return false, err
 	}
 	n, _ := res.RowsAffected()
+	if n > 0 {
+		d.associateTaskTerminalLessonOutcome(id, status)
+	}
 	return n > 0, nil
 }
 

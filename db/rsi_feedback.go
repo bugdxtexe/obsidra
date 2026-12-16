@@ -37,8 +37,9 @@ const (
 	lessonOutcomeNeutral         = "neutral"
 	lessonOutcomeAdverse         = "adverse"
 	lessonOutcomeUnknown         = "unknown"
-	// LessonOutcomeImproved is the exported improved outcome label (T082 callers).
+	// LessonOutcomeImproved / LessonOutcomeAdverse are exported outcome labels.
 	LessonOutcomeImproved = lessonOutcomeImproved
+	LessonOutcomeAdverse  = lessonOutcomeAdverse
 
 	skillOutcomeImproved = "improved"
 	skillOutcomeNeutral  = "neutral"

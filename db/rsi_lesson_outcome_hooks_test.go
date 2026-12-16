@@ -93,4 +93,29 @@ func TestT082FindingStatusAndRetestOutcomesAssociateWithInjectedLessons(t *testi
 	if len(rows3) != 1 || rows3[0].Outcome != "adverse" || rows3[0].OutcomeRefKind != "finding_triage" || rows3[0].OutcomeRefID == nil || *rows3[0].OutcomeRefID != fid3 {
 		t.Fatalf("triage hook usage = %+v", rows3)
 	}
+	// Task terminal hook: done -> improved, timeout/failed -> adverse for injected lessons.
+	task4, _ := d.CreateTask("t082 task done hook", "goal", nil, 0, 0)
+	lid4 := rsiSeedFeedbackLesson(t, d, "fb:t082:4", "positive", "t082 task done lesson", "task action", 0)
+	if err := d.RecordLessonSelection(ctx, task4.ID, []LessonSelection{{LessonID: lid4, Rank: 1, Basis: "cue"}}, "inject"); err != nil {
+		t.Fatal(err)
+	}
+	if won, err := d.SetTerminalStatusGuarded(task4.ID, "done"); err != nil || !won {
+		t.Fatalf("terminal done won=%v err=%v", won, err)
+	}
+	rows4, _ := d.ListLessonUsage(ctx, lid4, task4.ID, 10)
+	if len(rows4) != 1 || rows4[0].Outcome != "improved" || rows4[0].OutcomeRefKind != "task_terminal" {
+		t.Fatalf("task done hook usage = %+v", rows4)
+	}
+	task5, _ := d.CreateTask("t082 task timeout hook", "goal", nil, 0, 0)
+	lid5 := rsiSeedFeedbackLesson(t, d, "fb:t082:5", "caution", "t082 task timeout lesson", "task action", 0)
+	if err := d.RecordLessonSelection(ctx, task5.ID, []LessonSelection{{LessonID: lid5, Rank: 1, Basis: "cue"}}, "inject"); err != nil {
+		t.Fatal(err)
+	}
+	if won, err := d.SetTerminalStatusGuarded(task5.ID, "timeout"); err != nil || !won {
+		t.Fatalf("terminal timeout won=%v err=%v", won, err)
+	}
+	rows5, _ := d.ListLessonUsage(ctx, lid5, task5.ID, 10)
+	if len(rows5) != 1 || rows5[0].Outcome != "adverse" || rows5[0].OutcomeRefKind != "task_terminal" {
+		t.Fatalf("task timeout hook usage = %+v", rows5)
+	}
 }
