@@ -3,10 +3,14 @@ package db
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -238,6 +242,39 @@ func getBenchmarkRunQ(ctx context.Context, q rsiQueryer, runKey string) (Benchma
 	return run, err
 }
 
+// benchmarkArtifactContentSHA256 hashes the bounded artifact file bytes. It is
+// used at record time so artifact_sha256 binds to actual local content (never
+// a caller-asserted digest). The file stays on disk and is not copied.
+func benchmarkArtifactContentSHA256(resolvedPath string) (string, error) {
+	f, err := os.Open(resolvedPath)
+	if err != nil {
+		return "", fmt.Errorf("open artifact: %v", err)
+	}
+	defer f.Close()
+	h := sha256.New()
+	n, err := io.Copy(h, io.LimitReader(f, rsiArtifactMaxSize+1))
+	if err != nil {
+		return "", fmt.Errorf("read artifact: %v", err)
+	}
+	if n > rsiArtifactMaxSize {
+		return "", fmt.Errorf("artifact exceeds %d bytes", rsiArtifactMaxSize)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// getBenchmarkRunForShareQ reads a run and holds a FOR SHARE row lock until the
+// surrounding transaction commits. Transition verification uses it so a
+// concurrent WithdrawBenchmarkRun (FOR UPDATE) serializes with the read and
+// cannot commit a withdrawal while a snapshot references the run.
+func getBenchmarkRunForShareQ(ctx context.Context, q rsiQueryer, runKey string) (BenchmarkRun, error) {
+	row := q.QueryRowContext(ctx, `SELECT `+benchmarkRunFields+` FROM rsi_benchmark_runs WHERE run_key=$1 FOR SHARE`, runKey)
+	run, err := scanBenchmarkRun(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return BenchmarkRun{}, fmt.Errorf("benchmark run %q not found: %w", runKey, ErrBenchmarkRunNotFound)
+	}
+	return run, err
+}
+
 func getStrategyCandidateQ(ctx context.Context, q rsiQueryer, id int64) (StrategyCandidate, error) {
 	row := q.QueryRowContext(ctx, `SELECT id,title,target,hypothesis,patch,status,benchmark_refs,benchmark_notes,created_by,decided_by,decision_note,created_at,updated_at
 FROM rsi_strategy_candidates WHERE id=$1`, id)
@@ -348,8 +385,16 @@ func validateBenchmarkRunInputQ(ctx context.Context, q rsiQueryer, in *Benchmark
 	if !validSHA256Hex(in.ArtifactSHA256) {
 		return fmt.Errorf("artifact_sha256 must be a 64-character lowercase hex digest")
 	}
-	if _, err := ValidateRSIArtifactRef(in.ArtifactRef, nil); err != nil {
+	resolvedArtifact, err := ValidateRSIArtifactRef(in.ArtifactRef, nil)
+	if err != nil {
 		return err
+	}
+	actualArtifactDigest, err := benchmarkArtifactContentSHA256(resolvedArtifact)
+	if err != nil {
+		return fmt.Errorf("artifact content: %v", err)
+	}
+	if actualArtifactDigest != in.ArtifactSHA256 {
+		return fmt.Errorf("artifact_sha256 does not match the artifact content digest")
 	}
 	if in.StartedAt != nil && in.CompletedAt != nil && in.CompletedAt.Before(*in.StartedAt) {
 		return fmt.Errorf("completed_at must not be before started_at")
@@ -649,7 +694,7 @@ RETURNING withdrawn_at`, runKey, actor, reason).Scan(&withdrawnAt)
 	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
 		Actor: actor, Action: "benchmark.withdraw", ObjectKind: "benchmark_run", ObjectID: runKey, Reason: reason,
 		Before: map[string]any{"withdrawn": false},
-		After:  map[string]any{"withdrawn": true, "withdrawn_by": actor, "withdraw_reason": reason},
+		After:  map[string]any{"withdrawn": true, "withdrawn_by": actor, "reason_len": utf8.RuneCountInString(reason)},
 	}); err != nil {
 		return BenchmarkRun{}, err
 	}
@@ -784,7 +829,7 @@ func candidatePatchExpectations(patch json.RawMessage) candidateSuiteExpectation
 	return out
 }
 
-func verifyCandidateBenchmarkRefsQ(ctx context.Context, q rsiQueryer, c StrategyCandidate, resolvedAt time.Time) (BenchmarkVerification, error) {
+func verifyCandidateBenchmarkRefsQ(ctx context.Context, q rsiQueryer, c StrategyCandidate, resolvedAt time.Time, lockRuns bool) (BenchmarkVerification, error) {
 	verif := BenchmarkVerification{
 		Evidence: BenchmarkEvidence{Refs: []BenchmarkRefStatus{}},
 		Resolved: []ResolvedBenchmarkRef{},
@@ -812,7 +857,13 @@ func verifyCandidateBenchmarkRefsQ(ctx context.Context, q rsiQueryer, c Strategy
 			verif.Errors = append(verif.Errors, msg)
 			verif.Evidence.Errors = append(verif.Evidence.Errors, msg)
 		}
-		run, err := getBenchmarkRunQ(ctx, q, spec.runKey)
+		var run BenchmarkRun
+		var err error
+		if lockRuns {
+			run, err = getBenchmarkRunForShareQ(ctx, q, spec.runKey)
+		} else {
+			run, err = getBenchmarkRunQ(ctx, q, spec.runKey)
+		}
 		if err != nil {
 			if errors.Is(err, ErrBenchmarkRunNotFound) {
 				fail("not_found", "benchmark run not found")
@@ -906,13 +957,13 @@ func (d *DB) VerifyCandidateBenchmarkRefs(ctx context.Context, c StrategyCandida
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return verifyCandidateBenchmarkRefsQ(ctx, d, c, time.Now().UTC())
+	return verifyCandidateBenchmarkRefsQ(ctx, d, c, time.Now().UTC(), false)
 }
 
 // candidateBenchmarkEvidenceQ derives the additive BenchmarkEvidence block for
 // candidate reads.
 func candidateBenchmarkEvidenceQ(ctx context.Context, q rsiQueryer, c StrategyCandidate) (*BenchmarkEvidence, error) {
-	verif, err := verifyCandidateBenchmarkRefsQ(ctx, q, c, time.Now().UTC())
+	verif, err := verifyCandidateBenchmarkRefsQ(ctx, q, c, time.Now().UTC(), false)
 	if err != nil {
 		return nil, err
 	}

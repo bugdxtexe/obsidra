@@ -3443,6 +3443,15 @@ DROP TRIGGER IF EXISTS trg_rsi_benchmark_runs_immutable ON rsi_benchmark_runs;
 CREATE TRIGGER trg_rsi_benchmark_runs_immutable
     BEFORE UPDATE OR DELETE ON rsi_benchmark_runs
     FOR EACH ROW EXECUTE FUNCTION rsi_benchmark_run_immutable();
+CREATE OR REPLACE FUNCTION rsi_benchmark_run_no_truncate() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'rsi_benchmark_runs is append-only: TRUNCATE is not permitted';
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_rsi_benchmark_run_no_truncate ON rsi_benchmark_runs;
+CREATE TRIGGER trg_rsi_benchmark_run_no_truncate
+    BEFORE TRUNCATE ON rsi_benchmark_runs
+    FOR EACH STATEMENT EXECUTE FUNCTION rsi_benchmark_run_no_truncate();
 
 CREATE OR REPLACE FUNCTION rsi_candidate_evidence_snapshot_immutable() RETURNS trigger AS $$
 BEGIN
@@ -3457,3 +3466,157 @@ DROP TRIGGER IF EXISTS trg_rsi_candidate_evidence_snapshot_immutable_truncate ON
 CREATE TRIGGER trg_rsi_candidate_evidence_snapshot_immutable_truncate
     BEFORE TRUNCATE ON rsi_candidate_evidence_snapshots
     FOR EACH STATEMENT EXECUTE FUNCTION rsi_candidate_evidence_snapshot_immutable();
+
+-- =====================================================================
+-- RSI shadow evaluation, versioned strategy artifacts, activation and
+-- rollback (schema v64). Each strategy version is an immutable artifact
+-- snapshot; rsi_strategy_targets points at the active/previous known-good
+-- version (NULL = built-in behavior). Rollbacks are audited and can fail
+-- safely without changing the active pointer.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS rsi_shadow_evaluations (
+    id               BIGSERIAL PRIMARY KEY,
+    candidate_id     BIGINT NOT NULL REFERENCES rsi_strategy_candidates(id) ON DELETE RESTRICT,
+    target           TEXT NOT NULL CHECK (target <> ''),
+    baseline_version TEXT NOT NULL DEFAULT '',
+    baseline_sha256  TEXT NOT NULL DEFAULT '' CHECK (baseline_sha256 = '' OR baseline_sha256 ~ '^[0-9a-f]{64}$'),
+    candidate_version TEXT NOT NULL DEFAULT '',
+    candidate_sha256 TEXT NOT NULL DEFAULT '' CHECK (candidate_sha256 = '' OR candidate_sha256 ~ '^[0-9a-f]{64}$'),
+    suite_key        TEXT NOT NULL CHECK (suite_key <> ''),
+    suite_version    TEXT NOT NULL CHECK (suite_version <> ''),
+    fixture_version  TEXT NOT NULL CHECK (fixture_version <> ''),
+    evaluator        TEXT NOT NULL CHECK (evaluator <> ''),
+    status           TEXT NOT NULL DEFAULT 'pending'
+                     CHECK (status IN ('pending','running','completed','failed','incomplete')),
+    verdict          TEXT NOT NULL DEFAULT ''
+                     CHECK (verdict IN ('','improved','regressed','inconclusive','equivalent','blocked')),
+    metrics          JSONB NOT NULL DEFAULT '{}'::jsonb,
+    reproducibility  JSONB NOT NULL DEFAULT '{}'::jsonb,
+    error            TEXT NOT NULL DEFAULT '',
+    created_by       TEXT NOT NULL DEFAULT '',
+    started_at       TIMESTAMPTZ,
+    completed_at     TIMESTAMPTZ,
+    created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (status <> 'completed' OR verdict <> '')
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_shadow_evaluations_candidate ON rsi_shadow_evaluations(candidate_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_rsi_shadow_evaluations_status ON rsi_shadow_evaluations(status, id DESC);
+
+CREATE TABLE IF NOT EXISTS rsi_strategy_versions (
+    id              BIGSERIAL PRIMARY KEY,
+    target          TEXT NOT NULL CHECK (target <> ''),
+    version_label   TEXT NOT NULL CHECK (version_label <> ''),
+    artifact        JSONB NOT NULL,
+    artifact_sha256 TEXT NOT NULL CHECK (artifact_sha256 ~ '^[0-9a-f]{64}$'),
+    candidate_id    BIGINT REFERENCES rsi_strategy_candidates(id) ON DELETE RESTRICT,
+    evaluation_id   BIGINT REFERENCES rsi_shadow_evaluations(id) ON DELETE RESTRICT,
+    created_by      TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (target, version_label)
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_strategy_versions_target ON rsi_strategy_versions(target, id DESC);
+
+CREATE TABLE IF NOT EXISTS rsi_strategy_targets (
+    target             TEXT PRIMARY KEY,
+    active_version_id  BIGINT REFERENCES rsi_strategy_versions(id) ON DELETE RESTRICT,
+    previous_version_id BIGINT REFERENCES rsi_strategy_versions(id) ON DELETE RESTRICT,
+    rollback_policy    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_by         TEXT NOT NULL DEFAULT '',
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS rsi_strategy_rollbacks (
+    id              BIGSERIAL PRIMARY KEY,
+    target          TEXT NOT NULL CHECK (target <> ''),
+    from_version_id BIGINT REFERENCES rsi_strategy_versions(id) ON DELETE RESTRICT,
+    to_version_id   BIGINT REFERENCES rsi_strategy_versions(id) ON DELETE RESTRICT,
+    trigger         TEXT NOT NULL CHECK (trigger IN ('operator','automatic')),
+    reason          TEXT NOT NULL CHECK (reason <> ''),
+    evidence        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    actor           TEXT NOT NULL DEFAULT '',
+    outcome         TEXT NOT NULL DEFAULT 'pending' CHECK (outcome IN ('pending','succeeded','failed')),
+    error           TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    completed_at    TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_strategy_rollbacks_target ON rsi_strategy_rollbacks(target, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS rsi_strategy_activations (
+    id                 BIGSERIAL PRIMARY KEY,
+    target             TEXT NOT NULL CHECK (target <> ''),
+    action             TEXT NOT NULL CHECK (action IN ('promote','rollback')),
+    version_id         BIGINT REFERENCES rsi_strategy_versions(id) ON DELETE RESTRICT,
+    previous_version_id BIGINT REFERENCES rsi_strategy_versions(id) ON DELETE RESTRICT,
+    candidate_id       BIGINT REFERENCES rsi_strategy_candidates(id) ON DELETE RESTRICT,
+    evaluation_id      BIGINT REFERENCES rsi_shadow_evaluations(id) ON DELETE RESTRICT,
+    rollback_id        BIGINT REFERENCES rsi_strategy_rollbacks(id) ON DELETE RESTRICT,
+    actor              TEXT NOT NULL CHECK (actor <> ''),
+    reason             TEXT NOT NULL DEFAULT '',
+    evidence           JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at         TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_strategy_activations_target ON rsi_strategy_activations(target, id DESC);
+
+CREATE OR REPLACE FUNCTION rsi_shadow_evaluation_immutable() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'rsi_shadow_evaluations is append-only: DELETE is not permitted';
+    END IF;
+    IF OLD.status IN ('completed','failed','incomplete') THEN
+        RAISE EXCEPTION 'rsi_shadow_evaluations row % is terminal and immutable', OLD.id;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_rsi_shadow_evaluation_immutable ON rsi_shadow_evaluations;
+CREATE TRIGGER trg_rsi_shadow_evaluation_immutable
+    BEFORE UPDATE OR DELETE ON rsi_shadow_evaluations
+    FOR EACH ROW EXECUTE FUNCTION rsi_shadow_evaluation_immutable();
+
+CREATE OR REPLACE FUNCTION rsi_strategy_version_immutable() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'rsi_strategy_versions is append-only: % is not permitted', TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_rsi_strategy_version_immutable ON rsi_strategy_versions;
+CREATE TRIGGER trg_rsi_strategy_version_immutable
+    BEFORE UPDATE OR DELETE ON rsi_strategy_versions
+    FOR EACH ROW EXECUTE FUNCTION rsi_strategy_version_immutable();
+DROP TRIGGER IF EXISTS trg_rsi_strategy_version_immutable_truncate ON rsi_strategy_versions;
+CREATE TRIGGER trg_rsi_strategy_version_immutable_truncate
+    BEFORE TRUNCATE ON rsi_strategy_versions
+    FOR EACH STATEMENT EXECUTE FUNCTION rsi_strategy_version_immutable();
+
+CREATE OR REPLACE FUNCTION rsi_strategy_activation_immutable() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'rsi_strategy_activations is append-only: % is not permitted', TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_rsi_strategy_activation_immutable ON rsi_strategy_activations;
+CREATE TRIGGER trg_rsi_strategy_activation_immutable
+    BEFORE UPDATE OR DELETE ON rsi_strategy_activations
+    FOR EACH ROW EXECUTE FUNCTION rsi_strategy_activation_immutable();
+
+CREATE OR REPLACE FUNCTION rsi_strategy_rollback_immutable() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'rsi_strategy_rollbacks is append-only: DELETE is not permitted';
+    END IF;
+    IF NEW.id IS DISTINCT FROM OLD.id
+        OR NEW.target IS DISTINCT FROM OLD.target
+        OR NEW.from_version_id IS DISTINCT FROM OLD.from_version_id
+        OR NEW.to_version_id IS DISTINCT FROM OLD.to_version_id
+        OR NEW.trigger IS DISTINCT FROM OLD.trigger
+        OR NEW.reason IS DISTINCT FROM OLD.reason
+        OR NEW.evidence IS DISTINCT FROM OLD.evidence
+        OR NEW.actor IS DISTINCT FROM OLD.actor
+        OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+        RAISE EXCEPTION 'rsi_strategy_rollbacks content is immutable (only outcome/error/completed_at may change)';
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_rsi_strategy_rollback_immutable ON rsi_strategy_rollbacks;
+CREATE TRIGGER trg_rsi_strategy_rollback_immutable
+    BEFORE UPDATE OR DELETE ON rsi_strategy_rollbacks
+    FOR EACH ROW EXECUTE FUNCTION rsi_strategy_rollback_immutable();

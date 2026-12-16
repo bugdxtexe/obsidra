@@ -8,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -88,11 +89,13 @@ type Worker struct {
 	// the server so a blind class can be proven by the target calling back.
 	oob OOBCollaborator
 	// huntMemory is cross-task memory (nil = the hunt_memory tool is not offered).
-	huntMemory       HuntMemoryStore
-	kb               KBStore // experiential playbook KB (nil = kb tools not offered)
-	learningStore    TargetLearningStore
-	exchangeVerifier ExchangeVerifier
-	lessonsBlock     string // code-owned RSI lesson block; empty = off
+	huntMemory            HuntMemoryStore
+	kb                    KBStore // experiential playbook KB (nil = kb tools not offered)
+	learningStore         TargetLearningStore
+	exchangeVerifier      ExchangeVerifier
+	lessonsBlock          string            // code-owned RSI lesson block; empty = off
+	strategyOverlays      []StrategyOverlay // code-owned active strategy overlays captured at bundle build
+	strategySkillOverlays map[string]string // active skill:<name> overlay texts; applied only after visibility gate
 	// visibleSkillsFn resolves the skill directories this worker may auto-route
 	// from; nil = unrestricted (legacy). Read per run so visibility toggles take
 	// effect without rebuilding cached task agents.
@@ -303,6 +306,46 @@ const settleWrapUpPrompt = "You are about to be terminated because the budget ra
 
 // SetLessonsBlock attaches the code-owned RSI lesson block to the worker system prompt.
 func (w *Worker) SetLessonsBlock(block string) { w.lessonsBlock = block }
+
+// SetStrategyOverlays attaches immutable strategy overlays captured for this
+// worker bundle at build time.
+func (w *Worker) SetStrategyOverlays(overlays []StrategyOverlay) {
+	w.strategyOverlays = append([]StrategyOverlay(nil), overlays...)
+}
+
+// StrategyOverlayProvenance returns the overlays captured by this worker bundle.
+func (w *Worker) StrategyOverlayProvenance() []StrategyOverlay {
+	return append([]StrategyOverlay(nil), w.strategyOverlays...)
+}
+
+// SetStrategySkillOverlays attaches active skill overlay texts keyed by skill
+// slug. They replace the routed skill digest only after SelectSkillsForIntent
+// and filterVisibleSkills have admitted the skill.
+func (w *Worker) SetStrategySkillOverlays(overlays map[string]string) {
+	if len(overlays) == 0 {
+		w.strategySkillOverlays = nil
+		return
+	}
+	cp := make(map[string]string, len(overlays))
+	for k, v := range overlays {
+		cp[k] = v
+	}
+	w.strategySkillOverlays = cp
+}
+
+// StrategySkillOverlayProvenance returns the active skill overlay names (text
+// omitted) captured by this worker bundle.
+func (w *Worker) StrategySkillOverlayProvenance() []StrategyOverlay {
+	if len(w.strategySkillOverlays) == 0 {
+		return nil
+	}
+	out := make([]StrategyOverlay, 0, len(w.strategySkillOverlays))
+	for name := range w.strategySkillOverlays {
+		out = append(out, StrategyOverlay{Target: "skill:" + name})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Target < out[j].Target })
+	return out
+}
 
 // SetVisibleSkills pins the skill directories this worker may auto-route from.
 // nil restores the legacy unrestricted route; an empty slice enables none.
@@ -771,12 +814,15 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	if w.lessonsBlock != "" {
 		sysBody += "\n\n" + frameLessonsBlock(w.lessonsBlock)
 	}
+	if blocks := RenderStrategyOverlayBlocks(w.strategyOverlays); blocks != "" {
+		sysBody += blocks
+	}
 	if w.wantConstraints() && ts != nil {
 		sysBody += constraintBlock(ts) // operation constraints (if any) injected into the system prompt; the worker complies strictly while executing
 	}
 	// Intent block → auto-routed offensive skill digest → tier contract → intent-anchored asset block → startup instruction.
 	sysBody += renderIntentTask(intent)
-	sysBody += routeWorkerSkillsBlock(intent, w.currentVisibleSkills())
+	sysBody += routeWorkerSkillsBlockWithOverlays(intent, w.currentVisibleSkills(), w.strategySkillOverlays)
 	sysBody += tierGuidanceBlock(tier)
 	if ts != nil {
 		if cpBlock := renderContinuationCheckpointBlockWithHandoff(ts, intent, w.workDir, taskID, runDir); cpBlock != "" {

@@ -17,6 +17,20 @@ func TestValidateRSIArtifactRef(t *testing.T) {
 	if err := os.WriteFile(okPath, []byte(`{"ok":true}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// Oversized artifacts (>8 MiB) are refused before read/hash.
+	bigPath := filepath.Join(root, "reports", "oversized.bin")
+	bf, err := os.Create(bigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bf.Truncate(int64(rsiArtifactMaxSize) + 1); err != nil {
+		_ = bf.Close()
+		t.Fatal(err)
+	}
+	_ = bf.Close()
+	if _, err := ValidateRSIArtifactRef("reports/oversized.bin", []string{root}); err == nil {
+		t.Fatal("oversized artifact must be refused")
+	}
 	// A symlink inside the root pointing outside must be refused (real-path containment).
 	outsideDir := t.TempDir()
 	outside := filepath.Join(outsideDir, "secret.txt")

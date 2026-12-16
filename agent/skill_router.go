@@ -338,6 +338,13 @@ func filterVisibleSkills(slugs []string, visible map[string]bool) []string {
 // tactical skill digests from Obsidra's local skill catalog, plus concise chaining
 // discipline so workers systematically convert partial findings into Critical chains.
 func routeWorkerSkillsBlock(intent *db.Node, visible map[string]bool) string {
+	return routeWorkerSkillsBlockWithOverlays(intent, visible, nil)
+}
+
+// routeWorkerSkillsBlockWithOverlays is routeWorkerSkillsBlock plus active
+// skill-overlay substitution. Visibility/eligibility filtering happens before
+// overlays are consulted, so an invisible skill can never be routed or overlaid.
+func routeWorkerSkillsBlockWithOverlays(intent *db.Node, visible map[string]bool, overlays map[string]string) string {
 	if intent == nil {
 		return ""
 	}
@@ -355,7 +362,7 @@ func routeWorkerSkillsBlock(intent *db.Node, visible map[string]bool) string {
 	var sb strings.Builder
 	loaded := 0
 	for _, slug := range slugs {
-		digest := loadSkillDigest(root, slug, workerSkillDigestChars)
+		digest := strategySkillDigestForRouting(slug, loadSkillDigest(root, slug, workerSkillDigestChars), overlays)
 		if digest == "" {
 			continue
 		}

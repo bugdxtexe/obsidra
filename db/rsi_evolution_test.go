@@ -14,8 +14,8 @@ import (
 // invariants (candidate status set, pending-title uniqueness, snapshot window
 // ordering) so later tasks can rely on them without re-checking DDL behavior.
 func TestRSIEvolutionSchemaV61Contract(t *testing.T) {
-	if schemaVersion != 63 {
-		t.Fatalf("schemaVersion = %d, want 63 (RSI evolution registry + capability snapshots + 62 shared operator audit + 63 benchmark evidence)", schemaVersion)
+	if schemaVersion != 64 {
+		t.Fatalf("schemaVersion = %d, want 64 (RSI evolution registry + capability snapshots + 62 shared operator audit + 63 benchmark evidence + 64 shadow evaluation/rollback)", schemaVersion)
 	}
 	d := openScratchDB(t, "_rsi_schema_it")
 
@@ -81,7 +81,7 @@ func TestStrategyCandidateRegistry(t *testing.T) {
 		Title:      "  tighten idor probe  ",
 		Target:     "planner-prompt",
 		Hypothesis: "stop spending chain_lead budget on non-discriminating probes",
-		Patch:      json.RawMessage(`{"summary":"add a benign-path control first"}`),
+		Patch:      json.RawMessage(`{"kind":"prompt","text":"add a benign-path control first"}`),
 		CreatedBy:  "operator",
 	}
 	id1, inserted, err := d.InsertStrategyCandidate(ctx, c)
@@ -99,7 +99,7 @@ func TestStrategyCandidateRegistry(t *testing.T) {
 		t.Fatalf("normalized benchmark_refs = %q", rows[0].BenchmarkRefs)
 	}
 	var patchObj map[string]string
-	if err := json.Unmarshal(rows[0].Patch, &patchObj); err != nil || patchObj["summary"] != "add a benign-path control first" {
+	if err := json.Unmarshal(rows[0].Patch, &patchObj); err != nil || patchObj["text"] != "add a benign-path control first" || patchObj["kind"] != "prompt" {
 		t.Fatalf("patch = %q err=%v", rows[0].Patch, err)
 	}
 
@@ -149,7 +149,11 @@ func TestStrategyCandidateRegistry(t *testing.T) {
 	if err := d.SetStrategyCandidateBenchmark(ctx, id1, json.RawMessage(`["`+run.RunKey+`"]`), "bench ref recorded"); err != nil {
 		t.Fatalf("record benchmark refs: %v", err)
 	}
-	for _, to := range []string{CandidateStatusShadow, CandidateStatusPromoted, CandidateStatusRolledBack} {
+	if err := d.TransitionStrategyCandidate(ctx, id1, CandidateStatusShadow, "operator", "shadow with verified benchmark"); err != nil {
+		t.Fatalf("shadow before evaluation: %v", err)
+	}
+	_ = rsiRecordTestEvaluation(t, d, id1, BenchmarkVerdictImproved)
+	for _, to := range []string{CandidateStatusPromoted, CandidateStatusRolledBack} {
 		if err := d.TransitionStrategyCandidate(ctx, id1, to, "operator", "note for "+to); err != nil {
 			t.Fatalf("transition to %s: %v", to, err)
 		}
@@ -485,6 +489,7 @@ func TestStrategyCandidateBenchmarkGate(t *testing.T) {
 	_ = rsiTestArtifactRoot(t)
 	id, inserted, err := d.InsertStrategyCandidate(ctx, StrategyCandidate{
 		Title: "gate-candidate", Target: "planner-prompt", Hypothesis: "bench gate test", CreatedBy: "operator",
+		Patch: json.RawMessage(`{"kind":"prompt","text":"bench gate candidate prompt"}`),
 	})
 	if err != nil || !inserted {
 		t.Fatalf("insert: id=%d inserted=%v err=%v", id, inserted, err)
@@ -515,6 +520,11 @@ func TestStrategyCandidateBenchmarkGate(t *testing.T) {
 	if err := d.TransitionStrategyCandidate(ctx, id, CandidateStatusShadow, "operator", "bench recorded"); err != nil {
 		t.Fatalf("shadow after benchmark: %v", err)
 	}
+	// Promotion now requires a completed eligible shadow evaluation.
+	if err := d.TransitionStrategyCandidate(ctx, id, CandidateStatusPromoted, "operator", "no eval"); !errors.Is(err, ErrPromotionEvaluationRequired) {
+		t.Fatalf("promote without evaluation err = %v, want ErrPromotionEvaluationRequired", err)
+	}
+	_ = rsiRecordTestEvaluation(t, d, id, BenchmarkVerdictImproved)
 	if err := d.TransitionStrategyCandidate(ctx, id, CandidateStatusPromoted, "operator", "promote"); err != nil {
 		t.Fatalf("promote after shadow: %v", err)
 	}

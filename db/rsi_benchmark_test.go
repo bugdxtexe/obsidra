@@ -59,6 +59,7 @@ func TestBenchmarkRunRecordValidationImmutabilityAndWithdrawal(t *testing.T) {
 		mutate(func(in *BenchmarkRunInput) { in.ArtifactRef = "https://example.test/run.json" }),
 		mutate(func(in *BenchmarkRunInput) { in.ArtifactRef = "../escape.json" }),
 		mutate(func(in *BenchmarkRunInput) { in.ArtifactSHA256 = "" }),
+		mutate(func(in *BenchmarkRunInput) { in.ArtifactSHA256 = strings.Repeat("0", 64) }),
 		mutate(func(in *BenchmarkRunInput) { in.CreatedBy = "" }),
 		mutate(func(in *BenchmarkRunInput) { in.CandidateID = nil }),
 		mutate(func(in *BenchmarkRunInput) { in.CandidateID = ptrInt64(99999999) }),
@@ -94,6 +95,9 @@ func TestBenchmarkRunRecordValidationImmutabilityAndWithdrawal(t *testing.T) {
 	}
 	if _, err := d.Exec(`DELETE FROM rsi_benchmark_runs WHERE run_key=$1`, valid.RunKey); err == nil {
 		t.Fatal("DELETE benchmark run must be rejected")
+	}
+	if _, err := d.Exec(`TRUNCATE rsi_benchmark_runs`); err == nil {
+		t.Fatal("TRUNCATE rsi_benchmark_runs must be rejected by trigger")
 	}
 
 	// Withdrawal requires a reason and succeeds for an unreferenced run.
@@ -173,7 +177,7 @@ func TestBenchmarkReferenceVerificationTransitionAndSnapshots(t *testing.T) {
 
 	cid, _, err := d.InsertStrategyCandidate(ctx, StrategyCandidate{
 		Title: "verify-candidate", Target: "planner-prompt", Hypothesis: "verification", CreatedBy: "operator",
-		Patch: json.RawMessage(`{"summary":"fixture patch"}`),
+		Patch: json.RawMessage(`{"kind":"prompt","text":"fixture patch"}`),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -260,7 +264,9 @@ func TestBenchmarkReferenceVerificationTransitionAndSnapshots(t *testing.T) {
 		t.Fatal("trigger must reject withdrawing a referenced run")
 	}
 
-	// 7. Promotion writes a second snapshot; refs are frozen after promotion.
+	// 7. Promotion requires a completed eligible shadow evaluation, writes a
+	// second evidence snapshot, and freezes refs afterwards.
+	_ = rsiRecordTestEvaluation(t, d, cid, BenchmarkVerdictImproved)
 	if err := d.TransitionStrategyCandidate(ctx, cid, CandidateStatusPromoted, "operator", "promote with evidence"); err != nil {
 		t.Fatalf("promoted with verified ref: %v", err)
 	}

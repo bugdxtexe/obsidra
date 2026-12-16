@@ -160,40 +160,52 @@ func parseCandidateCreateRequest(r *http.Request) (db.StrategyCandidate, error) 
 }
 
 func parseCandidateTransitionRequest(r *http.Request) (to, decidedBy, note string, err error) {
+	to, decidedBy, note, _, err = parseCandidateTransitionRequestFull(r)
+	return to, decidedBy, note, err
+}
+
+// parseCandidateTransitionRequestFull parses the additive evaluation_id field
+// used by promotion (0/omitted = latest completed evaluation for the candidate).
+func parseCandidateTransitionRequestFull(r *http.Request) (to, decidedBy, note string, evaluationID int64, err error) {
 	raw, err := readRSIBody(r, rsiCandidateTransitionBytes)
 	if err != nil {
-		return "", "", "", err
+		return "", "", "", 0, err
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return "", "", "", fmt.Errorf("request body is required")
+		return "", "", "", 0, fmt.Errorf("request body is required")
 	}
 	var req struct {
-		To        string `json:"to"`
-		DecidedBy string `json:"decided_by"`
-		Note      string `json:"note"`
+		To           string `json:"to"`
+		DecidedBy    string `json:"decided_by"`
+		Note         string `json:"note"`
+		EvaluationID int64  `json:"evaluation_id"`
 	}
 	if err := json.Unmarshal(raw, &req); err != nil {
-		return "", "", "", fmt.Errorf("invalid JSON body")
+		return "", "", "", 0, fmt.Errorf("invalid JSON body")
 	}
 	to = strings.TrimSpace(req.To)
 	decidedBy = strings.TrimSpace(req.DecidedBy)
 	note = strings.TrimSpace(req.Note)
+	evaluationID = req.EvaluationID
 	if decidedBy == "" {
-		return "", "", "", fmt.Errorf("decided_by is required")
+		return "", "", "", 0, fmt.Errorf("decided_by is required")
 	}
 	if to == "" {
-		return "", "", "", fmt.Errorf("to is required")
+		return "", "", "", 0, fmt.Errorf("to is required")
 	}
 	if !db.ValidCandidateStatus(to) {
-		return "", "", "", fmt.Errorf("unknown candidate status %q", to)
+		return "", "", "", 0, fmt.Errorf("unknown candidate status %q", to)
 	}
 	if utf8.RuneCountInString(decidedBy) > 120 {
-		return "", "", "", fmt.Errorf("decided_by must be at most 120 characters")
+		return "", "", "", 0, fmt.Errorf("decided_by must be at most 120 characters")
 	}
 	if utf8.RuneCountInString(note) > 2000 {
-		return "", "", "", fmt.Errorf("note must be at most 2000 characters")
+		return "", "", "", 0, fmt.Errorf("note must be at most 2000 characters")
 	}
-	return to, decidedBy, note, nil
+	if evaluationID < 0 {
+		return "", "", "", 0, fmt.Errorf("evaluation_id must be a positive integer")
+	}
+	return to, decidedBy, note, evaluationID, nil
 }
 
 type rsiCandidateBenchmarkRequest struct {
@@ -382,7 +394,7 @@ func (s *Server) rsiCandidateTransition(w http.ResponseWriter, r *http.Request) 
 		writeErr(w, http.StatusBadRequest, "invalid candidate id")
 		return
 	}
-	to, decidedBy, note, err := parseCandidateTransitionRequest(r)
+	to, decidedBy, note, evaluationID, err := parseCandidateTransitionRequestFull(r)
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
@@ -392,13 +404,18 @@ func (s *Server) rsiCandidateTransition(w http.ResponseWriter, r *http.Request) 
 		writeRSINoDB(w)
 		return
 	}
-	res, err := pg.TransitionStrategyCandidateWithResult(r.Context(), id, to, decidedBy, note)
+	res, err := pg.TransitionStrategyCandidateWithOptions(r.Context(), id, to, decidedBy, note, db.CandidateTransitionOptions{EvaluationID: evaluationID})
 	if err != nil {
 		switch {
 		case errors.Is(err, db.ErrStrategyCandidateNotFound):
 			writeErr(w, http.StatusNotFound, err.Error())
-		case errors.Is(err, db.ErrInvalidCandidateTransition), errors.Is(err, db.ErrBenchmarkEvidenceRequired):
+		case errors.Is(err, db.ErrInvalidCandidateTransition),
+			errors.Is(err, db.ErrBenchmarkEvidenceRequired),
+			errors.Is(err, db.ErrPromotionEvaluationRequired),
+			errors.Is(err, db.ErrInvalidStrategyVersion):
 			writeErr(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, db.ErrRollbackVerification):
+			writeErr(w, http.StatusConflict, err.Error())
 		default:
 			log.Printf("[rsi] transition strategy candidate #%d failed: %v", id, err)
 			writeErr(w, http.StatusInternalServerError, "transition strategy candidate failed")
@@ -408,6 +425,12 @@ func (s *Server) rsiCandidateTransition(w http.ResponseWriter, r *http.Request) 
 	resp := map[string]any{"ok": true, "id": id, "status": res.Status}
 	if res.EvidenceSnapshot != nil {
 		resp["evidence_snapshot"] = res.EvidenceSnapshot
+	}
+	if res.Activation != nil {
+		resp["activation"] = res.Activation
+	}
+	if res.Rollback != nil {
+		resp["rollback"] = res.Rollback
 	}
 	writeJSON(w, http.StatusOK, resp)
 }

@@ -72,6 +72,7 @@ type Planner struct {
 	exchangeVerifier  ExchangeVerifier                       // verifies traffic_id exists before admitting a learning
 	oob               OOBCollaborator                        // out-of-band collaborator; nil = oob tools not offered
 	lessonsBlock      string                                 // code-owned RSI lesson block; empty = off
+	strategyOverlays  []StrategyOverlay                      // code-owned active strategy overlays captured at bundle build
 
 	// cfgMu guards the per-run resolver funcs toggled live from settings
 	// (windowFn, nonStreamingFn, noaEnabledFn, maxTokensFn, injectConstraints):
@@ -88,6 +89,18 @@ type Planner struct {
 
 // SetLessonsBlock attaches the code-owned RSI lesson block to the planner system prompt.
 func (p *Planner) SetLessonsBlock(block string) { p.lessonsBlock = block }
+
+// SetStrategyOverlays attaches the immutable strategy overlays resolved for this
+// planner bundle. Overlays are captured at bundle build time; in-flight bundles
+// keep the versions they captured.
+func (p *Planner) SetStrategyOverlays(overlays []StrategyOverlay) {
+	p.strategyOverlays = append([]StrategyOverlay(nil), overlays...)
+}
+
+// StrategyOverlayProvenance returns the overlays captured by this planner bundle.
+func (p *Planner) StrategyOverlayProvenance() []StrategyOverlay {
+	return append([]StrategyOverlay(nil), p.strategyOverlays...)
+}
 
 func NewPlanner(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *Planner {
 	return &Planner{prov: prov, model: model, workDir: workDir, tx: tx, window: window, maxTurns: maxTurns, todos: map[int64]*actool.TodoStore{}}
@@ -808,6 +821,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	}
 	if p.lessonsBlock != "" {
 		sysBody += "\n\n" + frameLessonsBlock(p.lessonsBlock)
+	}
+	if blocks := RenderStrategyOverlayBlocks(p.strategyOverlays); blocks != "" {
+		sysBody += blocks
 	}
 	if p.wantConstraints() && ts != nil {
 		sysBody += constraintBlock(ts) // operation constraints (if any) injected into the system prompt to frame the exploration boundary

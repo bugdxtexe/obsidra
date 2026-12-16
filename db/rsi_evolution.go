@@ -274,6 +274,15 @@ FROM rsi_strategy_candidates`
 type CandidateTransitionResult struct {
 	Status           string                     `json:"status"`
 	EvidenceSnapshot *CandidateEvidenceSnapshot `json:"evidence_snapshot,omitempty"`
+	Activation       *StrategyActivation        `json:"activation,omitempty"`
+	Rollback         *StrategyRollback          `json:"rollback,omitempty"`
+}
+
+// CandidateTransitionOptions carries additive transition inputs. EvaluationID
+// selects the completed shadow evaluation that justifies promotion; when zero,
+// the latest completed evaluation for the candidate is used.
+type CandidateTransitionOptions struct {
+	EvaluationID int64
 }
 
 // TransitionStrategyCandidate records one governed lifecycle move. decidedBy is
@@ -289,9 +298,19 @@ func (d *DB) TransitionStrategyCandidate(ctx context.Context, id int64, to, deci
 }
 
 // TransitionStrategyCandidateWithResult is TransitionStrategyCandidate plus the
-// frozen evidence snapshot created for shadow/promoted transitions. All
-// transitions append an operator audit row in the same transaction.
+// frozen evidence snapshot created for shadow/promoted transitions.
 func (d *DB) TransitionStrategyCandidateWithResult(ctx context.Context, id int64, to, decidedBy, note string) (CandidateTransitionResult, error) {
+	return d.TransitionStrategyCandidateWithOptions(ctx, id, to, decidedBy, note, CandidateTransitionOptions{})
+}
+
+// TransitionStrategyCandidateWithOptions records one governed lifecycle move
+// with optional additive inputs (evaluation selection for promotion). Entering
+// shadow/promoted requires verified benchmark evidence; promotion additionally
+// requires a completed eligible shadow evaluation and creates the immutable
+// strategy version, target activation and provenance rows in the same
+// transaction. promoted -> rolled_back performs a verified rollback when the
+// active version came from this candidate.
+func (d *DB) TransitionStrategyCandidateWithOptions(ctx context.Context, id int64, to, decidedBy, note string, opts CandidateTransitionOptions) (CandidateTransitionResult, error) {
 	var res CandidateTransitionResult
 	if d == nil {
 		return res, fmt.Errorf("no database")
@@ -339,7 +358,7 @@ func (d *DB) TransitionStrategyCandidateWithResult(ctx context.Context, id int64
 		}
 		cand := StrategyCandidate{ID: id, Target: target, Patch: json.RawMessage(patchRaw), BenchmarkRefs: json.RawMessage(refsRaw)}
 		now := time.Now().UTC()
-		verif, verr := verifyCandidateBenchmarkRefsQ(ctx, tx, cand, now)
+		verif, verr := verifyCandidateBenchmarkRefsQ(ctx, tx, cand, now, true)
 		if verr != nil {
 			return res, verr
 		}
@@ -367,6 +386,35 @@ VALUES($1,$2,$3,$4,$5,$6) RETURNING id, verified_at, created_at`,
 		snapshot = &snap
 	}
 
+	if to == CandidateStatusPromoted {
+		cand := StrategyCandidate{ID: id, Target: target, Patch: json.RawMessage(patchRaw), BenchmarkRefs: json.RawMessage(refsRaw)}
+		snapID := int64(0)
+		refsDigest := ""
+		if snapshot != nil {
+			snapID = snapshot.ID
+			refsDigest = snapshot.RefsDigest
+		}
+		ver, act, tgt, perr := promoteCandidateInTx(ctx, tx, cand, opts.EvaluationID, decidedBy, note, snapID, refsDigest)
+		if perr != nil {
+			return res, perr
+		}
+		_ = tgt
+		_ = ver
+		res.Activation = act
+	}
+	if to == CandidateStatusRolledBack {
+		cand := StrategyCandidate{ID: id, Target: target, Patch: json.RawMessage(patchRaw), BenchmarkRefs: json.RawMessage(refsRaw)}
+		rb, act, tgt, rerr := rollbackCandidateInTx(ctx, tx, cand, decidedBy, note)
+		if rerr != nil {
+			return res, rerr
+		}
+		_ = tgt
+		res.Rollback = rb
+		if act != nil {
+			res.Activation = act
+		}
+	}
+
 	upd, err := tx.ExecContext(ctx, `
 UPDATE rsi_strategy_candidates SET status=$2, decided_by=$3, decision_note=$4
 WHERE id=$1 AND status=$5`, id, to, decidedBy, note, from)
@@ -383,6 +431,14 @@ WHERE id=$1 AND status=$5`, id, to, decidedBy, note, from)
 	if snapshot != nil {
 		auditAfter["evidence_snapshot_id"] = snapshot.ID
 		auditAfter["evidence_refs_digest"] = snapshot.RefsDigest
+	}
+	if res.Activation != nil {
+		auditAfter["activation_id"] = res.Activation.ID
+		auditAfter["activation_action"] = res.Activation.Action
+	}
+	if res.Rollback != nil {
+		auditAfter["rollback_id"] = res.Rollback.ID
+		auditAfter["rollback_outcome"] = res.Rollback.Outcome
 	}
 	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
 		Actor: decidedBy, Action: "candidate.transition", ObjectKind: "strategy_candidate", ObjectID: strconv.FormatInt(id, 10),

@@ -35,6 +35,36 @@ func rsiWriteTestArtifact(t *testing.T, root, name, content string) (ref, digest
 	return name, hex.EncodeToString(sum[:])
 }
 
+// rsiRecordTestEvaluation records a completed synthetic shadow evaluation for a
+// candidate. Verdict controls promotion eligibility (improved/equivalent are
+// eligible; regressed/blocked are not).
+func rsiRecordTestEvaluation(t *testing.T, d *DB, candidateID int64, verdict string) ShadowEvaluation {
+	t.Helper()
+	ctx := context.Background()
+	ev, err := d.CreateShadowEvaluation(ctx, ShadowEvaluationInput{
+		CandidateID: candidateID, Evaluator: "fixture-runner/1",
+		SuiteKey: "rsi-fixture-suite", SuiteVersion: "2026-12-16.1", FixtureVersion: "fixture-2026-12-16.1",
+		BaselineVersion: "builtin", CreatedBy: "operator",
+	})
+	if err != nil {
+		t.Fatalf("create shadow evaluation: %v", err)
+	}
+	metrics, _ := json.Marshal(map[string]any{
+		"baseline":    map[string]any{"acceptance_rate": 0.6, "vulnerability_recall": 0.4},
+		"candidate":   map[string]any{"acceptance_rate": 0.8, "vulnerability_recall": 0.7},
+		"delta":       map[string]any{"acceptance_rate": 0.2, "vulnerability_recall": 0.3},
+		"samples":     map[string]any{"cases": 6, "positive": 3, "negative": 1, "control": 2, "baseline": 6, "candidate": 6},
+		"failures":    map[string]any{"baseline": 2, "candidate": 1},
+		"regressions": []any{},
+	})
+	done, err := d.CompleteShadowEvaluation(ctx, ev.ID, ShadowEvalCompleted, verdict, metrics,
+		json.RawMessage(`{"evaluator_version":"fixture-runner/1","environment":{"provider":"fixture-fake","model":"fixture-model-1"}}`), "", "operator")
+	if err != nil {
+		t.Fatalf("complete shadow evaluation: %v", err)
+	}
+	return done
+}
+
 // rsiRecordTestBenchmarkRun records a completed synthetic benchmark run for a
 // candidate using the current artifact root env. Call rsiTestArtifactRoot first.
 func rsiRecordTestBenchmarkRun(t *testing.T, d *DB, candidateID int64, runKey string) BenchmarkRun {
@@ -77,4 +107,31 @@ func rsiRecordTestBenchmarkRun(t *testing.T, d *DB, candidateID int64, runKey st
 		t.Fatalf("record benchmark run %s: %v", runKey, err)
 	}
 	return run
+}
+
+// rsiNewPromotableCandidate creates a planner-prompt candidate with verified
+// benchmark evidence, enters shadow, and records an improved shadow evaluation
+// so it is ready for promotion. Call rsiTestArtifactRoot at least once first.
+func rsiNewPromotableCandidate(t *testing.T, d *DB, title, runKey string) int64 {
+	t.Helper()
+	ctx := context.Background()
+	cid, _, err := d.InsertStrategyCandidate(ctx, StrategyCandidate{
+		Title: title, Target: "planner-prompt", Hypothesis: "fixture candidate for evaluation tests",
+		Patch: json.RawMessage(`{"kind":"prompt","text":"fixture strategy prompt for ` + title + `"}`), CreatedBy: "operator",
+	})
+	if err != nil {
+		t.Fatalf("insert candidate: %v", err)
+	}
+	if err := d.TransitionStrategyCandidate(ctx, cid, CandidateStatusBenchmarked, "operator", "bench selected"); err != nil {
+		t.Fatalf("benchmarked: %v", err)
+	}
+	run := rsiRecordTestBenchmarkRun(t, d, cid, runKey)
+	if err := d.SetStrategyCandidateBenchmark(ctx, cid, json.RawMessage(`["`+run.RunKey+`"]`), "fixture run"); err != nil {
+		t.Fatalf("set refs: %v", err)
+	}
+	if err := d.TransitionStrategyCandidate(ctx, cid, CandidateStatusShadow, "operator", "shadow"); err != nil {
+		t.Fatalf("shadow: %v", err)
+	}
+	_ = rsiRecordTestEvaluation(t, d, cid, BenchmarkVerdictImproved)
+	return cid
 }
