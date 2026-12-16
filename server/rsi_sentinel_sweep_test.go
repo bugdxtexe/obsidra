@@ -1,9 +1,12 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 )
 
@@ -68,5 +71,51 @@ func TestSentinelSecretAbsentFromRSIReadSurfaces(t *testing.T) {
 		if containsSubstring(rec.Body.String(), sentinel) {
 			t.Fatalf("%s leaked the DB sentinel secret", h.name)
 		}
+	}
+}
+
+// T130: synthetic sentinel in environment + DB settings must not appear in server
+// logs emitted while serving operator/RSI read endpoints and routine error paths.
+func TestSentinelSecretAbsentFromLogs(t *testing.T) {
+	s, pg := rsiTestServerWithDB(t)
+	const sentinel = "SENTINEL_LOG_SWEEP_SECRET_71c2"
+	t.Setenv("OBSIDRA_RSI_TEST_SENTINEL", sentinel)
+	if err := pg.SetSetting("rsi_test_sentinel_secret", sentinel); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = pg.ExecContext(context.Background(), `DELETE FROM settings WHERE key='rsi_test_sentinel_secret'`)
+	})
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+	for _, call := range []struct {
+		path string
+		fn   http.HandlerFunc
+	}{
+		{"/api/rsi/dashboard", s.rsiDashboard},
+		{"/api/rsi/lessons", s.rsiLessonsList},
+		{"/api/rsi/audit", s.rsiAuditList},
+		{"/api/rsi/health", s.rsiMemoryHealth},
+		{"/api/rsi/edge/stats", s.rsiEdgeStats},
+		{"/api/rsi/risk-tiers", s.rsiRiskTiers},
+	} {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, call.path, nil)
+		call.fn(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s status=%d", call.path, rec.Code)
+		}
+	}
+	// Force a handled error path (invalid limit) to exercise logging too.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/api/rsi/lessons?limit=bad", nil)
+	s.rsiLessonsList(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("bad limit status=%d", rec.Code)
+	}
+	if strings.Contains(buf.String(), sentinel) {
+		t.Fatalf("server logs leaked sentinel secret")
 	}
 }
