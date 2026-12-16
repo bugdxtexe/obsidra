@@ -1,5 +1,10 @@
 package db
 
+import (
+	"context"
+	"fmt"
+)
+
 // Database keys for the RSI operator-controlled modes and pause switch.
 // These live in the existing settings table so an operator can change them
 // without a container restart; deployment env vars (where documented) win.
@@ -79,4 +84,35 @@ func lowerTrim(raw string) string {
 		trimmed = append(trimmed, c)
 	}
 	return string(trimmed)
+}
+
+// SetRSIModeSettingAudited updates a mode setting and appends its audit row in
+// one transaction so a failed audit never leaves an unaudited mode change.
+func (d *DB) SetRSIModeSettingAudited(ctx context.Context, key, mode, actor, reason, action string) (old string, err error) {
+	if d == nil {
+		return "", fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	_ = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key=$1`, key).Scan(&old)
+	if _, err := tx.ExecContext(ctx, `INSERT INTO settings(key,value) VALUES($1,$2)
+ON CONFLICT (key) DO UPDATE SET value=EXCLUDED.value, updated_at=now()`, key, mode); err != nil {
+		return "", err
+	}
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
+		Actor: actor, Action: action, ObjectKind: "setting", ObjectID: key, Reason: reason,
+		Before: map[string]any{"mode": old}, After: map[string]any{"mode": mode},
+	}); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return old, nil
 }

@@ -53,6 +53,9 @@ type Server struct {
 	// reviewerTestProvider is a test seam for the single autonomous reviewer;
 	// production leaves it nil and resolves the task/global provider normally.
 	reviewerTestProvider llm.Provider
+	// criticChallengeFn is an optional model-backed critic hook (tests/admin);
+	// nil uses the deterministic evidence classifier.
+	criticChallengeFn criticChallengeFn
 	// reviewerRunMu serializes reviewer runs (auto + manual) so two calls for a
 	// task cannot both validate against the same pre-call dedupe snapshot.
 	reviewerRunMu sync.Mutex
@@ -1246,6 +1249,14 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/rsi/lessons/{id}/restore", s.rsiLessonLifecycle("restore"))
 	mux.HandleFunc("GET /api/rsi/skills/effectiveness", s.rsiSkillEffectiveness)
 	mux.HandleFunc("GET /api/rsi/skill-routing-decisions", s.rsiSkillRoutingDecisions)
+	mux.HandleFunc("GET /api/rsi/edge/stats", s.rsiEdgeStats)
+	mux.HandleFunc("GET /api/rsi/risk-tiers", s.rsiRiskTiers)
+	mux.HandleFunc("POST /api/rsi/findings/{id}/risk-tier", s.rsiFindingRiskTier)
+	mux.HandleFunc("GET /api/rsi/critic/mode", s.rsiCriticModeGet)
+	mux.HandleFunc("PUT /api/rsi/critic/mode", s.rsiCriticModePut)
+	mux.HandleFunc("GET /api/rsi/critic/reviews", s.rsiCriticReviewsList)
+	mux.HandleFunc("POST /api/rsi/findings/{id}/challenge", s.rsiFindingChallenge)
+	mux.HandleFunc("GET /api/rsi/findings/{id}/acceptance", s.rsiFindingAcceptance)
 	mux.HandleFunc("GET /api/skills/{name}/usage", s.fsSkillUsage) // recent calls for a single skill
 	mux.HandleFunc("PUT /api/skills/{name}/meta", s.fsUpdateSkillMeta)
 	mux.HandleFunc("POST /api/skills/{name}/dirs", s.fsCreateDir)

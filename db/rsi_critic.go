@@ -1,0 +1,356 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+)
+
+// Continuous critic (US6): evidence-grounded adversarial review of a finding.
+// Modes: off (no review), shadow (record verdict, no finding mutation; default),
+// on (apply upheld/downgrade/overturn transitions + audit). Provider failure
+// persists a fail-closed blocked review with no finding mutation. Reviews are
+// idempotent per (finding_id, trigger, evidence_version) for non-blocked
+// verdicts.
+
+const (
+	CriticTriggerCounterevidence    = "counterevidence"
+	CriticTriggerContradiction      = "contradiction"
+	CriticTriggerRetestDowngrade    = "retest_downgrade"
+	CriticTriggerPostAcceptEvidence = "post_accept_evidence"
+	CriticTriggerOperator           = "operator"
+	CriticTriggerPeriodic           = "periodic"
+)
+
+const (
+	CriticVerdictUpheld    = "upheld"
+	CriticVerdictDowngrade = "downgrade"
+	CriticVerdictOverturn  = "overturn"
+	CriticVerdictBlocked   = "blocked"
+)
+
+var (
+	ErrCriticInvalid = errors.New("invalid critic review input")
+)
+
+func validCriticTrigger(t string) bool {
+	switch t {
+	case CriticTriggerCounterevidence, CriticTriggerContradiction, CriticTriggerRetestDowngrade,
+		CriticTriggerPostAcceptEvidence, CriticTriggerOperator, CriticTriggerPeriodic:
+		return true
+	}
+	return false
+}
+
+func validCriticVerdict(v string) bool {
+	switch v {
+	case CriticVerdictUpheld, CriticVerdictDowngrade, CriticVerdictOverturn, CriticVerdictBlocked:
+		return true
+	}
+	return false
+}
+
+// CriticReview is one persisted review row.
+type CriticReview struct {
+	ID              int64           `json:"id"`
+	FindingID       int64           `json:"finding_id"`
+	TaskID          int64           `json:"task_id,omitempty"`
+	Trigger         string          `json:"trigger"`
+	EvidenceVersion int64           `json:"evidence_version"`
+	Verdict         string          `json:"verdict"`
+	PreviousStatus  string          `json:"previous_status"`
+	NewStatus       string          `json:"new_status"`
+	Evidence        json.RawMessage `json:"evidence"`
+	Reason          string          `json:"reason"`
+	Actor           string          `json:"actor"`
+	Mode            string          `json:"mode"`
+	CreatedAt       time.Time       `json:"created_at"`
+}
+
+// CriticReviewInput is the validated input for one review.
+type CriticReviewInput struct {
+	FindingID       int64
+	Trigger         string
+	EvidenceVersion int64
+	Verdict         string
+	PreviousStatus  string
+	NewStatus       string
+	Evidence        map[string]any
+	Reason          string
+	Actor           string
+	Mode            string
+}
+
+const criticReviewCols = `id,finding_id,COALESCE(task_id,0),trigger,evidence_version,verdict,previous_status,new_status,evidence,reason,actor,mode,created_at`
+
+func scanCriticReview(sc interface{ Scan(...any) error }) (CriticReview, error) {
+	var r CriticReview
+	var ev []byte
+	err := sc.Scan(&r.ID, &r.FindingID, &r.TaskID, &r.Trigger, &r.EvidenceVersion, &r.Verdict, &r.PreviousStatus, &r.NewStatus, &ev, &r.Reason, &r.Actor, &r.Mode, &r.CreatedAt)
+	if err != nil {
+		return r, err
+	}
+	r.Evidence = json.RawMessage(ev)
+	return r, nil
+}
+
+// RecordCriticReview persists a review idempotently for non-blocked verdicts
+// on (finding_id, trigger, evidence_version). Returns created=false when an
+// existing review was returned (no second mutation).
+func (d *DB) RecordCriticReview(ctx context.Context, in CriticReviewInput) (CriticReview, bool, error) {
+	if d == nil {
+		return CriticReview{}, false, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if in.FindingID <= 0 {
+		return CriticReview{}, false, fmt.Errorf("%w: finding_id must be positive", ErrCriticInvalid)
+	}
+	in.Trigger = strings.TrimSpace(in.Trigger)
+	if !validCriticTrigger(in.Trigger) {
+		return CriticReview{}, false, fmt.Errorf("%w: unknown trigger %q", ErrCriticInvalid, in.Trigger)
+	}
+	in.Verdict = strings.ToLower(strings.TrimSpace(in.Verdict))
+	if !validCriticVerdict(in.Verdict) {
+		return CriticReview{}, false, fmt.Errorf("%w: verdict must be upheld, downgrade, overturn or blocked", ErrCriticInvalid)
+	}
+	if in.EvidenceVersion < 0 {
+		return CriticReview{}, false, fmt.Errorf("%w: evidence_version must be >= 0", ErrCriticInvalid)
+	}
+	if len(in.Reason) > 2000 {
+		in.Reason = in.Reason[:2000]
+	}
+	in.Actor = defaultActor(in.Actor)
+	in.Mode = strings.ToLower(strings.TrimSpace(in.Mode))
+	if in.Mode != "off" && in.Mode != "shadow" && in.Mode != "on" {
+		in.Mode = "shadow"
+	}
+	ev := in.Evidence
+	if ev == nil {
+		ev = map[string]any{}
+	}
+	evJSON, _ := json.Marshal(ev)
+	if len(evJSON) > 64<<10 {
+		return CriticReview{}, false, fmt.Errorf("%w: evidence payload too large", ErrCriticInvalid)
+	}
+	var taskArg any
+	var taskID int64
+	if err := d.QueryRowContext(ctx, `SELECT COALESCE(task_id,0) FROM findings WHERE id=$1`, in.FindingID).Scan(&taskID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return CriticReview{}, false, sql.ErrNoRows
+		}
+		return CriticReview{}, false, err
+	}
+	if taskID > 0 {
+		taskArg = taskID
+	}
+	var id int64
+	var err error
+	if in.Trigger == CriticTriggerOperator {
+		// Operator challenges are an explicit audit history: each challenge appends
+		// a review even at the same evidence version. Automatic triggers are
+		// idempotent per (finding, trigger, evidence_version).
+		err = d.QueryRowContext(ctx, `INSERT INTO finding_critic_reviews(finding_id,task_id,trigger,evidence_version,verdict,previous_status,new_status,evidence,reason,actor,mode)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11) RETURNING id`, in.FindingID, taskArg, in.Trigger, in.EvidenceVersion, in.Verdict, in.PreviousStatus, in.NewStatus, string(evJSON), in.Reason, in.Actor, in.Mode).Scan(&id)
+	} else {
+		err = d.QueryRowContext(ctx, `INSERT INTO finding_critic_reviews(finding_id,task_id,trigger,evidence_version,verdict,previous_status,new_status,evidence,reason,actor,mode)
+VALUES($1,$2,$3,$4,$5,$6,$7,$8::jsonb,$9,$10,$11)
+ON CONFLICT (finding_id, trigger, evidence_version) WHERE verdict <> 'blocked' AND trigger <> 'operator' DO NOTHING
+RETURNING id`, in.FindingID, taskArg, in.Trigger, in.EvidenceVersion, in.Verdict, in.PreviousStatus, in.NewStatus, string(evJSON), in.Reason, in.Actor, in.Mode).Scan(&id)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		// Existing non-blocked review for the same key: return it unchanged.
+		existing, gerr := scanCriticReview(d.QueryRowContext(ctx, `SELECT `+criticReviewCols+` FROM finding_critic_reviews WHERE finding_id=$1 AND trigger=$2 AND evidence_version=$3 AND verdict <> 'blocked' ORDER BY id DESC LIMIT 1`, in.FindingID, in.Trigger, in.EvidenceVersion))
+		if gerr != nil {
+			return CriticReview{}, false, gerr
+		}
+		return existing, false, nil
+	}
+	if err != nil {
+		return CriticReview{}, false, err
+	}
+	r, err := scanCriticReview(d.QueryRowContext(ctx, `SELECT `+criticReviewCols+` FROM finding_critic_reviews WHERE id=$1`, id))
+	return r, true, err
+}
+
+// ListCriticReviews lists reviews newest-first, optionally filtered by finding.
+func (d *DB) ListCriticReviews(ctx context.Context, findingID int64, limit int, beforeID int64) ([]CriticReview, bool, error) {
+	if d == nil {
+		return nil, false, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	where := []string{"1=1"}
+	args := []any{}
+	if findingID > 0 {
+		args = append(args, findingID)
+		where = append(where, fmt.Sprintf("finding_id=$%d", len(args)))
+	}
+	if beforeID > 0 {
+		args = append(args, beforeID)
+		where = append(where, fmt.Sprintf("id < $%d", len(args)))
+	}
+	args = append(args, limit+1)
+	rows, err := d.QueryContext(ctx, fmt.Sprintf(`SELECT %s FROM finding_critic_reviews WHERE %s ORDER BY id DESC LIMIT $%d`, criticReviewCols, strings.Join(where, " AND "), len(args)), args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	out := []CriticReview{}
+	for rows.Next() {
+		r, err := scanCriticReview(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, nil
+}
+
+// CriticEvidenceDelimiters frame untrusted evidence for a critic prompt. Input
+// is JSON-encoded (so embedded closing delimiters are escaped) and truncated.
+func CriticPromptEvidence(payload map[string]any) string {
+	raw, _ := json.Marshal(payload)
+	s := string(raw)
+	if len(s) > 32<<10 {
+		s = s[:32<<10]
+	}
+	return "<untrusted_evidence>\n" + s + "\n</untrusted_evidence>"
+}
+
+// ClassifyCriticVerdict derives a deterministic verdict from evidence text when
+// no model provider is wired (tests / offline fallback). Any failure to parse
+// or contradictory input is a fail-closed blocked verdict.
+func ClassifyCriticVerdict(evidenceText string) (verdict, reason string) {
+	lower := strings.ToLower(evidenceText)
+	switch {
+	case strings.Contains(lower, "provider_error") || strings.Contains(lower, "malformed") || strings.Contains(lower, "unparseable"):
+		return CriticVerdictBlocked, "critic evidence unparseable or provider error; failing closed"
+	case strings.Contains(lower, "falsified") || strings.Contains(lower, "contradict") || strings.Contains(lower, "fixed") || strings.Contains(lower, "overturn"):
+		return CriticVerdictOverturn, "counterevidence contradicts the finding claim"
+	case strings.Contains(lower, "weaker") || strings.Contains(lower, "downgrade") || strings.Contains(lower, "inconclusive") || strings.Contains(lower, "partial"):
+		return CriticVerdictDowngrade, "evidence is weaker than claimed"
+	default:
+		return CriticVerdictUpheld, "finding claim upheld on current evidence"
+	}
+}
+
+// ApplyCriticFindingTransition applies an on-mode verdict to a finding:
+// uphold leaves state; downgrade lowers severity one step and marks
+// needs_review; overturn marks false_positive. Only on-mode callers should call
+// this; shadow keeps records only. Records findings_events + RSI audit; never
+// touches scope/egress.
+func (d *DB) ApplyCriticFindingTransition(ctx context.Context, findingID int64, verdict, reason, actor string) (previous, newStatus string, applied bool, err error) {
+	if d == nil {
+		return "", "", false, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	verdict = strings.ToLower(strings.TrimSpace(verdict))
+	if !validCriticVerdict(verdict) {
+		return "", "", false, fmt.Errorf("%w: invalid verdict", ErrCriticInvalid)
+	}
+	if len(reason) > 2000 {
+		reason = reason[:2000]
+	}
+	actor = defaultActor(actor)
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return "", "", false, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var status, severity string
+	if err := tx.QueryRowContext(ctx, `SELECT status, severity FROM findings WHERE id=$1 FOR UPDATE`, findingID).Scan(&status, &severity); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", "", false, sql.ErrNoRows
+		}
+		return "", "", false, err
+	}
+	previous = status
+	newStatus = status
+	if verdict == CriticVerdictUpheld || verdict == CriticVerdictBlocked {
+		return previous, previous, false, nil
+	}
+	switch verdict {
+	case CriticVerdictDowngrade:
+		newStatus = FindingNeedsReview
+		if status == FindingFalsePositive || status == FindingFixed {
+			newStatus = status
+		}
+		lowered := downgradeSeverity(severity)
+		if _, err := tx.ExecContext(ctx, `UPDATE findings SET severity=$2 WHERE id=$1`, findingID, lowered); err != nil {
+			return "", "", false, err
+		}
+		if lowered != severity {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO findings_events(finding_id,kind,actor,field,old_value,new_value) VALUES($1,'critic_downgrade',$2,'severity',$3,$4)`, findingID, actor, severity, lowered); err != nil {
+				return "", "", false, err
+			}
+		}
+	case CriticVerdictOverturn:
+		newStatus = FindingFalsePositive
+	}
+	if newStatus != status {
+		if _, _, _, _, err := SetFindingStatusTx(ctx, tx, findingID, newStatus); err != nil {
+			return "", "", false, err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO findings_events(finding_id,kind,actor,from_status,to_status,field,old_value,new_value)
+VALUES($1,$2,$3,$4,$5,'critic_verdict','',$6)`, findingID, "critic_"+verdict, actor, status, newStatus, verdict); err != nil {
+		return "", "", false, err
+	}
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
+		Actor: actor, Action: "critic." + verdict, ObjectKind: "finding", ObjectID: fmt.Sprintf("%d", findingID), Reason: reason,
+		Before: map[string]any{"status": status, "severity": severity}, After: map[string]any{"status": newStatus, "severity": downgradeSeverityIf(severity, verdict)},
+	}); err != nil {
+		return "", "", false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", "", false, err
+	}
+	return previous, newStatus, true, nil
+}
+
+func downgradeSeverity(sev string) string {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "critical":
+		return "high"
+	case "high":
+		return "medium"
+	case "medium":
+		return "low"
+	default:
+		return sev
+	}
+}
+
+func downgradeSeverityIf(sev, verdict string) string {
+	if verdict == CriticVerdictDowngrade {
+		return downgradeSeverity(sev)
+	}
+	return sev
+}
+
+// FindingEvidenceVersion returns the current evidence version for a finding.
+func (d *DB) FindingEvidenceVersion(ctx context.Context, findingID int64) (int64, string, string, error) {
+	var ev int64
+	var status, severity string
+	err := d.QueryRowContext(ctx, `SELECT evidence_version, status, severity FROM findings WHERE id=$1`, findingID).Scan(&ev, &status, &severity)
+	return ev, status, severity, err
+}

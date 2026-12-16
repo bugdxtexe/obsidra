@@ -3913,3 +3913,56 @@ CREATE TRIGGER trg_skill_routing_decisions_upd BEFORE UPDATE ON skill_routing_de
 
 ALTER TABLE skill_usage ADD COLUMN IF NOT EXISTS decision_id BIGINT REFERENCES skill_routing_decisions(id) ON DELETE SET NULL;
 CREATE INDEX IF NOT EXISTS idx_skill_usage_decision ON skill_usage(decision_id) WHERE decision_id IS NOT NULL;
+
+-- =====================================================================
+-- RSI hardening: edge classification, risk tiers, critic, cold-review binding
+-- and retest downgrade propagation (schema v68).
+-- =====================================================================
+ALTER TABLE surface_access_state ADD COLUMN IF NOT EXISTS edge_category TEXT NOT NULL DEFAULT '';
+ALTER TABLE surface_access_state ADD COLUMN IF NOT EXISTS edge_cause TEXT NOT NULL DEFAULT '';
+ALTER TABLE surface_access_state ADD COLUMN IF NOT EXISTS terminal_cause TEXT NOT NULL DEFAULT '';
+ALTER TABLE surface_access_state ADD COLUMN IF NOT EXISTS next_action TEXT NOT NULL DEFAULT '';
+ALTER TABLE surface_access_state ADD COLUMN IF NOT EXISTS rule_id TEXT NOT NULL DEFAULT '';
+ALTER TABLE surface_access_state ADD COLUMN IF NOT EXISTS classified_at TIMESTAMPTZ;
+CREATE INDEX IF NOT EXISTS idx_surface_access_edge ON surface_access_state(task_id, edge_category, classified_at DESC);
+
+ALTER TABLE hypotheses DROP CONSTRAINT IF EXISTS hypotheses_terminal_cause_check;
+ALTER TABLE hypotheses ADD CONSTRAINT hypotheses_terminal_cause_check
+    CHECK (terminal_cause IN ('','clean_negative','waf_filtered','auth_expired','rate_limited','tool_error','budget_exhausted','finding_filed','edge_rate_limited','edge_challenge','edge_soft_404','edge_waf_block','edge_gateway_error','edge_timeout','edge_ambiguous','genuine'));
+
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS risk_tier TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS cold_accepted_evidence_version BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS cold_accepted_packet_hash TEXT NOT NULL DEFAULT '';
+ALTER TABLE findings ADD COLUMN IF NOT EXISTS cold_accepted_at TIMESTAMPTZ;
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='findings'::regclass AND conname='ck_findings_risk_tier') THEN
+        ALTER TABLE findings ADD CONSTRAINT ck_findings_risk_tier CHECK (risk_tier IN ('','R0','R1','R2','R3','R4'));
+    END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_findings_risk_tier ON findings(risk_tier, created_at DESC);
+
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS downgrade_applied BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE finding_retests ADD COLUMN IF NOT EXISTS previous_finding_status TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS finding_critic_reviews (
+    id              BIGSERIAL PRIMARY KEY,
+    finding_id      BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    task_id         BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    trigger         TEXT NOT NULL CHECK (trigger IN ('counterevidence','contradiction','retest_downgrade','post_accept_evidence','operator','periodic')),
+    evidence_version BIGINT NOT NULL DEFAULT 0,
+    verdict         TEXT NOT NULL CHECK (verdict IN ('upheld','downgrade','overturn','blocked')),
+    previous_status TEXT NOT NULL DEFAULT '',
+    new_status      TEXT NOT NULL DEFAULT '',
+    evidence        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    reason          TEXT NOT NULL DEFAULT '',
+    actor           TEXT NOT NULL DEFAULT '',
+    mode            TEXT NOT NULL DEFAULT 'shadow' CHECK (mode IN ('off','shadow','on')),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_finding_critic_reviews_finding ON finding_critic_reviews(finding_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_finding_critic_reviews_task ON finding_critic_reviews(task_id, created_at DESC);
+DROP INDEX IF EXISTS uq_finding_critic_reviews_trigger;
+CREATE UNIQUE INDEX uq_finding_critic_reviews_trigger
+    ON finding_critic_reviews(finding_id, trigger, evidence_version)
+    WHERE verdict <> 'blocked' AND trigger <> 'operator';

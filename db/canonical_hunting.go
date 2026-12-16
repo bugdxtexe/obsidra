@@ -647,6 +647,8 @@ func shouldMarkHypothesisCoordinatesTested(state string) bool {
 var blockingTerminalCauses = map[string]bool{
 	"waf_filtered": true, "auth_expired": true, "rate_limited": true,
 	"tool_error": true, "budget_exhausted": true,
+	"edge_rate_limited": true, "edge_challenge": true, "edge_soft_404": true,
+	"edge_waf_block": true, "edge_gateway_error": true, "edge_timeout": true, "edge_ambiguous": true,
 }
 
 // confirmedTerminalCauses classify a closed hypothesis as proven. finding_filed
@@ -659,6 +661,9 @@ var confirmedTerminalCauses = map[string]bool{
 var validTerminalCauses = map[string]bool{
 	"": true, "clean_negative": true, "waf_filtered": true, "auth_expired": true,
 	"rate_limited": true, "tool_error": true, "budget_exhausted": true, "finding_filed": true,
+	"edge_rate_limited": true, "edge_challenge": true, "edge_soft_404": true,
+	"edge_waf_block": true, "edge_gateway_error": true, "edge_timeout": true, "edge_ambiguous": true,
+	"genuine": true,
 }
 
 // CloseStateForCause maps a terminal cause to the terminal state: a blocking

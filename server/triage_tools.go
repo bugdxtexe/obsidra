@@ -392,6 +392,14 @@ func (s *Server) notifyTaskFindingAccepted(ctx context.Context, f *db.DBFinding,
 	if s == nil || s.m == nil || s.m.pg == nil || f == nil || f.TaskID == nil || *f.TaskID <= 0 {
 		return
 	}
+	// Cold-review evidence binding: bind acceptance to the current evidence
+	// version + packet hash when cold review exists; accepted findings without a
+	// cold review remain legacy_unbound (flagged, never silently valid).
+	if colds, cerr := s.m.pg.ListFindingColdReviews(ctx, f.ID); cerr == nil && len(colds) > 0 {
+		if _, berr := s.m.pg.RecordColdAcceptanceBinding(ctx, f.ID, "triager", "finding accepted with cold review"); berr != nil {
+			log.Printf("[triage] cold acceptance binding for finding #%d failed: %v", f.ID, berr)
+		}
+	}
 	taskID := *f.TaskID
 	var expID int64
 	if err := s.m.pg.QueryRowContext(ctx, `SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil || expID <= 0 {

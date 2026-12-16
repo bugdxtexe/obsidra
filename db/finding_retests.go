@@ -17,22 +17,24 @@ var ErrRetestNotRunning = errors.New("this retest has finished or has not starte
 // FindingRetest is an immutable historical test once its conversation turn ends.
 // Snapshot is only loaded for the agent, never sent with the history list.
 type FindingRetest struct {
-	ID             int64           `json:"id"`
-	FindingID      int64           `json:"finding_id"`
-	ConversationID *int64          `json:"conversation_id"`
-	Status         string          `json:"status"`
-	Verdict        string          `json:"verdict"`
-	Notes          string          `json:"notes"`
-	Snapshot       json.RawMessage `json:"snapshot,omitempty"`
-	Summary        string          `json:"summary"`
-	Evidence       string          `json:"evidence"`
-	Error          string          `json:"error"`
-	CreatedAt      time.Time       `json:"created_at"`
-	StartedAt      *time.Time      `json:"started_at"`
-	FinishedAt     *time.Time      `json:"finished_at"`
+	ID                    int64           `json:"id"`
+	FindingID             int64           `json:"finding_id"`
+	ConversationID        *int64          `json:"conversation_id"`
+	Status                string          `json:"status"`
+	Verdict               string          `json:"verdict"`
+	Notes                 string          `json:"notes"`
+	Snapshot              json.RawMessage `json:"snapshot,omitempty"`
+	Summary               string          `json:"summary"`
+	Evidence              string          `json:"evidence"`
+	Error                 string          `json:"error"`
+	DowngradeApplied      bool            `json:"downgrade_applied,omitempty"`
+	PreviousFindingStatus string          `json:"previous_finding_status,omitempty"`
+	CreatedAt             time.Time       `json:"created_at"`
+	StartedAt             *time.Time      `json:"started_at"`
+	FinishedAt            *time.Time      `json:"finished_at"`
 }
 
-const retestCols = `id, finding_id, conversation_id, status, verdict, notes, summary, evidence, error, created_at, started_at, finished_at`
+const retestCols = `id, finding_id, conversation_id, status, verdict, notes, summary, evidence, error, downgrade_applied, previous_finding_status, created_at, started_at, finished_at`
 
 // ActiveFindingRetest is the small status payload polled by the findings list.
 // Finding IDs use the same string representation as the findings API.
@@ -64,7 +66,7 @@ func (d *DB) ListActiveFindingRetests(ctx context.Context) ([]ActiveFindingRetes
 func scanRetest(row interface{ Scan(...any) error }) (*FindingRetest, error) {
 	r := &FindingRetest{}
 	err := row.Scan(&r.ID, &r.FindingID, &r.ConversationID, &r.Status, &r.Verdict, &r.Notes,
-		&r.Summary, &r.Evidence, &r.Error, &r.CreatedAt, &r.StartedAt, &r.FinishedAt)
+		&r.Summary, &r.Evidence, &r.Error, &r.DowngradeApplied, &r.PreviousFindingStatus, &r.CreatedAt, &r.StartedAt, &r.FinishedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -225,6 +227,10 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	if err != nil {
 		return err
 	}
+	var priorFindingStatus string
+	if err := tx.QueryRow(`SELECT status FROM findings WHERE id=$1`, findingID).Scan(&priorFindingStatus); err != nil {
+		return err
+	}
 	var finalStatus, verdict string
 	err = tx.QueryRow(`UPDATE finding_retests SET
 	status=CASE WHEN $2='completed' AND verdict='' THEN 'failed' ELSE $2 END,
@@ -235,6 +241,33 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	}
 	if err != nil {
 		return err
+	}
+	// Retester downgrade propagation: "fixed" or "inconclusive" weakens a
+	// deliverable finding. Record the downgrade marker + prior status (history
+	// kept) and move the finding out of deliverable triage (fixed -> fixed;
+	// inconclusive on confirmed -> needs_review). Other verdicts leave state.
+	downgradeApplied := false
+	if finalStatus == "completed" && (verdict == "fixed" || verdict == "inconclusive") {
+		deliverable := priorFindingStatus == FindingConfirmed || priorFindingStatus == FindingInProgress || priorFindingStatus == FindingResolved
+		if deliverable {
+			if _, err := tx.Exec(`UPDATE finding_retests SET downgrade_applied=true, previous_finding_status=$2 WHERE id=$1`, id, priorFindingStatus); err != nil {
+				return err
+			}
+			downgradeApplied = true
+			if verdict == "inconclusive" {
+				if _, _, _, _, err := SetFindingStatusTx(context.Background(), tx, findingID, FindingNeedsReview); err != nil {
+					return err
+				}
+			}
+			if _, err := AppendRSIAudit(context.Background(), tx, RSIAuditEntry{
+				Actor: "retester", Action: "finding.retest_downgrade", ObjectKind: "finding", ObjectID: fmt.Sprintf("%d", findingID),
+				Reason: fmt.Sprintf("retest verdict %s", verdict),
+				Before: map[string]any{"status": priorFindingStatus, "evidence_version": 0},
+				After:  map[string]any{"downgrade_applied": downgradeApplied, "verdict": verdict, "new_status": map[bool]string{true: FindingNeedsReview, false: FindingFixed}[verdict == "inconclusive"]},
+			}); err != nil {
+				return err
+			}
+		}
 	}
 	if finalStatus == "completed" && verdict == "fixed" {
 		// Uses the notifying variant, sharing one set of semantics with a human changing the

@@ -31,7 +31,7 @@ func (t *ToolSet) upsertHypothesis() actool.CoreTool {
 			"input_id":       intp("optional canonical_inputs.id the hypothesis targets"),
 			"status":         map[string]any{"type": "string", "enum": []string{"open", "closed"}, "description": "hypothesis status (default open)"},
 			"close_reason":   str("required when status=closed: why this hypothesis is closed"),
-			"terminal_cause": map[string]any{"type": "string", "enum": []string{"", "clean_negative", "waf_filtered", "auth_expired", "rate_limited", "tool_error", "budget_exhausted", "finding_filed"}, "description": "optional structured stop cause; blocking causes close as blocked, anything else as refuted"},
+			"terminal_cause": map[string]any{"type": "string", "enum": []string{"", "clean_negative", "waf_filtered", "auth_expired", "rate_limited", "tool_error", "budget_exhausted", "finding_filed", "edge_rate_limited", "edge_challenge", "edge_soft_404", "edge_waf_block", "edge_gateway_error", "edge_timeout", "edge_ambiguous", "genuine"}, "description": "optional structured stop cause; blocking causes close as blocked, anything else as refuted"},
 			"new_evidence":   str("required when reopening a closed hypothesis: new fact/finding summary"),
 			"reopen_reason":  str("required when reopening a closed hypothesis: why the close_reason no longer holds"),
 		}),

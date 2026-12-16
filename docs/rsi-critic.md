@@ -1,0 +1,35 @@
+# RSI continuous critic, retest downgrade and cold-review binding
+
+Status: **Slice 6 (US6) partially implemented** — schema v68 (`finding_critic_reviews`, retest downgrade columns, finding cold-acceptance columns). See `tasks.md` notes for the remaining provider/sweeper wiring.
+
+## Critic modes
+
+- `off`: no reviews; operator challenge returns `403`.
+- `shadow` (default): reviews are persisted with verdict/evidence; findings are **not** mutated.
+- `on`: upheld leaves state; `downgrade` lowers severity one step (critical→high→medium→low) and moves a pending/confirmed/in_progress/resolved finding to `needs_review`; `overturn` moves the finding to `false_positive`. Every applied transition writes `findings_events` and an RSI audit row (`critic.downgrade`/`critic.overturn`).
+- Mode resolution: `GET/PUT /api/rsi/critic/mode` (`{"mode":"off|shadow|on","reason?"}`), setting `rsi_critic_mode`, `OBSIDRA_CRITIC` env override wins; unknown values normalize to shadow. PUT writes setting + audit in one transaction (`critic.mode.set`), solving the non-atomic mode/audit gap.
+- `blocked` verdicts (provider failure, malformed verdict) fail closed: the review row records `verdict=blocked` with reason `provider_error: ...` and the finding is unchanged. Blocked rows are not subject to the uniqueness key so retries are recorded.
+
+## Triggers, evidence handling and idempotency
+
+- Triggers: `counterevidence`, `contradiction`, `retest_downgrade`, `post_accept_evidence`, `operator`, `periodic`.
+- Evidence is untrusted: `db.CriticPromptEvidence` JSON-encodes the bounded evidence map (so embedded closing delimiters are escaped) and wraps it in `<untrusted_evidence>...</untrusted_evidence>`; server evidence fields are bounded and only structural fields (trigger/ids/status/evidence text) are persisted.
+- Idempotency: automatic triggers are unique per `(finding_id, trigger, evidence_version)` for non-blocked verdicts (`RecordCriticReview` returns the existing row, `created=false`; no second transition). Operator challenges are an explicit append-only audit history and always create a new review.
+- Deterministic offline classifier (`ClassifyCriticVerdict`): `falsified/contradict/fixed/overturn` → overturn; `weaker/downgrade/inconclusive/partial` → downgrade; `provider_error/malformed/unparseable` → blocked; otherwise upheld. An injectable `Server.criticChallengeFn` hook can supply a model-backed critic; errors become blocked.
+- Endpoints: `GET /api/rsi/critic/mode`, `PUT /api/rsi/critic/mode`, `GET /api/rsi/critic/reviews?finding_id=&limit=&before_id=`, `POST /api/rsi/findings/{id}/challenge` (`{"reason","evidence?"}` → `{review, finding:{id,status,severity,verification_status,risk_tier}, mode, new_status, idempotent_replay}`).
+
+## Retester downgrade propagation
+
+`FinishFindingRetest` now detects weaker outcomes:
+- `fixed` on a deliverable-confirmed finding records `downgrade_applied=true`, `previous_finding_status`, keeps the finding `fixed` (existing semantics) and audits `finding.retest_downgrade`;
+- `inconclusive` on a deliverable-confirmed finding records the marker/prior status and moves the finding to `needs_review` with audit;
+- `reproduced` leaves the finding unchanged; history rows retained; `FindingRetest` responses gain additive `downgrade_applied`/`previous_finding_status` fields.
+- Capability/lesson claim retraction and channel notifications on downgrade are not wired in this slice (follow-up noted).
+
+## Cold-review evidence binding
+
+- `findings.cold_accepted_evidence_version`, `cold_accepted_packet_hash`, `cold_accepted_at` store the binding.
+- `RecordColdAcceptanceBinding` requires at least one `finding_cold_reviews` row (fail-closed); it binds the current `evidence_version` and deterministic `coldPacketHash` (over packet version + finding id/evidence versions/status/severity/vuln class/summary/evidence/report) and writes audit `finding.cold_acceptance.bind`. Acceptance via `notifyTaskFindingAccepted` calls it automatically when cold review exists; otherwise the finding remains `legacy_unbound`.
+- `GetColdAcceptanceBinding` computes `valid` live: version mismatch → `valid=false, reason=evidence_version_changed`; packet hash mismatch → `packet_hash_changed`; never-bound accepted finding → `legacy_unbound` (valid=false); binding at evidence_version 0 with `accepted_at` is valid when hash matches.
+- `InvalidateColdAcceptance` clears the binding, records `findings_events(kind=cold_acceptance_invalidated)` + audit `finding.cold_acceptance.invalidated`, retains history, and is idempotent. Endpoint: `GET /api/rsi/findings/{id}/acceptance` returns `{finding_id, evidence_version, acceptance, reviews}`.
+- Automatic invalidation from every traffic/evidence-reconciliation write path and existing finding list/detail additive fields are follow-ups (DB helpers + endpoint implemented/tested).
