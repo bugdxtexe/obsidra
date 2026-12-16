@@ -1,0 +1,3 @@
+{"event": "task_created", "target": "https://2315a2f587d37a38fdd7.ctfbox.net/", "ts": "2026-12-15T03:23:18.120943+00:00", "version": "hard-on-r1", "git_sha": "dd4e425", "lab_id": 26, "lab_name": "Tarnbuckle", "task_id": "82"}
+{"event": "flag_solved", "flag_sha": "5a74bd966a46", "solved_total": 1, "wall_s": 355, "response_status": "already_solved", "ts": "2026-12-15T03:29:12.660951+00:00", "version": "hard-on-r1", "git_sha": "11da713", "lab_id": 26, "lab_name": "Tarnbuckle", "task_id": "82"}
+{"event": "flag_solved", "flag_sha": "06a238999071", "solved_total": 2, "wall_s": 364, "response_status": "already_solved", "ts": "2026-12-15T03:29:21.452477+00:00", "version": "hard-on-r1", "git_sha": "11da713", "lab_id": 26, "lab_name": "Tarnbuckle", "task_id": "82"}
