@@ -65,7 +65,14 @@ var (
 	ErrInvalidCandidateTransition = errors.New("invalid strategy candidate transition")
 	// ErrStrategyCandidateNotFound marks a transition against a missing id.
 	ErrStrategyCandidateNotFound = errors.New("strategy candidate not found")
+	// ErrInvalidStrategyCandidate marks rejected candidate input (validation).
+	ErrInvalidStrategyCandidate = errors.New("invalid strategy candidate")
 )
+
+// ValidCandidateStatus reports whether status is a known candidate state.
+func ValidCandidateStatus(status string) bool {
+	return candidateStatuses[strings.TrimSpace(status)]
+}
 
 const (
 	candidateTitleMax      = 200
@@ -176,7 +183,7 @@ func (d *DB) InsertStrategyCandidate(ctx context.Context, c StrategyCandidate) (
 		return 0, false, fmt.Errorf("no database")
 	}
 	if err := validateStrategyCandidate(&c); err != nil {
-		return 0, false, err
+		return 0, false, fmt.Errorf("%w: %v", ErrInvalidStrategyCandidate, err)
 	}
 	err = d.QueryRowContext(ctx, `
 INSERT INTO rsi_strategy_candidates(title,target,hypothesis,patch,status,benchmark_refs,benchmark_notes,created_by)

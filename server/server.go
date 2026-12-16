@@ -1190,6 +1190,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/tasks/{id}/escalations", s.listTaskEscalations)
 	mux.HandleFunc("GET /api/tasks/{id}/lessons", s.taskLessons)
 	mux.HandleFunc("POST /api/tasks/{id}/lessons/extract", s.extractTaskLessons) // skill names that missed (called but nonexistent)
+	// RSI evolution plane (shadow-only): capability snapshots + strategy-candidate
+	// lifecycle records. Nothing here changes prompts, skills, tools, guard or scope.
+	mux.HandleFunc("GET /api/rsi/capability", s.rsiCapabilityList)
+	mux.HandleFunc("POST /api/rsi/capability/snapshot", s.rsiCapabilitySnapshot)
+	mux.HandleFunc("GET /api/rsi/candidates", s.rsiCandidateList)
+	mux.HandleFunc("POST /api/rsi/candidates", s.rsiCandidateCreate)
+	mux.HandleFunc("POST /api/rsi/candidates/{id}/transition", s.rsiCandidateTransition)
 	mux.HandleFunc("GET /api/skills/{name}/usage", s.fsSkillUsage)               // recent calls for a single skill
 	mux.HandleFunc("PUT /api/skills/{name}/meta", s.fsUpdateSkillMeta)
 	mux.HandleFunc("POST /api/skills/{name}/dirs", s.fsCreateDir)
