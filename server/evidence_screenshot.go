@@ -49,6 +49,12 @@ func parseScreenshotOptions(r *http.Request) evidence.ScreenshotOptions {
 		useDefHide = strings.EqualFold(raw, "true") || raw == "1"
 	}
 	prettyJSON := strings.EqualFold(strings.TrimSpace(q.Get("pretty_json")), "true") || strings.TrimSpace(q.Get("pretty_json")) == "1"
+	redactMode := q.Get("redact_mode")
+	if q.Has("redact") && !redact && strings.TrimSpace(redactMode) == "" {
+		// Explicit ?redact=false with no style: encode the opt-out as "off"
+		// so Normalize's omitted-mode secure default cannot override it.
+		redactMode = "off"
+	}
 
 	var highlights []string
 	for _, raw := range q["highlight"] {
@@ -73,7 +79,7 @@ func parseScreenshotOptions(r *http.Request) evidence.ScreenshotOptions {
 		HideHeaders:      hideHeaders,
 		UseDefaultHidden: useDefHide,
 		Redact:           redact,
-		RedactMode:       q.Get("redact_mode"),
+		RedactMode:       redactMode,
 		Highlights:       highlights,
 		ShowTimestamp:    showTS,
 		ShowResponseInfo: showInfo,
@@ -443,7 +449,7 @@ func (s *Server) toolRenderEvidenceScreenshot() actool.CoreTool {
 			"width":           map[string]any{"type": "integer", "minimum": 480, "maximum": 1920, "description": "Viewport width in px when width_mode=pixel"},
 			"headers_to_hide": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Header names to hide (prefix with ! to force-show)"},
 			"redact":          map[string]any{"type": "boolean", "description": "Blur/redact Authorization, Cookie, Set-Cookie, and API-key header values"},
-			"redact_mode":     map[string]any{"type": "string", "enum": []string{"blur", "opaque", "replace"}, "description": "Redaction mode (default blur)"},
+			"redact_mode":     map[string]any{"type": "string", "enum": []string{"blur", "opaque", "replace", "off"}, "description": "Redaction mode (default blur); off disables redaction"},
 			"highlight":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Proof markers to highlight inside headers and bodies"},
 			"show_timestamp":  map[string]any{"type": "boolean", "description": "Show capture timestamp in footer"},
 			"pretty_json":     map[string]any{"type": "boolean", "description": "Pretty-print JSON body (default false, raw HTTP)"},
@@ -452,6 +458,14 @@ func (s *Server) toolRenderEvidenceScreenshot() actool.CoreTool {
 			var req mcpserver.EvidenceScreenshotRequest
 			if err := json.Unmarshal(input, &req); err != nil {
 				return actool.Errorf("invalid render_evidence_screenshot input"), nil
+			}
+			// Explicit redact:false with no style must survive Normalize's
+			// omitted-mode secure default (GD-16): encode it as mode "off".
+			var rawArgs map[string]json.RawMessage
+			if err := json.Unmarshal(input, &rawArgs); err == nil {
+				if _, present := rawArgs["redact"]; present && !req.Redact && strings.TrimSpace(req.RedactMode) == "" {
+					req.RedactMode = "off"
+				}
 			}
 			if req.FindingID <= 0 && strings.TrimSpace(req.TrafficID) == "" {
 				return actool.Errorf("either finding_id or traffic_id is required"), nil

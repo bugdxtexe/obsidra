@@ -862,7 +862,7 @@ export const api = {
       headers_to_hide?: string[];
       use_default_hidden?: boolean;
       redact?: boolean;
-      redact_mode?: "blur" | "opaque" | "replace";
+      redact_mode?: "blur" | "opaque" | "replace" | "off";
       highlight_rules?: Array<{
         pattern: string;
         target: "request" | "response" | "both";
@@ -912,7 +912,7 @@ export const api = {
       headers_to_hide?: string[];
       use_default_hidden?: boolean;
       redact?: boolean;
-      redact_mode?: "blur" | "opaque" | "replace";
+      redact_mode?: "blur" | "opaque" | "replace" | "off";
       highlight_rules?: Array<{
         pattern: string;
         target: "request" | "response" | "both";

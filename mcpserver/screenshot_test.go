@@ -60,3 +60,24 @@ func TestMCPScreenshotEvidenceReturnsInlineImageAndTextBlocks(t *testing.T) {
 		t.Fatalf("unexpected backend request: %+v", backend.gotReq)
 	}
 }
+
+// Explicit redact:false with no redact_mode must reach the backend as an
+// honoured opt-out (mode "off"), not fall back to the GD-16 omitted default.
+func TestMCPScreenshotExplicitRedactFalseEncodesOff(t *testing.T) {
+	backend := &screenshotStubBackend{}
+	h := New(backend, func(*http.Request) (map[Scope]bool, error) {
+		return map[Scope]bool{ScopeEvidenceRead: true}, nil
+	}, "obsidra", "test")
+
+	body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"screenshot_evidence","arguments":{"finding_id":9,"binding_id":3,"redact":false}}}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewBufferString(body))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	if backend.gotReq.Redact || backend.gotReq.RedactMode != "off" {
+		t.Fatalf("explicit redact:false must encode mode off, got %+v", backend.gotReq)
+	}
+}

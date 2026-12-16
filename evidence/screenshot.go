@@ -195,10 +195,19 @@ func NormalizeScreenshotOptions(opts ScreenshotOptions) ScreenshotOptions {
 		opts.Redact = false
 	case "replace":
 		opts.RedactMode = "replace"
+	case "blur":
+		// Style only: respect the caller's Redact switch. The Screenshot
+		// Mode dialog always sends a style (default "blur") even with its
+		// Auto-redact toggle off; forcing Redact=true here made that toggle
+		// a no-op (finding 194: Authorization blurred with the toggle off).
+		opts.RedactMode = "blur"
+	case "":
+		// No style specified: GD-16 secure default — redact on.
+		opts.RedactMode = "blur"
 		opts.Redact = true
 	default:
+		// Unknown style: fall back to blur without forcing the switch.
 		opts.RedactMode = "blur"
-		opts.Redact = true // GD-16: redaction defaults ON for export paths
 	}
 
 	// Merge shorthand string highlights into HighlightRules.

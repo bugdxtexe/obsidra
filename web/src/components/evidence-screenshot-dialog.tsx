@@ -167,7 +167,9 @@ export function EvidenceScreenshotDialog({
         headers_to_hide: parsedHeaders,
         use_default_hidden: false,
         redact: redactAuth,
-        redact_mode: redactMode,
+        // Send an explicit "off" when the toggle is off so the backend's
+        // secure default (redact when no mode is given) can't override it.
+        redact_mode: redactAuth ? redactMode : ("off" as const),
         highlight_rules: highlights
           .filter((r) => r.pattern.trim() !== "")
           .map(({ pattern, target: t, mode, match_mode, color }) => ({

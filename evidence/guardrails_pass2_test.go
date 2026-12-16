@@ -38,9 +38,9 @@ func TestRenderDefaultRedactsAndBlurHasNoPlaintext(t *testing.T) {
 // GD-16: URL pill redacts userinfo and sensitive query params.
 func TestRenderRedactsURLPill(t *testing.T) {
 	in := ScreenshotInput{
-		Method: "GET",
-		URL:    "https://user:passw0rd99@target.example/x?token=abc123secret&ok=1",
-		Status: 200,
+		Method:  "GET",
+		URL:     "https://user:passw0rd99@target.example/x?token=abc123secret&ok=1",
+		Status:  200,
 		ReqHead: "GET /x HTTP/1.1\r\nHost: target.example",
 	}
 	doc, _ := RenderEvidenceHTML(in, ScreenshotOptions{})
@@ -49,6 +49,42 @@ func TestRenderRedactsURLPill(t *testing.T) {
 	}
 	if !strings.Contains(doc, "target.example") {
 		t.Fatal("URL host must remain in pill")
+	}
+}
+
+// The Screenshot Mode dialog always sends a redact_mode style (default
+// "blur"), even with its Auto-redact toggle off. Normalize must treat the
+// style as a style only: an explicit redact=false wins. Only a fully
+// omitted mode keeps the GD-16 secure default (redact on).
+func TestNormalizeScreenshotRedactToggleHonoured(t *testing.T) {
+	cases := []struct {
+		name     string
+		opts     ScreenshotOptions
+		wantOn   bool
+		wantMode string
+	}{
+		{"omitted mode defaults on", ScreenshotOptions{}, true, "blur"},
+		{"explicit off with blur style", ScreenshotOptions{Redact: false, RedactMode: "blur"}, false, "blur"},
+		{"explicit off with replace style", ScreenshotOptions{Redact: false, RedactMode: "replace"}, false, "replace"},
+		{"explicit off with opaque style", ScreenshotOptions{Redact: false, RedactMode: "opaque"}, false, "opaque"},
+		{"explicit on with blur style", ScreenshotOptions{Redact: true, RedactMode: "blur"}, true, "blur"},
+		{"mode off overrides on", ScreenshotOptions{Redact: true, RedactMode: "off"}, false, "off"},
+	}
+	for _, tc := range cases {
+		got := NormalizeScreenshotOptions(tc.opts)
+		if got.Redact != tc.wantOn || got.RedactMode != tc.wantMode {
+			t.Fatalf("%s: got redact=%v mode=%q, want redact=%v mode=%q", tc.name, got.Redact, got.RedactMode, tc.wantOn, tc.wantMode)
+		}
+	}
+
+	in := ScreenshotInput{
+		Method: "GET", URL: "https://target.example/x", Status: 200,
+		ReqHead:  "GET /x HTTP/1.1\r\nHost: target.example\r\nAuthorization: Basic dXNlcjpwYXNzd29yZA==",
+		RespHead: "HTTP/1.1 200 OK\r\nContent-Type: application/json",
+	}
+	doc, _ := RenderEvidenceHTML(in, ScreenshotOptions{Redact: false, RedactMode: "blur"})
+	if !strings.Contains(doc, "dXNlcjpwYXNzd29yZA==") {
+		t.Fatalf("toggle-off render must show the Authorization value:\n%s", doc)
 	}
 }
 

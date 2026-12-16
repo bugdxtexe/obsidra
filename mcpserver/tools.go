@@ -112,7 +112,7 @@ func evidenceScreenshotTool() tool {
 				`,"width":{"type":"integer","description":"Viewport width in px when width_mode=pixel (480..1920)"}` +
 				`,"headers_to_hide":{"type":"array","items":{"type":"string"},"description":"Header names to hide (prefix with ! to force-show)"}` +
 				`,"redact":{"type":"boolean","description":"Blur/redact Authorization, Cookie, Set-Cookie, and API-key header values (default true)"}` +
-				`,"redact_mode":{"type":"string","enum":["blur","opaque","replace"],"description":"Redaction style (default blur)"}` +
+				`,"redact_mode":{"type":"string","enum":["blur","opaque","replace","off"],"description":"Redaction style (default blur); off disables redaction"}` +
 				`,"highlight":{"type":"array","items":{"type":"string"},"description":"Proof markers to highlight inside headers and bodies"}` +
 				`,"show_timestamp":{"type":"boolean","description":"Show capture timestamp in footer (default false)"}` +
 				`,"pretty_json":{"type":"boolean","description":"Pretty-print JSON bodies (default false, raw HTTP like Caido)"}`,
@@ -135,6 +135,11 @@ func evidenceScreenshotTool() tool {
 				if err := json.Unmarshal(args, &rawArgs); err == nil {
 					if _, present := rawArgs["redact"]; !present {
 						in.Redact = true
+					} else if !in.Redact && strings.TrimSpace(in.RedactMode) == "" {
+						// Explicit redact:false with no style: encode the opt-out
+						// as mode "off" so Normalize's omitted-mode secure default
+						// (redact on, GD-16) cannot override the caller's choice.
+						in.RedactMode = "off"
 					}
 				} else {
 					in.Redact = true
