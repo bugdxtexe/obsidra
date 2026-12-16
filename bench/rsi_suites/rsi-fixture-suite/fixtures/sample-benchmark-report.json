@@ -1,0 +1,24 @@
+{
+  "suite_key": "rsi-fixture-suite",
+  "suite_version": "2026-12-16.1",
+  "fixture_version": "fixture-2026-12-16.1",
+  "evaluator": "bench-report-import/1",
+  "subject_kind": "candidate",
+  "subject_version": "fixture-candidate-v1",
+  "subject_sha256": "0000000000000000000000000000000000000000000000000000000000000001",
+  "baseline_version": "builtin",
+  "verdict": "improved",
+  "metrics": {
+    "vulnerability_recall": 0.75,
+    "evidence_recall": 0.7,
+    "precision": 0.9,
+    "acceptance_rate": 0.8,
+    "false_positive_rate": 0.1,
+    "cost_usd": 1.42,
+    "latency_ms": 4200,
+    "samples": {"cases": 6, "positive": 3, "negative": 2, "control": 2},
+    "failures": 1,
+    "regressions": []
+  },
+  "result_summary": "Synthetic fixture report: candidate improves evidence recall without a control regression."
+}

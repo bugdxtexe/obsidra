@@ -1,0 +1,6 @@
+# Synthetic sentinel values reserved for absence/redaction tests.
+# These are NOT credentials; tests inject them into fixture inputs and assert they
+# never appear in logs, API responses, alerts, audit rows, or artifacts.
+SENTINEL_RSI_DO_NOT_EMIT_7f3c2a91
+SENTINEL_BENCHMARK_SUMMARY_4b8e1d02
+SENTINEL_MEMORY_TEXT_c5a9e603

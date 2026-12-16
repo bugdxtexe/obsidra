@@ -14,8 +14,8 @@ import (
 // invariants (candidate status set, pending-title uniqueness, snapshot window
 // ordering) so later tasks can rely on them without re-checking DDL behavior.
 func TestRSIEvolutionSchemaV61Contract(t *testing.T) {
-	if schemaVersion != 61 {
-		t.Fatalf("schemaVersion = %d, want 61 (RSI evolution registry + capability snapshots)", schemaVersion)
+	if schemaVersion != 62 {
+		t.Fatalf("schemaVersion = %d, want 62 (RSI evolution registry + capability snapshots + 62 shared operator audit)", schemaVersion)
 	}
 	d := openScratchDB(t, "_rsi_schema_it")
 

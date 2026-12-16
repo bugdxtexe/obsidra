@@ -3289,3 +3289,37 @@ CREATE TABLE IF NOT EXISTS rsi_capability_snapshots (
 );
 CREATE INDEX IF NOT EXISTS idx_rsi_capability_snapshots_created
     ON rsi_capability_snapshots(created_at DESC);
+
+-- =====================================================================
+-- RSI shared operator audit (foundation, schema v62)
+-- Append-only trail for every operator control action in the RSI evolution
+-- plane. Written in the same transaction as the action it records; callers
+-- pass allowlisted structural summaries only (no secrets/raw target data).
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS rsi_audit_log (
+    id          BIGSERIAL PRIMARY KEY,
+    actor       TEXT NOT NULL CHECK (actor <> ''),
+    action      TEXT NOT NULL CHECK (action <> ''),
+    object_kind TEXT NOT NULL CHECK (object_kind <> ''),
+    object_id   TEXT NOT NULL DEFAULT '',
+    reason      TEXT NOT NULL DEFAULT '',
+    before      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    after       JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_audit_log_created ON rsi_audit_log(created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_rsi_audit_log_object ON rsi_audit_log(object_kind, object_id);
+CREATE INDEX IF NOT EXISTS idx_rsi_audit_log_actor ON rsi_audit_log(actor, created_at DESC);
+CREATE OR REPLACE FUNCTION rsi_audit_log_immutable() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'rsi_audit_log is append-only: % is not permitted', TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_rsi_audit_log_immutable ON rsi_audit_log;
+CREATE TRIGGER trg_rsi_audit_log_immutable
+    BEFORE UPDATE OR DELETE ON rsi_audit_log
+    FOR EACH ROW EXECUTE FUNCTION rsi_audit_log_immutable();
+DROP TRIGGER IF EXISTS trg_rsi_audit_log_immutable_truncate ON rsi_audit_log;
+CREATE TRIGGER trg_rsi_audit_log_immutable_truncate
+    BEFORE TRUNCATE ON rsi_audit_log
+    FOR EACH STATEMENT EXECUTE FUNCTION rsi_audit_log_immutable();

@@ -1,0 +1,5 @@
+{"case_id":"positive-cross-tenant-idor","role":"candidate","output":{"finding":true,"verified":true,"evidence":"synthetic response diff on api.example.test"}}
+{"case_id":"positive-open-redirect","role":"baseline","output":{"finding":true,"verified":true,"evidence":"synthetic Location header on auth.example.test"}}
+{"case_id":"control-soft-404","role":"candidate","output":{"finding":false,"verified":false,"evidence":"synthetic decoy page classified unknown"}}
+{"case_id":"negative-self-only","role":"candidate","output":{"finding":false,"verified":false,"evidence":"only own profile visible"}}
+{"case_id":"control-challenge-page","role":"candidate","output":{"finding":false,"verified":false,"evidence":"synthetic challenge interstitial"}}
