@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"testing"
+	"time"
 )
 
 func TestRiskTiersDefinitionsValidationAndAudit(t *testing.T) {
@@ -107,4 +108,32 @@ func countTable(d *DB, table string) (int, error) {
 	var n int
 	err := d.QueryRow(`SELECT count(*) FROM ` + table).Scan(&n)
 	return n, err
+}
+
+// T098: capability snapshot metrics carry the advisory risk-tier distribution
+// for findings created in the window (shared R0–R4 projection; legacy rows count
+// as unclassified without being silently mapped).
+func TestCapabilitySnapshotRiskTierDistribution(t *testing.T) {
+	d := openScratchDB(t, "_risk_tier_snapshot_it")
+	ctx := context.Background()
+	task, err := d.CreateTask("risk snapshot task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	from := time.Now().UTC().Add(-time.Minute)
+	to := time.Now().UTC().Add(time.Minute)
+	fid, err := d.AddFinding(task.ID, 0, "idor", "risk snapshot finding", "high", "summary", "evidence", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.SetFindingRiskTier(ctx, fid, RiskTierR3, "confirmed impact", "operator"); err != nil {
+		t.Fatal(err)
+	}
+	metrics, err := d.ComputeCapabilitySnapshot(ctx, from, to, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if metrics.FindingsByRiskTier["R3"] != 1 {
+		t.Fatalf("FindingsByRiskTier = %v, want R3=1", metrics.FindingsByRiskTier)
+	}
 }

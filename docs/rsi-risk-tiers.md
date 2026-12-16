@@ -28,3 +28,7 @@ Findings also gain `cold_accepted_evidence_version`, `cold_accepted_packet_hash`
 ## Finding response projection (T098/T102)
 
 `GET /api/exploration/findings` (list/export) and `GET /api/exploration/findings/{id}` add advisory fields on every finding DTO: `risk_tier` (empty = unclassified), `cold_accepted_evidence_version`, `cold_accepted_packet_hash`, `cold_accepted_at`, `cold_acceptance_valid` (live validity against current packet) and `cold_acceptance_legacy_unbound`. Values come from the stored finding columns/binding read model and are additive; existing clients are unaffected. Coverage/capability/prioritization projections remain listed as follow-ups in `tasks.md`.
+
+## Capability snapshot projection
+
+Capability snapshots include an additive `findings_by_risk_tier` map (window findings grouped by stored tier; unstored tiers count as `unclassified`), so capability history shows the advisory distribution without changing finding/scope semantics. `GET /api/rsi/risk-tiers` returns canonical R0–R4 definitions and current counts; finding list/detail/export DTOs carry `risk_tier`. Coverage/prioritization projections and optional triage-tool `risk_tier` remain follow-ups (`tasks.md` T098).

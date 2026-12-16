@@ -606,6 +606,7 @@ type CapabilityMetrics struct {
 	FindingsCreated        int                `json:"findings_created"`
 	FindingsByVerification map[string]int     `json:"findings_by_verification"`
 	FindingsBySeverity     map[string]int     `json:"findings_by_severity"`
+	FindingsByRiskTier     map[string]int     `json:"findings_by_risk_tier,omitempty"`
 	HypothesesCreated      int                `json:"hypotheses_created"`
 	HypothesesByState      map[string]int     `json:"hypotheses_by_state"`
 	HypothesesClosed       int                `json:"hypotheses_closed"`
@@ -729,6 +730,7 @@ func (d *DB) ComputeCapabilitySnapshot(ctx context.Context, from, to time.Time, 
 		TasksByStatus:          map[string]int{},
 		FindingsByVerification: map[string]int{},
 		FindingsBySeverity:     map[string]int{},
+		FindingsByRiskTier:     map[string]int{},
 		HypothesesByState:      map[string]int{},
 		Calibration:            CalibrationMetrics{Bins: map[string]BinStats{}},
 		LessonUsage:            map[string]int{},
@@ -779,6 +781,10 @@ func (d *DB) ComputeCapabilitySnapshot(ctx context.Context, from, to time.Time, 
 	if _, err = groupCount(
 		`SELECT COALESCE(severity,''), count(*) FROM findings WHERE created_at >= $1 AND created_at < $2 GROUP BY 1`, m.FindingsBySeverity); err != nil {
 		return m, fmt.Errorf("findings severity metrics: %w", err)
+	}
+	if _, err = groupCount(
+		`SELECT COALESCE(NULLIF(risk_tier,''),'unclassified'), count(*) FROM findings WHERE created_at >= $1 AND created_at < $2 GROUP BY 1`, m.FindingsByRiskTier); err != nil {
+		return m, fmt.Errorf("findings risk tier metrics: %w", err)
 	}
 	if m.HypothesesCreated, err = groupCount(
 		`SELECT state, count(*) FROM hypotheses WHERE created_at >= $1 AND created_at < $2 GROUP BY state`, m.HypothesesByState); err != nil {
