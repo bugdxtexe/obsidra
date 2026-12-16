@@ -654,13 +654,21 @@ func computeStructuredResponseDiff(a, b *recordedHTTPResponse) map[string]any {
 		var onlyA, onlyB []string
 		changed := map[string]map[string]string{}
 		shared := 0
+		changedCount := 0
+		allChangedMasked := true
 		for k, va := range fa {
 			if vb, ok := fb[k]; !ok {
 				onlyA = append(onlyA, k)
 			} else {
 				shared++
-				if va != vb && len(changed) < 30 {
-					changed[k] = map[string]string{"a": va, "b": vb}
+				if va != vb {
+					changedCount++
+					if !isMaskedDiffValue(vb) {
+						allChangedMasked = false
+					}
+					if len(changed) < 30 {
+						changed[k] = map[string]string{"a": va, "b": vb}
+					}
 				}
 			}
 		}
@@ -681,7 +689,15 @@ func computeStructuredResponseDiff(a, b *recordedHTTPResponse) map[string]any {
 		out["json_only_in_b"] = onlyB
 		out["json_changed_fields"] = changed
 		out["json_schema_similarity"] = float64(int(sim*100)) / 100.0
-		out["authz_signal"] = classifyAuthzDiffSignal(a, b, sim, len(changed))
+		out["authz_signal"] = classifyAuthzDiffSignal(a, b, sim, changedCount)
+		out["semantic_verdict"] = classifySemanticDiff(a, b, semanticDiffFacts{
+			format:           "json",
+			jsonSim:          sim,
+			changedCount:     changedCount,
+			allChangedMasked: changedCount > 0 && allChangedMasked,
+			onlyBCount:       len(onlyB),
+		})
+		addSemanticPivotGuidance(out)
 		return out
 	}
 
@@ -721,6 +737,11 @@ func computeStructuredResponseDiff(a, b *recordedHTTPResponse) map[string]any {
 	out["text_only_in_a"] = uniqueA
 	out["text_only_in_b"] = uniqueB
 	out["authz_signal"] = classifyAuthzDiffSignal(a, b, 0, len(uniqueA)+len(uniqueB))
+	out["semantic_verdict"] = classifySemanticDiff(a, b, semanticDiffFacts{
+		format:     "text",
+		onlyBCount: len(uniqueB),
+	})
+	addSemanticPivotGuidance(out)
 	return out
 }
 
@@ -741,6 +762,120 @@ func classifyAuthzDiffSignal(a, b *recordedHTTPResponse, jsonSim float64, change
 		return "BOTH_2XX_SAME_SCHEMA_DIFFERENT_DATA_CHECK_BOLA"
 	}
 	return "DIFFERENT_RESPONSES"
+}
+
+// addSemanticPivotGuidance turns a kill-shaped semantic verdict into the
+// outcome signature and dimensions to pivot on next. It is deliberately a
+// pure mapping: diff_responses observes, the planner decides.
+func addSemanticPivotGuidance(out map[string]any) {
+	verdict, _ := out["semantic_verdict"].(string)
+	signature, dimensions, skipSimilar := semanticPivotForVerdict(verdict)
+	if signature == "" {
+		return
+	}
+	out["kill_signature"] = signature
+	out["pivot_dimensions"] = dimensions
+	out["skip_similar"] = skipSimilar
+}
+
+func semanticPivotForVerdict(verdict string) (string, []string, bool) {
+	switch verdict {
+	case "DENIED_B":
+		return "authorization_holds", []string{"api_version", "parser", "role", "tenant"}, false
+	case "EMPTY_B":
+		return "empty_response", []string{"api_version", "property", "parser"}, true
+	case "SPA_SHELL_B":
+		return "spa_shell", []string{"parser", "api_version"}, true
+	case "MASKED_B":
+		return "masked_data", []string{"api_version", "role", "property"}, false
+	case "ECHO_B":
+		return "own_data_echo", []string{"object_type", "property", "role"}, false
+	case "IDENTICAL":
+		return "same_response", []string{"object_type", "tenant", "role", "api_version"}, false
+	}
+	return "", nil, false
+}
+
+type semanticDiffFacts struct {
+	format           string
+	jsonSim          float64
+	changedCount     int
+	allChangedMasked bool
+	onlyBCount       int
+}
+
+// classifySemanticDiff returns a conservative HACKBOT-style verdict alongside
+// the older authz_signal. The only values that sound conclusive are the ones
+// the two bodies themselves prove (identical/empty/denied/masked/echo/SPA
+// shell). A same-schema data difference is still only CROSSED_CANDIDATE: the
+// pair alone cannot distinguish a crossing from public-by-design data.
+func classifySemanticDiff(a, b *recordedHTTPResponse, facts semanticDiffFacts) string {
+	if a == nil || b == nil {
+		return "DIFFERENT"
+	}
+	aOK := a.Status >= 200 && a.Status < 300
+	bOK := b.Status >= 200 && b.Status < 300
+	if a.Status == b.Status && ((a.SHA256 != "" && a.SHA256 == b.SHA256) || strings.TrimSpace(a.Body) == strings.TrimSpace(b.Body)) {
+		return "IDENTICAL"
+	}
+	if aOK && (b.Status == 401 || b.Status == 403 || b.Status == 404) {
+		return "DENIED_B"
+	}
+	if bOK && (a.Status == 401 || a.Status == 403 || a.Status == 404) {
+		return "CROSSED_CANDIDATE"
+	}
+	if bOK {
+		trimmed := strings.TrimSpace(b.Body)
+		if trimmed == "" || trimmed == "{}" || trimmed == "[]" || trimmed == "null" {
+			return "EMPTY_B"
+		}
+	}
+	if bOK && isSPAShellBody(b) {
+		return "SPA_SHELL_B"
+	}
+	if facts.format == "json" && aOK && bOK && facts.jsonSim >= 0.7 && facts.changedCount > 0 && facts.allChangedMasked {
+		return "MASKED_B"
+	}
+	if aOK && bOK && facts.onlyBCount == 0 && (facts.format == "text" || facts.changedCount == 0) {
+		return "ECHO_B"
+	}
+	if aOK && bOK && facts.format == "json" && facts.jsonSim >= 0.7 && facts.changedCount > 0 {
+		return "CROSSED_CANDIDATE"
+	}
+	return "DIFFERENT"
+}
+
+func isMaskedDiffValue(v string) bool {
+	v = strings.TrimSpace(strings.ToLower(v))
+	switch v {
+	case "", "<nil>", "null", "[redacted]", "redacted", "***", "•••", "…", "...":
+		return true
+	}
+	return strings.Contains(v, "***") || strings.Contains(v, "[redacted]") || strings.Contains(v, "••")
+}
+
+func isSPAShellBody(r *recordedHTTPResponse) bool {
+	if r == nil {
+		return false
+	}
+	body := strings.ToLower(r.Body)
+	if !strings.Contains(body, "<script") {
+		return false
+	}
+	markers := 0
+	for _, marker := range []string{
+		`id="root"`, `id='root'`, `id="app"`, `id='app'`, `id="__next"`,
+		`__next_data__`, `__next_f.push`, `__nuxt__`, `ng-app`, `data-reactroot`,
+	} {
+		if strings.Contains(body, marker) {
+			markers++
+		}
+	}
+	if markers == 0 {
+		return false
+	}
+	ct := strings.ToLower(r.ContentType)
+	return ct == "" || strings.Contains(ct, "text/html")
 }
 
 // --- CoreTool Definitions & Seeding -----------------------------------------
@@ -834,7 +969,7 @@ func (s *Server) toolHTTPRequest() actool.CoreTool {
 
 func (s *Server) toolDiffResponses() actool.CoreTool {
 	return roTool(diffResponsesToolName,
-		"Structured differential analyzer for BOLA, IDOR, auth bypass, and state-machine proof. Compares two responses (either hr-N req_ids from http_request or captured traffic_ids from traffic_search) and returns status/size/header diffs, deep JSON field-level diffs, schema similarity, and a deterministic authz_signal.",
+		"Structured differential analyzer for BOLA, IDOR, auth bypass, and state-machine proof. Compares two responses (either hr-N req_ids from http_request or captured traffic_ids from traffic_search) and returns status/size/header diffs, deep JSON field-level diffs, schema similarity, a deterministic authz_signal, and a conservative semantic_verdict (IDENTICAL, EMPTY_B, DENIED_B, SPA_SHELL_B, MASKED_B, ECHO_B, CROSSED_CANDIDATE, or DIFFERENT), plus kill_signature/pivot_dimensions/skip_similar for kill-shaped verdicts. CROSSED_CANDIDATE is a lead requiring baselines/crossing/negative controls, never proof by itself.",
 		objSchema(map[string]any{
 			"id_a": strParam("Baseline / owner response id (hr-N from http_request or traffic_id from traffic_search)"),
 			"id_b": strParam("Cross-account / unauthenticated / mutated response id (hr-N or traffic_id)"),

@@ -33,7 +33,7 @@ const (
 // source-map/webpack modules for the current task, ranked first-party first.
 func (s *Server) toolJSInventory() actool.CoreTool {
 	return wrTool(jsInventoryToolName,
-		"List all captured JavaScript bundles, inline <script>/__NEXT_DATA__ blocks, and unpacked source-map/webpack modules for the current task. Ranked with first-party application code first (hides vendor libraries and WAF/bot-defense scripts by default). Returns file_id, classification, library fingerprints, endpoint/sink/dataflow/dependency-confusion counts, unpacked module names, and whether a deep reverse-engineering dossier is ready. Use file_id with js_read or js_deep_analyze.",
+		"List all captured JavaScript bundles, inline <script>/__NEXT_DATA__ blocks, and unpacked source-map/webpack modules for the current task. Ranked with first-party application code first (hides vendor libraries and WAF/bot-defense scripts by default). Returns file_id, classification, library fingerprints, endpoint/sink/dataflow/dependency-confusion and JS-contract counts, top ranked contract hypotheses (endpoint/parameter/auth-flag bindings with required negative controls; leads, never findings), unpacked module names, and whether a deep reverse-engineering dossier is ready. Use file_id with js_read or js_deep_analyze.",
 		objSchema(map[string]any{
 			"include_vendor": map[string]any{"type": "boolean", "default": false, "description": "include third-party vendor libraries and WAF/bot-defense scripts"},
 			"limit":          map[string]any{"type": "integer", "minimum": 1, "maximum": 200, "default": 50, "description": "maximum files to return"},
@@ -91,6 +91,7 @@ ORDER BY f.id DESC`, runInfo.TaskID)
 				Modules        []string                        `json:"modules,omitempty"`
 				DepLeads       []jsanalysis.DependencyLead     `json:"dependency_leads,omitempty"`
 				TopDataflows   []jsanalysis.DataflowLead       `json:"top_dataflows,omitempty"`
+				TopHypotheses  []jsanalysis.ContractHypothesis `json:"top_hypotheses,omitempty"`
 				HasDeepRE      bool                            `json:"has_deep_re"`
 				DeepRESummary  string                          `json:"deep_re_summary,omitempty"`
 				priorityScore  int
@@ -163,6 +164,15 @@ ORDER BY f.id DESC`, runInfo.TaskID)
 						}
 					}
 				}
+				if cRaw, ok := meta["contracts"]; ok {
+					if cb, merr := json.Marshal(cRaw); merr == nil {
+						var contracts jsanalysis.ContractReport
+						if json.Unmarshal(cb, &contracts) == nil && len(contracts.Hypotheses) > 0 {
+							n := min(len(contracts.Hypotheses), 5)
+							it.TopHypotheses = append(it.TopHypotheses, contracts.Hypotheses[:n]...)
+						}
+					}
+				}
 				if drRaw, ok := meta["deep_re"]; ok {
 					if drb, merr := json.Marshal(drRaw); merr == nil {
 						var dr JSDeepREDossier
@@ -176,6 +186,8 @@ ORDER BY f.id DESC`, runInfo.TaskID)
 				score := jsCountField(counts, "dataflow_leads")*5 +
 					jsCountField(counts, "dep_leads")*4 +
 					jsCountField(counts, "secrets")*4 +
+					jsCountField(counts, "auth_endpoints")*4 +
+					jsCountField(counts, "hypotheses")*3 +
 					jsCountField(counts, "sinks")*2 +
 					jsCountField(counts, "candidates")
 				if classKind == jsanalysis.BundleFirstParty || classKind == jsanalysis.BundleSourceMap {

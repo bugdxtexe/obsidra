@@ -70,6 +70,9 @@ type Result struct {
 	DependencyLeads []DependencyLead
 	DataflowLeads   []DataflowLead
 	Modules         []ModuleSummary
-	Analysis        Record
-	Warnings        []string
+	// Contracts holds deterministic endpoint/parameter/auth-flag bindings and
+	// ranked hypotheses with required negative controls (never findings).
+	Contracts ContractReport
+	Analysis  Record
+	Warnings  []string
 }

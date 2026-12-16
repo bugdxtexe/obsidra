@@ -64,13 +64,13 @@ Run selection covers the bundles the pipeline did not get from traffic: archived
 ### What one run does
 
 1. Registers each body by decoded SHA-256, so one file row per unique body per task, with the URL list unioned when the same body is served under several URLs.
-2. Analyzes with analyzer `jsanalysis` version `v1`: string-literal scanning for endpoint and chunk references, method evidence from explicit call/option syntax, parameter names from literal `params`/`data`/`body` objects, chunk-reference reconstruction (references only, nothing fetched), nine secret patterns and nine sink patterns, source-map declarations (inline data URI decoded; local workspace recovery only when trusted; remote candidates recorded and never downloaded).
+2. Analyzes with analyzer `jsanalysis` version `v1`: string-literal scanning for endpoint and chunk references, method evidence from explicit call/option syntax, parameter names from literal `params`/`data`/`body` objects, chunk-reference reconstruction (references only, nothing fetched), nine secret patterns and nine sink patterns, source-map declarations (inline data URI decoded; local workspace recovery only when trusted; remote candidates recorded and never downloaded), and deterministic JS contract bindings: endpoint parameters, evidenced verbs/CRUD (`IDOR-WRITE` for parameterized writes), client auth flags, GraphQL operation names plus persisted-query hashes/document ids, Next.js server-action ids, tenant headers, hidden request properties, and ranked hypotheses with required negative controls. Recovered source-map files are contract-scanned individually with their original file label.
 3. Persists a record per `(file, analyzer, version)` with status `analyzed`, `degraded` or `failed`. A degraded record means a stage lost coverage (inline map unparsable, secret or sink cap reached, chunk budget, redacted credential inside a URL); the counts are a floor, not completeness. A failed analysis is persisted with status `failed` and reported; it is not erased.
 4. Promotes candidates through the shared ingestion path only when the body itself evidences an HTTP verb and the reference resolves to an HTTP(S) origin. Promotion is anchored to the producing intent and does not widen task scope for hosts recovered from a bundle. Every other candidate stays a recon observation with a typed reason.
 
 ### Output, warnings and idempotency
 
-The result is public metadata only: task id, source, exported/selected/analyzed/failed counts, per-file `id`, `url`, `sha256`, `bytes`, HTTP `status`, `record_id`, `record_status`, counts (`candidates`, `chunks`, `secrets`, `sinks`), `promoted` asset ids, `unpromoted` entries, `warnings`, plus run `totals` (`files`, `candidates`, `chunks`, `secrets`, `sinks`, `promoted`, `unpromoted`). Bodies and secret values never appear in any field, warning or error; a credential embedded in a candidate URL is redacted before output.
+The result is public metadata only: task id, source, exported/selected/analyzed/failed counts, per-file `id`, `url`, `sha256`, `bytes`, HTTP `status`, `record_id`, `record_status`, counts (`candidates`, `chunks`, `secrets`, `sinks`, plus non-zero contract counts such as `http_calls`, `endpoint_params`, `auth_endpoints`, `hidden_params`, `graphql_ops`, `server_actions`, `hypotheses`), top contract hypotheses, `promoted` asset ids, `unpromoted` entries, `warnings`, plus run `totals`. Bodies and secret values never appear in any field, warning or error; a credential embedded in a candidate URL is redacted before output. `js_inventory` repeats the top hypotheses for already-analyzed bundles. A contract hypothesis is a ranked lead with its required controls, not evidence that the control will fail.
 
 Idempotency is real but not incremental: re-analyzing an unchanged body rewrites the same record in place; a changed body is a new file row because the SHA differs; an analyzer version bump creates a new record beside the old one. Re-running is safe, but it re-does the work, so converge by comparing file id sets and counts between runs rather than by calling the pipeline in a loop.
 
@@ -219,6 +219,18 @@ Record `{path, field, location: query|body|path|header|graphql-variable, type, s
 ### 3e - The method evidence rule
 
 `insert_assets` requires `url` and `method` for an endpoint. Never invent a verb from a route name or a `mutation:` builder. A verb is evidenced when the body explicitly passes it (`.post(`, `method: "PUT"`, generated client signature) or when a captured exchange shows it. Unproven rows stay observations in a fact and are handed to `api-recon` runtime merge; they do not become assets.
+
+### 3f - Contract bindings and ranked hypotheses
+
+`js_pipeline` binds more than names: parameters are classified only from the names themselves and bound to the nearest evidenced endpoint occurrence; client declarations such as `requiresAuth: !1`, `auth: false`, `skipAuth: true`, `allowAnonymous: !0` or `public: true` become `HIGH` auth-endpoint leads; `POST/PUT/PATCH/DELETE` on a parameterized path is tagged `IDOR-WRITE`; GraphQL operations retain nearby persisted-query SHA-256 hashes and `documentId` values; `createServerReference(...)` and `Next-Action` ids are server-action RPC leads. The output hypotheses name the class, test, confidence prior and controls still owed. Use them in this order:
+
+1. **UNAUTH**: repeat without credentials, compare with the owner baseline and a garbage-path control; a client flag never proves the server lacks authorization.
+2. **BOLA**: run the six cells `A_own`, `B_own`, invalid-owned control, `ANON`, reverse `B→A`, then one `A→B` crossing with a B-attributable marker.
+3. **BOPLA/BAC**: change one privileged property or scope at a time, use a clean second session for the re-read, prove persistence plus an authorization/business effect, then restore.
+4. **SSRF**: mint a unique per-`(host,path,param)` callback token; egress alone is not impact. `next`, `redirect`, `returnUrl` and `dest` names are open-redirect leads, not SSRF sinks.
+5. **GraphQL/server actions**: vary authorization identity, not just operation spelling; persisted hashes and action ids identify the RPC surface, they do not prove access.
+
+Identifier typing is deliberately exact: `userId`, `account_id` and `objectId` are object carriers; substrings inside words such as `valid` or `provider` are not. Credential-named parameters are excluded from public contract output rather than guessed.
 
 **Decision gate.** Extracted rows are normalized, carry provenance, and are split into three buckets: body-evidenced endpoints (registerable), unproven paths (runtime handoff), frontend routes (facts only).
 

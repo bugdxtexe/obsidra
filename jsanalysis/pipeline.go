@@ -115,6 +115,26 @@ func Analyze(file File, body []byte, opts Options) (result Result, err error) {
 	sourceMap := analyzeSourceMap(body, opts, resolver)
 	warnings = append(warnings, sourceMap.warnings...)
 	degraded = degraded || sourceMap.degraded
+
+	// Deterministic JavaScript -> API contract bindings: parameters, client auth
+	// flags, verbs/CRUD, GraphQL persisted queries, server-action ids and ranked
+	// hypotheses with the controls their proof needs. Vendor/WAF bundles are
+	// skipped; recovered source-map sources are scanned per original file with
+	// their own source label so evidence lines stay attributable.
+	var contracts ContractReport
+	if classification.Kind != BundleVendor && classification.Kind != BundleWAFBot {
+		contracts = extractContracts(body, file.URL, resolver, filter)
+		smScanned := 0
+		for _, smf := range sourceMap.files {
+			if smf.Vendor || strings.TrimSpace(smf.Code) == "" || smScanned >= 60 {
+				continue
+			}
+			smScanned++
+			c := extractContracts([]byte(smf.Code), file.URL+" [sourcemap] "+smf.Name, resolver, filter)
+			mergeContracts(&contracts, c)
+		}
+		normalizeContracts(&contracts)
+	}
 	if len(sourceMap.content) > 0 {
 		smExtract := extractCandidates(sourceMap.content, file.URL, resolver, filter)
 		seenCand := make(map[string]bool, len(extraction.candidates))
@@ -193,6 +213,9 @@ func Analyze(file File, body []byte, opts Options) (result Result, err error) {
 	record.Sinks = scan.sinks
 	record.Warnings = warnings
 	record.Metadata = analysisMetadata(chunks.metadata, sourceMap, classification, modules, depLeads, dataflows)
+	if !contracts.empty() {
+		record.Metadata["contracts"] = contracts
+	}
 	record.Counts = map[string]any{
 		"bytes":            len(body),
 		"lines":            countLines(body),
@@ -206,6 +229,9 @@ func Analyze(file File, body []byte, opts Options) (result Result, err error) {
 		"dataflow_leads":   len(dataflows),
 		"modules":          len(modules),
 	}
+	for key, value := range contractCounts(contracts) {
+		record.Counts[key] = value
+	}
 	record.FinishedAt = &finishedAt
 
 	result = Result{
@@ -218,6 +244,7 @@ func Analyze(file File, body []byte, opts Options) (result Result, err error) {
 		DependencyLeads: depLeads,
 		DataflowLeads:   dataflows,
 		Modules:         modules,
+		Contracts:       contracts,
 		Analysis:        record,
 		Warnings:        warnings,
 	}

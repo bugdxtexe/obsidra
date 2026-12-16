@@ -129,6 +129,14 @@ unblocker), stop (end the route, surface or round, leaving a decision fact).
 | Safety or policy | 429, unpermitted load, forbidden class | stop the host window, record blocked |
 | Unprovable hop | the last step needs a capability not held | report the proven prefix, park the hop |
 
+When `diff_responses` returns a kill-shaped `semantic_verdict`, carry its
+`kill_signature` into the decision fact instead of writing a free-text dead end:
+`authorization_holds` pivots API version/parser/role/tenant, `empty_response` and
+`spa_shell` pivot API version/property/parser and skip the same shape, `masked_data`
+pivots API version/role/property, `own_data_echo` pivots object type/property/role,
+and `same_response` pivots object type/tenant/role/API version. `CROSSED_CANDIDATE`
+is not a kill: it still owes owner baselines, a crossing and negative controls.
+
 A round is a fixed spend of cost units, not minutes; a route earns its next round only by returning
 a new artefact. Worked traversal: round 1, the invite read and its accept twin disagree, `inferred`,
 pursue; round 2, the accepted role is the pre-edit role, `observed`, predict a stale token survives

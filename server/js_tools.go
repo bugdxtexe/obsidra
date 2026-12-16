@@ -137,21 +137,22 @@ func (s *Server) protectedJSDir(taskID int64) string {
 // jsPipelineFileOut is the public per-file summary: durable pointers, counts
 // and warnings. No body content and no secret value ever appears here.
 type jsPipelineFileOut struct {
-	ID                 int64                   `json:"id"`
-	URL                string                  `json:"url"`
-	SHA256             string                  `json:"sha256"`
-	Bytes              int64                   `json:"bytes"`
-	Status             int                     `json:"status"`
-	RecordID           int64                   `json:"record_id"`
-	RecordStatus       string                  `json:"record_status"`
-	Classification     string                  `json:"classification,omitempty"`
-	ModulesCount       int                     `json:"modules_count,omitempty"`
-	DepLeadsCount      int                     `json:"dep_leads_count,omitempty"`
-	DataflowLeadsCount int                     `json:"dataflow_leads_count,omitempty"`
-	Counts             map[string]int          `json:"counts"`
-	Promoted           []int64                 `json:"promoted"`
-	Unpromoted         []jsanalysis.Unpromoted `json:"unpromoted"`
-	Warnings           []string                `json:"warnings,omitempty"`
+	ID                 int64                           `json:"id"`
+	URL                string                          `json:"url"`
+	SHA256             string                          `json:"sha256"`
+	Bytes              int64                           `json:"bytes"`
+	Status             int                             `json:"status"`
+	RecordID           int64                           `json:"record_id"`
+	RecordStatus       string                          `json:"record_status"`
+	Classification     string                          `json:"classification,omitempty"`
+	ModulesCount       int                             `json:"modules_count,omitempty"`
+	DepLeadsCount      int                             `json:"dep_leads_count,omitempty"`
+	DataflowLeadsCount int                             `json:"dataflow_leads_count,omitempty"`
+	TopHypotheses      []jsanalysis.ContractHypothesis `json:"top_hypotheses,omitempty"`
+	Counts             map[string]int                  `json:"counts"`
+	Promoted           []int64                         `json:"promoted"`
+	Unpromoted         []jsanalysis.Unpromoted         `json:"unpromoted"`
+	Warnings           []string                        `json:"warnings,omitempty"`
 }
 
 // jsPipelineRunOut is the whole run's public result.
@@ -210,6 +211,11 @@ func jsRecordCounts(record pgdb.JSAnalysisRecord) map[string]int {
 	for _, key := range []string{"candidates", "chunks", "secrets", "sinks"} {
 		counts[key] = jsCountField(record.Counts, key)
 	}
+	for _, key := range []string{"http_calls", "endpoint_params", "auth_endpoints", "hidden_params", "graphql_ops", "server_actions", "hypotheses"} {
+		if value := jsCountField(record.Counts, key); value > 0 {
+			counts[key] = value
+		}
+	}
 	return counts
 }
 
@@ -238,6 +244,10 @@ func (s *Server) analyzeJSFile(ctx context.Context, taskID int64, runInfo agent.
 	out.ModulesCount = len(result.Modules)
 	out.DepLeadsCount = len(result.DependencyLeads)
 	out.DataflowLeadsCount = len(result.DataflowLeads)
+	if len(result.Contracts.Hypotheses) > 0 {
+		n := min(len(result.Contracts.Hypotheses), 5)
+		out.TopHypotheses = append(out.TopHypotheses, result.Contracts.Hypotheses[:n]...)
+	}
 	out.Counts = jsRecordCounts(record)
 	out.Warnings = append(out.Warnings, result.Warnings...)
 	if analyzeErr != nil {
@@ -568,6 +578,40 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 			}
 		}
 	}
+	// Surface deterministic JS contract hypotheses: endpoint/parameter/auth-flag
+	// bindings with a ranked class prior and the negative controls still needed.
+	// These are leads for proof, never findings.
+	if cRaw, ok := meta["contracts"]; ok {
+		if b, merr := json.Marshal(cRaw); merr == nil {
+			var contracts jsanalysis.ContractReport
+			if json.Unmarshal(b, &contracts) == nil {
+				if len(contracts.Hypotheses) > 0 {
+					var leads []string
+					for _, h := range contracts.Hypotheses {
+						if len(leads) >= 5 {
+							break
+						}
+						lead := fmt.Sprintf("%s %s %s", h.Class, h.Method, h.Endpoint)
+						if h.Param != "" {
+							lead += " [" + h.Param + "]"
+						}
+						lead += fmt.Sprintf(" p=%.2f", h.Confidence)
+						leads = append(leads, lead)
+					}
+					highlights = append(highlights, "contract_hypotheses: "+strings.Join(leads, ", "))
+				}
+				if len(contracts.GraphQL) > 0 {
+					highlights = append(highlights, fmt.Sprintf("graphql_ops x%d", len(contracts.GraphQL)))
+				}
+				if len(contracts.ServerActions) > 0 {
+					highlights = append(highlights, fmt.Sprintf("server_actions x%d", len(contracts.ServerActions)))
+				}
+				if len(contracts.AuthEndpoints) > 0 {
+					highlights = append(highlights, fmt.Sprintf("client_auth_flags x%d", len(contracts.AuthEndpoints)))
+				}
+			}
+		}
+	}
 
 	var fetchTargets []string
 	seenTarget := map[string]bool{}
@@ -674,7 +718,7 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 // toolJSPipeline builds the synchronous pipeline host tool.
 func (s *Server) toolJSPipeline() actool.CoreTool {
 	return wrTool(jsPipelineToolName,
-		"Analyze the current task's captured JavaScript in one synchronous pass: export new bodies from recorded traffic into the task's protected storage (source=traffic, the default) or re-analyze files already registered for this task (source=manifest with file ids), persist versioned analysis records, and promote only endpoints whose HTTP verb the body itself evidences - every other hosted route stays a recon observation. Returns public file and record pointers with candidate counts and warnings; never returns JavaScript bodies or secret values.",
+		"Analyze the current task's captured JavaScript in one synchronous pass: export new bodies from recorded traffic into the task's protected storage (source=traffic, the default) or re-analyze files already registered for this task (source=manifest with file ids), persist versioned analysis records, bind endpoint parameters/client auth flags/verbs/GraphQL/server-action ids into ranked contract hypotheses with required negative controls, and promote only endpoints whose HTTP verb the body itself evidences - every other hosted route stays a recon observation. Returns public file and record pointers with candidate and contract counts, top hypotheses and warnings; never returns JavaScript bodies or secret values.",
 		objSchema(map[string]any{
 			"source": map[string]any{"type": "string", "enum": []string{"traffic", "manifest", "run"}, "default": "traffic", "description": "input selection: traffic exports newly captured JavaScript into the task's protected root; manifest re-analyzes js_files already registered for this task; run analyzes .js files you downloaded into this intent's working directory (pass paths)"},
 			"paths":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "source=run only: paths relative to the intent working directory (the .js files you saved), at most 200"},

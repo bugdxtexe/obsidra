@@ -46,6 +46,9 @@ func TestStructuredResponseDiffDetectsBOLAAndAuthzDenial(t *testing.T) {
 	if diff1["authz_signal"] != "IDENTICAL_2XX_ACROSS_DIFFERENT_SESSIONS_CHECK_BOLA" {
 		t.Fatalf("expected BOLA identical-2xx signal, got %+v", diff1)
 	}
+	if diff1["semantic_verdict"] != "IDENTICAL" {
+		t.Fatalf("expected IDENTICAL semantic verdict, got %+v", diff1)
+	}
 	if hdrDiffs, _ := diff1["header_diffs"].(map[string]map[string]string); len(hdrDiffs) != 0 {
 		t.Fatalf("volatile Date header should be ignored, got %+v", hdrDiffs)
 	}
@@ -58,6 +61,9 @@ func TestStructuredResponseDiffDetectsBOLAAndAuthzDenial(t *testing.T) {
 	diff2 := computeStructuredResponseDiff(owner, otherObj)
 	if diff2["authz_signal"] != "BOTH_2XX_SAME_SCHEMA_DIFFERENT_DATA_CHECK_BOLA" {
 		t.Fatalf("expected same-schema diff signal, got %+v", diff2)
+	}
+	if diff2["semantic_verdict"] != "CROSSED_CANDIDATE" {
+		t.Fatalf("expected CROSSED_CANDIDATE semantic verdict, got %+v", diff2)
 	}
 	changed, _ := diff2["json_changed_fields"].(map[string]map[string]string)
 	if changed["email"]["a"] != "victim@corp.test" || changed["email"]["b"] != "attacker@corp.test" {
@@ -72,5 +78,51 @@ func TestStructuredResponseDiffDetectsBOLAAndAuthzDenial(t *testing.T) {
 	diff3 := computeStructuredResponseDiff(owner, denied)
 	if diff3["authz_signal"] != "B_DENIED_OR_NOT_FOUND" {
 		t.Fatalf("expected B_DENIED_OR_NOT_FOUND, got %+v", diff3)
+	}
+	if diff3["semantic_verdict"] != "DENIED_B" {
+		t.Fatalf("expected DENIED_B semantic verdict, got %+v", diff3)
+	}
+	if diff3["kill_signature"] != "authorization_holds" {
+		t.Fatalf("expected authorization_holds kill signature, got %+v", diff3)
+	}
+	if dims, _ := diff3["pivot_dimensions"].([]string); len(dims) == 0 {
+		t.Fatalf("expected pivot dimensions for authorization_holds, got %+v", diff3)
+	}
+
+	masked := &recordedHTTPResponse{
+		ID: "hr-5", Session: "user_b", Status: 200, BodyBytes: 70, SHA256: "maskedhash",
+		Body: `{"user_id":101,"email":"v***@corp.test","balance":9500}`,
+	}
+	diff4 := computeStructuredResponseDiff(owner, masked)
+	if diff4["semantic_verdict"] != "MASKED_B" || diff4["kill_signature"] != "masked_data" {
+		t.Fatalf("expected MASKED_B/masked_data, got %+v", diff4)
+	}
+
+	empty := &recordedHTTPResponse{
+		ID: "hr-6", Session: "user_b", Status: 200, BodyBytes: 2, SHA256: "emptyhash",
+		Body: `{}`,
+	}
+	diff5 := computeStructuredResponseDiff(owner, empty)
+	if diff5["semantic_verdict"] != "EMPTY_B" || diff5["kill_signature"] != "empty_response" || diff5["skip_similar"] != true {
+		t.Fatalf("expected EMPTY_B/empty_response/skip_similar, got %+v", diff5)
+	}
+
+	ownSubset := &recordedHTTPResponse{
+		ID: "hr-7", Session: "user_b", Status: 200, BodyBytes: 40, SHA256: "subset",
+		Body: `{"user_id":101}`,
+	}
+	diff6 := computeStructuredResponseDiff(owner, ownSubset)
+	if diff6["semantic_verdict"] != "ECHO_B" {
+		t.Fatalf("expected ECHO_B semantic verdict, got %+v", diff6)
+	}
+
+	shell := &recordedHTTPResponse{
+		ID: "hr-8", Session: "user_b", Status: 200, BodyBytes: 100, SHA256: "shell",
+		Headers: map[string]string{"Content-Type": "text/html"},
+		Body:    `<html><body><div id="root"></div><script src="/main.js"></script></body></html>`,
+	}
+	diff7 := computeStructuredResponseDiff(owner, shell)
+	if diff7["semantic_verdict"] != "SPA_SHELL_B" || diff7["kill_signature"] != "spa_shell" || diff7["skip_similar"] != true {
+		t.Fatalf("expected SPA_SHELL_B/spa_shell/skip_similar, got %+v", diff7)
 	}
 }

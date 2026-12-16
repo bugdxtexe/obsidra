@@ -199,17 +199,18 @@ type jsPipelineUnpromotedJSON struct {
 }
 
 type jsPipelineFileJSON struct {
-	ID           int64                      `json:"id"`
-	URL          string                     `json:"url"`
-	SHA256       string                     `json:"sha256"`
-	Bytes        int64                      `json:"bytes"`
-	Status       int                        `json:"status"`
-	RecordID     int64                      `json:"record_id"`
-	RecordStatus string                     `json:"record_status"`
-	Counts       map[string]int             `json:"counts"`
-	Promoted     []int64                    `json:"promoted"`
-	Unpromoted   []jsPipelineUnpromotedJSON `json:"unpromoted"`
-	Warnings     []string                   `json:"warnings"`
+	ID            int64                      `json:"id"`
+	URL           string                     `json:"url"`
+	SHA256        string                     `json:"sha256"`
+	Bytes         int64                      `json:"bytes"`
+	Status        int                        `json:"status"`
+	RecordID      int64                      `json:"record_id"`
+	RecordStatus  string                     `json:"record_status"`
+	TopHypotheses []map[string]any           `json:"top_hypotheses,omitempty"`
+	Counts        map[string]int             `json:"counts"`
+	Promoted      []int64                    `json:"promoted"`
+	Unpromoted    []jsPipelineUnpromotedJSON `json:"unpromoted"`
+	Warnings      []string                   `json:"warnings"`
 }
 
 type jsPipelineResultJSON struct {
@@ -313,9 +314,15 @@ element.innerHTML = config.routes;
 	if file.RecordID == 0 || file.RecordStatus != "analyzed" {
 		t.Fatalf("record pointer = %+v", file)
 	}
-	wantCounts := map[string]int{"candidates": 3, "chunks": 0, "secrets": 1, "sinks": 1}
+	wantCounts := map[string]int{"candidates": 3, "chunks": 0, "secrets": 1, "sinks": 1, "http_calls": 3, "endpoint_params": 1, "hidden_params": 2, "hypotheses": 1}
 	if !reflect.DeepEqual(file.Counts, wantCounts) {
 		t.Fatalf("candidate counts = %+v, want %+v", file.Counts, wantCounts)
+	}
+	if len(file.TopHypotheses) != 1 || file.TopHypotheses[0]["class"] != "BOPLA" || file.TopHypotheses[0]["param"] != "role" {
+		t.Fatalf("top contract hypotheses = %+v", file.TopHypotheses)
+	}
+	if controls, ok := file.TopHypotheses[0]["needed_controls"].([]any); !ok || len(controls) == 0 {
+		t.Fatalf("contract hypothesis missing required controls: %+v", file.TopHypotheses[0])
 	}
 	if len(file.Promoted) != 1 || file.Promoted[0] == 0 {
 		t.Fatalf("promoted asset pointers = %+v", file.Promoted)
@@ -331,6 +338,7 @@ element.innerHTML = config.routes;
 	}
 	if !reflect.DeepEqual(first.Totals, map[string]int{
 		"candidates": 3, "chunks": 0, "secrets": 1, "sinks": 1, "promoted": 1, "unpromoted": 2, "files": 1,
+		"http_calls": 3, "endpoint_params": 1, "hidden_params": 2, "hypotheses": 1,
 	}) {
 		t.Fatalf("totals = %+v", first.Totals)
 	}
