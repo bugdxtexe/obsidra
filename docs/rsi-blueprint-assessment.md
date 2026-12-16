@@ -1,183 +1,354 @@
-# RSI Blueprint — Phase 0 Assessment: What Obsidra Already Is
+# RSI Blueprint — Deep Phase 0 Assessment
 
-Date: 2026-12-16. Spec: the RSI vision blueprint pasted into the session
-("Let Traditional Vulnerability Mining Move Toward Recursive Self-Improvement").
-Method: blueprint §15 Phase 0 — every claim below is backed by a source path,
-symbol, or schema table inspected at assessment time (HEAD `87f483e` lineage;
-live panel `7e1ed39`). Design-doc intent alone is not counted as implementation.
+Date: 2026-12-16 (≈14:20–14:45 UTC). Spec: the RSI vision blueprint (five planes,
+Phases 0–5, §16 principles). Baseline inspected: git `87f483e`, live panel
+`7e1ed39`, live DB aggregates from the VPS Postgres at 14:26 UTC.
+Method: three read-only source traces (research loop, memory loop, control/
+evidence/eval) plus live SQL aggregates. Every verdict below cites code or
+measured data. Status vocabulary:
 
-## Verdict in one paragraph
+- **REAL** — wired into the running system and observed to operate.
+- **PARTIAL** — machinery exists but has a named hole that caps its value.
+- **NOMINAL** — schema/prompt/prose exists; no code path exercises it.
+- **MISSING** — nothing to reuse.
 
-Obsidra is already most of the way to the blueprint's Phases 1–2 and has the
-control/evidence planes of §3 substantially built. The genuinely missing core
-is **Phase 5 / Loop C**: a governed evolution plane that turns the existing
-bench A/B practice and Loop-B lesson library into measurable, shadow-evaluated,
-human-promoted strategy versions. `docs/rsi-lessons.md` already names this
-("Loop C is not built; this file is its contract"). The blueprint therefore
-mostly *ratifies* existing architecture and gives the missing evolution plane
-its acceptance criteria — it does not require a rebuild.
+Design text is never counted as implementation.
 
-## Plane-by-plane mapping (blueprint §3)
+---
 
-### Control Plane — substantially exists
+## 0. Live capability baseline — the system is not yet learning
 
-| Blueprint duty | Obsidra evidence |
+Read from the VPS database (`obsidra`), 2026-12-16 ~14:26 UTC:
+
+| Signal | Measured |
 |---|---|
-| IAM / identity | `account/` package, operators, cloud accounts (`server/accounts.go`) |
-| Scope & authorization | `task_scope`, `task_scope_exclusion`, `task_scope_audit` (trigger, v27), program scope import with provenance (v30), dependency accession contract (v32) |
-| Policy independent of reasoning | sealed per-task guard snapshots `task_guard_policy` (v60) — write-once revisions, digest validated before evaluation; `guard/`, `requestpolicy/`, `netguard/`, `pathguard/` packages |
-| Execution approvals | intercept approval queue (`server/intercept.go`), browser approval flow with signed one-use tokens (`server/browser_policy.go`, `browserApprovalFlowDeps`) |
-| Scheduling / worker lifecycle | scheduler with outbox + claim lease (`scheduler_events`, v49–50), planner/worker engine, task leases with heartbeat/fencing (`exploration_nodes.unclaim_token`, v54) |
-| Emergency stop | pause/terminate task controls; worker termination independent of the agent |
-| Isolation | per-task sandbox UID (host-mode), `task_guard_policy` sealing, egress gateway (`egress/`, `cmd/egressgw`, fail-closed token) |
+| Tasks | 42 total: 30 created, 7 timeout, 3 done, 2 running |
+| Findings | 228: 138 `unverified`, 90 `verified` (severity: 94 medium, 77 high, 39 low, 18 critical) |
+| Hypotheses | 341: 168 refuted, 125 proposed, 35 blocked, 10 testing, **3 confirmed** |
+| Hypothesis confidence | mean **0.433**; never updated after creation |
+| Terminal causes | clean_negative 160, finding_filed 13, budget_exhausted 13, waf_filtered 11, auth_expired 10, tool_error 3, rate_limited 2 (15 proposed rows still carry a stale terminal_cause from before reopen) |
+| Competing hypotheses | 20 intents with >1 sibling hypothesis out of **319** intents with any hypothesis (6%) |
+| RSI lessons | 35 rows, all `candidate`/`caution`; **0 usage rows**; mode flag unset (default off) |
+| Dreamer | `task_dreamer_state.enabled=true` rows: **0**; passes_today historical sum 40; `OBSIDRA_DREAMER` unset (default **off**) |
+| LLM spend | 208,347 `llm_usage` rows, 21.0B input tokens, $175.43 recorded cost |
+| Skills | 357 `skill_usage` calls; usage never feeds selection |
+| Benchmarks | evaluator exists; A/B runs are operator-driven; no calibration metric anywhere |
 
-Gap: there is no single "Governance Center" policy-version surface unifying
-guard revisions + scope audits + approvals, and no formal R0–R4 risk taxonomy
-(blueprint §10.2) — risk is enforced by scattered gates (classifier, approvals,
-egress policy) rather than one policy engine with named levels.
+Interpretation: the loop *executes* (tasks, tools, hypotheses, findings appear),
+but the two feedback loops that would make it self-improving are dormant:
+Loop B (lessons) has almost no trigger and zero uses; `confirmed` is
+effectively unreachable; confidence is never scored. A 37% stranded-`proposed`
+hypothesis rate plus three legacy confirms is not an RSI baseline — it is the
+absence of a funnel.
 
-### Research Plane — exists, hypothesis-centric
+---
 
-| Blueprint duty | Obsidra evidence |
-|---|---|
-| System understanding | exploration graph (`explorations`, `exploration_nodes`, `exploration_edges`, `exploration_anchors`), canonical routes/inputs (`canonical_routes`, `canonical_inputs`, v41), asset/coverage ledgers |
-| Hypothesis engine | `hypotheses` table (v41): states `proposed/queued/testing/confirmed/refuted/blocked`, `confidence`, `parent_intent_id`, `route_id`, `matrix_cell_id`, close/reopen lifecycle (v45); `agent/hypothesis.go`, planner/worker integration (`agent/planner.go`, `agent/worker.go`) |
-| Experiment planning | intents as graph nodes (`kind='intent'`) claimed by workers; per-surface spend/verdict ledgers (`surface_spend`, `surface_verdict`, v34–35); terminal causes include disconfirming outcomes (`clean_negative`, `waf_filtered`, `auth_expired`, `rate_limited`, `budget_exhausted`) |
-| Adversarial critic / independent retest | merged reviewer lane (`server/reviewer.go`, `reviewerDue`), blindspot→Dreamer pipeline, finding workflow tools (`server/finding_workflow.go`), cold reviews (v46) |
-| Capability chain reasoning | capability ledger (`agent/capability.go`): operator-held verbs over objects, required/held/closed grouping for the planner — note this is *target* capability, not agent capability matrix |
+## 1. What genuinely works (keep; do not rebuild)
 
-Gaps: no first-class **Experiment** entity linking hypothesis → controlled
-steps → result (intents+activity approximate it); no structured
-supporting/contradicting evidence lists or explicit falsification conditions
-on hypotheses (blueprint §4.2); competing hypotheses exist as rows but nothing
-ranks experiments by distinguishing power (§4.3).
+- **Task/worker loop mechanics:** intent claim with random fencing token
+  (`ClaimIntentToken`, `db/exploration.go:1640`), 3×20 s heartbeat lease and
+  reaper (`server/engine.go:1722-1812`), fenced settlement
+  (`server/engine.go:1578-1600`), tier budgets (`agent/worker_tiers.go:280`).
+- **Guarded egress once scope is declared:** sealed per-task guard policy
+  (`task_guard_policy`, guard policy loader `server/manager.go:1101-1106`),
+  fail-closed guard hooks, path guard for transcripts/protected evidence.
+- **Evidence integrity primitives:** content-addressed snapshots with
+  `req_hash`/`resp_hash`; `OpenBody` verifies hash+length before serving
+  (`evidence/store.go:266`, `evidence_screenshot_test` guardrail); hash-chained
+  audit log (`audit_chain_log` v47 UNIQUE(prev_hash)); optional strict
+  snapshot-export path.
+- **Finding acceptance gates:** triage tools require report + readiness + POE-L3
+  verified evidence then a cold review veto (`server/triage_tools.go:67-152`);
+  cold and component-owner reviewers are zero-tool independent prompts
+  (`server/cold_review.go:25-59`).
+- **Deterministic lesson admission/retirement:** cue+action+≥1 evidence row;
+  withdrawal on disposition reversal retires lessons with no live evidence
+  (`db/lessons.go:337-417`).
+- **Working controls:** evidence- and control-ref-gated memory with a
+  machine-checkable contradiction kill and 24 h TTL — the strongest correctable
+  memory in the repo (`db/working_controls.go`), though only for explicitly
+  captured controls.
+- **Dreamer citation validator:** literal verbatim quote must be a substring of
+  a supplied source, 1–4 citations, cross-task/duplicate rejected
+  (`agent/dreamer.go:212-349`). Weakness: literal only (see §2.4).
+- **Bench evaluator:** staged first-loss analysis with surface/input/matrix/
+  vulnerability/evidence recall and precision (`bench/evaluator.go:171-230`),
+  IN-22 exact-match precision.
+- **Legislation proposal pattern:** generated draft → separate reviewed apply →
+  terminal, dedupe by pending title (`db/legislation.go`).
 
-### Evidence Plane — exists and is the strongest plane
+---
 
-| Blueprint duty | Obsidra evidence |
-|---|---|
-| Observations / traces | `activity`, `observations` (canonical hunting, dedupe by shape+hash), raw traffic exchanges |
-| Provenance + integrity | `traffic_evidence_snapshots` with content hashes (`req_hash`/`resp_hash`); OpenBody verifies hash+length on read (GD-15); `audit_chain_log` hash-chained (v47 UNIQUE(prev_hash)); `findings_events` transitions |
-| Reproducibility | Caido-faithful screenshot renderer (`evidence/screenshot.go`) with GD-16 default redaction; evidence-gated finding states |
-| Finding validation | `findings.verification_status`, `poe_level` CHECKs (v47), duplicate linking, reviewer/cold-review lanes, acceptance audit |
+## 2. Plane-by-plane deep findings
 
-Gap: evidence objects lack a uniform envelope (experiment_id, scope snapshot,
-collector identity — blueprint §9.2); provenance fields are per-subsystem.
+### 2.1 Control Plane — REAL foundation, PARTIAL boundary
 
-### Memory Plane — three of five layers exist
+- **Scope gate is conditional and default-warn.** `server/manager.go:1093-1123`:
+  declared task scope is default-deny for URL egress; **undeclared scope stays
+  permissive** (historical model). Out-of-scope egress is recorded but allowed
+  unless the operator sets `egress_scope_mode=block`; default is `warn`
+  (`server/intercept.go:34`, `guard/guard.go:664-697`). The scope checker itself
+  returns `allowed=true` when `TaskDeclaresScope` errors
+  (`server/manager.go:1117`). Blueprint §16.1 (discovering an asset does not
+  authorize testing it) is not automatic: a newly discovered host is outside a
+  declared scope and warn-allowed.
+- **No unified risk taxonomy.** Auto-approve knobs are scattered per tool family
+  (`account_auto_approve`, `vision_auto_approve`, `browser_auto_approve`;
+  `server/server.go:4007-4008,4162-4169`); approval/classifier gates exist per
+  surface (`server/browser_policy.go:284`), and no R0–R4 policy level exists
+  anywhere (repo grep for a risk-level taxonomy: none).
+- **Isolation/termination present:** host-mode sandbox task UID `20000+taskID`
+  (`agent/sandbox.go:18`), path/egress guards, process kills on shutdown and
+  per-task engine controls.
+- **Sealed guard hashes policy** per task revision, validated at eval; history
+  is write-once (`task_guard_policy`, v60).
 
-| Blueprint layer | Obsidra state |
-|---|---|
-| 1 Episodic | Exists: activity/exploration graph per task, retro exports (`scripts/retro-export.sh`) |
-| 2 Semantic | Partial: graph facts with provenance, `kb_entries` experiential playbook table (v51), `knowledge/` corpus; no confidence/expiry classification per fact |
-| 3 Procedural | Partial: `skills/` playbook library (hundreds of SKILL.md), `agent_prompts`/`agent_prompt_vars`, task templates; procedures are documents, not versioned executable strategies with eval history |
-| 4 Meta-cognitive | **Missing as a system**: fragments exist (llm profile health, surface verdicts, skill_usage ledger v1268) but no capability-gap detection over them |
-| 5 Evolution | **Missing**: see below. `rsi_lessons`/`rsi_lesson_evidence`/`rsi_lesson_usage` (schema ~2512) store Loop-B lessons with usage logging |
+Verdict: the control plane is real, but authority is enforced by many local
+gates whose aggregate is weaker than the blueprint's single policy plane.
 
-Existing memory machinery worth naming: Dreamer background consolidation
-(lease-gated, 30-min start delay, citation-validated writebacks into the graph
-as facts/intents), Loop-B lesson library (`db/lessons.go`, `server/lessons.go`;
-`OBSIDRA_RSI_LESSONS=off|shadow|inject`, evidence-gated admission: cue+action+
-≥1 evidence row), legislation proposals (v52: automated KB drafts, human/agent
-apply step is separate and reviewed), working_controls memory (v59).
+### 2.2 Research Plane — loop REAL, intelligence NOMINAL
 
-Gaps vs §6: no memory versioning/conflict-correction protocol (lessons are
-admitted/retired, not versioned with supersession chains); retrieval is
-selection-by-relevance in lessons + graph recall pushes, not contextual
-retrieval scored by evidence quality/time/scope (§6.2); no pgvector (grep:
-zero hits — retrieval is SQL/FTS/graph, which is fine, but blueprint §11
-names pgvector).
+- **Hypothesis lifecycle is structurally broken for improvement.**
+  `CloseHypothesis` accepts only `refuted|blocked`
+  (`db/canonical_hunting.go:672-705`); `CloseStateForCause` maps any
+  non-blocking cause to `refuted` (`:656-662`), so `finding_filed` closes as
+  `refuted`. `propose_hypothesis` rejects terminal states
+  (`agent/tools_canonical.go:56-66`). `confirmed` has **no reachable writer**;
+  the 3 confirmed rows are legacy, last updated 12-04/12-06. Consequence: the
+  validation funnel cannot be computed honestly; a filed finding is recorded as
+  a refutation.
+- **No competing hypotheses.** `ProposeHypothesis` always INSERTs; no sibling
+  grouping/dedupe (`db/canonical_hunting.go:612-631`). Workers propose one
+  hypothesis per intent in practice (20/319 intents have >1). Planner prompts
+  never mention the hypothesis tools; a worker uses them ad hoc from a skill
+  nudge. `ClaimedIntentID` is never set.
+- **No falsification / experiment structure.** No columns for predicted
+  observations, falsifiers, alternative explanations, or a distinguishing
+  experiment. The only falsifier language lives in free-text prompts
+  (`agent/worker.go:426`, `agent/planner.go:624`) and one KB row
+  (`db/kb.go:364`). The closed-hypothesis guard blocks untested coordinates
+  after a refuted close while the worker may have tested only one variant.
+- **Confidence is never scored.** Stored at create (default 0.5, clamped),
+  ordered by, then dropped from planner overview (`agent/tools.go:590-596`).
+  No update path; no Brier/ECE calibration anywhere in the repo (search hits
+  are recon "baseline-calibrated" probes and token estimates).
+- **Capability ledger over-claims.** `record_capability` requires evidence, but
+  auto-extraction is keyword-based and sets `verified:true` when text merely
+  mentions markers like `..;/` or "waf bypass"
+  (`agent/capability.go:324-329,457-468`). `required` capabilities have no
+  dispatch/blocking path (only overview + synthesizer prompts). Phantom
+  `verified` capabilities can drive chain synthesis and planner budget.
+- **EV planner is real but static.** `payout×likelihood/cost`
+  (`db/intent_value.go:137-176`); Beta-smoothed class priors learn and refresh
+  (`db/ev_learn.go:265-309`); **`ev_score` is computed once at intent insert**
+  (`db/exploration.go:227-246`) and never rescored when priors or evidence
+  change. `budget_max_intents` is stored/prompted ("about 12") with no
+  enforcement in `add_intent`. No information-gain / value-of-information term;
+  no hypothesis linkage in intent items; no predicted-outcome stopping rule.
+- **Edge/WAF handling is labels only.** `ClassifySurfaceAccess` is status-only
+  (`db/surface_access.go:25-54`): 403→`forbidden_policy`, 429→`other` (no
+  case), 200 challenge pages→`reachable`. Terminal causes (`waf_filtered`,
+  `auth_expired`, …) are a manual LLM enum (`agent/hypothesis.go:34`); no code
+  path derives `waf_filtered` from observed 403/429/challenge responses. Edge
+  probes are optional manual `probe_gateway` calls. Worker prompt even says on
+  403 to "record the page blocked and move on" (`agent/worker.go:429`).
+- **Reviewer/retester:** task reviewer emits report + ≤2 hints at cadence, can
+  overturn nothing (`server/reviewer.go:582-596`). Cold review fires lazily at
+  accept-attempt, and **fails open on provider error**
+  (`server/cold_review.go:477-480`); cache keyed by evidence version so a later
+  evidence change never re-fires the veto. Retester is manual; only `fixed`
+  changes status (`server/finding_retests.go:170-175`); no downgrade path.
 
-### Evolution Plane — the missing plane (Loop C)
+### 2.3 Evidence Plane — strong primitives, ad-hoc envelope
 
-Exists today, fragments only:
-- Manual A/B practice: `bench/blackboxarena_eval.py`, `bench/bare_hunter_eval.py`,
-  `bench/evaluator.go` (recall/precision, first-loss stages, IN-22 exact-match),
-  `docs/phase5-ab-plan.md` deploy+A/B sequence, retro ledgers in `docs/retro/`.
-- Governance contract: `docs/rsi-lessons.md` — Loop C must not auto-apply;
-  candidates are prompts/skills/tool guidance, independently evaluated.
-- Precedent pattern: legislation proposals (generated draft → reviewed apply →
-  terminal dismiss) and lesson shadow mode (log what *would* be injected).
+- Snapshots are hashed and verified on read via `OpenBody`
+  (`evidence/store.go:266`, callers `server/finding_traffic.go`,
+  `finding_verification.go`, `finding_traffic_export.go`). Audit chain exists.
+  Gaps: no uniform evidence envelope carrying experiment id, scope snapshot,
+  collector identity; provenance is per-subsystem.
+- Finding gates are real (`verification_status`, `poe_level`, triage +
+  cold review), but the cold-review fail-open is the single structural fail
+  path in acceptance: provider down at accept time → accepted on L3 alone.
+- Reviewer cannot invalidate a finding; there is no continuous adversarial
+  critic lane with overturn authority (blueprint §8).
 
-Missing (blueprint §7, §13, Phase 5 acceptance):
-1. **Capability matrix / gap detection** — no periodic snapshot of
-   per-category validation rates, FP proxies, cost-per-verified-finding,
-   calibration (Brier/ECE). Data exists (`findings`, `llm_usage`,
-   `skill_usage`, `surface_verdict`) but is never aggregated into a profile.
-2. **Candidate strategy registry** — no versioned candidate entity with
-   lifecycle (proposed → benchmarked → shadow → promoted/rejected → rolled back).
-3. **Independent benchmark harness** — bench exists but is operator-driven;
-   no gate that a candidate *must* pass before any promotion path exists,
-   no held-out/negative sets discipline (evaluator has the loss-stage
-   machinery; the harness discipline is manual).
-4. **Shadow deployment of strategies** — lessons have shadow mode; prompt/
-   skill strategies do not.
-5. **Rollback + evolution memory** — no records of prior strategy versions
-   to roll back to (today: git history of prompts/skills, informally).
+### 2.4 Memory Plane — three of five layers, and the working ones are gated off
 
-## Phase-by-phase verdict (blueprint §15)
+- **Dreamer:** default **off** (`OBSIDRA_DREAMER` unset → off;
+  `server/dreamer.go:38-49`). All writebacks become `KindFact` nodes with
+  `state=confirmed` even though payload says `confidence=inferred,
+  provenance=unverified` (`server/dreamer.go:314-333`). `supersedes` relations
+  are validated then dropped — no edge written (`server/dreamer.go:327-331`).
+  Blindspot→intent plumbing is dead in production (no caller sets
+  `dreamer_kind=blindspot`). Only `advice` proposals additionally become
+  `caution` lessons (`db/dreamer_background.go:396-447`) — that is where all 35
+  live lessons came from. Literal citation checks cannot catch a true-but-stale
+  quote; no semantic dedupe against existing facts.
+- **Loop B (lessons) is effectively inert.** `syncLessonsForFindingTx` /
+  `syncLessonsForFindingsTx` (`db/lessons.go:498-536`) have **zero callers**;
+  the only production admissions are Dreamer advice (dreamer off) and the
+  manual HTTP endpoint. The comment claiming the manager triggers extraction on
+  terminal status (`server/lessons.go:96-97`) is false. Mode flag
+  `OBSIDRA_RSI_LESSONS` unset → default off; 35 lessons, 0 usage rows.
+- **Lesson selection is not contextual:** company/category filter, then kind
+  (positive before negative before caution), support count, id — no task-text
+  relevance, recency, evidence-quality weighting, or conflict suppression;
+  contradictory positive+negative lessons co-inject
+  (`db/lessons.go:424-477`). Usage rows are never read back.
+- **Legislation:** generated clusters → pending proposals; apply is agent-manual;
+  no dismiss/expire/rollback path (the `dismissed` constant has no writer).
+- **KB:** pull-only `kb_search`; token-overlap scoring with no feedback/usage
+  ledger, append-only unique titles, no retirement.
+- **Skills:** `Skill()` honours visibility, but **auto-routing bypasses it**:
+  `routeWorkerSkillsBlock` → `SelectSkillsForIntent` reads `SKILL.md` from disk
+  with no visibility check (`agent/skill_router.go:241,323`,
+  `agent/worker.go:743`). A disabled skill still digests into matching worker
+  prompts. `skill_usage` stats exist but never feed selection.
+- **Graph facts:** `recordOneFact` writes every fact `confirmed` with no
+  existing-fact lookup, dedupe, conflict or expiry (`agent/tools.go:2695-2740`);
+  only hints get TTL (30 min); only working_controls gets evidence-gated
+  contradiction kill. `target_learnings` is task-scoped.
+- **Cross-task carriers** (exact): (a) hunt_memory counters — push + pull,
+  host/root scoped; (b) RSI lessons — inject only, default off; (c)
+  working_controls — push + pull, host/root, 24 h TTL; (d) KB — pull-only, never
+  pushed; (e) skills — disk auto-route + voluntary `Skill()`; (f) Dreamer
+  advice→lessons — requires dreamer on; (g) explicit `source_task_ids` — opt-in
+  read-only; (h) shared company asset graph. Non-carriers: Dreamer facts,
+  target_learnings, compaction digests.
+
+### 2.5 Evolution Plane — MISSING (the Loop-C contract is the only artifact)
+
+- No capability matrix, gap detector, candidate registry, benchmark gate,
+  shadow evaluation, promotion, or rollback. `docs/rsi-lessons.md` names this
+  explicitly. Bench A/B is real but operator-run; metrics are evaluator-side,
+  not attached to any strategy version; no calibration (Brier/ECE) exists.
+- Usage stats exist for dashboards (`/api/tokens/usage`, skill usage display)
+  but are never aggregated into capability/gap signals.
+
+---
+
+## 3. Six failure scenarios the blueprint would catch
+
+1. **Silent Loop B:** task 85 closes with a strong finding; no lesson is
+   extracted because the sync hook has no caller; even if one were, the mode is
+   off and the next task on the same product sees nothing. (Evidence: zero
+   callers, 0 usages, flag unset.)
+2. **Broken funnel:** a worker files a finding, closes its hypothesis via
+   `finding_filed`, and the row lands `refuted`; `confirmed` is unreachable.
+   Any "validation rate" measured today is wrong by construction; 125
+   hypotheses stay `proposed` forever.
+3. **Inert self-improvement:** an operator disables an outdated skill to
+   improve strategy quality — workers still receive its digest through
+   auto-routing. A strategy "change" at the skill layer cannot take effect, so
+   Phase 5 would measure noise.
+4. **Uncorrectable knowledge:** Dreamer writes an inferred fact as
+   `state=confirmed`; a later contradictory exchange falls outside the
+   10-activity window; both facts remain confirmed forever, and `supersedes`
+   was discarded. The planner must notice via prose.
+5. **Phantom capability chain:** a finding that merely mentions `..;/` mints a
+   `verified` `bypass_edge_or_waf` capability, ranks a chain on a primitive that
+   does not exist, and spends chain_lead budget.
+6. **Edge blind spot:** ffuf hits 100% edge 403s; classifier labels
+   `forbidden_policy`, no challenge fingerprint, worker records a negative,
+   coordinates marked tested; planner files `clean_negative`. Same for a 200
+   "Request Rejected" body, classified `reachable`.
+
+---
+
+## 4. Ranked gaps (impact, fix difficulty)
+
+| # | Gap | Evidence | Impact | Fix |
+|---|---|---|---|---|
+| G1 | Loop B extraction trigger dead | zero callers `db/lessons.go:498-536` | memory never accumulates | small (hook status/retest paths) |
+| G2 | Hypothesis funnel broken: `confirmed` unreachable, `finding_filed→refuted`, 125 stranded proposed, 15 stale causes | `db/canonical_hunting.go:656-705`; live DB | no honest validation/calibration | small |
+| G3 | No capability snapshot / evolution registry / benchmark gate | `docs/rsi-lessons.md`; repo grep | RSI impossible to measure or govern | medium (plan) |
+| G4 | Skill auto-route bypasses visibility; usage never feeds selection | `agent/skill_router.go:241-357` | improvements cannot take effect | small–medium |
+| G5 | Contextual memory/conflict: lessons non-contextual co-inject; facts permanent; dreamer facts confirmed; no versioning | `db/lessons.go:424-477`, `server/dreamer.go:314-333` | stale knowledge compounds | medium |
+| G6 | EV static (frozen `ev_score`, no VOI, unenforced `budget_max_intents`) | `db/exploration.go:227-246` | experiment choice not discriminating | medium |
+| G7 | Edge model absent; status-only classifier; manual causes | `db/surface_access.go:25-54` | false negatives / false positives on defended targets | medium |
+| G8 | Scope gate conditional/fail-open; no risk taxonomy | `server/manager.go:1117`; `server/intercept.go:34` | autonomy boundary weak on undeclared scope | small–medium |
+| G9 | Cold review fail-open; no continuous critic/overturn; manual retester | `server/cold_review.go:477-480` | acceptance integrity hole | medium |
+| G10 | Calibration absent | repo-wide search | no honest confidence | small once G1–G3 exist |
+| G11 | KB no feedback/retirement; legislation no dismiss/expiry/rollback | `db/kb.go:134-163`, `db/legislation.go` | procedural memory rots | medium |
+| G12 | Dreamer off; dead blindspot path; no semantic dedupe | `server/dreamer.go:38-49,309-331` | memory layer dormant | small config + medium work |
+
+---
+
+## 5. Phase verdicts (blueprint §15)
 
 | Phase | Verdict |
 |---|---|
-| 0 Assessment | This document |
-| 1 Trusted execution | **Mostly done**: leases/heartbeats/fencing, scope audit triggers, guard sealing, snapshot hash verification, sandbox isolation, approvals. Residual: unified risk taxonomy (R0–R4) and governance surface |
-| 2 Research framework | **Core done**: hypotheses with lifecycle + terminal disconfirming causes, intents, findings validation, coverage ledgers. Residual: Experiment entity, falsification fields, discriminating-power ranking |
-| 3 Persistent memory | **Partial**: episodic + lesson library + Dreamer + KB. Residual: versioned/correctable memory, meta-cognitive layer, contextual retrieval scoring |
-| 4 Advanced intelligence | **Partial**: edge behavior is captured via terminal causes (`waf_filtered`) and traffic classification, but there is no Edge Intelligence engine (§5) — defensive responses are recorded, not modeled per-layer. Protocol differential exists via canonical observations/auth matrix; business-logic via capability ledger |
-| 5 Strategy-level RSI | **Not built** (Loop C contract exists, machinery doesn't). Bench A/B is the manual predecessor |
+| 0 Assessment | this document |
+| 1 Trusted execution | **PARTIAL**: loop fencing, sealed guard, hashes, audit chain, approvals are real; scope gate is conditional/default-warn, no unified risk taxonomy, cold review fail-open |
+| 2 Research framework | **PARTIAL**: hypothesis/EV entities exist; terminal truth broken, competing/falsifier/experiment entities absent; experiment selection has no info-gain |
+| 3 Persistent memory | **PARTIAL**: Dreamer, Loop-B library, legislation, KB, working_controls exist; Loop-B trigger dead and default off, Dreamer off, no versioning/conflict context, KB/skills no feedback |
+| 4 Advanced intelligence | **PARTIAL**: edge labels only; no edge engine, no continuous critic, no LOI/probe planning, no falsification experiment ranking |
+| 5 Strategy-level RSI | **MISSING**: registry/gate/shadow/rollback not built; bench A/B manual; no calibration |
 
-## Cross-cutting gaps ranked
+---
 
-- **G1 (Phase 5 blocker): no capability snapshot.** Without per-category
-  metrics, "improvement hypothesis" (§7.2 step 2) is vibes. Data is in DB.
-- **G2: no candidate registry/lifecycle.** Legislation proposals prove the
-  pattern (draft→reviewed apply) but only for KB entries, not strategies.
-- **G3: evaluation is operator-run, not a gate.** Bench/evaluator measure
-  well; nothing forces a candidate through them.
-- **G4: hypothesis richness.** No falsification conditions / distinguishing
-  experiment choice (§4.2–4.3). Planner prompts could carry it, but the
-  entity doesn't store it.
-- **G5: memory correctability.** No supersession/version chain for facts or
-  lessons (§6.3); stale knowledge can keep being injected.
-- **G6: edge modeling.** §5 engine absent; WAF/CDN behavior lumped into
-  terminal causes. Lower priority: value is real but narrower.
-- **G7: calibration.** Confidence is stored (hypotheses) but never scored
-  against outcomes (Brier/ECE, §13.2). Cheap to add once G1 exists.
+## 6. Honest corrections to the previous (skim-level) assessment
 
-## Principles already honored (blueprint §16)
+- Previous claim "Loop B exists" → **trigger path is dead**; lessons are
+  entirely Dreamer-advice or manual, and the default flag is off (0 uses).
+- Previous claim "Dreamer defaults on" → current code defaults **off**
+  (`server/dreamer.go:38-49`); the earlier reading was stale.
+- Previous claim "hypothesis lifecycle exists" → lifecycle table exists but
+  **`confirmed` is unreachable** and `finding_filed` closes as `refuted`.
+- Previous claim "skill visibility exists" → it exists only for the voluntary
+  `Skill()` tool; **auto-routing ignores it**.
+- Previous claim "control plane substantial" → mostly true minus the
+  **default-warn / undeclared-permissive scope gate** and missing risk taxonomy.
+- Previous claim "evidence plane strongest" holds; cold-review fail-open is the
+  one structural hole.
+- Live baseline was not measured before; it now shows the consequence
+  numerically (0 lesson uses, 3 legacy confirmed, 125 stranded proposed).
 
-1. Authorization before autonomy — scope audit triggers, guard sealing,
-   approval flows; agent cannot widen scope (acession contract v32).
-2. Evidence before conclusions — hash-verified snapshots, verification
-   states, reviewer lanes; Dreamer citations are exact-quote validated.
-3. Independent evaluation before evolution — Loop C unbuilt *because* the
-   contract (rsi-lessons.md) requires it; legislation apply is separate.
-4. Memory verifiable — lesson admission needs ≥1 evidence row; Dreamer
-   writebacks need citations.
-5. Failures preserved — hypothesis terminal causes, negative surface
-   verdicts, bench first-loss stages, retro ledgers.
-6. Research/execution separation — approvals + guard policy sit outside
-   the LLM loop; workers run sandboxed with independent termination.
-8. Security controls outside RSI boundary — guard/scope code is not
-   prompt-editable; lesson injection is code-owned append (`server/lessons.go`).
+---
 
-## Recommended slice sequence
+## 7. Recommended sequence (revised, tiny-first)
 
-Each slice is independently shippable and testable; none touches planner
-prompts or security controls.
+**P0 measurement-integrity repairs** (do before any "RSI" claim; each small and
+testable):
+1. Restore Loop-B extraction trigger on finding status transitions + retest
+   completion; clear stale `terminal_cause` on reopen.
+2. Make hypothesis terminal truth reachable: `finding_filed` closes
+   `confirmed`; `confirmed|refuted|blocked` accepted where allowed.
+3. Honour `agent_skill_visibility` in worker skill auto-routing (and later feed
+   `skill_usage` into selection).
+4. (P1) Fix capability auto-extraction to require real evidence refs, not
+   keyword mention.
 
-- **S1 — Evolution registry + capability snapshot (shadow-only).**
-  Tables + DB API + read APIs + snapshot aggregation over existing data.
-  No apply path. Plan: `docs/superpowers/plans/2026-12-16-rsi-evolution-registry-slice1.md`.
-- **S2 — Benchmark gate.** Wire S1 candidates to `bench/evaluator.go`
-  stages: a candidate records benchmark run IDs; promotion precondition
-  (recorded, still human-clicked) checks gate results.
-- **S3 — Hypothesis falsification fields.** `hypotheses` gains
-  `falsification`, `distinguishes` (experiment intent link) — additive schema.
-- **S4 — Memory supersession.** `supersedes_id` chains for lessons/facts
-  with retrieval excluding superseded rows.
-- **S5 — Calibration report.** Brier/ECE over hypothesis confidence vs
-  terminal state, surfaced in the S1 capability snapshot.
+**S1 — Capability snapshot + evolution registry (shadow-only).**
+Snapshot over existing tables with funnel, calibration (Brier + bins), lesson
+usage, skill calls, spend; versioned candidate registry with governed
+lifecycle. No apply path. **Plan below.**
 
-Explicit non-goals for all slices: no self-modifying prompts/skills, no
-auto-promotion, no changes to guard/scope/approval code paths.
+**S2 — Benchmark gate.** Candidate must reference bench runs/evaluator
+reports; promotion precondition recorded; still human-only action.
+
+**S3 — Shadow strategy evaluation.** Candidate prompt/skill strategy evaluated
+offline against held-out/negative sets before any production injection.
+
+**S4 — Memory correctness.** Fact versioning/supersession, Dreamer writebacks
+as inferred not confirmed, contextual lesson retrieval, KB usage feedback.
+
+**S5 — Experiment value.** Hypothesis-linked intents, EV rescore on prior
+refresh, distinguishing-power/VOI term, enforce `budget_max_intents`.
+
+Non-goals for all: no self-modifying prompts/skills, no auto-promotion, no
+changes to guard/scope/approval code paths without separate review.
+
+---
+
+## 8. Reproduce the baseline
+
+```sql
+-- VPS, read-only
+SELECT state, count(*) FROM hypotheses GROUP BY state ORDER BY 2 DESC;
+SELECT verification_status, count(*) FROM findings GROUP BY 1;
+SELECT status, count(*) FROM rsi_lessons GROUP BY 1;
+SELECT count(*) FROM rsi_lesson_usage;
+SELECT enabled, count(*) FROM task_dreamer_state GROUP BY 1;
+SELECT count(*) FROM hypotheses WHERE state NOT IN ('refuted','blocked','confirmed') AND terminal_cause<>'';
+```
