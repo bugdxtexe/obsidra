@@ -1,6 +1,6 @@
 # RSI continuous critic, retest downgrade and cold-review binding
 
-Status: **Slice 6 (US6) partially implemented** — schema v68 (`finding_critic_reviews`, retest downgrade columns, finding cold-acceptance columns). See `tasks.md` notes for the remaining provider/sweeper wiring.
+Status: **Slice 6 (US6) implemented** — schema v68 (`finding_critic_reviews`, retest downgrade columns, finding cold-acceptance columns), operator/challenge endpoints, automatic sweeper and claim retraction wired (goal rounds 1–3). Remaining follow-ups: counterevidence/contradiction/periodic trigger sources, capability-node retraction, and production critic-provider wiring (on-mode fails closed until wired). See `tasks.md` notes.
 
 ## Critic modes
 
