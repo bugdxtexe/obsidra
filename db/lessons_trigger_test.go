@@ -234,3 +234,29 @@ WHERE e.source_kind='finding' AND e.source_id=$1`, fid).Scan(&live, &status); er
 		t.Fatalf("lesson with no live evidence must be retired after finding delete, got %q", status)
 	}
 }
+
+// Hard-deleting a task with its findings must withdraw those findings' lesson
+// evidence and retire lessons left with no live support.
+func TestDeleteTaskCascadeRetractsLesson(t *testing.T) {
+	d, task, fid := lessonTriggerFixture(t, "_lessons_trig_taskdelete")
+	if _, _, _, err := d.SetFindingStatusWithNotify(context.Background(), fid, "confirmed"); err != nil {
+		t.Fatalf("confirm: %v", err)
+	}
+	if n := liveLessonCount(t, d, "positive", "finding", fid); n != 1 {
+		t.Fatalf("precondition: positive lesson=%d, want 1", n)
+	}
+	if _, err := d.DeleteTaskCascade(task.ID, false, true, false); err != nil {
+		t.Fatalf("DeleteTaskCascade: %v", err)
+	}
+	var live int
+	var status string
+	if err := d.QueryRow(`
+SELECT COALESCE(sum(CASE WHEN e.withdrawn_at IS NULL THEN 1 ELSE 0 END),0)::int, COALESCE(min(l.status),'')
+FROM rsi_lesson_evidence e JOIN rsi_lessons l ON l.id=e.lesson_id
+WHERE e.source_kind='finding' AND e.source_id=$1`, fid).Scan(&live, &status); err != nil {
+		t.Fatal(err)
+	}
+	if live != 0 || status != "retired" {
+		t.Fatalf("after task cascade: live=%d status=%q, want 0/retired", live, status)
+	}
+}

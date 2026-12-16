@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -767,6 +768,9 @@ DELETE FROM assets a USING deletable d WHERE a.id=d.id`, id, expID)
 		}
 	}
 	if deleteFindings {
+		if err := retractDeletedTaskEvidenceQ(context.Background(), tx, id); err != nil {
+			return result, err
+		}
 		res, err := tx.Exec(`DELETE FROM findings WHERE task_id = $1`, id)
 		if err != nil {
 			return result, err

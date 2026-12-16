@@ -861,7 +861,11 @@ WHERE e.exploration_id = $1
 	}
 
 	// Delete the findings table rows before the finding nodes (otherwise orphans with node_id=NULL remain).
+	// Withdraw their lesson evidence first so cancelled findings do not keep propping up lessons.
 	for _, fid := range findingIDs {
+		if err := retractDeletedFindingEvidenceQ(context.Background(), tx, fid); err != nil {
+			return out, err
+		}
 		if _, err := tx.Exec(`DELETE FROM findings WHERE node_id=$1`, fid); err != nil {
 			return out, err
 		}
