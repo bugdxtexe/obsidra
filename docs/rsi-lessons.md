@@ -390,3 +390,22 @@ Dreamer `advice` proposals can still enter the lesson library as `caution` lesso
 - **Meta-caution filter unchanged.** The deterministic `dreamerMetaPhrases` filter still drops record-integrity/bookkeeping meta proposals before publication; only target evidence/triage gap advice reaches admission.
 
 Advice proposals are also stored in `rsi_memory_proposals` (kind `blindspot`, linked to the blindspot queue) in both shadow and on modes; operator review/retirement of proposals or lessons governs later admissions. Shadow publications admit no lessons and write no graph facts. See `docs/rsi-memory.md`.
+
+## Usage feedback, outcome association and retirement (Slice 5, v67)
+
+`rsi_lesson_usage` remains keyed by `(lesson_id, task_id, mode)` and now carries selection/outcome feedback columns (additive):
+
+- selection: `selection_rank`, `relevance_score`, `selection_basis` (bounded 200-char deterministic description, no raw target/secrets), `injected` (`mode='inject'`), `first_seen_at`/`last_seen_at`, `updated_at`;
+- outcome: `used`, `outcome` (`''|improved|neutral|adverse|unknown`), `outcome_ref_kind`, `outcome_ref_id`.
+
+Mode invariants are unchanged: `off` selects/logs/injects nothing; `shadow` logs selection rows with `injected=false` and leaves prompts unchanged; `inject` logs with `injected=true` and appends the rendered block. `LogLessonUsage` now upserts selection rows via `RecordLessonSelection` (rank/basis defaults for legacy callers).
+
+**Deterministic feedback policy** (`db/rsi_feedback.go`):
+
+- `LessonFeedbackScore(improved, adverse, exposures) = clamp(improved - adverse - 0.05*exposures, -1, 1)`, rounded to 3 decimals. Ranking keeps existing relevance → scope → kind → support order, then uses feedback score before the fewer-uses tie-break; legacy/no-feedback lessons score 0 so existing order is unchanged.
+- Outcomes are associated per task via `RecordLessonOutcome` (single lesson) or `RecordTaskLessonOutcomes` (all usage rows for a task, optionally overwriting empty outcomes only) and link `outcome_ref_kind`/`outcome_ref_id` (e.g., `finding`, `finding_retest`). `used` is set when an outcome is recorded. Because rows are keyed per task, multiple adverse outcomes accumulate across tasks.
+- **Auto-retirement**: a non-retired lesson with `adverse >= 3` and `adverse > improved` is retired deterministically with an evidence reason (`auto-retired: N adverse outcomes vs M improved (threshold 3)`), `retired_by` actor and an `lesson.auto_retire` audit row. Restoring a lesson keeps its history; future adverse outcomes can retire it again once the threshold is met.
+- Operator lifecycle: `RetireLesson` (reason required) / `RestoreLesson` transition status with `retired_reason`/`retired_by` and `lesson.retire`/`lesson.restore` audit rows; retired lessons are excluded from `TaskLessons` and never re-admitted by Dreamer advice (existing rule).
+- Existing conflict suppression (positive vs negative same cue), company/category scope filtering and `RenderLessons` shape are unchanged; `rsi_capability_snapshots` metrics read `rsi_lesson_usage` row counts unchanged (new columns are inclusive).
+- Operator endpoints: `GET /api/rsi/lessons?status=&kind=&company_id=&limit=&before_id=` (with `usage`/`effectiveness`/`retirement` aggregates), `POST /api/rsi/lessons/{id}/retire`, `POST /api/rsi/lessons/{id}/restore`. Existing `GET /api/tasks/{id}/lessons` returns the additive lesson fields unchanged in shape.
+- Scope note: outcome association API/DB is implemented and tested; automatic hooks from every finding/retest write path are not all wired in this slice (see `tasks.md` T082 note).

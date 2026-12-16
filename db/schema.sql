@@ -3862,3 +3862,54 @@ CREATE TABLE IF NOT EXISTS rsi_experiment_outcomes (
     settled_at        TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_rsi_experiment_outcomes_task ON rsi_experiment_outcomes(task_id, status, id DESC);
+
+-- =====================================================================
+-- RSI lesson/skill usage feedback (schema v67).
+-- =====================================================================
+ALTER TABLE rsi_lesson_usage ADD COLUMN IF NOT EXISTS first_seen_at TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE rsi_lesson_usage ADD COLUMN IF NOT EXISTS last_seen_at TIMESTAMPTZ NOT NULL DEFAULT now();
+ALTER TABLE rsi_lesson_usage ADD COLUMN IF NOT EXISTS selection_rank INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rsi_lesson_usage ADD COLUMN IF NOT EXISTS relevance_score DOUBLE PRECISION NOT NULL DEFAULT 0;
+ALTER TABLE rsi_lesson_usage ADD COLUMN IF NOT EXISTS selection_basis TEXT NOT NULL DEFAULT '';
+ALTER TABLE rsi_lesson_usage ADD COLUMN IF NOT EXISTS injected BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE rsi_lesson_usage ADD COLUMN IF NOT EXISTS used BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE rsi_lesson_usage ADD COLUMN IF NOT EXISTS outcome TEXT NOT NULL DEFAULT '';
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='rsi_lesson_usage'::regclass AND conname='ck_rsi_lesson_usage_outcome') THEN
+        ALTER TABLE rsi_lesson_usage ADD CONSTRAINT ck_rsi_lesson_usage_outcome
+            CHECK (outcome IN ('','improved','neutral','adverse','unknown'));
+    END IF;
+END $$;
+ALTER TABLE rsi_lesson_usage ADD COLUMN IF NOT EXISTS outcome_ref_kind TEXT NOT NULL DEFAULT '';
+ALTER TABLE rsi_lesson_usage ADD COLUMN IF NOT EXISTS outcome_ref_id BIGINT;
+ALTER TABLE rsi_lesson_usage ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ NOT NULL DEFAULT now();
+UPDATE rsi_lesson_usage u SET first_seen_at=u.shown_at, last_seen_at=u.shown_at, injected=(u.mode='inject') WHERE u.shown_at IS NOT NULL;
+DROP TRIGGER IF EXISTS trg_rsi_lesson_usage_upd ON rsi_lesson_usage;
+CREATE TRIGGER trg_rsi_lesson_usage_upd BEFORE UPDATE ON rsi_lesson_usage
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+ALTER TABLE rsi_lessons ADD COLUMN IF NOT EXISTS retired_reason TEXT NOT NULL DEFAULT '';
+ALTER TABLE rsi_lessons ADD COLUMN IF NOT EXISTS retired_by TEXT NOT NULL DEFAULT '';
+
+CREATE TABLE IF NOT EXISTS skill_routing_decisions (
+    id                  BIGSERIAL PRIMARY KEY,
+    task_id             BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    exploration_id      BIGINT,
+    intent_id           BIGINT REFERENCES exploration_nodes(id) ON DELETE SET NULL,
+    agent_key           TEXT NOT NULL DEFAULT '',
+    context_fingerprint TEXT NOT NULL DEFAULT '',
+    selected_skills     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    rejected_skills     JSONB NOT NULL DEFAULT '[]'::jsonb,
+    outcome             TEXT NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_skill_routing_decisions_task ON skill_routing_decisions(task_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_skill_routing_decisions_context ON skill_routing_decisions(context_fingerprint);
+DROP TRIGGER IF EXISTS trg_skill_routing_decisions_upd ON skill_routing_decisions;
+CREATE TRIGGER trg_skill_routing_decisions_upd BEFORE UPDATE ON skill_routing_decisions
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+ALTER TABLE skill_usage ADD COLUMN IF NOT EXISTS decision_id BIGINT REFERENCES skill_routing_decisions(id) ON DELETE SET NULL;
+CREATE INDEX IF NOT EXISTS idx_skill_usage_decision ON skill_usage(decision_id) WHERE decision_id IS NOT NULL;

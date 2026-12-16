@@ -24,17 +24,26 @@ import (
 // Lesson is one evidence-gated lesson, scoped by company and task category
 // when those exist.
 type Lesson struct {
-	ID         int64     `json:"id"`
-	Kind       string    `json:"kind"` // positive | negative | caution
-	Cue        string    `json:"cue"`
-	Action     string    `json:"action"`
-	CategoryID int64     `json:"category_id"`
-	CompanyID  int64     `json:"company_id"`
-	Status     string    `json:"status"`
-	Support    int       `json:"support"`
-	Evidence   []string  `json:"evidence"`
-	UsedCount  int       `json:"used_count,omitempty"`
-	UpdatedAt  time.Time `json:"updated_at,omitempty"`
+	ID            int64      `json:"id"`
+	Kind          string     `json:"kind"` // positive | negative | caution
+	Cue           string     `json:"cue"`
+	Action        string     `json:"action"`
+	CategoryID    int64      `json:"category_id"`
+	CompanyID     int64      `json:"company_id"`
+	Status        string     `json:"status"`
+	Support       int        `json:"support"`
+	Evidence      []string   `json:"evidence"`
+	UsedCount     int        `json:"used_count,omitempty"`
+	UpdatedAt     time.Time  `json:"updated_at,omitempty"`
+	RetiredBy     string     `json:"retired_by,omitempty"`
+	RetiredReason string     `json:"retired_reason,omitempty"`
+	ExposureCount int        `json:"exposure_count,omitempty"`
+	AdverseCount  int        `json:"adverse_count,omitempty"`
+	ImprovedCount int        `json:"improved_count,omitempty"`
+	Used          bool       `json:"used,omitempty"`
+	LastSeenAt    *time.Time `json:"last_seen_at,omitempty"`
+	FeedbackScore float64    `json:"feedback_score,omitempty"`
+	Outcome       string     `json:"outcome,omitempty"`
 }
 
 const (
@@ -587,7 +596,12 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 		           WHERE e.lesson_id=l.id AND e.withdrawn_at IS NULL
 		       ), '[]'::jsonb),
 		       l.updated_at,
-		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id) AS used_count
+		       COALESCE(l.retired_reason,''), COALESCE(l.retired_by,''),
+		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id) AS used_count,
+		       (SELECT COALESCE(MAX(u.last_seen_at), l.updated_at) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id) AS last_seen_at,
+		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.outcome='adverse') AS adverse_count,
+		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.outcome='improved') AS improved_count,
+		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.used) AS used_flag
 		FROM rsi_lessons l
 		WHERE l.status <> 'retired'
 		  AND (
@@ -606,14 +620,24 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 	for rows.Next() {
 		var l Lesson
 		var evidence []byte
+		var lastSeen time.Time
+		var usedFlag int
 		if err := rows.Scan(&l.ID, &l.Kind, &l.Cue, &l.Action,
 			&l.CategoryID, &l.CompanyID, &l.Status, &l.Support, &evidence,
-			&l.UpdatedAt, &l.UsedCount); err != nil {
+			&l.UpdatedAt, &l.RetiredReason, &l.RetiredBy, &l.UsedCount,
+			&lastSeen, &l.AdverseCount, &l.ImprovedCount, &usedFlag); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(evidence, &l.Evidence); err != nil {
 			return nil, err
 		}
+		l.ExposureCount = l.UsedCount
+		l.Used = usedFlag > 0
+		if !lastSeen.IsZero() {
+			ls := lastSeen
+			l.LastSeenAt = &ls
+		}
+		l.FeedbackScore = LessonFeedbackScore(l.ImprovedCount, l.AdverseCount, l.ExposureCount)
 		cands = append(cands, l)
 	}
 	if err := rows.Err(); err != nil {
@@ -814,6 +838,11 @@ func rankTaskLessons(cands []Lesson, taskTokens map[string]bool, taskLower strin
 		if a.l.Support != b.l.Support {
 			return a.l.Support > b.l.Support
 		}
+		// Deterministic feedback tie-break: improved outcomes boost, adverse
+		// outcomes penalize, small exposure decay keeps fresh evidence ahead.
+		if a.l.FeedbackScore != b.l.FeedbackScore {
+			return a.l.FeedbackScore > b.l.FeedbackScore
+		}
 		if a.l.UsedCount != b.l.UsedCount {
 			return a.l.UsedCount < b.l.UsedCount
 		}
@@ -835,17 +864,11 @@ func rankTaskLessons(cands []Lesson, taskTokens map[string]bool, taskLower strin
 // LogLessonUsage records that these lessons were considered for a task in the
 // given mode (shadow = logged only, inject = appended to the prompt).
 func (d *DB) LogLessonUsage(ctx context.Context, taskID int64, lessonIDs []int64, mode string) error {
-	if mode != "shadow" && mode != "inject" {
-		return fmt.Errorf("unknown lesson mode %q", mode)
+	sel := make([]LessonSelection, 0, len(lessonIDs))
+	for i, id := range lessonIDs {
+		sel = append(sel, LessonSelection{LessonID: id, Rank: i + 1, Basis: "legacy"})
 	}
-	for _, id := range lessonIDs {
-		if _, err := d.ExecContext(ctx, `
-			INSERT INTO rsi_lesson_usage(lesson_id,task_id,mode) VALUES($1,$2,$3)
-			ON CONFLICT DO NOTHING`, id, taskID, mode); err != nil {
-			return err
-		}
-	}
-	return nil
+	return d.RecordLessonSelection(ctx, taskID, sel, mode)
 }
 
 // syncLessonsForFindingTx re-runs extraction for the finding's task inside the

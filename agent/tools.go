@@ -120,6 +120,10 @@ type ToolSet struct {
 	huntMemory HuntMemoryStore
 	// kb is the experiential playbook KB; nil = kb tools are not offered.
 	kb KBStore
+	// visibleSkillsFn resolves the skill directories this bundle may auto-route
+	// (nil = unrestricted catalog for legacy callers). Used by feedback-aware
+	// skill selection; visibility is a hard pre-filter.
+	visibleSkillsFn func() map[string]bool
 	// learningStore is evidence-gated expiring target memory; nil = learning tools not offered.
 	learningStore    TargetLearningStore
 	exchangeVerifier ExchangeVerifier
@@ -239,6 +243,17 @@ func (w WriteCounts) String() string {
 // tell "explored but persisted nothing" apart from a completed intent, and log an
 // honest breakdown instead of calling assets/findings "facts").
 func (t *ToolSet) Writes() WriteCounts { return t.writes }
+
+// SetVisibleSkills wires the bundle's skill visibility resolver. nil keeps the
+// legacy unrestricted catalog behavior for callers without a resolver.
+func (t *ToolSet) SetVisibleSkills(fn func() map[string]bool) { t.visibleSkillsFn = fn }
+
+func (t *ToolSet) currentVisibleSkills() map[string]bool {
+	if t == nil || t.visibleSkillsFn == nil {
+		return nil
+	}
+	return t.visibleSkillsFn()
+}
 
 func NewToolSet(ts *db.ExplorationStore, worker string) *ToolSet {
 	return &ToolSet{ts: ts, worker: worker, trafficURLResolver: defaultTrafficURLResolver}
