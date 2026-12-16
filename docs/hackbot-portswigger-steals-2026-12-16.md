@@ -112,9 +112,33 @@ Focused tests added/passed for this pass:
 
 A panic found during development (`contractAuth*Re` captured only the flag, not
 the value) was fixed by capturing the boolean value and adding the regression
-case above. The full repository suite is run before commit; its final result is
-recorded in the commit description / subsequent verification log rather than
-duplicated here.
+case above. The full repository suite passed with `EXIT:0`
+(`/tmp/fulltest-hackbot-steals.log`) during this pass; after the final
+relative-endpoint redaction tweak, the targeted `jsanalysis` and server
+JS/diff suites were rerun successfully and `go vet ./jsanalysis ./server`
+passed.
+
+### Deployment
+
+Committed/pushed as `7e1ed39` (on top of the parallel screenshot-redaction fix
+`b588c8e`) and deployed to the research host:
+
+- binary version `7e1ed39`, sha256
+  `52081c1fe9ae9fad314eca3a5baf512b3f08383049152980382a2b812c82892d`;
+- deploy backup
+  `/home/research/obsidra-incoming/obsidra.backup-20261216T065705Z`;
+- live health `{"ok":true,"service":"obsidra","version":"7e1ed39"}` with
+  running sha256 matching local;
+- schema remains at migration 60 (no schema migration in this pass);
+- synced skill hashes in `/app/skills` match local for
+  `js-analysis` (`58438ab9…`) and `hunting-decision-logic` (`cb055272…`).
+
+Known catalog limitation: existing DB `tools.description` rows for
+`js_pipeline`/`diff_responses` still contain the pre-pass text because
+`SeedTool` is `ON CONFLICT DO NOTHING`; agent-callable behavior comes from the
+deployed code's host-tool definitions. New databases seed the updated
+descriptions. A one-shot description refresh migration is a follow-up if the
+catalog text must match everywhere.
 
 ## Deliberately not copied
 
