@@ -80,6 +80,9 @@ func TestFixtureSuiteDefaultImproved(t *testing.T) {
 	if ev.Metrics.Samples["cases"] != 6 || ev.Metrics.Samples["positive"] != 3 || ev.Metrics.Samples["negative"] != 3 || ev.Metrics.Samples["control"] != 2 {
 		t.Fatalf("samples = %+v", ev.Metrics.Samples)
 	}
+	if ev.Metrics.Samples["verified_findings"] != 3 {
+		t.Fatalf("verified_findings sample = %d, want 3", ev.Metrics.Samples["verified_findings"])
+	}
 }
 
 func TestFixtureVerdicts(t *testing.T) {

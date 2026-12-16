@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -246,4 +248,61 @@ VALUES($1,$2,NULL,'operator','simulated failure','{}','operator','failed','simul
 		t.Fatalf("retry verification failure = %d body=%s", rec.Code, rec.Body.String())
 	}
 	_ = httptest.NewRecorder
+}
+
+func TestAutoRollbackMinVerifiedFindingsViaImportedReport(t *testing.T) {
+	s, pg := rsiTestServerWithDB(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	t.Setenv("OBSIDRA_RSI_ARTIFACT_ROOTS", root)
+	prefix := fmt.Sprintf("rsiimpminvf%d", time.Now().UnixNano())
+	target := "tool-guidance:" + prefix
+	cid, versionID := rsiPromotedForPolicy(t, s, pg, prefix, target, root)
+	rsiSetAutoPolicy(t, pg, target, `{"auto_rollback":true,"min_samples":2,"min_verified_findings":2}`)
+	cand, err := pg.GetStrategyCandidate(ctx, cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := db.StrategyArtifactDigest(cand.Patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := fmt.Sprintf(`{"suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","evaluator":"bench-report-import/1","subject_kind":"candidate","subject_version":"v1","subject_sha256":%q,"verdict":"regressed","metrics":{"acceptance_rate":0.8,"samples":{"cases":6,"verified_findings":3},"failures":{"candidate":1},"regressions":[]}}`, digest)
+	if err := os.WriteFile(filepath.Join(root, "regressed-vf.json"), []byte(report), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := rsiMemoryCall(s.rsiEvaluationCreate, http.MethodPost, fmt.Sprintf("/api/rsi/candidates/%d/evaluations", cid),
+		`{"evaluator":"bench-report-import/1","report_ref":"regressed-vf.json","suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","async":false}`,
+		map[string]string{"id": fmt.Sprint(cid)})
+	if rec.Code != http.StatusCreated || !strings.Contains(rec.Body.String(), `"verdict":"regressed"`) {
+		t.Fatalf("imported regressed evaluation = %d body=%s", rec.Code, rec.Body.String())
+	}
+	// min_samples 2 and verified_findings 3 >= 2 are satisfied via API-produced
+	// metrics, so the regressed evaluation triggers the automatic rollback.
+	rbs := rsiPolicyActiveAndRollbacks(t, pg, target, 0)
+	if len(rbs) != 1 || rbs[0].Outcome != db.RollbackOutcomeSucceeded || rbs[0].Trigger != db.RollbackTriggerAutomatic || rbs[0].FromVersionID == nil || *rbs[0].FromVersionID != versionID {
+		t.Fatalf("auto rollback via imported verified_findings = %+v", rbs)
+	}
+	// A regressed imported report WITHOUT verified_findings under the same policy
+	// must fail closed (no rollback); promote again then import it.
+	prefix2 := fmt.Sprintf("rsiimpminvf2%d", time.Now().UnixNano())
+	target2 := "tool-guidance:" + prefix2
+	cid2, version2 := rsiPromotedForPolicy(t, s, pg, prefix2, target2, root)
+	rsiSetAutoPolicy(t, pg, target2, `{"auto_rollback":true,"min_samples":2,"min_verified_findings":2}`)
+	cand2, _ := pg.GetStrategyCandidate(ctx, cid2)
+	digest2, _ := db.StrategyArtifactDigest(cand2.Patch)
+	report2 := fmt.Sprintf(`{"suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","subject_kind":"candidate","subject_version":"v1","subject_sha256":%q,"verdict":"regressed","metrics":{"acceptance_rate":0.8,"samples":{"cases":6},"failures":{"candidate":1},"regressions":[]}}`, digest2)
+	if err := os.WriteFile(filepath.Join(root, "regressed-novf.json"), []byte(report2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec = rsiMemoryCall(s.rsiEvaluationCreate, http.MethodPost, fmt.Sprintf("/api/rsi/candidates/%d/evaluations", cid2),
+		`{"evaluator":"bench-report-import/1","report_ref":"regressed-novf.json","suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","async":false}`,
+		map[string]string{"id": fmt.Sprint(cid2)})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("imported regressed no-vf evaluation = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rbs2 := rsiPolicyActiveAndRollbacks(t, pg, target2, version2)
+	if len(rbs2) != 0 {
+		t.Fatalf("missing verified_findings must fail closed, got rollbacks %+v", rbs2)
+	}
 }

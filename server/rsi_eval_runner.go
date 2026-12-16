@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
@@ -177,15 +178,12 @@ func (s *Server) runShadowEvaluation(ctx context.Context, evalID int64, req rsiE
 	case bench.FixtureRunnerID:
 		suite, rawManifest, dir, lerr := bench.LoadFixtureSuite("", req.SuiteKey)
 		if lerr != nil {
-			errText = lerr.Error()
+			errText = rsiSanitizeFixtureError(lerr.Error(), "", req.SuiteKey)
 			break
 		}
 		rows, terr := bench.LoadFixtureTranscript(dir)
 		if terr != nil {
-			errText = strings.ReplaceAll(terr.Error(), dir, req.SuiteKey)
-			if len(errText) > 1000 {
-				errText = errText[:1000]
-			}
+			errText = rsiSanitizeFixtureError(terr.Error(), dir, req.SuiteKey)
 			break
 		}
 		completed := time.Now().UTC()
@@ -305,7 +303,7 @@ func (s *Server) importBenchReport(ctx context.Context, ref string, ev db.Shadow
 		return out, fmt.Errorf("report_ref metrics object is required")
 	}
 
-	metricKeys := []string{"vulnerability_recall", "evidence_recall", "precision", "acceptance_rate", "false_positive_rate", "cost_usd", "latency_ms", "cost_ratio", "latency_ratio"}
+	metricKeys := []string{"vulnerability_recall", "evidence_recall", "precision", "acceptance_rate", "false_positive_rate", "cost_usd", "latency_ms", "cost_ratio", "latency_ratio", "verified_findings"}
 	parseNumeric := func(v any) (float64, bool) {
 		switch x := v.(type) {
 		case float64:
@@ -348,7 +346,7 @@ func (s *Server) importBenchReport(ctx context.Context, ref string, ev db.Shadow
 		return out, fmt.Errorf("report_ref samples object with numeric cases is required")
 	}
 	samples := map[string]any{}
-	for _, key := range []string{"cases", "positive", "negative", "control", "baseline", "candidate"} {
+	for _, key := range []string{"cases", "positive", "negative", "control", "baseline", "candidate", "verified_findings"} {
 		v, ok := rawSamples[key]
 		if !ok {
 			continue
@@ -445,6 +443,25 @@ func (s *Server) importBenchReport(ctx context.Context, ref string, ev db.Shadow
 	}
 	reproJSON, _ := json.Marshal(reproObj)
 	return importedBenchMetrics{metrics: metricsJSON, repro: reproJSON, verdict: report.Verdict}, nil
+}
+
+// rsiSanitizeFixtureError strips absolute filesystem paths from fixture runner
+// errors (operator-visible evaluation.error) before persistence.
+func rsiSanitizeFixtureError(msg, dir, suiteKey string) string {
+	if dir != "" {
+		msg = strings.ReplaceAll(msg, dir, suiteKey)
+	}
+	root := bench.FixtureSuiteRoot("")
+	if root != "" {
+		if abs, err := filepath.Abs(root); err == nil {
+			msg = strings.ReplaceAll(msg, abs, "rsi_suites")
+		}
+		msg = strings.ReplaceAll(msg, root, "rsi_suites")
+	}
+	if len(msg) > 1000 {
+		msg = msg[:1000]
+	}
+	return msg
 }
 
 // POST /api/rsi/candidates/{id}/evaluations

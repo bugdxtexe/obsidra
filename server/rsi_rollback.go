@@ -7,8 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
-	"strconv"
 	"time"
 
 	"obsidra/db"
@@ -41,7 +39,7 @@ type rsiEvalMetricSummary struct {
 
 func parseStrictInt(raw json.RawMessage) (int, bool) {
 	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || raw[0] == '"' || raw[0] == '{' || raw[0] == '[' {
+	if len(raw) == 0 || raw[0] == '"' || raw[0] == '{' || raw[0] == '[' || string(raw) == "null" {
 		return 0, false
 	}
 	var n int
@@ -49,18 +47,6 @@ func parseStrictInt(raw json.RawMessage) (int, bool) {
 		return 0, false
 	}
 	return n, true
-}
-
-func parseStrictFloat(raw json.RawMessage) (float64, bool) {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || raw[0] == '"' || raw[0] == '{' || raw[0] == '[' {
-		return 0, false
-	}
-	var f float64
-	if err := json.Unmarshal(raw, &f); err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
-		return 0, false
-	}
-	return f, true
 }
 
 func (s *Server) maybeAutoRollback(ctx context.Context, target string, ev db.ShadowEvaluation) {
@@ -203,6 +189,3 @@ func evaluationErrorRate(m rsiEvalMetricSummary, cases int, casesOK bool) (float
 	}
 	return 0, false
 }
-
-// Keep strconv referenced for future metric parsers and test helpers.
-var _ = strconv.Itoa

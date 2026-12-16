@@ -303,10 +303,11 @@ func roundFixture(v float64) float64 {
 }
 
 type fixtureRoleStats struct {
-	metric        FixtureMetricSet
-	failures      int
-	controlFailed map[string]bool
-	rowCount      int
+	metric            FixtureMetricSet
+	failures          int
+	verifiedPositives int
+	controlFailed     map[string]bool
+	rowCount          int
 }
 
 func evaluateFixtureRole(suite *FixtureSuite, rows []FixtureTranscriptRow, role string) fixtureRoleStats {
@@ -334,6 +335,7 @@ func evaluateFixtureRole(suite *FixtureSuite, rows []FixtureTranscriptRow, role 
 				tp++
 				if verified {
 					evidenceTP++
+					out.verifiedPositives++
 				}
 			} else {
 				fn++
@@ -471,6 +473,7 @@ func RunFixtureEvaluation(suite *FixtureSuite, rows []FixtureTranscriptRow, base
 	samples := map[string]int{
 		"cases": len(suite.Cases), "positive": 0, "negative": 0, "control": 0,
 		"baseline": baseline.rowCount, "candidate": cand.rowCount,
+		"verified_findings": cand.verifiedPositives,
 	}
 	for _, c := range suite.Cases {
 		if strings.EqualFold(c.Expected, "finding") {

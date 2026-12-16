@@ -366,7 +366,7 @@ func TestRSIImportEvaluationWithDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	goodMetrics := `{"vulnerability_recall":0.8,"evidence_recall":0.8,"acceptance_rate":0.9,"samples":{"cases":6},"failures":{"candidate":0},"regressions":[]}`
+	goodMetrics := `{"vulnerability_recall":0.8,"evidence_recall":0.8,"acceptance_rate":0.9,"samples":{"cases":6,"verified_findings":3},"failures":{"candidate":0},"regressions":[]}`
 	if err := os.WriteFile(filepath.Join(root, "import.json"), []byte(rsiImportReportJSON(digest, "improved", goodMetrics)), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -386,6 +386,9 @@ func TestRSIImportEvaluationWithDB(t *testing.T) {
 	}
 	if out.Evaluation.Status != db.ShadowEvalCompleted || out.Evaluation.Verdict != "improved" || !strings.Contains(string(out.Evaluation.Reproducibility), "report_sha256") {
 		t.Fatalf("imported evaluation = %+v reproducibility=%s", out.Evaluation, out.Evaluation.Reproducibility)
+	}
+	if !strings.Contains(string(out.Evaluation.Metrics), `"verified_findings":3`) {
+		t.Fatalf("imported metrics lost verified_findings: %s", out.Evaluation.Metrics)
 	}
 	// Valid bound report can justify promotion with an explicit evaluation id.
 	treq := httptest.NewRequest(http.MethodPost, "/api/rsi/candidates/"+fmt.Sprint(cid)+"/transition",
