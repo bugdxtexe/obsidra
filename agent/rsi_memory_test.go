@@ -111,6 +111,10 @@ func TestRecordBlindspotToolAndKBUsage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		_, _ = ts.ts.DB().Exec(`DELETE FROM kb_entries WHERE id=$1`, id)
+		_, _ = ts.ts.DB().Exec(`DELETE FROM kb_usage WHERE kb_id=$1`, id)
+	})
 	ks := &usageKBStore{db: ts.ts.DB(), id: id}
 	ts.SetKB(ks)
 	res, err = ts.kbSearchTool().Call(ctx, json.RawMessage(`{"query":"ssrf technique"}`), nil)
@@ -166,6 +170,17 @@ type usageKBStore struct {
 }
 
 func (s *usageKBStore) SearchKBEntries(ctx context.Context, query, tag string, limit int) ([]db.KBBrief, error) {
+	// Return the fixture entry directly so this usage-logging test does not depend
+	// on the shared DB's accumulated KB corpus/search load bound.
+	if s.id > 0 {
+		e, err := s.db.GetKBEntry(ctx, s.id)
+		if err != nil {
+			return nil, err
+		}
+		if e != nil {
+			return []db.KBBrief{{ID: e.ID, Title: e.Title, Description: e.Description, Tags: e.Tags, Score: 1}}, nil
+		}
+	}
 	return s.db.SearchKBEntries(ctx, query, tag, limit)
 }
 func (s *usageKBStore) GetKBEntry(ctx context.Context, id int64) (*db.KBEntry, error) {

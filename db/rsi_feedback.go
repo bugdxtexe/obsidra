@@ -331,8 +331,8 @@ SELECT l.id, l.kind, l.cue, l.action, COALESCE(l.category_id,0), COALESCE(l.comp
           ORDER BY e.source_kind, e.source_id)
         FROM rsi_lesson_evidence e WHERE e.lesson_id=l.id AND e.withdrawn_at IS NULL), '[]'::jsonb),
   l.updated_at, COALESCE(l.retired_reason,''), COALESCE(l.retired_by,''),
-  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id),
-  (SELECT COALESCE(MAX(u.last_seen_at), l.updated_at) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id),
+  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND (u.injected OR u.mode <> 'inject')),
+  (SELECT COALESCE(MAX(u.last_seen_at), l.updated_at) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND (u.injected OR u.mode <> 'inject')),
   (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected),
   (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='adverse' AND u.last_seen_at > l.updated_at),
   (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='improved' AND u.last_seen_at > l.updated_at),

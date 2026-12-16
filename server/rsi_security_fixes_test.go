@@ -39,9 +39,12 @@ func TestSlice5LessonRetireNULReasonRejectedAndSentinelAbsent(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = pg.DeleteTask(task.ID) })
 	var lid int64
-	if err := pg.QueryRowContext(ctx, `INSERT INTO rsi_lessons(dedupe_key,kind,cue,action,status) VALUES($1,'caution','nul cue','nul action','candidate') RETURNING id`, "fb:nul:"+task.Name).Scan(&lid); err != nil {
+	if err := pg.QueryRowContext(ctx, `INSERT INTO rsi_lessons(dedupe_key,kind,cue,action,status) VALUES($1,'caution','nul cue','nul action','candidate') RETURNING id`, fmt.Sprintf("fb:nul:%d", task.ID)).Scan(&lid); err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() {
+		_, _ = pg.ExecContext(context.Background(), `DELETE FROM rsi_lessons WHERE id=$1`, lid)
+	})
 	// F11: NUL in reason is a 400, not a 500.
 	rec := rsiMemoryCall(s.rsiLessonLifecycle("retire"), http.MethodPost, "/api/rsi/lessons/"+fmt.Sprint(lid)+"/retire", "{\"reason\":\"bad\\u0000reason\"}", map[string]string{"id": fmt.Sprint(lid)})
 	if rec.Code != http.StatusBadRequest {
