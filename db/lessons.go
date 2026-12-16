@@ -8,7 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -22,15 +24,17 @@ import (
 // Lesson is one evidence-gated lesson, scoped by company and task category
 // when those exist.
 type Lesson struct {
-	ID         int64    `json:"id"`
-	Kind       string   `json:"kind"` // positive | negative | caution
-	Cue        string   `json:"cue"`
-	Action     string   `json:"action"`
-	CategoryID int64    `json:"category_id"`
-	CompanyID  int64    `json:"company_id"`
-	Status     string   `json:"status"`
-	Support    int      `json:"support"`
-	Evidence   []string `json:"evidence"`
+	ID         int64     `json:"id"`
+	Kind       string    `json:"kind"` // positive | negative | caution
+	Cue        string    `json:"cue"`
+	Action     string    `json:"action"`
+	CategoryID int64     `json:"category_id"`
+	CompanyID  int64     `json:"company_id"`
+	Status     string    `json:"status"`
+	Support    int       `json:"support"`
+	Evidence   []string  `json:"evidence"`
+	UsedCount  int       `json:"used_count,omitempty"`
+	UpdatedAt  time.Time `json:"updated_at,omitempty"`
 }
 
 const (
@@ -464,12 +468,29 @@ RETURNING e.lesson_id`, taskID)
 	return retireLessonsIfEmptyQ(ctx, tx, ids)
 }
 
-// TaskLessons selects lessons visible to one task. A lesson with no company is
-// visible only to a task that also has no company. A task with one or more
-// companies sees only lessons of those companies. Category NULL still matches
-// any category inside that company filter. Scope matches rank first, then
-// positive before negative before caution, then support.
+// TaskLessons selects lessons visible to one task. Scope filter first (a lesson
+// with no company is visible only to a task with no company; a task with one or
+// more companies sees only lessons of those companies; NULL category matches
+// any category), then contextual ranking:
+//
+//  1. relevance to the task's name/description/goal — shared cue/action words
+//     and exact cue phrase; when the task has context text, unrelated lessons
+//     are not injected at all;
+//  2. scope match (company, then category);
+//  3. kind (positive > negative > caution);
+//  4. support (live evidence rows);
+//  5. fewer prior uses (rsi_lesson_usage read back so repeated lessons lose tie-breaks);
+//  6. recency (updated_at), then id.
+//
+// Contradictory positive and negative lessons for the same cue within the same
+// company scope are never co-injected: the side with stronger evidence (support,
+// then recency, then negative on a tie) is kept and the weaker side suppressed.
 func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson, error) {
+	var name, description, goal string
+	if err := d.QueryRowContext(ctx, `SELECT name, description, goal FROM tasks WHERE id=$1`, taskID).
+		Scan(&name, &description, &goal); err != nil {
+		return nil, err
+	}
 	categoryID, companyIDs, err := taskLessonScope(ctx, d, taskID)
 	if err != nil {
 		return nil, err
@@ -491,7 +512,9 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 		                  ORDER BY e.source_kind, e.source_id)
 		           FROM rsi_lesson_evidence e
 		           WHERE e.lesson_id=l.id AND e.withdrawn_at IS NULL
-		       ), '[]'::jsonb)
+		       ), '[]'::jsonb),
+		       l.updated_at,
+		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id) AS used_count
 		FROM rsi_lessons l
 		WHERE l.status <> 'retired'
 		  AND (
@@ -500,28 +523,240 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 		      )
 		  AND (l.category_id IS NULL OR l.category_id=$2)
 		ORDER BY (l.company_id IS NOT NULL AND l.company_id = ANY($1::bigint[])) DESC,
-		         (l.category_id IS NOT NULL AND l.category_id=$2) DESC,
-		         CASE l.kind WHEN 'positive' THEN 0 WHEN 'negative' THEN 1 ELSE 2 END,
 		         support DESC, l.id DESC
-		LIMIT $4`, companyIDs, categoryID, unscoped, limit)
+		LIMIT 200`, companyIDs, categoryID, unscoped)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := []Lesson{}
+	cands := []Lesson{}
 	for rows.Next() {
 		var l Lesson
 		var evidence []byte
 		if err := rows.Scan(&l.ID, &l.Kind, &l.Cue, &l.Action,
-			&l.CategoryID, &l.CompanyID, &l.Status, &l.Support, &evidence); err != nil {
+			&l.CategoryID, &l.CompanyID, &l.Status, &l.Support, &evidence,
+			&l.UpdatedAt, &l.UsedCount); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(evidence, &l.Evidence); err != nil {
 			return nil, err
 		}
-		out = append(out, l)
+		cands = append(cands, l)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	taskLower := strings.ToLower(strings.Join([]string{name, description, goal}, " "))
+	taskTokens := lessonWordTokens(taskLower)
+	cands = suppressConflictingLessons(cands)
+	return rankTaskLessons(cands, taskTokens, taskLower, limit), nil
+}
+
+// lessonStopWords are generic prompt words that should not make an unrelated
+// lesson look relevant to a task description.
+var lessonStopWords = map[string]bool{
+	"the": true, "and": true, "for": true, "with": true, "from": true, "this": true,
+	"that": true, "are": true, "was": true, "were": true, "has": true, "have": true,
+	"not": true, "but": true, "you": true, "your": true, "can": true, "all": true,
+	"any": true, "into": true, "will": true, "shall": true, "should": true, "must": true,
+	"may": true, "its": true, "their": true, "they": true, "them": true, "then": true,
+	"than": true, "when": true, "where": true, "which": true, "who": true, "why": true,
+	"how": true, "about": true, "over": true, "under": true, "also": true, "just": true,
+	"only": true, "very": true, "more": true, "most": true, "some": true, "such": true,
+	"each": true, "other": true, "using": true, "used": true, "use": true, "include": true,
+	"includes": true, "including": true, "make": true, "need": true, "needs": true,
+	"within": true, "across": true, "via": true, "etc": true, "task": true, "tasks": true,
+	"target": true, "targets": true, "test": true, "testing": true, "http": true,
+	"https": true, "www": true, "com": true, "one": true, "two": true, "new": true,
+	"out": true, "off": true, "see": true, "let": true, "get": true, "set": true,
+	"run": true, "try": true, "like": true, "same": true, "here": true,
+}
+
+// lessonWordTokens splits text into lowercase alphanumeric tokens of length >= 3,
+// dropping generic stop words.
+func lessonWordTokens(s string) map[string]bool {
+	out := map[string]bool{}
+	for _, w := range strings.FieldsFunc(strings.ToLower(s), func(r rune) bool {
+		return !((r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'))
+	}) {
+		if len(w) >= 3 && !lessonStopWords[w] {
+			out[w] = true
+		}
+	}
+	return out
+}
+
+// lessonRelevance scores how strongly a lesson matches the task's context:
+// cue tokens weigh 3, action tokens 1, and an exact cue phrase match adds 5.
+func lessonRelevance(l Lesson, taskTokens map[string]bool, taskLower string) int {
+	score := 0
+	for tok := range lessonWordTokens(l.Cue) {
+		if taskTokens[tok] {
+			score += 3
+		}
+	}
+	for tok := range lessonWordTokens(l.Action) {
+		if taskTokens[tok] {
+			score += 1
+		}
+	}
+	cue := strings.ToLower(strings.TrimSpace(l.Cue))
+	if len(cue) >= 3 && strings.Contains(taskLower, cue) {
+		score += 5
+	}
+	return score
+}
+
+func lessonKindRank(kind string) int {
+	switch kind {
+	case "positive":
+		return 3
+	case "negative":
+		return 2
+	default:
+		return 1
+	}
+}
+
+// lessonStronger reports whether a wins over b for the same cue conflict:
+// more live evidence first, then fresher, then negative (cautionary) on a tie.
+func lessonStronger(a, b Lesson) bool {
+	if a.Support != b.Support {
+		return a.Support > b.Support
+	}
+	if !a.UpdatedAt.Equal(b.UpdatedAt) {
+		return a.UpdatedAt.After(b.UpdatedAt)
+	}
+	if a.Kind != b.Kind {
+		return a.Kind == "negative"
+	}
+	return a.ID > b.ID
+}
+
+// suppressConflictingLessons drops the weaker side whenever a positive and a
+// negative lesson share the same cue within the same company scope.
+func suppressConflictingLessons(cands []Lesson) []Lesson {
+	if len(cands) == 0 {
+		return cands
+	}
+	type group struct {
+		pos []Lesson
+		neg []Lesson
+	}
+	groups := map[string]*group{}
+	keys := []string{}
+	for _, l := range cands {
+		if l.Kind != "positive" && l.Kind != "negative" {
+			continue
+		}
+		key := fmt.Sprintf("%s|%d", strings.ToLower(strings.TrimSpace(l.Cue)), l.CompanyID)
+		g := groups[key]
+		if g == nil {
+			g = &group{}
+			groups[key] = g
+			keys = append(keys, key)
+		}
+		if l.Kind == "positive" {
+			g.pos = append(g.pos, l)
+		} else {
+			g.neg = append(g.neg, l)
+		}
+	}
+	drop := map[int64]bool{}
+	for _, key := range keys {
+		g := groups[key]
+		if len(g.pos) == 0 || len(g.neg) == 0 {
+			continue
+		}
+		bestPos, bestNeg := g.pos[0], g.neg[0]
+		for _, l := range g.pos[1:] {
+			if lessonStronger(l, bestPos) {
+				bestPos = l
+			}
+		}
+		for _, l := range g.neg[1:] {
+			if lessonStronger(l, bestNeg) {
+				bestNeg = l
+			}
+		}
+		if lessonStronger(bestPos, bestNeg) {
+			for _, l := range g.neg {
+				drop[l.ID] = true
+			}
+		} else {
+			for _, l := range g.pos {
+				drop[l.ID] = true
+			}
+		}
+	}
+	if len(drop) == 0 {
+		return cands
+	}
+	out := make([]Lesson, 0, len(cands))
+	for _, l := range cands {
+		if !drop[l.ID] {
+			out = append(out, l)
+		}
+	}
+	return out
+}
+
+// rankTaskLessons filters zero-relevance candidates (when the task has context
+// text) and orders by relevance, scope, kind, support, usage, recency, id.
+func rankTaskLessons(cands []Lesson, taskTokens map[string]bool, taskLower string, limit int) []Lesson {
+	if limit <= 0 {
+		limit = 8
+	}
+	type scored struct {
+		l   Lesson
+		rel int
+	}
+	items := make([]scored, 0, len(cands))
+	for _, l := range cands {
+		rel := 0
+		if len(taskTokens) > 0 {
+			rel = lessonRelevance(l, taskTokens, taskLower)
+			if rel == 0 {
+				continue
+			}
+		}
+		items = append(items, scored{l: l, rel: rel})
+	}
+	sort.SliceStable(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.rel != b.rel {
+			return a.rel > b.rel
+		}
+		aCompany, bCompany := a.l.CompanyID != 0, b.l.CompanyID != 0
+		if aCompany != bCompany {
+			return aCompany
+		}
+		aCategory, bCategory := a.l.CategoryID != 0, b.l.CategoryID != 0
+		if aCategory != bCategory {
+			return aCategory
+		}
+		if ka, kb := lessonKindRank(a.l.Kind), lessonKindRank(b.l.Kind); ka != kb {
+			return ka > kb
+		}
+		if a.l.Support != b.l.Support {
+			return a.l.Support > b.l.Support
+		}
+		if a.l.UsedCount != b.l.UsedCount {
+			return a.l.UsedCount < b.l.UsedCount
+		}
+		if !a.l.UpdatedAt.Equal(b.l.UpdatedAt) {
+			return a.l.UpdatedAt.After(b.l.UpdatedAt)
+		}
+		return a.l.ID > b.l.ID
+	})
+	if len(items) > limit {
+		items = items[:limit]
+	}
+	out := make([]Lesson, 0, len(items))
+	for _, it := range items {
+		out = append(out, it.l)
+	}
+	return out
 }
 
 // LogLessonUsage records that these lessons were considered for a task in the

@@ -14,16 +14,13 @@ import (
 	"obsidra/db"
 )
 
-// rsiLessonsMode reads the shadow-mode switch:
-//
-//	off (default)  no selection, no logging, no prompt change
-//	shadow         select lessons and log what would have been shown
-//	inject         select, log, and append the block to planner/worker prompts
-//
-// The flag is read per task-bundle build, so changing it needs a new task or a
-// task-agent invalidation, not a restart.
-func rsiLessonsMode() string {
-	switch strings.ToLower(strings.TrimSpace(os.Getenv("OBSIDRA_RSI_LESSONS"))) {
+// settingRSILessonsMode persists the Loop-B lesson mode in the settings table so
+// an operator can flip it without recreating the container. The env var
+// OBSIDRA_RSI_LESSONS, when set, wins over the setting.
+const settingRSILessonsMode = "rsi_lessons_mode"
+
+func normalizeRSILessonsMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "shadow":
 		return "shadow"
 	case "inject":
@@ -33,13 +30,34 @@ func rsiLessonsMode() string {
 	}
 }
 
+// rsiLessonsMode reads the shadow-mode switch:
+//
+//	off (default)  no selection, no logging, no prompt change
+//	shadow         select lessons and log what would have been shown
+//	inject         select, log, and append the block to planner/worker prompts
+//
+// The flag is read per task-bundle build, so changing it needs a new task or a
+// task-agent invalidation, not a restart. Env OBSIDRA_RSI_LESSONS (when
+// non-empty) overrides the persisted rsi_lessons_mode setting.
+func (s *Server) rsiLessonsMode() string {
+	if raw := strings.TrimSpace(os.Getenv("OBSIDRA_RSI_LESSONS")); raw != "" {
+		return normalizeRSILessonsMode(raw)
+	}
+	if s != nil && s.m != nil && s.m.pg != nil {
+		if raw, ok, err := s.m.pg.GetSetting(settingRSILessonsMode); err == nil && ok {
+			return normalizeRSILessonsMode(raw)
+		}
+	}
+	return "off"
+}
+
 // wireTaskLessons selects the lessons visible to a task and, in inject mode,
 // attaches the rendered block to the planner and worker. The block is
 // code-owned: it is appended after the rendered prompt and cannot be removed
 // by editing the prompt in the UI. Usage is logged in both modes so a later
 // comparison can tell which tasks saw which lessons.
 func (s *Server) wireTaskLessons(t *Task, wk *agent.Worker, pl *agent.Planner) {
-	mode := rsiLessonsMode()
+	mode := s.rsiLessonsMode()
 	if mode == "off" || t == nil {
 		return
 	}
@@ -85,7 +103,7 @@ func (s *Server) taskLessons(w http.ResponseWriter, r *http.Request) {
 	}
 	block, _ := db.RenderLessons(lessons, 1800)
 	writeJSON(w, 200, map[string]any{
-		"mode":    rsiLessonsMode(),
+		"mode":    s.rsiLessonsMode(),
 		"lessons": lessons,
 		"block":   block,
 		"count":   len(lessons),
