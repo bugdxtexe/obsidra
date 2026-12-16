@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased — RSI remaining backlog (feature 001-rsi-remaining-backlog)
+
+Additive evolution-plane work. Existing scope-gate semantics are unchanged; existing installs upgrade by restarting (schema migrates automatically: v62 audit foundation, v63 benchmark evidence, …).
+
+- **Foundation (schema v62):** append-only `rsi_audit_log` with DB triggers and a shared same-transaction audit helper; shared RSI mode resolution for Dreamer (`rsi_dreamer_mode`, env `OBSIDRA_DREAMER` wins), critic (`rsi_critic_mode`, env `OBSIDRA_CRITIC` wins) and global automation pause (`rsi_automation_paused`), with safe defaults (Dreamer off, critic shadow, not paused). Deterministic fixture suite artifacts under `bench/rsi_suites/rsi-fixture-suite/`.
+- **US1 verified benchmark evidence (schema v63):** immutable benchmark run registry (`rsi_benchmark_runs`) with local-artifact containment and canonical digests; candidate `benchmark_refs` resolved and verified at shadow/promotion with itemized refusals (`400`) and unchanged status on failure; immutable resolved evidence snapshots (`rsi_candidate_evidence_snapshots`); referenced-run withdrawal protection and append-only audit; legacy references flagged `legacy_unverified` rather than silently verified; additive `POST/GET /api/rsi/benchmarks`, `POST /api/rsi/benchmarks/{run_key}/withdraw`, and `GET /api/rsi/candidates/{id}/evidence`; candidate reads add `benchmark_evidence`. See `docs/rsi-benchmark.md`.
+
 ## 2.3.0 — 2026-12-12: Audit hardening (security & reliability passes 1–6)
 
 A full adversarial audit of the 2.2.x codebase, fixed over six passes. The theme: gates that used to fail **open** on missing/errors now fail **closed**. No feature removals; existing installs upgrade by restarting (schema migrates automatically, now at v50).

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -97,11 +98,14 @@ type StrategyCandidate struct {
 	Status         string          `json:"status"`
 	BenchmarkRefs  json.RawMessage `json:"benchmark_refs"`
 	BenchmarkNotes string          `json:"benchmark_notes"`
-	CreatedBy      string          `json:"created_by"`
-	DecidedBy      string          `json:"decided_by"`
-	DecisionNote   string          `json:"decision_note"`
-	CreatedAt      time.Time       `json:"created_at"`
-	UpdatedAt      time.Time       `json:"updated_at"`
+	// BenchmarkEvidence is a derived, additive read block; it is never stored on
+	// the candidate row (the frozen snapshots live in rsi_candidate_evidence_snapshots).
+	BenchmarkEvidence *BenchmarkEvidence `json:"benchmark_evidence,omitempty"`
+	CreatedBy         string             `json:"created_by"`
+	DecidedBy         string             `json:"decided_by"`
+	DecisionNote      string             `json:"decision_note"`
+	CreatedAt         time.Time          `json:"created_at"`
+	UpdatedAt         time.Time          `json:"updated_at"`
 }
 
 func normalizeCandidateJSON(raw json.RawMessage, def string, first byte, maxBytes int) (json.RawMessage, error) {
@@ -240,75 +244,158 @@ FROM rsi_strategy_candidates`
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := []StrategyCandidate{}
 	for rows.Next() {
 		c, err := scanStrategyCandidate(rows)
 		if err != nil {
+			rows.Close()
 			return nil, err
 		}
 		out = append(out, c)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	rows.Close()
+	for i := range out {
+		ev, err := candidateBenchmarkEvidenceQ(ctx, d, out[i])
+		if err != nil {
+			return nil, err
+		}
+		out[i].BenchmarkEvidence = ev
+	}
+	return out, nil
+}
+
+// CandidateTransitionResult is returned by TransitionStrategyCandidateWithResult:
+// the new status plus the frozen evidence snapshot when the transition was
+// shadow or promoted.
+type CandidateTransitionResult struct {
+	Status           string                     `json:"status"`
+	EvidenceSnapshot *CandidateEvidenceSnapshot `json:"evidence_snapshot,omitempty"`
 }
 
 // TransitionStrategyCandidate records one governed lifecycle move. decidedBy is
 // required for every transition; note is optional. Missing ids return
 // ErrStrategyCandidateNotFound; forbidden/unknown moves wrap
-// ErrInvalidCandidateTransition. Entering shadow or promoted requires at least
-// one recorded benchmark reference (S2 benchmark gate); without it the call
-// fails with ErrBenchmarkEvidenceRequired and the status is unchanged.
+// ErrInvalidCandidateTransition. Entering shadow or promoted requires every
+// benchmark reference to resolve to a verified benchmark run (verified candidate
+// evidence); refusals wrap ErrBenchmarkEvidenceRequired with itemized reasons and
+// leave status unchanged.
 func (d *DB) TransitionStrategyCandidate(ctx context.Context, id int64, to, decidedBy, note string) error {
+	_, err := d.TransitionStrategyCandidateWithResult(ctx, id, to, decidedBy, note)
+	return err
+}
+
+// TransitionStrategyCandidateWithResult is TransitionStrategyCandidate plus the
+// frozen evidence snapshot created for shadow/promoted transitions. All
+// transitions append an operator audit row in the same transaction.
+func (d *DB) TransitionStrategyCandidateWithResult(ctx context.Context, id int64, to, decidedBy, note string) (CandidateTransitionResult, error) {
+	var res CandidateTransitionResult
 	if d == nil {
-		return fmt.Errorf("no database")
+		return res, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	to = strings.TrimSpace(to)
 	decidedBy = strings.TrimSpace(decidedBy)
 	note = strings.TrimSpace(note)
 	if decidedBy == "" {
-		return fmt.Errorf("decided_by is required for a strategy candidate transition")
+		return res, fmt.Errorf("decided_by is required for a strategy candidate transition")
 	}
 	if utf8.RuneCountInString(decidedBy) > candidateActorMax {
-		return fmt.Errorf("decided_by must be at most %d characters", candidateActorMax)
+		return res, fmt.Errorf("decided_by must be at most %d characters", candidateActorMax)
 	}
 	if utf8.RuneCountInString(note) > candidateNotesMax {
-		return fmt.Errorf("decision_note must be at most %d characters", candidateNotesMax)
+		return res, fmt.Errorf("decision_note must be at most %d characters", candidateNotesMax)
 	}
 
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return res, err
 	}
 	defer tx.Rollback() //nolint:errcheck
 
-	var from string
-	var refsRaw []byte
-	err = tx.QueryRowContext(ctx, `SELECT status, benchmark_refs FROM rsi_strategy_candidates WHERE id=$1 FOR UPDATE`, id).Scan(&from, &refsRaw)
+	var from, target string
+	var refsRaw, patchRaw []byte
+	err = tx.QueryRowContext(ctx, `SELECT status, benchmark_refs, target, patch FROM rsi_strategy_candidates WHERE id=$1 FOR UPDATE`, id).Scan(&from, &refsRaw, &target, &patchRaw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("strategy candidate #%d not found: %w", id, ErrStrategyCandidateNotFound)
+		return res, fmt.Errorf("strategy candidate #%d not found: %w", id, ErrStrategyCandidateNotFound)
 	}
 	if err != nil {
-		return err
+		return res, err
 	}
 	if !candidateTransitions[from][to] {
-		return fmt.Errorf("%w: %s -> %s", ErrInvalidCandidateTransition, from, to)
+		return res, fmt.Errorf("%w: %s -> %s", ErrInvalidCandidateTransition, from, to)
 	}
-	if (to == CandidateStatusShadow || to == CandidateStatusPromoted) && !benchmarkRefsRecorded(refsRaw) {
-		return fmt.Errorf("%w: %s -> %s requires recorded benchmark references; record them with POST /api/rsi/candidates/{id}/benchmark first",
-			ErrBenchmarkEvidenceRequired, from, to)
+
+	var snapshot *CandidateEvidenceSnapshot
+	if to == CandidateStatusShadow || to == CandidateStatusPromoted {
+		if !benchmarkRefsRecorded(refsRaw) {
+			return res, fmt.Errorf("%w: %s -> %s requires recorded benchmark references; record them with POST /api/rsi/candidates/{id}/benchmark first",
+				ErrBenchmarkEvidenceRequired, from, to)
+		}
+		cand := StrategyCandidate{ID: id, Target: target, Patch: json.RawMessage(patchRaw), BenchmarkRefs: json.RawMessage(refsRaw)}
+		now := time.Now().UTC()
+		verif, verr := verifyCandidateBenchmarkRefsQ(ctx, tx, cand, now)
+		if verr != nil {
+			return res, verr
+		}
+		if !verif.Evidence.Verified {
+			msg := strings.Join(verif.Errors, "; ")
+			if msg == "" {
+				msg = "benchmark references could not be verified"
+			}
+			return res, fmt.Errorf("%w: %s -> %s: %s", ErrBenchmarkEvidenceRequired, from, to, msg)
+		}
+		rawResolved, merr := json.Marshal(verif.Resolved)
+		if merr != nil {
+			return res, fmt.Errorf("marshal resolved benchmark evidence: %w", merr)
+		}
+		snap := CandidateEvidenceSnapshot{
+			CandidateID: id, Transition: to, ResolvedRefs: json.RawMessage(rawResolved),
+			RefsDigest: verif.RefsDigest, VerifiedBy: decidedBy,
+		}
+		if err := tx.QueryRowContext(ctx, `
+INSERT INTO rsi_candidate_evidence_snapshots(candidate_id, transition, resolved_refs, refs_digest, verified_by, verified_at)
+VALUES($1,$2,$3,$4,$5,$6) RETURNING id, verified_at, created_at`,
+			id, to, string(snap.ResolvedRefs), snap.RefsDigest, decidedBy, now).Scan(&snap.ID, &snap.VerifiedAt, &snap.CreatedAt); err != nil {
+			return res, err
+		}
+		snapshot = &snap
 	}
-	res, err := tx.ExecContext(ctx, `
+
+	upd, err := tx.ExecContext(ctx, `
 UPDATE rsi_strategy_candidates SET status=$2, decided_by=$3, decision_note=$4
 WHERE id=$1 AND status=$5`, id, to, decidedBy, note, from)
 	if err != nil {
-		return err
+		return res, err
 	}
-	if n, err := res.RowsAffected(); err != nil {
-		return err
+	if n, err := upd.RowsAffected(); err != nil {
+		return res, err
 	} else if n != 1 {
-		return fmt.Errorf("%w: %s -> %s (row changed concurrently)", ErrInvalidCandidateTransition, from, to)
+		return res, fmt.Errorf("%w: %s -> %s (row changed concurrently)", ErrInvalidCandidateTransition, from, to)
 	}
-	return tx.Commit()
+
+	auditAfter := map[string]any{"status": to, "decided_by": decidedBy, "note_len": utf8.RuneCountInString(note)}
+	if snapshot != nil {
+		auditAfter["evidence_snapshot_id"] = snapshot.ID
+		auditAfter["evidence_refs_digest"] = snapshot.RefsDigest
+	}
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
+		Actor: decidedBy, Action: "candidate.transition", ObjectKind: "strategy_candidate", ObjectID: strconv.FormatInt(id, 10),
+		Before: map[string]any{"status": from}, After: auditAfter,
+	}); err != nil {
+		return res, err
+	}
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+	res.Status = to
+	res.EvidenceSnapshot = snapshot
+	return res, nil
 }
 
 // SetStrategyCandidateBenchmark records the benchmark/evaluation references for
@@ -317,8 +404,21 @@ WHERE id=$1 AND status=$5`, id, to, decidedBy, note, from)
 // non-empty JSON array (bench run ids, evaluator report paths, or structured
 // references), and notes are optional.
 func (d *DB) SetStrategyCandidateBenchmark(ctx context.Context, id int64, refs json.RawMessage, notes string) error {
+	return d.setStrategyCandidateBenchmark(ctx, id, refs, notes, "")
+}
+
+// SetStrategyCandidateBenchmarkWithActor is SetStrategyCandidateBenchmark plus an
+// operator-audit row written in the same transaction (used by HTTP handlers).
+func (d *DB) SetStrategyCandidateBenchmarkWithActor(ctx context.Context, id int64, refs json.RawMessage, notes, actor string) error {
+	return d.setStrategyCandidateBenchmark(ctx, id, refs, notes, actor)
+}
+
+func (d *DB) setStrategyCandidateBenchmark(ctx context.Context, id int64, refs json.RawMessage, notes, actor string) error {
 	if d == nil {
 		return fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	normRefs, err := normalizeBenchmarkRefs(refs)
 	if err != nil {
@@ -328,13 +428,18 @@ func (d *DB) SetStrategyCandidateBenchmark(ctx context.Context, id int64, refs j
 	if utf8.RuneCountInString(notes) > candidateNotesMax {
 		return fmt.Errorf("%w: benchmark_notes must be at most %d characters", ErrInvalidStrategyCandidate, candidateNotesMax)
 	}
+	actor = strings.TrimSpace(actor)
+	if utf8.RuneCountInString(actor) > candidateActorMax {
+		return fmt.Errorf("%w: actor must be at most %d characters", ErrInvalidStrategyCandidate, candidateActorMax)
+	}
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback() //nolint:errcheck
 	var status string
-	err = tx.QueryRowContext(ctx, `SELECT status FROM rsi_strategy_candidates WHERE id=$1 FOR UPDATE`, id).Scan(&status)
+	var oldRefs []byte
+	err = tx.QueryRowContext(ctx, `SELECT status, benchmark_refs FROM rsi_strategy_candidates WHERE id=$1 FOR UPDATE`, id).Scan(&status, &oldRefs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("strategy candidate #%d not found: %w", id, ErrStrategyCandidateNotFound)
 	}
@@ -349,6 +454,22 @@ func (d *DB) SetStrategyCandidateBenchmark(ctx context.Context, id int64, refs j
 	if _, err := tx.ExecContext(ctx, `UPDATE rsi_strategy_candidates SET benchmark_refs=$2, benchmark_notes=$3 WHERE id=$1`,
 		id, string(normRefs), notes); err != nil {
 		return err
+	}
+	if actor != "" {
+		refCount := 0
+		var arr []json.RawMessage
+		if json.Unmarshal(normRefs, &arr) == nil {
+			refCount = len(arr)
+		}
+		oldDigest, _ := CanonicalJSONDigest(oldRefs)
+		newDigest, _ := CanonicalJSONDigest(normRefs)
+		if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
+			Actor: actor, Action: "candidate.benchmark_refs.set", ObjectKind: "strategy_candidate", ObjectID: strconv.FormatInt(id, 10),
+			Before: map[string]any{"status": status, "benchmark_refs_digest": oldDigest},
+			After:  map[string]any{"status": status, "ref_count": refCount, "benchmark_refs_digest": newDigest, "notes_len": utf8.RuneCountInString(notes)},
+		}); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }

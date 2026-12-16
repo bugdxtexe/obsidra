@@ -3323,3 +3323,137 @@ DROP TRIGGER IF EXISTS trg_rsi_audit_log_immutable_truncate ON rsi_audit_log;
 CREATE TRIGGER trg_rsi_audit_log_immutable_truncate
     BEFORE TRUNCATE ON rsi_audit_log
     FOR EACH STATEMENT EXECUTE FUNCTION rsi_audit_log_immutable();
+
+-- =====================================================================
+-- RSI benchmark evidence registry (schema v63)
+-- Immutable benchmark-run records used to verify candidate promotion
+-- evidence, plus append-only resolved-evidence snapshots frozen at each
+-- shadow/promotion transition. Referenced runs cannot be withdrawn or deleted.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS rsi_benchmark_runs (
+    id              BIGSERIAL PRIMARY KEY,
+    run_key         TEXT NOT NULL UNIQUE
+                    CHECK (run_key ~ '^[A-Za-z0-9][A-Za-z0-9._:-]*$' AND char_length(run_key) BETWEEN 3 AND 160),
+    target          TEXT NOT NULL CHECK (target <> ''),
+    subject_kind    TEXT NOT NULL DEFAULT 'candidate'
+                    CHECK (subject_kind IN ('candidate','baseline','other')),
+    candidate_id    BIGINT REFERENCES rsi_strategy_candidates(id) ON DELETE RESTRICT,
+    subject_version TEXT NOT NULL CHECK (subject_version <> ''),
+    subject_sha256  TEXT NOT NULL CHECK (subject_sha256 ~ '^[0-9a-f]{64}$'),
+    evaluator       TEXT NOT NULL CHECK (evaluator <> ''),
+    suite_key       TEXT NOT NULL CHECK (suite_key <> ''),
+    suite_version   TEXT NOT NULL CHECK (suite_version <> ''),
+    fixture_version TEXT NOT NULL CHECK (fixture_version <> ''),
+    baseline_version TEXT NOT NULL DEFAULT '',
+    metrics         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    result_summary  TEXT NOT NULL DEFAULT '',
+    verdict         TEXT NOT NULL DEFAULT ''
+                    CHECK (verdict IN ('','improved','regressed','inconclusive','equivalent','blocked')),
+    status          TEXT NOT NULL DEFAULT 'completed'
+                    CHECK (status IN ('completed','failed','incomplete')),
+    artifact_ref    TEXT NOT NULL DEFAULT '',
+    artifact_sha256 TEXT NOT NULL CHECK (artifact_sha256 ~ '^[0-9a-f]{64}$'),
+    started_at      TIMESTAMPTZ,
+    completed_at    TIMESTAMPTZ,
+    created_by      TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    withdrawn_at    TIMESTAMPTZ,
+    withdrawn_by    TEXT NOT NULL DEFAULT '',
+    withdraw_reason TEXT NOT NULL DEFAULT '',
+    CHECK ((subject_kind = 'candidate') = (candidate_id IS NOT NULL)),
+    CHECK (status <> 'completed' OR verdict <> ''),
+    CHECK (withdrawn_at IS NULL OR (withdrawn_by <> '' AND withdraw_reason <> ''))
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_benchmark_runs_candidate ON rsi_benchmark_runs(candidate_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_rsi_benchmark_runs_suite ON rsi_benchmark_runs(suite_key, suite_version);
+CREATE INDEX IF NOT EXISTS idx_rsi_benchmark_runs_target ON rsi_benchmark_runs(target, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS rsi_candidate_evidence_snapshots (
+    id            BIGSERIAL PRIMARY KEY,
+    candidate_id  BIGINT NOT NULL REFERENCES rsi_strategy_candidates(id) ON DELETE RESTRICT,
+    transition    TEXT NOT NULL CHECK (transition IN ('shadow','promoted')),
+    resolved_refs JSONB NOT NULL,
+    refs_digest   TEXT NOT NULL CHECK (refs_digest ~ '^[0-9a-f]{64}$'),
+    verified_by   TEXT NOT NULL DEFAULT '',
+    verified_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_candidate_evidence_snapshots_candidate
+    ON rsi_candidate_evidence_snapshots(candidate_id, id DESC);
+
+-- Benchmark runs are immutable once recorded. The only permitted UPDATE is a
+-- single withdrawal transition (withdrawn_at/withdrawn_by/withdraw_reason) on a
+-- run not referenced by shadow/promoted/rolled-back candidates or frozen
+-- evidence snapshots. DELETE is always rejected.
+CREATE OR REPLACE FUNCTION rsi_benchmark_run_immutable() RETURNS trigger AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'rsi_benchmark_runs is append-only: DELETE is not permitted for run %', OLD.run_key;
+    END IF;
+    IF OLD.withdrawn_at IS NOT NULL THEN
+        RAISE EXCEPTION 'benchmark run % is withdrawn and immutable', OLD.run_key;
+    END IF;
+    IF NEW.withdrawn_at IS NULL OR NEW.withdrawn_by = '' OR NEW.withdraw_reason = '' THEN
+        RAISE EXCEPTION 'rsi_benchmark_runs content is immutable: run %', OLD.run_key;
+    END IF;
+    IF NEW.id IS DISTINCT FROM OLD.id
+        OR NEW.run_key IS DISTINCT FROM OLD.run_key
+        OR NEW.target IS DISTINCT FROM OLD.target
+        OR NEW.subject_kind IS DISTINCT FROM OLD.subject_kind
+        OR NEW.candidate_id IS DISTINCT FROM OLD.candidate_id
+        OR NEW.subject_version IS DISTINCT FROM OLD.subject_version
+        OR NEW.subject_sha256 IS DISTINCT FROM OLD.subject_sha256
+        OR NEW.evaluator IS DISTINCT FROM OLD.evaluator
+        OR NEW.suite_key IS DISTINCT FROM OLD.suite_key
+        OR NEW.suite_version IS DISTINCT FROM OLD.suite_version
+        OR NEW.fixture_version IS DISTINCT FROM OLD.fixture_version
+        OR NEW.baseline_version IS DISTINCT FROM OLD.baseline_version
+        OR NEW.metrics IS DISTINCT FROM OLD.metrics
+        OR NEW.result_summary IS DISTINCT FROM OLD.result_summary
+        OR NEW.verdict IS DISTINCT FROM OLD.verdict
+        OR NEW.status IS DISTINCT FROM OLD.status
+        OR NEW.artifact_ref IS DISTINCT FROM OLD.artifact_ref
+        OR NEW.artifact_sha256 IS DISTINCT FROM OLD.artifact_sha256
+        OR NEW.started_at IS DISTINCT FROM OLD.started_at
+        OR NEW.completed_at IS DISTINCT FROM OLD.completed_at
+        OR NEW.created_by IS DISTINCT FROM OLD.created_by
+        OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+        RAISE EXCEPTION 'rsi_benchmark_runs content is immutable: run %', OLD.run_key;
+    END IF;
+    IF EXISTS (
+        SELECT 1 FROM rsi_strategy_candidates c
+        WHERE c.status IN ('shadow','promoted','rolled_back')
+          AND EXISTS (
+              SELECT 1 FROM jsonb_array_elements(
+                  CASE WHEN jsonb_typeof(c.benchmark_refs) = 'array' THEN c.benchmark_refs ELSE '[]'::jsonb END
+              ) el
+              WHERE (jsonb_typeof(el) = 'string' AND (el #>> '{}') = OLD.run_key)
+                 OR (jsonb_typeof(el) = 'object' AND (el->>'run_key') = OLD.run_key)
+          )
+    ) OR EXISTS (
+        SELECT 1 FROM rsi_candidate_evidence_snapshots s, jsonb_array_elements(s.resolved_refs) el
+        WHERE (el->>'run_key') = OLD.run_key
+    ) THEN
+        RAISE EXCEPTION 'benchmark run % is referenced by shadow/promoted/rolled-back evidence and cannot be withdrawn', OLD.run_key;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_rsi_benchmark_runs_immutable ON rsi_benchmark_runs;
+CREATE TRIGGER trg_rsi_benchmark_runs_immutable
+    BEFORE UPDATE OR DELETE ON rsi_benchmark_runs
+    FOR EACH ROW EXECUTE FUNCTION rsi_benchmark_run_immutable();
+
+CREATE OR REPLACE FUNCTION rsi_candidate_evidence_snapshot_immutable() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION 'rsi_candidate_evidence_snapshots is append-only: % is not permitted', TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+DROP TRIGGER IF EXISTS trg_rsi_candidate_evidence_snapshot_immutable ON rsi_candidate_evidence_snapshots;
+CREATE TRIGGER trg_rsi_candidate_evidence_snapshot_immutable
+    BEFORE UPDATE OR DELETE ON rsi_candidate_evidence_snapshots
+    FOR EACH ROW EXECUTE FUNCTION rsi_candidate_evidence_snapshot_immutable();
+DROP TRIGGER IF EXISTS trg_rsi_candidate_evidence_snapshot_immutable_truncate ON rsi_candidate_evidence_snapshots;
+CREATE TRIGGER trg_rsi_candidate_evidence_snapshot_immutable_truncate
+    BEFORE TRUNCATE ON rsi_candidate_evidence_snapshots
+    FOR EACH STATEMENT EXECUTE FUNCTION rsi_candidate_evidence_snapshot_immutable();

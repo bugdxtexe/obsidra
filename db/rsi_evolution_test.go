@@ -14,8 +14,8 @@ import (
 // invariants (candidate status set, pending-title uniqueness, snapshot window
 // ordering) so later tasks can rely on them without re-checking DDL behavior.
 func TestRSIEvolutionSchemaV61Contract(t *testing.T) {
-	if schemaVersion != 62 {
-		t.Fatalf("schemaVersion = %d, want 62 (RSI evolution registry + capability snapshots + 62 shared operator audit)", schemaVersion)
+	if schemaVersion != 63 {
+		t.Fatalf("schemaVersion = %d, want 63 (RSI evolution registry + capability snapshots + 62 shared operator audit + 63 benchmark evidence)", schemaVersion)
 	}
 	d := openScratchDB(t, "_rsi_schema_it")
 
@@ -59,6 +59,7 @@ func TestRSIEvolutionSchemaV61Contract(t *testing.T) {
 func TestStrategyCandidateRegistry(t *testing.T) {
 	d := openScratchDB(t, "_rsi_candidates_it")
 	ctx := context.Background()
+	_ = rsiTestArtifactRoot(t)
 
 	// Validation: hypothesis, title, oversized patch, caller-supplied status.
 	if _, _, err := d.InsertStrategyCandidate(ctx, StrategyCandidate{Title: "x", Target: "planner-prompt"}); err == nil {
@@ -136,8 +137,16 @@ func TestStrategyCandidateRegistry(t *testing.T) {
 	if err := d.TransitionStrategyCandidate(ctx, id1, CandidateStatusShadow, "operator", "skip benchmark"); !errors.Is(err, ErrBenchmarkEvidenceRequired) {
 		t.Fatalf("shadow without benchmark refs: err=%v want ErrBenchmarkEvidenceRequired", err)
 	}
-	if err := d.SetStrategyCandidateBenchmark(ctx, id1,
-		json.RawMessage(`[{"bench_run":"rsi-bench-2026-12-16","evaluator":"blackboxarena","score":0.42}]`), "bench ref recorded"); err != nil {
+	// Legacy/unverifiable refs are flagged and refused; a recorded verified run
+	// is required before shadow/promotion will pass the evidence gate.
+	run := rsiRecordTestBenchmarkRun(t, d, id1, "bench:registry-1")
+	if err := d.SetStrategyCandidateBenchmark(ctx, id1, json.RawMessage(`[{"bench_run":"rsi-bench-2026-12-16","evaluator":"blackboxarena","score":0.42}]`), "legacy ref"); err != nil {
+		t.Fatalf("record legacy benchmark refs: %v", err)
+	}
+	if err := d.TransitionStrategyCandidate(ctx, id1, CandidateStatusShadow, "operator", "legacy ref"); !errors.Is(err, ErrBenchmarkEvidenceRequired) {
+		t.Fatalf("shadow with legacy refs: err=%v want ErrBenchmarkEvidenceRequired", err)
+	}
+	if err := d.SetStrategyCandidateBenchmark(ctx, id1, json.RawMessage(`["`+run.RunKey+`"]`), "bench ref recorded"); err != nil {
 		t.Fatalf("record benchmark refs: %v", err)
 	}
 	for _, to := range []string{CandidateStatusShadow, CandidateStatusPromoted, CandidateStatusRolledBack} {
@@ -473,6 +482,7 @@ func TestComputeCapabilitySnapshot(t *testing.T) {
 func TestStrategyCandidateBenchmarkGate(t *testing.T) {
 	d := openScratchDB(t, "_rsi_candidate_gate_it")
 	ctx := context.Background()
+	_ = rsiTestArtifactRoot(t)
 	id, inserted, err := d.InsertStrategyCandidate(ctx, StrategyCandidate{
 		Title: "gate-candidate", Target: "planner-prompt", Hypothesis: "bench gate test", CreatedBy: "operator",
 	})
@@ -497,8 +507,9 @@ func TestStrategyCandidateBenchmarkGate(t *testing.T) {
 	if err != nil || len(rows) != 1 || rows[0].Status != CandidateStatusBenchmarked {
 		t.Fatalf("gate refusal must leave status benchmarked, got %+v err=%v", rows, err)
 	}
-	// Recording refs lets shadow proceed; promotion keeps the refs.
-	if err := d.SetStrategyCandidateBenchmark(ctx, id, json.RawMessage(`["bench-run-1","eval-report-7"]`), "two independent runs"); err != nil {
+	// Recording a verified run lets shadow proceed; promotion keeps the refs.
+	run := rsiRecordTestBenchmarkRun(t, d, id, "bench:gate-1")
+	if err := d.SetStrategyCandidateBenchmark(ctx, id, json.RawMessage(`["`+run.RunKey+`"]`), "fixture benchmark run"); err != nil {
 		t.Fatalf("set benchmark: %v", err)
 	}
 	if err := d.TransitionStrategyCandidate(ctx, id, CandidateStatusShadow, "operator", "bench recorded"); err != nil {
@@ -508,8 +519,8 @@ func TestStrategyCandidateBenchmarkGate(t *testing.T) {
 		t.Fatalf("promote after shadow: %v", err)
 	}
 	rows, _ = d.ListStrategyCandidates(ctx, "", 10)
-	if len(rows) != 1 || string(rows[0].BenchmarkRefs) != "[]" && !strings.Contains(string(rows[0].BenchmarkRefs), "bench-run-1") {
-		t.Fatalf("stored benchmark refs = %q", rows[0].BenchmarkRefs)
+	if len(rows) != 1 || !strings.Contains(string(rows[0].BenchmarkRefs), run.RunKey) || rows[0].BenchmarkEvidence == nil || !rows[0].BenchmarkEvidence.Verified {
+		t.Fatalf("stored benchmark refs/evidence = %q / %+v", rows[0].BenchmarkRefs, rows[0].BenchmarkEvidence)
 	}
 	// Promoted candidates are immutable for benchmark refs.
 	if err := d.SetStrategyCandidateBenchmark(ctx, id, json.RawMessage(`["late"]`), ""); err == nil {

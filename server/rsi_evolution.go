@@ -360,7 +360,7 @@ func (s *Server) rsiCandidateBenchmark(w http.ResponseWriter, r *http.Request) {
 		writeRSINoDB(w)
 		return
 	}
-	if err := pg.SetStrategyCandidateBenchmark(r.Context(), id, req.Refs, req.Notes); err != nil {
+	if err := pg.SetStrategyCandidateBenchmarkWithActor(r.Context(), id, req.Refs, req.Notes, rsiOperatorActor()); err != nil {
 		switch {
 		case errors.Is(err, db.ErrStrategyCandidateNotFound):
 			writeErr(w, http.StatusNotFound, err.Error())
@@ -392,7 +392,8 @@ func (s *Server) rsiCandidateTransition(w http.ResponseWriter, r *http.Request) 
 		writeRSINoDB(w)
 		return
 	}
-	if err := pg.TransitionStrategyCandidate(r.Context(), id, to, decidedBy, note); err != nil {
+	res, err := pg.TransitionStrategyCandidateWithResult(r.Context(), id, to, decidedBy, note)
+	if err != nil {
 		switch {
 		case errors.Is(err, db.ErrStrategyCandidateNotFound):
 			writeErr(w, http.StatusNotFound, err.Error())
@@ -404,5 +405,9 @@ func (s *Server) rsiCandidateTransition(w http.ResponseWriter, r *http.Request) 
 		}
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "status": to})
+	resp := map[string]any{"ok": true, "id": id, "status": res.Status}
+	if res.EvidenceSnapshot != nil {
+		resp["evidence_snapshot"] = res.EvidenceSnapshot
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

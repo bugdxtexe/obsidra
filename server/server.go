@@ -1198,6 +1198,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/rsi/candidates", s.rsiCandidateCreate)
 	mux.HandleFunc("POST /api/rsi/candidates/{id}/benchmark", s.rsiCandidateBenchmark)
 	mux.HandleFunc("POST /api/rsi/candidates/{id}/transition", s.rsiCandidateTransition)
+	mux.HandleFunc("POST /api/rsi/benchmarks", s.rsiBenchmarkCreate)
+	mux.HandleFunc("GET /api/rsi/benchmarks", s.rsiBenchmarkList)
+	mux.HandleFunc("GET /api/rsi/benchmarks/{run_key}", s.rsiBenchmarkGet)
+	mux.HandleFunc("POST /api/rsi/benchmarks/{run_key}/withdraw", s.rsiBenchmarkWithdraw)
+	mux.HandleFunc("GET /api/rsi/candidates/{id}/evidence", s.rsiCandidateEvidence)
 	mux.HandleFunc("GET /api/skills/{name}/usage", s.fsSkillUsage) // recent calls for a single skill
 	mux.HandleFunc("PUT /api/skills/{name}/meta", s.fsUpdateSkillMeta)
 	mux.HandleFunc("POST /api/skills/{name}/dirs", s.fsCreateDir)

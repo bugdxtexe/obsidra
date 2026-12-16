@@ -436,3 +436,9 @@ classifier/behavior model, unified risk taxonomy, continuous critic with
 overturn authority, retester downgrade, RSI UI/scheduling, and a **S2 follow-up**
 that validates `benchmark_refs` against actual evaluator/bench report artifacts
 (today the gate checks presence, not the content of those refs).
+
+#### Implementation wave 3 — feature `001-rsi-remaining-backlog` (in progress)
+
+- **Foundation v62 (commit `6fbb215`)**: append-only `rsi_audit_log` + `AppendRSIAudit`/`ListRSIAudit`; shared mode resolution (`rsi_dreamer_mode` / `OBSIDRA_DREAMER`, `rsi_critic_mode` / `OBSIDRA_CRITIC`, `rsi_automation_paused`); fixture suite scaffolding. Schema v62.
+- **Slice 1 / US1 verified benchmark evidence (v63, this wave)**: immutable `rsi_benchmark_runs` registry with artifact containment + digests; strict `benchmark_refs` resolution/verification at shadow/promotion with immutable `rsi_candidate_evidence_snapshots`; referenced-run withdrawal/content protection triggers; legacy refs flagged `legacy_unverified`; operator endpoints + audit. See `docs/rsi-benchmark.md` and `specs/001-rsi-remaining-backlog/`.
+- Remaining slices in this wave (tracked in `specs/001-rsi-remaining-backlog/tasks.md`): US2 shadow evaluation/rollback (v64), US3 memory/Dreamer (v65), US4 experiments/budgets (v66), US5 lesson/skill feedback (v67), US6 edge/risk/critic/cold review (v68), US7 Evolution Center/ops (v69), then Polish/security review/CI.
