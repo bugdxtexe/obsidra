@@ -222,6 +222,7 @@ func TestEvaluateSubmissionReadinessCalibratedFromRealFindings(t *testing.T) {
 
 func TestSetFindingTriageAndReadinessToolEndToEndLivePG(t *testing.T) {
 	s, f, _ := trafficEvidenceServer(t)
+	stubColdReviewAccept(t)
 	ctx := context.Background()
 
 	// Prepare verified report on finding f.

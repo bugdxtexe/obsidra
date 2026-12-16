@@ -69,6 +69,7 @@ func TestTriagerSeededAndReporterTriggerDisabled(t *testing.T) {
 
 func TestSetFindingTriageRequiresReportForAccepted(t *testing.T) {
 	s, f, _ := trafficEvidenceServer(t)
+	stubColdReviewAccept(t)
 	ctx := context.Background()
 	tool := s.toolSetFindingTriage()
 	// The shared fixture seeds severity "low", but the submission-readiness gate

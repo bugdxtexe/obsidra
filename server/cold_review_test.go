@@ -220,9 +220,9 @@ func TestColdReviewVetoMessage(t *testing.T) {
 	if msg := coldReviewVetoMessage(base, &db.DBFinding{ID: 1}); msg != "" {
 		t.Fatalf("accept+accept+stable vetoed: %q", msg)
 	}
-	// A transient/partial review fails open.
-	if msg := coldReviewVetoMessage(ColdReviewOutcome{Validator: base.Validator}, &db.DBFinding{ID: 1}); msg != "" {
-		t.Fatalf("partial outcome must fail open: %q", msg)
+	// A partial review is incomplete and fails closed.
+	if msg := coldReviewVetoMessage(ColdReviewOutcome{Validator: base.Validator}, &db.DBFinding{ID: 1}); !strings.Contains(msg, "cold review veto") || !strings.Contains(msg, "missing component owner") {
+		t.Fatalf("partial outcome must fail closed naming missing roles: %q", msg)
 	}
 	ownerReject := base
 	ownerReject.Owner = &db.FindingColdReview{Verdict: "intended_behavior", Confidence: "high", Summary: "public decoy only",
@@ -497,8 +497,8 @@ func TestColdReviewTransportFailureDoesNotEraseOtherRoleVeto(t *testing.T) {
 	if msg := coldReviewVetoMessage(ColdReviewOutcome{
 		Validator: nil,
 		Owner:     &db.FindingColdReview{Verdict: "accept", Summary: "ok"},
-	}, f); msg != "" {
-		t.Fatalf("transport-only missing validator should fail open when no other role vetoes: %q", msg)
+	}, f); !strings.Contains(msg, "cold review veto") || !strings.Contains(msg, "missing independent validator") {
+		t.Fatalf("transport-only missing validator must fail closed: %q", msg)
 	}
 	if msg := coldReviewVetoMessage(ColdReviewOutcome{
 		Validator:   &db.FindingColdReview{Verdict: "accept", Summary: "ok"},
@@ -624,5 +624,34 @@ func TestColdReviewLegacyRowsWithoutPacketHashRerun(t *testing.T) {
 	}
 	if veto := s.coldReviewAcceptVeto(ctx, f); veto != "" || calls != 1 {
 		t.Fatalf("legacy cache rows must be ignored and re-run: veto=%q calls=%d", veto, calls)
+	}
+}
+
+// Provider/transport errors and partial outcomes must refuse acceptance
+// (fail-closed) rather than letting a finding through without independent review.
+func TestColdReviewUnavailableRefusesAcceptance(t *testing.T) {
+	s, _, f, _ := coldReviewFixture(t)
+	oldHook := coldReviewRunHook
+	t.Cleanup(func() { coldReviewRunHook = oldHook })
+
+	coldReviewRunHook = func(context.Context, *Server, int64) (ColdReviewOutcome, error) {
+		return ColdReviewOutcome{}, fmt.Errorf("provider timeout")
+	}
+	veto := s.coldReviewAcceptVeto(context.Background(), f)
+	if !strings.Contains(veto, "cold review veto") || !strings.Contains(veto, "unavailable") {
+		t.Fatalf("provider error must refuse acceptance, got veto=%q", veto)
+	}
+
+	coldReviewRunHook = func(_ context.Context, _ *Server, findingID int64) (ColdReviewOutcome, error) {
+		return ColdReviewOutcome{
+			FindingID:   findingID,
+			Validator:   &db.FindingColdReview{Verdict: "accept", Summary: "ok"},
+			Owner:       nil,
+			CleanReplay: &db.FindingColdReview{Verdict: "replay_stable", Summary: "ok"},
+		}, nil
+	}
+	veto = s.coldReviewAcceptVeto(context.Background(), f)
+	if !strings.Contains(veto, "missing component owner") {
+		t.Fatalf("partial outcome must refuse acceptance, got veto=%q", veto)
 	}
 }

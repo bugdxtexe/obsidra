@@ -73,6 +73,7 @@ func hintByDedupKey(t *testing.T, pg *db.DB, expID int64, dedup string) (map[str
 // finding node as prove_goal evidence_id. Without this, accepted findings sat
 // deliverable while the planner was only ever woken on needs_evidence.
 func TestAcceptedTriageNotifiesPlannerWithDedupedHint(t *testing.T) {
+	stubColdReviewAccept(t)
 	s, f, _ := trafficEvidenceServer(t)
 	ctx := context.Background()
 	pg := s.m.pg
@@ -93,6 +94,11 @@ func TestAcceptedTriageNotifiesPlannerWithDedupedHint(t *testing.T) {
 	if task == nil {
 		t.Fatal("fixture task not resolvable")
 	}
+	// The fixture's server was created with this non-terminal task in the
+	// manager, so New() auto-started planner loops that can consume the notify
+	// token before this test reads it. Stop the task's loops so the wake-up
+	// asserted below is observed deterministically.
+	s.engine.StopTask(fmt.Sprint(*finding.TaskID))
 	drainTaskNotify(task)
 	expID := findingExplorationID(t, pg, f.FindingID)
 	dedup := fmt.Sprintf("triage_accepted|f%d|ev%d", f.FindingID, finding.EvidenceVersion)

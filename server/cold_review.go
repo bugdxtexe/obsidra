@@ -456,17 +456,18 @@ func evidenceVersionOf(raw any) int64 {
 // coldReviewAcceptVeto is the read-only cold-reader gate before an accepted
 // triage verdict. It reuses the cached verdict for the current evidence
 // version, otherwise runs the isolated validator + component-owner + clean
-// replay. Fail-open only when the model lane is unavailable or transiently
-// errors (the deterministic evidence gates still apply); a completed review
-// with any non-accept verdict is a hard veto.
+// replay. Fail-closed: if the review cannot be read or run (provider/transport
+// outage, missing LLM profile, storage error) or any required role is missing,
+// acceptance is refused and the triager must retry or use needs_evidence. A
+// completed review with any non-accept verdict is also a hard veto.
 func (s *Server) coldReviewAcceptVeto(ctx context.Context, f *db.DBFinding) string {
 	if s == nil || s.m == nil || s.m.pg == nil || f == nil {
-		return ""
+		return "cold review veto: acceptance refused; cold review storage is unavailable"
 	}
 	out, cached, err := s.coldReviewForVersion(ctx, f)
 	if err != nil {
-		log.Printf("[cold-review] finding %d cache lookup failed (fail-open): %v", f.ID, err)
-		return ""
+		log.Printf("[cold-review] finding %d cache lookup failed (fail-closed): %v", f.ID, err)
+		return "cold review veto: acceptance refused; cold review state could not be read (storage error)"
 	}
 	if !cached {
 		if coldReviewRunHook != nil {
@@ -475,20 +476,28 @@ func (s *Server) coldReviewAcceptVeto(ctx context.Context, f *db.DBFinding) stri
 			out, err = s.RunColdReview(ctx, f.ID)
 		}
 		if err != nil {
-			log.Printf("[cold-review] finding %d review unavailable before accept (fail-open): %v", f.ID, err)
-			return ""
+			log.Printf("[cold-review] finding %d review unavailable before accept (fail-closed): %v", f.ID, err)
+			return "cold review veto: acceptance refused; independent review lane unavailable (provider/transport error). Do not mark accepted: retry when review completes; needs_evidence is the valid interim outcome"
 		}
 	}
 	return coldReviewVetoMessage(out, f)
 }
 
-// coldReviewVetoMessage turns a completed cold outcome into a triager-facing
-// veto, or "" when no available role returned a non-accept verdict. Missing
-// roles (genuine provider/transport errors) do not erase a non-accept verdict
-// from an available role: validator, owner, and clean replay are each checked
-// independently. Only when there is no non-accept reason at all does the gate
-// fail open for a transient provider outage.
+// coldReviewVetoMessage turns a cold outcome into a triager-facing veto.
+// Acceptance requires all three roles (independent validator, component owner,
+// clean replay) and no non-accept verdict; a missing role is itself a veto
+// (fail-closed), and any non-accept verdict is a hard veto.
 func coldReviewVetoMessage(out ColdReviewOutcome, f *db.DBFinding) string {
+	var missing []string
+	if out.Validator == nil {
+		missing = append(missing, "independent validator")
+	}
+	if out.Owner == nil {
+		missing = append(missing, "component owner")
+	}
+	if out.CleanReplay == nil {
+		missing = append(missing, "clean replay")
+	}
 	var reasons []string
 	if out.Validator != nil && out.Validator.Verdict != "accept" {
 		msg := fmt.Sprintf("independent validator verdict=%q confidence=%q: %s", out.Validator.Verdict, out.Validator.Confidence, out.Validator.Summary)
@@ -510,10 +519,19 @@ func coldReviewVetoMessage(out ColdReviewOutcome, f *db.DBFinding) string {
 	if out.CleanReplay != nil && out.CleanReplay.Verdict == "not_reproduced" {
 		reasons = append(reasons, fmt.Sprintf("clean replay verdict=%q: %s", out.CleanReplay.Verdict, out.CleanReplay.Summary))
 	}
-	if len(reasons) == 0 {
+	if len(reasons) == 0 && len(missing) == 0 {
 		return ""
 	}
-	return "cold review veto: acceptance refused; " + strings.Join(reasons, "; ") +
+	var parts []string
+	if len(missing) > 0 {
+		parts = append(parts, "missing "+strings.Join(missing, ", ")+" verdict(s); cold review did not complete")
+	}
+	parts = append(parts, reasons...)
+	if len(missing) > 0 && len(reasons) == 0 {
+		return "cold review veto: acceptance refused; " + strings.Join(parts, "; ") +
+			". Do not mark accepted: retry when the independent review lane is available (needs_evidence is the valid interim outcome)."
+	}
+	return "cold review veto: acceptance refused; " + strings.Join(parts, "; ") +
 		". Do not mark accepted: fix the evidence/classification and call set_finding_triage again (needs_evidence or duplicate with duplicate_of are the valid outcomes)."
 }
 

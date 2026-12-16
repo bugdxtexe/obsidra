@@ -10,6 +10,7 @@ import (
 
 func TestAcceptedFindingBecomesEscalationCandidate(t *testing.T) {
 	s, f, _ := trafficEvidenceServer(t)
+	stubColdReviewAccept(t)
 	ctx := context.Background()
 	if _, err := s.m.pg.SetFindingReportByNodeID(f.NodeID, "# report"); err != nil {
 		t.Fatal(err)

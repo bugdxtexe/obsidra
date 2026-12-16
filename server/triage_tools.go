@@ -143,10 +143,11 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 					return actool.Errorf(fmt.Sprintf("accepted requires verified evidence (POE L3+ and verbatim proof quotes, or a passing host-executed artifact receipt); current verification=%q poe=%d note=%s. For a finding whose proof is a file, not HTTP traffic (APK/IPA/binary/offline crypto), call record_artifact_receipt(artifact_url inside scope, command reading $ARTIFACT_FILE, expected output) and accept once it verifies.", vs, poe, note)), nil
 				}
 				// Isolated cold readers: writer != independent validator !=
-				// component owner. A completed review with any non-accept
-				// verdict vetoes acceptance; provider unavailability or a
-				// transient call failure fails open (deterministic evidence
-				// gates above still apply). Cached per evidence_version.
+				// component owner. Acceptance requires a completed review with
+				// all roles accepting; any non-accept verdict vetoes, and
+				// provider unavailability / transient call failures fail closed
+				// (acceptance is refused, not waved through). Cached per
+				// evidence_version.
 				if veto := s.coldReviewAcceptVeto(ctx, f); veto != "" {
 					return actool.Errorf(veto), nil
 				}
