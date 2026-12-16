@@ -900,6 +900,12 @@ func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
 	if n != 1 {
 		return 0, ErrFindingTransitionConflict
 	}
+	// Loop-B lesson extraction is part of the disposition: it must commit or
+	// roll back with the status change, never leaving a confirmed finding with
+	// stale lessons.
+	if err := syncLessonsForFindingTx(context.Background(), tx, id); err != nil {
+		return 0, err
+	}
 	if err := appendFindingEventTx(context.Background(), tx, FindingEvent{
 		FindingID: id, Kind: "status_change", Actor: "system",
 		FromStatus: current, ToStatus: status,

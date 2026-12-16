@@ -1,0 +1,166 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"testing"
+)
+
+// lessonTriggerFixture seeds a task with one confirmable finding. Confirming a
+// finding requires verification_status=verified and a non-empty report.
+func lessonTriggerFixture(t *testing.T, suffix string) (*DB, *Task, int64) {
+	t.Helper()
+	d := openScratchDB(t, suffix)
+	task, err := d.CreateTask("lesson-trigger", "Test https://api.example.com/api", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fid, err := d.AddFinding(task.ID, 0, "idor", "lesson trigger finding", "high", "cross-tenant read", "evidence", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE findings SET verification_status='verified', report='proof' WHERE id=$1`, fid); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM conversations WHERE id IN (SELECT conversation_id FROM finding_retests WHERE finding_id=$1)`, fid)
+		_, _ = d.DeleteFinding(fid)
+		_, _ = d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID)
+	})
+	return d, task, fid
+}
+
+func liveLessonCount(t *testing.T, d *DB, kind, sourceKind string, sourceID int64) int {
+	t.Helper()
+	var n int
+	err := d.QueryRow(`
+SELECT count(*) FROM rsi_lessons l
+JOIN rsi_lesson_evidence e ON e.lesson_id=l.id
+WHERE e.source_kind=$1 AND e.source_id=$2 AND e.withdrawn_at IS NULL AND l.kind=$3`,
+		sourceKind, sourceID, kind).Scan(&n)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return n
+}
+
+// A finding status transition must commit lesson extraction in the same
+// transaction: the Loop-B sync helpers existed with no callers, so confirmed
+// findings never produced reusable lessons.
+func TestFindingStatusChangeExtractsLesson(t *testing.T) {
+	d, _, fid := lessonTriggerFixture(t, "_lessons_trig_finding")
+	ctx := context.Background()
+	if n := liveLessonCount(t, d, "positive", "finding", fid); n != 0 {
+		t.Fatalf("precondition: finding already has %d positive lessons", n)
+	}
+
+	if _, _, _, err := d.SetFindingStatusWithNotify(ctx, fid, "confirmed"); err != nil {
+		t.Fatalf("confirm finding: %v", err)
+	}
+	if n := liveLessonCount(t, d, "positive", "finding", fid); n != 1 {
+		t.Fatalf("confirmed status must create exactly 1 positive lesson for the finding, got %d", n)
+	}
+
+	// Idempotent replay: same status is not a transition, no duplicate lesson.
+	if _, _, _, err := d.SetFindingStatusWithNotify(ctx, fid, "confirmed"); err != nil {
+		t.Fatalf("repeat confirm: %v", err)
+	}
+	if n := liveLessonCount(t, d, "positive", "finding", fid); n != 1 {
+		t.Fatalf("repeat confirm must not duplicate the lesson, got %d", n)
+	}
+
+	// Reversal withdraws the positive evidence and records a negative lesson.
+	if _, _, _, err := d.SetFindingStatusWithNotify(ctx, fid, "false_positive"); err != nil {
+		t.Fatalf("mark false_positive: %v", err)
+	}
+	if n := liveLessonCount(t, d, "positive", "finding", fid); n != 0 {
+		t.Fatalf("false_positive disposition must withdraw positive evidence, still %d live", n)
+	}
+	if n := liveLessonCount(t, d, "negative", "finding", fid); n != 1 {
+		t.Fatalf("false_positive disposition must create 1 negative lesson, got %d", n)
+	}
+}
+
+// Completing a retest verdict must update the finding status and lessons in one
+// transaction: "fixed" moves status to fixed and leaves a caution lesson on the
+// retest evidence row.
+func TestFinishRetestFixedExtractsCautionAndStatus(t *testing.T) {
+	d, _, fid := lessonTriggerFixture(t, "_lessons_trig_retest")
+	ctx := context.Background()
+	if _, _, _, err := d.SetFindingStatusWithNotify(ctx, fid, "confirmed"); err != nil {
+		t.Fatalf("confirm finding: %v", err)
+	}
+
+	r, c, created, err := d.CreateFindingRetest(ctx, fid, "fix check")
+	if err != nil || !created || c == nil {
+		t.Fatalf("create retest: %v created=%v", err, created)
+	}
+	if ok, err := d.StartFindingRetest(ctx, r.ID); err != nil || !ok {
+		t.Fatalf("start retest: %v ok=%v", err, ok)
+	}
+	if err := d.RecordFindingRetestResult(ctx, *r.ConversationID, "fixed", "fix verified", "original trigger no longer fires"); err != nil {
+		t.Fatalf("record retest result: %v", err)
+	}
+	if err := d.FinishFindingRetest(r.ID, "completed", ""); err != nil {
+		t.Fatalf("finish retest: %v", err)
+	}
+
+	var status string
+	if err := d.QueryRow(`SELECT status FROM findings WHERE id=$1`, fid).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != FindingFixed {
+		t.Fatalf("completed fixed retest must set finding status=%q, got %q", FindingFixed, status)
+	}
+	if n := liveLessonCount(t, d, "caution", "retest", r.ID); n != 1 {
+		t.Fatalf("completed fixed retest must create 1 caution lesson on retest evidence, got %d", n)
+	}
+}
+
+// Extraction failure inside the transaction rolls the status/retest change
+// back: the status must never land while the lesson update is missing.
+func TestLessonTriggerRollsBackWithStatus(t *testing.T) {
+	d, _, fid := lessonTriggerFixture(t, "_lessons_trig_rollback")
+	ctx := context.Background()
+
+	var before string
+	if err := d.QueryRow(`SELECT status FROM findings WHERE id=$1`, fid).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	orig := lessonSyncTxTestHook
+	t.Cleanup(func() { lessonSyncTxTestHook = orig })
+	lessonSyncTxTestHook = func(ctx context.Context, tx *sql.Tx, taskID int64) error {
+		return errors.New("boom")
+	}
+
+	if _, _, _, err := d.SetFindingStatusWithNotify(ctx, fid, "confirmed"); err == nil {
+		t.Fatal("SetFindingStatusWithNotify must fail when lesson extraction fails")
+	}
+	if got := findingStatus(t, d, fid); got != before {
+		t.Fatalf("failed extraction must roll back the status change: got %q want %q", got, before)
+	}
+	if _, err := d.SetFindingStatus(fid, "confirmed"); err == nil {
+		t.Fatal("SetFindingStatus must fail when lesson extraction fails")
+	}
+	if got := findingStatus(t, d, fid); got != before {
+		t.Fatalf("low-level setter must roll back status on extraction failure: got %q want %q", got, before)
+	}
+	// Nothing was committed for this task.
+	var n int
+	if err := d.QueryRow(`SELECT count(*) FROM rsi_lessons l JOIN rsi_lesson_evidence e ON e.lesson_id=l.id WHERE e.source_kind='finding' AND e.source_id=$1`, fid).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Fatalf("rolled-back transition must leave no lesson evidence, got %d", n)
+	}
+}
+
+func findingStatus(t *testing.T, d *DB, fid int64) string {
+	t.Helper()
+	var s string
+	if err := d.QueryRow(`SELECT status FROM findings WHERE id=$1`, fid).Scan(&s); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}

@@ -542,6 +542,11 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).
 	if _, err := tx.ExecContext(ctx, `UPDATE findings SET status=$2 WHERE id=$1`, id, status); err != nil {
 		return from, true, false, false, err
 	}
+	// Loop-B lesson extraction shares the transaction with the status change:
+	// a failure rolls the disposition back rather than leaving stale lessons.
+	if err := syncLessonsForFindingTx(ctx, tx, id); err != nil {
+		return from, true, false, false, fmt.Errorf("finding lesson sync: %w", err)
+	}
 	// The status_change event is the audit trail for this transition: it must
 	// commit with the status it describes. Returning the error rolls the whole
 	// transaction back — a refused transition is honest; a status change with

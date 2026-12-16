@@ -252,6 +252,14 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 			return err
 		}
 	}
+	// Any completed verdict is an outcome for Loop-B lessons (fixed/reproduced
+	// positives, fixed/inconclusive cautions); sync before commit so the retest
+	// outcome and its lessons land together.
+	if finalStatus == "completed" {
+		if err := syncLessonsForFindingTx(context.Background(), tx, findingID); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
