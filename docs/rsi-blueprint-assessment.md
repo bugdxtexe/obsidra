@@ -400,12 +400,15 @@ is fixed in `0d79a05`.
 | Remaining delete sweep | `e5a4953` | `CancelIntent`, `DeleteTaskCascadePrepared`, `CompleteTaskArchivePrepared` withdraw evidence before deleting findings |
 | Loop B retrieval + mode | `a088be8` | contextual relevance, conflict suppression, usage-feedback read-back, recency tie-breaks; `rsi_lessons_mode` DB setting (env still wins). Live: 35 legacy Dreamer meta lessons retired/withdrawn; mode set to `inject` |
 | P0.4 capability proof gate | `1a6bf77` | auto-mint of verified capabilities now requires a deliverable finding carrying proof refs (traffic snapshots / artifact receipts); facts and unreferenced findings mint nothing |
+| Deadlock fix | `13987b0` | consistent lock order (findings → rsi_lessons ids → rsi_lesson_evidence) in all lesson-mutation paths; fixed CI deadlock in BrowserLeaseArchiveRoundTrip |
 | Cold review fail-closed (G9) | `2ac4b80` | unreadable/unavailable review or any missing required role vetoes acceptance instead of failing open; tests stubbed where acceptance mechanics are under test |
 | S2 benchmark gate | `1ee3c41` | `POST /api/rsi/candidates/{id}/benchmark`; shadow/promotion require recorded benchmark refs (`ErrBenchmarkEvidenceRequired` → 400); promoted rows immutable for refs |
 
-**Live deployment + verification (2026-12-16 evening):** panel `74be604`
-(sha `ae081264129f7abb`), schema 61 unchanged, CI run `49797454334` fully
-green. Live actions/evidence:
+**Live deployment + verification (2026-12-16 evening):** panel `13987b0`
+(sha `cf70560a149bf428`; upgrade from `74be604` adds the `db/lessons.go`
+lock-order fix), schema 61 unchanged, CI run `49800943463` fully green
+(previous run `49799075719` failed only on the CI cross-package deadlock fixed
+by `13987b0`). Live actions/evidence:
 - 35 legacy Dreamer meta lessons ("task records are incomplete…") retired with
   evidence withdrawn (`lessons_active=0`, `lessons_retired=35`);
   `rsi_lessons_mode=inject` set; `GET /api/tasks/85/lessons` → `mode: inject`.
