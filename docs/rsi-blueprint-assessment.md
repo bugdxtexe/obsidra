@@ -403,6 +403,27 @@ is fixed in `0d79a05`.
 | Cold review fail-closed (G9) | `2ac4b80` | unreadable/unavailable review or any missing required role vetoes acceptance instead of failing open; tests stubbed where acceptance mechanics are under test |
 | S2 benchmark gate | `1ee3c41` | `POST /api/rsi/candidates/{id}/benchmark`; shadow/promotion require recorded benchmark refs (`ErrBenchmarkEvidenceRequired` → 400); promoted rows immutable for refs |
 
+**Live deployment + verification (2026-12-16 evening):** panel `74be604`
+(sha `ae081264129f7abb`), schema 61 unchanged, CI run `49797454334` fully
+green. Live actions/evidence:
+- 35 legacy Dreamer meta lessons ("task records are incomplete…") retired with
+  evidence withdrawn (`lessons_active=0`, `lessons_retired=35`);
+  `rsi_lessons_mode=inject` set; `GET /api/tasks/85/lessons` → `mode: inject`.
+- Temporary lessons inserted for task 85 verified Loop-B retrieval live:
+  task-text-relevant `coupang` negative lesson selected (support 3), its
+  positive same-cue conflict suppressed; `android` lesson matched task text;
+  unrelated high-support `xss` lesson excluded; temp lessons deleted
+  afterwards (`lessons_active=0`).
+- S2 benchmark gate exercised live on candidate #3:
+  `proposed→benchmarked`; `benchmarked→shadow` without refs → HTTP 400
+  `benchmark evidence required`; empty refs → HTTP 400; POST benchmark with
+  two refs → 200; `shadow→promoted→rolled_back` → 200/200; row stored refs and
+  notes; smoke candidate deleted (`candidates_left=0`).
+- Cold-review fail-closed and capability proof gate are verified by unit
+  suites (`cold_review_test.go`, `capability_evidence_gate_test.go`,
+  `capability_auto_test.go`); no live acceptance was attempted because it would
+  mutate production findings.
+
 Remaining after this wave: **S3** shadow strategy evaluation (versioned
 prompt/skill artifacts, offline comparison, rollback automation), **S4** memory
 correctness (fact supersession/expiry, Dreamer inferred-write/supersedes edges,
