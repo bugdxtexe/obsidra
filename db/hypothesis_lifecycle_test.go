@@ -145,3 +145,131 @@ func TestCanonicalSurfaceScansTestedClasses(t *testing.T) {
 		}
 	}
 }
+
+// finding_filed means the hypothesis was proven and accepted as a finding:
+// closing with that cause must land "confirmed", not "refuted", so the
+// validation funnel and calibration can count outcomes honestly.
+func TestFindingFiledHypothesisClosesConfirmed(t *testing.T) {
+	d := openScratchDB(t, "_hyp_confirmed_it")
+	task, err := d.CreateTask("confirmed", "Test https://api.example.com/api", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID) }()
+	ctx := context.Background()
+
+	if got := CloseStateForCause("finding_filed"); got != "confirmed" {
+		t.Fatalf("CloseStateForCause(finding_filed) = %q, want confirmed", got)
+	}
+	for _, cause := range []string{"waf_filtered", "auth_expired", "rate_limited", "tool_error", "budget_exhausted"} {
+		if got := CloseStateForCause(cause); got != "blocked" {
+			t.Fatalf("CloseStateForCause(%q) = %q, want blocked", cause, got)
+		}
+	}
+	if got := CloseStateForCause("clean_negative"); got != "refuted" {
+		t.Fatalf("CloseStateForCause(clean_negative) = %q, want refuted", got)
+	}
+
+	routeID, err := d.IngestCanonicalEndpoint(ctx, task.ID, nil,
+		"https://api.example.com/api/v3/145681539/products", "GET", "test", []map[string]any{{"name": "id", "location": "query"}})
+	if err != nil || routeID == 0 {
+		t.Fatalf("ingest route: %v (id=%d)", err, routeID)
+	}
+	hypID, err := d.ProposeHypothesis(ctx, Hypothesis{
+		TaskID: task.ID, ExplorationID: task.ExplorationID,
+		VulnClass: "idor", ClaimSummary: "products id is cross-tenant readable", RouteID: &routeID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed, err := d.CloseHypothesis(ctx, hypID, "", "proof accepted as finding #91", "finding_filed")
+	if err != nil {
+		t.Fatalf("closing with finding_filed: %v", err)
+	}
+	if closed.State != "confirmed" || closed.TerminalCause != "finding_filed" || closed.CloseReason == "" {
+		t.Fatalf("expected confirmed with finding_filed cause and reason, got %+v", closed)
+	}
+	// A confirmed hypothesis is terminal: it cannot be reopened (reopen only
+	// accepts refuted/blocked).
+	if _, err := d.ReopenHypothesis(ctx, hypID, "new exchange", "recheck"); err == nil {
+		t.Fatal("reopening a confirmed hypothesis must fail")
+	}
+}
+
+// A caller cannot smuggle an outcome that contradicts its terminal cause.
+func TestCloseHypothesisRejectsCauseStateMismatch(t *testing.T) {
+	d := openScratchDB(t, "_hyp_mismatch_it")
+	task, err := d.CreateTask("mismatch", "Test https://api.example.com/api", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID) }()
+	ctx := context.Background()
+
+	routeID, err := d.IngestCanonicalEndpoint(ctx, task.ID, nil,
+		"https://api.example.com/api/v3/145681539/products", "GET", "test", []map[string]any{{"name": "id", "location": "query"}})
+	if err != nil || routeID == 0 {
+		t.Fatalf("ingest route: %v (id=%d)", err, routeID)
+	}
+	hypID, err := d.ProposeHypothesis(ctx, Hypothesis{
+		TaskID: task.ID, ExplorationID: task.ExplorationID,
+		VulnClass: "idor", ClaimSummary: "products id is cross-tenant readable", RouteID: &routeID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CloseHypothesis(ctx, hypID, "refuted", "mislabeled", "finding_filed"); err == nil {
+		t.Fatal("refuted state with finding_filed cause must be rejected")
+	}
+	if _, err := d.CloseHypothesis(ctx, hypID, "confirmed", "wrong cause", "clean_negative"); err == nil {
+		t.Fatal("confirmed state with clean_negative cause must be rejected")
+	}
+	h, err := d.GetHypothesis(ctx, hypID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.State != "proposed" {
+		t.Fatalf("rejected closes must leave the hypothesis proposed, got %q", h.State)
+	}
+}
+
+// Reopen must clear terminal_cause: a proposed row carrying a stale cause
+// pollutes outcome/funnel aggregations (15 such rows existed live on 2026-12-16).
+func TestReopenClearsTerminalCause(t *testing.T) {
+	d := openScratchDB(t, "_hyp_reopen_it")
+	task, err := d.CreateTask("reopen", "Test https://api.example.com/api", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID) }()
+	ctx := context.Background()
+
+	routeID, err := d.IngestCanonicalEndpoint(ctx, task.ID, nil,
+		"https://api.example.com/api/v3/145681539/products", "GET", "test", []map[string]any{{"name": "id", "location": "query"}})
+	if err != nil || routeID == 0 {
+		t.Fatalf("ingest route: %v (id=%d)", err, routeID)
+	}
+	hypID, err := d.ProposeHypothesis(ctx, Hypothesis{
+		TaskID: task.ID, ExplorationID: task.ExplorationID,
+		VulnClass: "idor", ClaimSummary: "products id is cross-tenant readable", RouteID: &routeID,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.CloseHypothesis(ctx, hypID, "refuted", "ownership enforced", "clean_negative"); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := d.ReopenHypothesis(ctx, hypID, "exchange 9911 shows cross-tenant 200", "earlier probes missed the tenant header")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.State != "proposed" || reopened.TerminalCause != "" {
+		t.Fatalf("reopen must clear terminal_cause, got state=%q cause=%q", reopened.State, reopened.TerminalCause)
+	}
+	if reopened.CloseReason == "" {
+		t.Fatal("reopen should keep close_reason as history")
+	}
+	if reopened.NewEvidence == "" || reopened.ReopenReason == "" {
+		t.Fatalf("reopen provenance missing: %+v", reopened)
+	}
+}

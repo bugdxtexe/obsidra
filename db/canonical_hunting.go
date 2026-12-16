@@ -646,6 +646,12 @@ var blockingTerminalCauses = map[string]bool{
 	"tool_error": true, "budget_exhausted": true,
 }
 
+// confirmedTerminalCauses classify a closed hypothesis as proven. finding_filed
+// means the hypothesis was accepted as a finding, not merely disproven.
+var confirmedTerminalCauses = map[string]bool{
+	"finding_filed": true,
+}
+
 // validTerminalCauses mirrors the hypotheses.terminal_cause CHECK constraint.
 var validTerminalCauses = map[string]bool{
 	"": true, "clean_negative": true, "waf_filtered": true, "auth_expired": true,
@@ -653,16 +659,21 @@ var validTerminalCauses = map[string]bool{
 }
 
 // CloseStateForCause maps a terminal cause to the terminal state: a blocking
-// cause means the direction was never really tested, so it is blocked, not refuted.
+// cause means the direction was never really tested, so it is blocked, not
+// refuted; finding_filed means the hypothesis was proven and accepted as a
+// finding, so it is confirmed.
 func CloseStateForCause(cause string) string {
+	if confirmedTerminalCauses[cause] {
+		return "confirmed"
+	}
 	if blockingTerminalCauses[cause] {
 		return "blocked"
 	}
 	return "refuted"
 }
 
-// CloseHypothesis moves a hypothesis to a terminal state (refuted|blocked) with a
-// free-text close_reason, and marks its canonical coordinates tested for the
+// CloseHypothesis moves a hypothesis to a terminal state (confirmed|refuted|blocked)
+// with a free-text close_reason, and marks its canonical coordinates tested for the
 // hypothesis's class so the canonical backlog stops offering the dead direction:
 // the first line of defense is that no variant intent is ever dispatched.
 func (d *DB) CloseHypothesis(ctx context.Context, id int64, state, closeReason, terminalCause string) (Hypothesis, error) {
@@ -673,8 +684,8 @@ func (d *DB) CloseHypothesis(ctx context.Context, id int64, state, closeReason, 
 	if state == "" {
 		state = CloseStateForCause(terminalCause)
 	}
-	if state != "refuted" && state != "blocked" {
-		return Hypothesis{}, fmt.Errorf("close state must be refuted or blocked, got %q", state)
+	if state != "confirmed" && state != "refuted" && state != "blocked" {
+		return Hypothesis{}, fmt.Errorf("close state must be confirmed, refuted or blocked, got %q", state)
 	}
 	closeReason = strings.TrimSpace(closeReason)
 	if closeReason == "" {
@@ -684,9 +695,14 @@ func (d *DB) CloseHypothesis(ctx context.Context, id int64, state, closeReason, 
 	if !validTerminalCauses[terminalCause] {
 		return Hypothesis{}, fmt.Errorf("unknown terminal_cause %q", terminalCause)
 	}
+	if terminalCause != "" {
+		if want := CloseStateForCause(terminalCause); want != state {
+			return Hypothesis{}, fmt.Errorf("close state %q does not match terminal cause %q (expected %q)", state, terminalCause, want)
+		}
+	}
 	res, err := d.ExecContext(ctx, `
 UPDATE hypotheses SET state=$2, close_reason=$3, terminal_cause=$4
-WHERE id=$1 AND state NOT IN ('refuted','blocked')`, id, state, utf8Clean(closeReason), utf8Clean(terminalCause))
+WHERE id=$1 AND state NOT IN ('refuted','blocked','confirmed')`, id, state, utf8Clean(closeReason), utf8Clean(terminalCause))
 	if err != nil {
 		return Hypothesis{}, err
 	}
@@ -716,7 +732,7 @@ func (d *DB) ReopenHypothesis(ctx context.Context, id int64, newEvidence, reopen
 		return Hypothesis{}, fmt.Errorf("reopening a closed hypothesis requires both new_evidence and reopen_reason")
 	}
 	res, err := d.ExecContext(ctx, `
-UPDATE hypotheses SET state='proposed', new_evidence=$2, reopen_reason=$3
+UPDATE hypotheses SET state='proposed', terminal_cause='', new_evidence=$2, reopen_reason=$3
 WHERE id=$1 AND state IN ('refuted','blocked')`, id, utf8Clean(newEvidence), utf8Clean(reopenReason))
 	if err != nil {
 		return Hypothesis{}, err
