@@ -80,3 +80,9 @@ Status: **Slice 7 (US7) implemented (backend + minimal console)** — schema v69
 #### Read-only panels (round 7)
 
 The console also renders advisory read-only panels: risk-tier counts, capability history with `findings_by_risk_tier`, candidate registry, shadow evaluations, strategy targets, rollbacks, blindspots, lessons and skill effectiveness. Each panel degrades independently (partial data shows an "unavailable" note; empty states are explicit); no panel alters scope/egress or proof gates.
+
+### Alert evaluation and channel delivery (T116 closure)
+
+- `EvaluateAlertRules` now tracks per-rule source progress via the monotonic `source_id` stored in each event context (allowlisted): each source fires at most once even across restarts/resolves; all new sources for a rule/kind in one tick coalesce into a single burst event (`count`, highest `source_id`), and rule cooldown suppresses new bursts until elapsed.
+- A server delivery worker (`server/rsi_alert_delivery.go`, 30s tick) drains pending `rsi_alert_events` and sends through the notification channels listed in the rule's `channel_ids` (enabled channels only, bounded 10s send timeout). Outcomes update `notification_status` (`sent|failed|skipped`), `notification_error` and `delivery_attempts`; failed events can be retried with `POST /api/rsi/alerts/{id}/retry`, which resets pending and re-delivers. Rules with no channels are marked `skipped`. Delivery failures/disabled channels are recorded; the event-level cap remains 10 attempts.
+- Tests: `TestAlertBurstCoalescingAndCooldown` (db) and `TestAlertEventChannelDeliveryAndRetry` (server, fake local webhook: success, failure + retry, no-channel skip); local webhook delivery requires `OBSIDRA_NOTIFY_ALLOW_LOCAL=1` only in tests.

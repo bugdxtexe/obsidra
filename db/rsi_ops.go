@@ -663,7 +663,7 @@ func scanAlertEvent(sc interface{ Scan(...any) error }) (RSIAlertEvent, error) {
 // and never stores raw target payloads/secrets.
 var allowlistedAlertContext = map[string]bool{
 	"task_id": true, "finding_id": true, "evaluation_id": true, "rollback_id": true,
-	"schedule_id": true, "metric": true, "value": true, "threshold": true, "reason": true, "status": true, "count": true,
+	"schedule_id": true, "metric": true, "value": true, "threshold": true, "reason": true, "status": true, "count": true, "source_id": true,
 }
 
 // SanitizeAlertContext filters/truncates an alert context map.
@@ -1319,11 +1319,15 @@ func ValidateAlertRuleInputForHTTP(in RSIAlertRuleInput) error {
 }
 
 // EvaluateAlertRules evaluates every enabled alert rule against durable sources
-// (audit rows, completed regressed shadow evaluations, failed tasks) and fires
-// deduplicated event(s) for new matches. It is the scheduler/periodic-tick
-// evaluation path (T116); actual channel delivery remains represented by the
-// event notification_status/attempts state. While automation is paused, or when
-// the pause state is unreadable, evaluation is suppressed (fail closed).
+// (audit rows, completed regressed shadow evaluations, failed tasks, capability
+// snapshots) and fires coalesced events for new matches. Sources are tracked by
+// their monotonic source id stored in the event context (`source_id`), so a
+// source fires at most once per rule even after resolve/restart; multiple new
+// sources for one rule coalesce into a single burst event whose context carries
+// `count` and the highest `source_id`. Rule cooldown suppresses new bursts until
+// the cooldown elapses. While automation is paused, or when the pause state is
+// unreadable, evaluation is suppressed (fail closed). Delivery is performed by
+// the server alert-delivery worker via rule channel_ids.
 func (d *DB) EvaluateAlertRules(ctx context.Context, now time.Time, actor string) ([]RSIAlertEvent, error) {
 	if d == nil {
 		return nil, fmt.Errorf("no database")
@@ -1360,15 +1364,31 @@ func (d *DB) EvaluateAlertRules(ctx context.Context, now time.Time, actor string
 			}
 		}
 		lookback := now.UTC().Add(-time.Duration(windowMinutes) * time.Minute)
+
+		// Source watermark: highest source_id already recorded for this rule/kind.
+		var maxProcessed int64
+		if qerr := d.QueryRowContext(ctx, `SELECT COALESCE(MAX(COALESCE((context->>'source_id')::bigint,0)),0) FROM rsi_alert_events WHERE rule_id=$1 AND context->>'kind'=$2`, rule.ID, rule.Kind).Scan(&maxProcessed); qerr != nil {
+			return nil, qerr
+		}
+		// Cooldown: suppress new bursts while the latest firing event is still
+		// inside its cooldown window (sources wait and coalesce for the next burst).
+		var lastFired sql.NullTime
+		if qerr := d.QueryRowContext(ctx, `SELECT last_fired_at FROM rsi_alert_events WHERE rule_id=$1 AND status='firing' ORDER BY last_fired_at DESC, id DESC LIMIT 1`, rule.ID).Scan(&lastFired); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			return nil, qerr
+		}
+		if lastFired.Valid && rule.CooldownSeconds > 0 && now.Sub(lastFired.Time) < time.Duration(rule.CooldownSeconds)*time.Second {
+			continue
+		}
+
 		type candidate struct {
-			dedupe string
-			ctx    map[string]any
+			sourceID int64
+			ctx      map[string]any
 		}
 		var cands []candidate
 		switch rule.Kind {
 		case "rollback":
 			rows, qerr := d.QueryContext(ctx, `SELECT id, action, object_id, reason FROM rsi_audit_log
-WHERE action IN ('strategy.rollback','strategy.rollback.failed') AND created_at >= $1 ORDER BY id DESC LIMIT 20`, lookback)
+WHERE action IN ('strategy.rollback','strategy.rollback.failed') AND created_at >= $1 AND id > $2 ORDER BY id ASC LIMIT 20`, lookback, maxProcessed)
 			if qerr != nil {
 				return nil, qerr
 			}
@@ -1383,12 +1403,12 @@ WHERE action IN ('strategy.rollback','strategy.rollback.failed') AND created_at 
 				if rid, perr := strconvParseInt64(obj); perr == nil && rid > 0 {
 					c["rollback_id"] = rid
 				}
-				cands = append(cands, candidate{dedupe: fmt.Sprintf("rollback:%d", id), ctx: c})
+				cands = append(cands, candidate{sourceID: id, ctx: c})
 			}
 			rows.Close()
 		case "evaluation_regressed":
 			rows, qerr := d.QueryContext(ctx, `SELECT id, candidate_id FROM rsi_shadow_evaluations
-WHERE status='completed' AND verdict='regressed' AND COALESCE(completed_at,created_at) >= $1 ORDER BY id DESC LIMIT 20`, lookback)
+WHERE status='completed' AND verdict='regressed' AND COALESCE(completed_at,created_at) >= $1 AND id > $2 ORDER BY id ASC LIMIT 20`, lookback, maxProcessed)
 			if qerr != nil {
 				return nil, qerr
 			}
@@ -1398,11 +1418,11 @@ WHERE status='completed' AND verdict='regressed' AND COALESCE(completed_at,creat
 					rows.Close()
 					return nil, err
 				}
-				cands = append(cands, candidate{dedupe: fmt.Sprintf("evaluation:%d", id), ctx: map[string]any{"evaluation_id": id, "metric": "verdict", "reason": "shadow evaluation regressed", "status": "regressed"}})
+				cands = append(cands, candidate{sourceID: id, ctx: map[string]any{"evaluation_id": id, "metric": "verdict", "reason": "shadow evaluation regressed", "status": "regressed"}})
 			}
 			rows.Close()
 		case "schedule_failed":
-			rows, qerr := d.QueryContext(ctx, `SELECT id, object_id, reason FROM rsi_audit_log WHERE action='schedule.failed' AND created_at >= $1 ORDER BY id DESC LIMIT 20`, lookback)
+			rows, qerr := d.QueryContext(ctx, `SELECT id, object_id, reason FROM rsi_audit_log WHERE action='schedule.failed' AND created_at >= $1 AND id > $2 ORDER BY id ASC LIMIT 20`, lookback, maxProcessed)
 			if qerr != nil {
 				return nil, qerr
 			}
@@ -1417,11 +1437,11 @@ WHERE status='completed' AND verdict='regressed' AND COALESCE(completed_at,creat
 				if sid, perr := strconvParseInt64(obj); perr == nil && sid > 0 {
 					c["schedule_id"] = sid
 				}
-				cands = append(cands, candidate{dedupe: fmt.Sprintf("schedule_failure:%d", id), ctx: c})
+				cands = append(cands, candidate{sourceID: id, ctx: c})
 			}
 			rows.Close()
 		case "budget_exhausted":
-			rows, qerr := d.QueryContext(ctx, `SELECT id, object_id, reason FROM rsi_audit_log WHERE action='budget.exhausted' AND created_at >= $1 ORDER BY id DESC LIMIT 20`, lookback)
+			rows, qerr := d.QueryContext(ctx, `SELECT id, object_id, reason FROM rsi_audit_log WHERE action='budget.exhausted' AND created_at >= $1 AND id > $2 ORDER BY id ASC LIMIT 20`, lookback, maxProcessed)
 			if qerr != nil {
 				return nil, qerr
 			}
@@ -1436,11 +1456,11 @@ WHERE status='completed' AND verdict='regressed' AND COALESCE(completed_at,creat
 				if tid, perr := strconvParseInt64(obj); perr == nil && tid > 0 {
 					c["task_id"] = tid
 				}
-				cands = append(cands, candidate{dedupe: fmt.Sprintf("budget:%d", id), ctx: c})
+				cands = append(cands, candidate{sourceID: id, ctx: c})
 			}
 			rows.Close()
 		case "task_failed":
-			rows, qerr := d.QueryContext(ctx, `SELECT id, COALESCE(name,'') FROM tasks WHERE status='failed' AND created_at >= $1 ORDER BY id DESC LIMIT 20`, lookback)
+			rows, qerr := d.QueryContext(ctx, `SELECT id, COALESCE(name,'') FROM tasks WHERE status='failed' AND created_at >= $1 AND id > $2 ORDER BY id ASC LIMIT 20`, lookback, maxProcessed)
 			if qerr != nil {
 				return nil, qerr
 			}
@@ -1451,14 +1471,10 @@ WHERE status='completed' AND verdict='regressed' AND COALESCE(completed_at,creat
 					rows.Close()
 					return nil, err
 				}
-				cands = append(cands, candidate{dedupe: fmt.Sprintf("task:%d", id), ctx: map[string]any{"task_id": id, "status": "failed", "reason": "task failed"}})
+				cands = append(cands, candidate{sourceID: id, ctx: map[string]any{"task_id": id, "status": "failed", "reason": "task failed"}})
 			}
 			rows.Close()
 		case "capability_drop":
-			// Compare the two latest capability snapshots on a configured numeric
-			// metric (default findings_created); fire when the relative drop exceeds
-			// max_drop (default 0.2). Fewer than two snapshots or a missing metric
-			// yields no alert rather than a fabricated one.
 			metric := "findings_created"
 			maxDrop := 0.2
 			if len(rule.Config) > 0 {
@@ -1509,11 +1525,11 @@ WHERE status='completed' AND verdict='regressed' AND COALESCE(completed_at,creat
 				latest, prev := snaps[0], snaps[1]
 				cur, okCur := latest.values[metric]
 				oldV, okOld := prev.values[metric]
-				if okCur && okOld && oldV > 0 && !latest.end.Before(lookback) {
+				if okCur && okOld && oldV > 0 && latest.id > maxProcessed && !latest.end.Before(lookback) {
 					drop := (oldV - cur) / oldV
 					if drop >= maxDrop {
 						cands = append(cands, candidate{
-							dedupe: fmt.Sprintf("capability_drop:%s:%d", metric, latest.id),
+							sourceID: latest.id,
 							ctx: map[string]any{
 								"metric": metric, "value": cur, "threshold": maxDrop, "status": "capability_drop",
 								"reason": fmt.Sprintf("capability metric %s dropped from %.4g to %.4g", metric, oldV, cur),
@@ -1525,22 +1541,31 @@ WHERE status='completed' AND verdict='regressed' AND COALESCE(completed_at,creat
 		default:
 			continue
 		}
-		for _, cand := range cands {
-			// A source event fires at most once per rule (including after resolve).
-			var prior int
-			if err := d.QueryRowContext(ctx, `SELECT count(*) FROM rsi_alert_events WHERE rule_id=$1 AND dedupe_key=$2`, rule.ID, cand.dedupe).Scan(&prior); err != nil {
-				return nil, err
+		if len(cands) == 0 {
+			continue
+		}
+		// Coalesce every new source for this rule/kind into one burst event.
+		merged := map[string]any{}
+		for k, v := range cands[0].ctx {
+			merged[k] = v
+		}
+		maxID := cands[0].sourceID
+		for _, c := range cands[1:] {
+			if c.sourceID > maxID {
+				maxID = c.sourceID
 			}
-			if prior > 0 {
+		}
+		merged["count"] = len(cands)
+		merged["source_id"] = maxID
+		dedupe := fmt.Sprintf("%s:burst:%d", rule.Kind, maxID)
+		ev, suppressed, ferr := d.FireAlertEvent(ctx, rule.ID, dedupe, merged, now, actor)
+		if ferr != nil {
+			if errors.Is(ferr, ErrAlertDisabled) || errors.Is(ferr, ErrAlertInvalid) {
 				continue
 			}
-			ev, _, ferr := d.FireAlertEvent(ctx, rule.ID, cand.dedupe, cand.ctx, now, actor)
-			if ferr != nil {
-				if errors.Is(ferr, ErrAlertDisabled) || errors.Is(ferr, ErrAlertInvalid) {
-					continue
-				}
-				return nil, ferr
-			}
+			return nil, ferr
+		}
+		if !suppressed {
 			fired = append(fired, ev)
 		}
 	}
@@ -1568,6 +1593,32 @@ func (d *DB) ListEnabledAlertRules(ctx context.Context) ([]RSIAlertRule, error) 
 			return nil, err
 		}
 		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// ListPendingAlertEvents returns alert events awaiting channel delivery, oldest
+// first (T116). A retry resets notification_status to pending; the delivery worker
+// claims at most limit events per tick.
+func (d *DB) ListPendingAlertEvents(ctx context.Context, limit int) ([]RSIAlertEvent, error) {
+	if d == nil {
+		return nil, fmt.Errorf("no database")
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := d.QueryContext(ctx, `SELECT `+alertEventCols+` FROM rsi_alert_events WHERE notification_status='pending' ORDER BY id ASC LIMIT $1`, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []RSIAlertEvent{}
+	for rows.Next() {
+		e, err := scanAlertEvent(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, e)
 	}
 	return out, rows.Err()
 }

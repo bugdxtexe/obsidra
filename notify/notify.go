@@ -44,6 +44,8 @@ const (
 	EventProgramNew = "program_new"
 	// A paused or closed program accepts submissions again.
 	EventProgramReopened = "program_reopened"
+	// EventRSIAlert is an advisory RSI operating-cadence alert (alert rule fired).
+	EventRSIAlert = "rsi_alert"
 )
 
 // IsProgramEvent reports whether kind is a bounty program event. Those carry no finding, so
