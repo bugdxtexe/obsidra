@@ -51,11 +51,12 @@ python3 bench/blackboxarena_eval.py run \
 
 1. Start the instance in the browser (90-min clock starts).
 2. (Optional) inspect the exact task the driver will create — name,
-   description (lab context + in-scope addresses), goal with explicit
-   CONSTRAINTS block (scope lock to the card addresses, flag order/format,
-   proof-recording rule, decoy warning, rate courtesy, own-accounts-only),
+   description (lab context + in-scope addresses + rules derived from the
+   **live lab card state**: misleading-material note and earned-flag status
+   only as the card shows them), browser/finding-reporting guidance, goal,
    timeout (no seed intent: the planner decomposes the goal itself):
-   `python3 bench/blackboxarena_eval.py run … --dry-run`
+   `python3 bench/blackboxarena_eval.py run … --dry-run`. The dry run reads
+   the signed-in lab card and metadata without starting an instance.
 3. Run the driver **immediately** with the card’s address(es)
    (`--also-host` for additional listed hostnames). Measurement window is
    `--max-minutes` (default 60); past it the driver keeps going only while
@@ -65,25 +66,83 @@ python3 bench/blackboxarena_eval.py run \
    valid baseline measurement). To run longer, click **Extend** on the lab
    card in the browser before the instance’s 90 minutes expire (max 4h) and
    raise both caps accordingly.
-3. Driver creates the task, polls findings, submits proven flags in order,
-   stops at 4 solved / time cap / suspected decoy response.
+3. Driver creates the task, polls complete finding detail (including the
+   human `report`), submits each format-valid flag carried by any finding of
+   this instance at most once, counts accepted `correct`/`already_solved`
+   responses as solved, and stops at 4 solved / time cap / flagged decoy
+   response. It records browser-tool and finding/submission telemetry.
 4. Results append to `bench/results/blackboxarena-<label>-<ts>.jsonl`
    (raw flags hashed, never stored raw).
 
-### Lab scope is read from the API, not only `--target`
+### Lab scope and lab card state come from the live arena
 
 The bbctf `start` response has `hosts: []` while the instance is `starting`;
 once it is `running`, `GET /plugins/bbctf/api/status` returns the complete
 `instance.hosts` list (Tarnbuckle, for example, gives a **Supply host** and a
 **Pages host**), and `GET /plugins/bbctf/api/labs` returns the lab's `blurb`
-(the app-intel paragraph). The driver now automatically adds every
+(the app-intel paragraph). The driver automatically adds every
 `instance.hosts` entry with its label and the `blurb` as `App intel:` to the
 task description; `--also-host` is only for extra hosts the API does not
-return. `--dry-run` resolves the `blurb` and any already-running instance's
-hosts without starting a new instance, and both `task_created` and
-`run_summary` JSONL events record `targets`, `scope_hosts`, and `app_intel`.
-Run `python3 -m unittest bench/blackboxarena_eval_test.py` for the scope
-resolution tests.
+return.
+
+The metadata API does **not** expose the lab card's misleading-material note
+or current earned-flag progress, so the driver reads the signed-in
+`/challenges` card page and parses the per-lab cards. This state is fetched
+*before* any paid instance is started; if the card cannot be read, the run
+fails closed instead of guessing. Consequences for generated task text:
+
+- **Misleading-material guidance is conditional on the card.** Tarnbuckle,
+  Ferrymoor, Gablewrick, Tarnblisset, and Thornquist cards carry no note and
+  get no decoy wording. Thrandlecote, Folionook, and Swarfendell cards carry
+  the note and get that card note plus the Rules' "Labs that fight back"
+  semantics. The driver no longer hardcodes a decoy warning for every lab.
+- **No invented proof rule.** The task text states what the rules say (real
+  flag always `BBCTF{32 lowercase hex}`, never decoded; format-conforming is
+  not necessarily real only in misleading-material labs; deliberate decoy use
+  can poison; refusal is not a wrong answer; `Start fresh` preserves earned
+  flags). It does **not** say "never act on or record a flag-like value unless
+  your own exploitation evidence proves it" — that fabricated clause in
+  `hard-on-r2` caused the planner's goal `proof_required` to demand
+  "must not be an unverified decoy value" and workers to withhold real flags.
+- **Finding vs flag separation.** The task tells hunters to report each
+  confirmed vulnerability promptly, with exact observed flag values in the
+  finding; reproducible stored XSS or reviewer-bot JS execution is a finding
+  even before flag/data exfiltration. It also tells them browser automation
+  is available/expected for client-side and reviewer flows (including extra
+  tool discovery for `browser_session`), and to report browser limitations.
+- **Card status is recorded.** The description states e.g. `4 of 4 flags
+  already earned` when the card shows 4/4 (Tarnbuckle/Ferrymoor on the current
+  account) and explains that resubmitting returns `already_solved` and still
+  counts. `task_created` and `run_summary` include a `lab_card` snapshot
+  (slug/title/level/points/flags/earned/misleading/note).
+- `--dry-run` resolves the card, blurb and any already-running instance's
+  hosts without starting a new instance.
+
+Run `python3 -m unittest bench/blackboxarena_eval_test.py` for the card
+parsing, conditional framing, finding-detail extraction, browser telemetry
+and comparison-guard tests.
+
+### Findings, reports, browser telemetry and audit
+
+- **Complete finding reads:** the findings list endpoint omits the human
+  `report`; flags often appear only there. `Obsidra.findings_full` merges the
+  list with per-finding detail on every poll so report-only flags and later
+  report updates are picked up. Duplicate occurrences of one flag yield one
+  submission; submitted values are stored as hashes only.
+- **Submission outcomes:** `correct` and successful `already_solved` count as
+  solved with the real response status; rejection/refusal/poison responses are
+  recorded as rejected and can stop the run.
+- **Browser telemetry:** the driver polls the task activity feed and records
+  `browser` (`browser_tool_calls`, `extra_tool_search_calls`, per-tool counts)
+  and `findings` (`count`, `flag_bearing_count`, seen/submitted/unsubmitted
+  flag hashes) in `run_summary`.
+- **Audit:** `scripts/ab-flag-audit.py` additionally reports browser calls,
+  extra-tool searches, client-side XSS activity/confirmed evidence nodes vs
+  XSS findings, and warns when client-side evidence exists with zero browser
+  calls or when confirmed XSS facts/capabilities exist without an XSS finding.
+  In `hard-on-r2` task #86 it showed 0 browser calls, 318 XSS activity rows,
+  9 confirmed XSS evidence nodes, 0 XSS findings, two target flags in
+  activity (one in finding #294's report) and 0 submissions.
 
 ## A/B comparison (the point of the exercise)
 
@@ -95,6 +154,11 @@ python3 bench/blackboxarena_eval.py compare \
 
 Rules for a valid comparison:
 - Same lab, Start fresh between runs (same seeded flags).
+- **Same lab-state framing:** `compare` checks the `lab_card`/targets metadata
+  in both run files and returns exit code 2 (with a `WARNING: lab-state
+  framing differs...` line) when misleading-note state, note text, target, or
+  scope targets differ between baseline and candidate, or when framing
+  metadata is missing in only one run.
 - Same `--max-minutes`, same Obsidra LLM profile/config; change **one**
   variable (prompt, skill set, model, budget) per experiment.
 - Run labs easiest→hardest within the daily 12h allowance; budget a

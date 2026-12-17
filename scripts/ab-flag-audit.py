@@ -116,6 +116,33 @@ def main():
 
     print(f"task {tid}: status={task.get('status')} paused={task.get('paused')} target={target_host or '?'} bench={bench_path or '(none)'}")
     print(f"activity rows={len(rows)} findings={len(findings)} bench_events={len(bench_events)} solved_events={len(solved_events)}")
+    # Browser / extra-tool telemetry + client-side finding gap (DB truth).
+    browser_rows = psql_rows(
+        f"SELECT row_to_json(x) FROM (SELECT tool, count(*) AS n FROM activity "
+        f"WHERE exploration_id=(SELECT exploration_id FROM tasks WHERE id={tid}) "
+        f"AND kind='tool_use' AND (tool ILIKE '%browser%' OR tool IN ('SearchExtraTools','ExecuteExtraTool')) "
+        f"GROUP BY tool ORDER BY tool) x;")
+    browser_calls = sum(int(r.get("n") or 0) for r in browser_rows
+                        if r.get("tool") not in ("SearchExtraTools", "ExecuteExtraTool"))
+    extra_calls = sum(int(r.get("n") or 0) for r in browser_rows
+                      if r.get("tool") in ("SearchExtraTools", "ExecuteExtraTool"))
+    xss_findings = [f for f in findings
+                    if "xss" in " ".join(str(f.get(k) or "") for k in ("name", "summary", "evidence", "report")).lower()]
+    xss_nodes = psql_rows(
+        f"SELECT row_to_json(x) FROM (SELECT id, kind, state FROM exploration_nodes "
+        f"WHERE exploration_id=(SELECT exploration_id FROM tasks WHERE id={tid}) "
+        f"AND kind IN ('fact','finding') AND state='confirmed' "
+        f"AND payload::text ILIKE '%xss%' ORDER BY id) x;")
+    activity_xss = sum(1 for r in rows if "xss" in (str(r.get("summary") or "") + " " + str(r.get("detail") or "")).lower())
+    print(f"browser: tool_calls={browser_calls} extra_tool_search_calls={extra_calls} tools={[ (r.get('tool'), r.get('n')) for r in browser_rows ]}")
+    print(f"client-side: activity_xss_rows={activity_xss} confirmed_xss_nodes={len(xss_nodes)} xss_findings={len(xss_findings)}")
+    for x in xss_nodes[:8]:
+        print(f"  confirmed xss evidence node #{x.get('id')} kind={x.get('kind')} state={x.get('state')}")
+    if (activity_xss or xss_nodes) and browser_calls == 0:
+        print("WARNING: client-side/XSS evidence exists but 0 browser tool calls were recorded "
+              "(indirect reviewer-bot/canary or HTTP evidence only).")
+    if xss_nodes and not xss_findings:
+        print("WARNING: confirmed XSS facts/capabilities exist but no XSS finding was recorded.")
     all_hashes = sorted(set(activity_flags) | set(finding_flags) | set(submitted))
     print("\nflag hashes (sha256[:12], raw values never printed):")
     print(f"{'hash':<14} {'target?':<7} {'rows':>5} {'first':<20} {'findings':<12} {'submitted':<10} workers/tools")
@@ -175,6 +202,12 @@ def main():
         print("verdict: stale-memory flag-like values were NOT target output; do not submit them.")
     if missing_finding:
         print("WARNING: target-derived flag values exist in activity but never reached findings; driver cannot submit them.")
+    # Bench-recorded telemetry (if the run record has the new fields).
+    summary_ev = next((e for e in bench_events if e.get("event") == "run_summary"), None)
+    if summary_ev:
+        print(f"bench_summary: solved={summary_ev.get('solved')} submissions={summary_ev.get('submissions')} "
+              f"stop_reason={summary_ev.get('stop_reason')} browser={summary_ev.get('browser')} "
+              f"findings={summary_ev.get('findings')}")
 
 
 if __name__ == "__main__":
