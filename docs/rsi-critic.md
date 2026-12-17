@@ -1,6 +1,6 @@
 # RSI continuous critic, retest downgrade and cold-review binding
 
-Status: **Slice 6 (US6) implemented** — schema v68 (`finding_critic_reviews`, retest downgrade columns, finding cold-acceptance columns), operator/challenge endpoints, automatic sweeper and claim retraction wired (goal rounds 1–3). Remaining follow-ups: counterevidence/contradiction/periodic trigger sources, capability-node retraction, and production critic-provider wiring (on-mode fails closed until wired). See `tasks.md` notes.
+Status: **Slice 6 (US6) implemented** — schema v68 (`finding_critic_reviews`, retest downgrade columns, finding cold-acceptance columns), operator/challenge endpoints, automatic sweeper (retest-downgrade, post-accept-evidence, periodic), lesson claim retraction, capability-fact retraction, and production alert/critic wiring notes. Remaining follow-ups: counterevidence/contradiction-edge trigger sources and production critic-provider wiring (on-mode fails closed until a provider is wired). See `tasks.md` notes.
 
 ## Critic modes
 
@@ -52,7 +52,7 @@ Status: **Slice 6 (US6) implemented** — schema v68 (`finding_critic_reviews`, 
 - **`retest_downgrade`**: completed retests with `downgrade_applied` within the last 24h and no critic review at the finding's current `evidence_version`.
 - **`post_accept_evidence`**: findings in deliverable states (`confirmed|resolved|risk_accepted|fixed`) with a `finding.cold_acceptance.invalidated` audit within 24h and no review at the current evidence version.
 
-Findings with any critic review at their current evidence version are excluded, making repeated ticks idempotent. Mode semantics: `off` skips; `shadow` records reviews without mutating findings; `on` applies bounded `downgrade`/`overturn` transitions. Pause (`rsi_automation_paused`) suppresses sweeps and an unreadable pause state fails closed; provider failure records `blocked` (`provider_error`) without mutation; with no provider wired, automatic triggers record a fail-closed `blocked` (`provider_unconfigured`) review once per evidence version. Counterevidence/contradiction/periodic triggers remain manual/operator-triggered or follow-ups.
+Findings with any critic review at their current evidence version are excluded, making repeated ticks idempotent. Mode semantics: `off` skips; `shadow` records reviews without mutating findings; `on` applies bounded `downgrade`/`overturn` transitions. Pause (`rsi_automation_paused`) suppresses sweeps and an unreadable pause state fails closed; provider failure records `blocked` (`provider_error`) without mutation; with no provider wired, automatic triggers record a fail-closed `blocked` (`provider_unconfigured`) review once per evidence version. Periodic re-review covers deliverable findings older than `CriticPeriodicInterval` (7 days) with no review at the current evidence version; counterevidence/contradiction-edge triggers remain manual/operator-triggered follow-ups.
 
 **Claim retraction**: critic on-mode `overturn`/`downgrade` and retest downgrades (`fixed`/`inconclusive` on deliverable findings) withdraw lesson evidence sourced from the finding and its retests via the shared retraction helper; lessons left with no live evidence are retired. Capability nodes remain advisory records (not deleted); notifications for status transitions flow through the existing `SetFindingStatusTx` channel path.
 
@@ -64,3 +64,7 @@ Findings with any critic review at their current evidence version are excluded, 
 ## Re-gate behavior on evidence/packet change (T101)
 
 When a deliverable finding (`confirmed|resolved|risk_accepted|fixed`) carries a cold-acceptance binding, an evidence-version bump clears the binding and re-gates the finding to `needs_evidence`; a report change re-gates it to `needs_review`. Both run inside the mutating transaction, record a `status_change` event + push notification through `SetFindingStatusTx`, and write a `finding.cold_acceptance.regated` audit after the `finding.cold_acceptance.invalidated` event/audit. Status/triage/field/critic changes clear the binding without a second transition because those paths already set the finding's state explicitly.
+
+### Capability-fact retraction (T099/T100)
+
+Critic overturn/downgrade and inconclusive retest downgrades annotate capability facts (`exploration_nodes.kind='fact'`, `payload.subtype='capability'`) that reference the finding node via `proving_ids` or a `derived_from` edge: `verified=false`, `retracted=true`, `retracted_reason`, `retracted_by_finding_id`, `retracted_at`; each node gets an audit row (`capability.retracted`) and the finding gets a `capability_retracted` event. Inconclusive retests also reset `verification_status` to `not_assessed` with a field-change event. Capability nodes remain in the graph as audited history (never deleted). `TestCapabilityRetractionOnCriticAndRetestDowngrade` covers both paths.

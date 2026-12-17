@@ -28,6 +28,10 @@ const (
 	CriticTriggerPeriodic           = "periodic"
 )
 
+// CriticPeriodicInterval is the periodic re-review cadence for deliverable
+// findings with no review at their current evidence version (T099).
+const CriticPeriodicInterval = 7 * 24 * time.Hour
+
 const (
 	CriticVerdictUpheld    = "upheld"
 	CriticVerdictDowngrade = "downgrade"
@@ -380,6 +384,17 @@ VALUES($1,$2,$3,$4,$5,'critic_verdict','',$6)`, findingID, "critic_"+verdict, ac
 		if err := retractDeletedFindingEvidenceQ(ctx, tx, findingID); err != nil {
 			return "", "", false, err
 		}
+		// T099/T100: capability facts proven by this finding are annotated as
+		// retracted (verified=false) rather than left looking valid.
+		nCaps, cerr := retractCapabilitiesForFindingTx(ctx, tx, findingID, "critic "+verdict+": "+reason, actor)
+		if cerr != nil {
+			return "", "", false, cerr
+		}
+		if nCaps > 0 {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO findings_events(finding_id,kind,actor,field,new_value,note) VALUES($1,'capability_retracted',$2,'capability',$3,$4)`, findingID, actor, fmt.Sprintf("%d", nCaps), reason); err != nil {
+				return "", "", false, err
+			}
+		}
 	}
 	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
 		Actor: actor, Action: "critic." + verdict, ObjectKind: "finding", ObjectID: fmt.Sprintf("%d", findingID), Reason: reason,
@@ -520,6 +535,41 @@ ORDER BY f.id DESC LIMIT $2`, since, limit-len(out))
 		}
 		rows2.Close()
 		if err := rows2.Err(); err != nil {
+			return nil, err
+		}
+	}
+	// 3) Periodic review: deliverable findings with no review at the current
+	// evidence version whose latest review (or creation) is older than the
+	// periodic interval. This re-examines long-lived confirmed findings.
+	if len(out) < limit {
+		cutoff := time.Now().UTC().Add(-CriticPeriodicInterval)
+		rows3, err := d.QueryContext(ctx, `
+SELECT f.id, COALESCE(f.task_id,0), f.evidence_version
+FROM findings f
+WHERE f.status IN ('confirmed','resolved','risk_accepted','fixed')
+  AND f.created_at < $1
+  AND NOT EXISTS (SELECT 1 FROM finding_critic_reviews cr WHERE cr.finding_id=f.id AND cr.evidence_version=f.evidence_version)
+  AND COALESCE((SELECT MAX(cr.created_at) FROM finding_critic_reviews cr WHERE cr.finding_id=f.id), f.created_at) < $1
+ORDER BY f.id DESC LIMIT $2`, cutoff, limit-len(out))
+		if err != nil {
+			return nil, err
+		}
+		for rows3.Next() {
+			var c CriticSweepCandidate
+			if err := rows3.Scan(&c.FindingID, &c.TaskID, &c.EvidenceVersion); err != nil {
+				rows3.Close()
+				return nil, err
+			}
+			c.Trigger = CriticTriggerPeriodic
+			c.Reason = "periodic critic review interval elapsed"
+			c.Evidence = map[string]any{
+				"trigger": c.Trigger, "finding_id": c.FindingID, "task_id": c.TaskID, "evidence_version": c.EvidenceVersion,
+				"reason": c.Reason,
+			}
+			out = append(out, c)
+		}
+		rows3.Close()
+		if err := rows3.Err(); err != nil {
 			return nil, err
 		}
 	}

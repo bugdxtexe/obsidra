@@ -424,3 +424,7 @@ Mode invariants are unchanged: `off` selects/logs/injects nothing; `shadow` logs
 ## Outcome association write paths (T082)
 
 `rsi_lesson_usage.outcome` is associated best-effort after the finding/task commit by: direct status changes, notifying status changes, structured triage verdicts (`finding_triage`), completed retests (`finding_retest`; fixed/reproduced improved, inconclusive adverse), triage acceptance (`finding_accepted`), critic overturn/downgrade (`critic_<verdict>`), and terminal task status (`task_terminal`: done improved, failed/timeout adverse). Only injected rows on the task are updated; existing outcomes are not overwritten, and hooks never roll back the finding/task decision if the association fails.
+
+### Retest downgrade claim retraction (T100)
+
+An `inconclusive` retest on a deliverable finding sets status `needs_review`, resets `verification_status` to `not_assessed`, withdraws finding/retest lesson evidence (retiring evidence-less lessons), and annotates capability facts proven by the finding as retracted (`verified=false`, audit + `capability_retracted` event). A `fixed` retest keeps retest-derived caution lessons and does not retract the capability.

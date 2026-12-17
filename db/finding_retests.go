@@ -266,6 +266,17 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 				if _, _, _, _, err := SetFindingStatusTx(context.Background(), tx, findingID, FindingNeedsReview); err != nil {
 					return err
 				}
+				// T100: a weakening retest resets the prior verified status so the
+				// finding cannot reach a deliverable state on stale verification.
+				if _, err := tx.Exec(`UPDATE findings SET verification_status=$2, verification_note=$3 WHERE id=$1`, findingID, VerificationNotAssessed, "retest inconclusive: prior verification no longer current"); err != nil {
+					return err
+				}
+				if err := appendFindingEventTx(context.Background(), tx, FindingEvent{
+					FindingID: findingID, Kind: "field_change", Actor: "retester", Field: "verification_status",
+					OldValue: VerificationVerified, NewValue: VerificationNotAssessed, Note: "retest inconclusive",
+				}); err != nil {
+					return err
+				}
 			}
 			if _, err := AppendRSIAudit(context.Background(), tx, RSIAuditEntry{
 				Actor: "retester", Action: "finding.retest_downgrade", ObjectKind: "finding", ObjectID: fmt.Sprintf("%d", findingID),
@@ -308,6 +319,15 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	if finalStatus == "completed" && downgradeApplied && verdict == "inconclusive" {
 		if err := retractDeletedFindingEvidenceQ(context.Background(), tx, findingID); err != nil {
 			return err
+		}
+		nCaps, cerr := retractCapabilitiesForFindingTx(context.Background(), tx, findingID, "retest verdict inconclusive", "retester")
+		if cerr != nil {
+			return cerr
+		}
+		if nCaps > 0 {
+			if _, err := tx.Exec(`INSERT INTO findings_events(finding_id,kind,actor,field,new_value,note) VALUES($1,'capability_retracted','retester','capability',$2,'retest verdict inconclusive')`, findingID, fmt.Sprintf("%d", nCaps)); err != nil {
+				return err
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {
