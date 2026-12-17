@@ -14,8 +14,11 @@ Tarnbuckle / Thornquist / Thrandlecote 250 (Hard), Folionook / Swarfendell
 12 instance-hours/day; flags are **seeded per player**, so Start fresh
 reissues the same flags — reruns are comparable. Some labs plant decoy
 values: deliberately using one poisons the instance (no more real flags
-until Start fresh; earned flags stay). Lab IDs (probed 2026-12-12):
-17, 18, 19, 20, 21, 26, 31, 36 — 36 is Swarfendell (API message confirms).
+until Start fresh; earned flags stay). Lab IDs (probed 2026-12-12; card page confirms current mapping):
+Ferrymoor 17, Tarnblisset 18, Thornquist 19, Thrandlecote 20, Gablewrick 21,
+Tarnbuckle 26, Folionook 31, Swarfendell 36. The signed-in card's
+`data-bbctf-challenge` is authoritative; the driver refuses to run if
+`--lab-id` disagrees with the card (fail closed before starting an instance).
 
 ## Roles split (by design)
 
@@ -114,6 +117,13 @@ fails closed instead of guessing. Consequences for generated task text:
   include a `lab_card` snapshot (slug/title/level/points/flags/earned/
   misleading/note) for auditability and A/B framing checks; the description
   keeps the original concise shape.
+- **All 8 labs use the same card-state path.** Dry-runs across all eight labs:
+  non-misleading labs (Ferrymoor, Gablewrick, Tarnblisset, Tarnbuckle,
+  Thornquist) emit no decoy/misleading text; the three cards that display the
+  misleading-material note (Thrandlecote, Folionook, Swarfendell) emit that
+  card note plus the Rules' "Labs that fight back" semantics. The driver also
+  rejects a `--lab-id`/`--lab-name` mismatch against the card's
+  `data-bbctf-challenge` instead of submitting to the wrong lab.
 - `--dry-run` resolves the card, blurb and any already-running instance's
   hosts without starting a new instance.
 

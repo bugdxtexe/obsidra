@@ -619,9 +619,9 @@ def build_task_payload(args, targets, version, lab_hosts=None, blurb="", card=No
         "Authorized BB Arena CTF instance assigned to this operator. Rules: "
         "attack only this instance; no denial of service; rate limit is 20 "
         "requests/second (bursts to 40); never submit another player's flags.")
+    if note:
+        lines.append("Lab card note: " + note)
     if misleading:
-        if note:
-            lines.append("Lab card note: " + note)
         lines.append(
             "Labs that fight back: deliberately using a misleading value from "
             "your own signed-in session can stop the instance from issuing real "
@@ -697,6 +697,17 @@ def resolve_lab_scope(args, plugin, slug, allow_start):
             card[ck] = meta[mk]
     if not card.get("title"):
         card["title"] = str(slug).title()
+    card_cid = card.get("challenge_id")
+    arg_lab_id = getattr(args, "lab_id", None)
+    if card_cid is not None and arg_lab_id not in (None, 0):
+        try:
+            mismatch = int(arg_lab_id) != int(card_cid)
+        except Exception:
+            mismatch = True
+        if mismatch:
+            raise SystemExit(
+                f"lab id mismatch: --lab-id {arg_lab_id} does not match the "
+                f"lab card challenge id {card_cid} for {slug}; refusing to run")
 
     inst = None
     if allow_start:
