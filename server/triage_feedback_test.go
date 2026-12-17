@@ -118,6 +118,12 @@ func TestAcceptedTriageNotifiesPlannerWithDedupedHint(t *testing.T) {
 	if !strings.Contains(text, "deliverable evidence") {
 		t.Fatalf("accepted hint does not say the finding is deliverable: %q", text)
 	}
+	if strings.Contains(text, "do not wait for more evidence") {
+		t.Fatalf("accepted hint must not push an unconditional early prove_goal: %q", text)
+	}
+	if !strings.Contains(text, "open-ended") {
+		t.Fatalf("accepted hint must warn that one finding does not prove an open-ended hunt goal: %q", text)
+	}
 	select {
 	case <-task.notify:
 	case <-time.After(2 * time.Second):

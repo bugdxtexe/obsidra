@@ -166,7 +166,10 @@ func TestCreateTaskTargetOnlyUsesDefaultHuntGoal(t *testing.T) {
 	if err := json.Unmarshal(goals[0].Payload, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload["success_criteria"] == nil || payload["budget_max_intents"] == nil {
+	if payload["success_criteria"] != agent.DefaultHuntSuccessCriteria {
 		t.Fatalf("default hunt goal lacks structured fields: %v", payload)
+	}
+	if v, ok := payload["budget_max_intents"]; ok && v != nil {
+		t.Fatalf("default open-ended hunt goal must not carry an intent cap, got %v", v)
 	}
 }

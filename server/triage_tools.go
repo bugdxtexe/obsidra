@@ -383,9 +383,9 @@ func buildFindingAcceptedHint(f *db.DBFinding, hypothesis string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Triager accepted finding #%d [%s] (%s) as confirmed (severity %s); it is deliverable evidence.", f.ID, f.VulnClass, title, f.Severity)
 	if nodeID > 0 {
-		fmt.Fprintf(&b, " Call prove_goal(goal_id=<goal>, evidence_id=%d, reason=<why it proves the goal>) for any open goal it proves; do not wait for more evidence.", nodeID)
+		fmt.Fprintf(&b, " If this finding satisfies an open goal's stated success criteria, call prove_goal(goal_id=<goal>, evidence_id=%d, reason=<why it proves the goal>). An open-ended hunt goal is not proven by one finding: close it only with exhausted=true after all open/running intents have drained and in-scope coverage is complete.", nodeID)
 	} else {
-		b.WriteString(" Do not wait for more evidence on this finding.")
+		b.WriteString(" If this finding satisfies an open goal's stated success criteria, prove that goal; one finding does not prove an open-ended hunt goal.")
 	}
 	if h := strings.TrimSpace(hypothesis); h != "" {
 		if len(h) > 240 {

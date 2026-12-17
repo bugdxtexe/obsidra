@@ -2315,12 +2315,12 @@ func (t *ToolSet) completionBlock() string {
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
-	return t.writeExpTool("prove_goal", "Call this when you judge that a finding/fact proves a goal achieved (or exhausted=true when a class goal has been exhaustively tested across the full scope with no vulnerability found): link the evidence node to the goal node and mark the goal met.",
+	return t.writeExpTool("prove_goal", "Call this when you judge that a finding/fact proves a goal achieved. An open-ended hunt goal (e.g. \"Find as many exploitable security issues as possible.\") is never proven by one finding: keep hunting and use exhausted=true only after all open/running intents have drained and in-scope coverage is complete. Also use exhausted=true when a class goal has been exhaustively tested across the full scope with no vulnerability found: link the evidence node to the goal node and mark the goal met.",
 		obj(map[string]any{
 			"goal_id":     idp("goal node id"),
 			"evidence_id": idp("id of the finding/fact node that proves it"),
 			"reason":      str("why this evidence satisfies the goal"),
-			"exhausted":   map[string]any{"type": "boolean", "description": "Optional: set true when closing a class-specific goal with a negative-summary fact after all open/running intents have finished and in-scope coverage is complete."},
+			"exhausted":   map[string]any{"type": "boolean", "description": "Optional: set true to close an exhausted goal — a class-specific goal with a negative-summary fact, or an open-ended hunt goal — only after all open/running intents have finished and in-scope coverage is complete."},
 		}, "goal_id", "evidence_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -2435,6 +2435,14 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 					return actool.Errorf(fmt.Sprintf("goal not proven: cannot verify running intents before closing a goal as exhausted (%v); leave the goal open and retry once the lookup recovers", err)), nil
 				}
 				activeIntents += n
+			}
+			// An open-ended hunt goal ("find as many ... as possible") is never
+			// achieved by one finding/fact: it may close only as exhausted after
+			// the frontier drains and in-scope coverage is complete. Checking it
+			// here (not only at task completion) also protects a multi-goal task
+			// from marking the hunt goal met while related work is still running.
+			if issue := openHuntProofIssue(reqs.Text, reqs.SuccessCriteria, cov, t.coverageDisabled, a.Exhausted, activeIntents); issue != "" {
+				return actool.Errorf("goal not proven: " + issue), nil
 			}
 			// An achievement/capture goal (no vulnclass) is closed by a captured fact, so
 			// the fact has to be a POSITIVE capture: a fact saying the target stopped, the

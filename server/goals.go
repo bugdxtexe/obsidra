@@ -481,6 +481,14 @@ func structuredFallbackGoal(text, source string) map[string]any {
 		payload["success_criteria"] = drafts[0].SuccessCriteria
 		payload["proof_required"] = drafts[0].ProofRequired
 	}
+	if strings.EqualFold(strings.TrimSpace(text), agent.DefaultHuntGoal) {
+		// An open-ended hunt has no finite intent quota: it stays open until
+		// the hunt is exhausted after its frontier drains. Task-level budgets
+		// and timeouts still bound cost, but the goal itself must not turn a
+		// 12-intent cap into an early "met" proof.
+		payload["success_criteria"] = agent.DefaultHuntSuccessCriteria
+		delete(payload, "budget_max_intents")
+	}
 	return payload
 }
 

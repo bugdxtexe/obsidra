@@ -23,7 +23,7 @@ func TestCompletionGateAllowsLastGoalWithOpenIntents(t *testing.T) {
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID) })
 	store := d.Exploration(task.ExplorationID)
 
-	goalID, err := store.AddNode(db.KindGoal, map[string]any{"text": "Find as many exploitable security issues as possible."}, 0, "open", "system", nil)
+	goalID, err := store.AddNode(db.KindGoal, map[string]any{"text": "Find high-impact vulnerabilities in acme.test"}, 0, "open", "system", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestCompletionGateBlocksLastGoalWithStuckHighFinding(t *testing.T) {
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID) })
 	store := d.Exploration(task.ExplorationID)
 
-	goalID, err := store.AddNode(db.KindGoal, map[string]any{"text": "Find as many exploitable security issues as possible."}, 0, "open", "system", nil)
+	goalID, err := store.AddNode(db.KindGoal, map[string]any{"text": "Find high-impact vulnerabilities in acme.test"}, 0, "open", "system", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

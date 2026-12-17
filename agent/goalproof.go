@@ -150,6 +150,48 @@ func goalIsCaptureObjective(goalText, successCriteria string) bool {
 	return false
 }
 
+// goalIsOpenEndedHunt reports whether a goal asks for an open-ended hunt
+// ("find as many ... as possible"), including the default hunt goal. Such a
+// goal is not satisfied by a single finding or fact: it stays open while
+// hunting work remains and may close only as exhausted after the frontier
+// drains and in-scope coverage is complete. Capture objectives are excluded
+// because they are proven by the captured artifact, not by exhaustion.
+func goalIsOpenEndedHunt(goalText, successCriteria string) bool {
+	text := strings.ToLower(strings.Join(strings.Fields(goalText), " "))
+	text = strings.TrimRight(text, ".!; ")
+	defaultGoal := strings.ToLower(strings.Join(strings.Fields(DefaultHuntGoal), " "))
+	defaultGoal = strings.TrimRight(defaultGoal, ".!; ")
+	if text == defaultGoal {
+		return true
+	}
+	if strings.Contains(text, "as many") && strings.Contains(text, "as possible") {
+		return !goalIsCaptureObjective(goalText, successCriteria)
+	}
+	return false
+}
+
+// openHuntProofIssue refuses to mark an open-ended hunt goal met before the
+// hunt has actually been exhausted: no single finding or fact proves "as many
+// as possible" while directions remain open/running, and exhaustion cannot be
+// credible while in-scope coverage is incomplete (unless coverage is disabled
+// for the task).
+func openHuntProofIssue(goalText, successCriteria string, coverage *db.Coverage, coverageDisabled, exhausted bool, activeIntents int) string {
+	if !goalIsOpenEndedHunt(goalText, successCriteria) {
+		return ""
+	}
+	goal := strings.TrimSpace(goalText)
+	if !exhausted {
+		return fmt.Sprintf("goal %q is an open-ended hunt, so one finding or fact does not prove it; keep hunting while uncovered directions remain, and close it with prove_goal(goal_id, evidence_id, reason, exhausted=true) only after all open/running intents have drained and in-scope coverage is complete", goal)
+	}
+	if activeIntents > 0 {
+		return fmt.Sprintf("%d open or running intent(s) are still active; wait for them to finish before closing the open-ended hunt goal %q as exhausted", activeIntents, goal)
+	}
+	if !coverageDisabled && coverage != nil && coverage.Denominator > 0 && coverage.Tested < coverage.Denominator {
+		return fmt.Sprintf("cannot close the open-ended hunt goal %q as exhausted while coverage is incomplete (%d of %d in-scope assets untested); test the remaining surface first (list_untested_assets), or close surfaces that cannot be tested with set_surface_verdict(...)", goal, coverage.Denominator-coverage.Tested, coverage.Denominator)
+	}
+	return ""
+}
+
 // checkFindingMeetsGoalBar verifies that a finding used to prove a goal meets the
 // goal's minimum severity bar and class requirement. In bug-bounty hunting, low/info
 // findings (e.g. username enumeration or exposed package.json) are stepping-stone

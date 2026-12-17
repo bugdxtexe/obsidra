@@ -10,6 +10,10 @@ import (
 // report-narrowing rules belong to the goals agent's own output, not the default.
 const DefaultHuntGoal = "Find as many exploitable security issues as possible."
 
+// DefaultHuntSuccessCriteria is the observable completion condition for the
+// default open-ended hunt goal: a single finding cannot satisfy it.
+const DefaultHuntSuccessCriteria = "All open/running intents have drained and the target's in-scope surface is exhausted (coverage complete when enabled), with reproducible evidence and demonstrated impact recorded for each discovered exploitable issue."
+
 // GoalMode is how a task's goals were resolved at creation.
 type GoalMode string
 
