@@ -130,8 +130,15 @@ func TestCriticPeriodicSweepCandidate(t *testing.T) {
 	if _, err := d.SetFindingStatus(fid, FindingConfirmed); err != nil {
 		t.Fatal(err)
 	}
-	// Backdate creation beyond the periodic interval.
-	if _, err := d.Exec(`UPDATE findings SET created_at=now()-interval '8 days' WHERE id=$1`, fid); err != nil {
+	// A prior review exists at an older evidence version, and both the finding
+	// and that review are older than the periodic interval.
+	if _, err := d.Exec(`INSERT INTO finding_critic_reviews(finding_id,trigger,evidence_version,verdict,reason,actor,mode) VALUES($1,'periodic',0,'upheld','old review','critic','shadow')`, fid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE finding_critic_reviews SET created_at=now()-interval '8 days' WHERE finding_id=$1`, fid); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE findings SET created_at=now()-interval '8 days', evidence_version=1 WHERE id=$1`, fid); err != nil {
 		t.Fatal(err)
 	}
 	cands, err := d.CriticSweepCandidates(ctx, time.Now().UTC().Add(-time.Hour), 20)

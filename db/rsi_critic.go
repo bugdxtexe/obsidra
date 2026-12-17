@@ -538,9 +538,10 @@ ORDER BY f.id DESC LIMIT $2`, since, limit-len(out))
 			return nil, err
 		}
 	}
-	// 3) Periodic review: deliverable findings with no review at the current
-	// evidence version whose latest review (or creation) is older than the
-	// periodic interval. This re-examines long-lived confirmed findings.
+	// 3) Periodic review: deliverable findings that were reviewed before, have
+	// no review at the current evidence version, and whose latest review is older
+	// than the periodic interval. Requiring a prior review avoids mass-sweeping
+	// every historic finding the first time the feature is enabled.
 	if len(out) < limit {
 		cutoff := time.Now().UTC().Add(-CriticPeriodicInterval)
 		rows3, err := d.QueryContext(ctx, `
@@ -548,8 +549,9 @@ SELECT f.id, COALESCE(f.task_id,0), f.evidence_version
 FROM findings f
 WHERE f.status IN ('confirmed','resolved','risk_accepted','fixed')
   AND f.created_at < $1
+  AND EXISTS (SELECT 1 FROM finding_critic_reviews cr WHERE cr.finding_id=f.id)
   AND NOT EXISTS (SELECT 1 FROM finding_critic_reviews cr WHERE cr.finding_id=f.id AND cr.evidence_version=f.evidence_version)
-  AND COALESCE((SELECT MAX(cr.created_at) FROM finding_critic_reviews cr WHERE cr.finding_id=f.id), f.created_at) < $1
+  AND (SELECT MAX(cr.created_at) FROM finding_critic_reviews cr WHERE cr.finding_id=f.id) < $1
 ORDER BY f.id DESC LIMIT $2`, cutoff, limit-len(out))
 		if err != nil {
 			return nil, err
