@@ -269,7 +269,7 @@ let sseTicketPromise: Promise<string | null> | null = null;
 
 async function fetchSseTicket(): Promise<string | null> {
   if (sseTicket && sseTicket.expiresAt > Date.now() + 5000) return sseTicket.id;
-  if (sseTicketPromise) return sseTicketPromise;
+  if (sseTicketPromise !== null) return sseTicketPromise;
   sseTicketPromise = (async () => {
     try {
       const token = getToken();

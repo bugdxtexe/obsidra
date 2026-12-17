@@ -5,8 +5,6 @@ import * as React from "react";
 import { CopyIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon, ServerIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
-import { copyText } from "@/lib/utils";
-
 import { PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -20,6 +18,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { api } from "@/lib/api";
 import type { Agent, MCPServer, MCPToken, MCPTool } from "@/lib/types";
+import { copyText } from "@/lib/utils";
 
 type Transport = "stdio" | "http" | "sse";
 type FormState = {

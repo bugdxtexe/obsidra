@@ -143,7 +143,14 @@ export function Sparkline({
               strokeDasharray="2 2"
             />
             <circle cx={activePoint[0]} cy={activePoint[1]} r="5" fill="var(--ion)" fillOpacity="0.22" />
-            <circle cx={activePoint[0]} cy={activePoint[1]} r="2.4" fill="var(--ion)" stroke="var(--card)" strokeWidth="1" />
+            <circle
+              cx={activePoint[0]}
+              cy={activePoint[1]}
+              r="2.4"
+              fill="var(--ion)"
+              stroke="var(--card)"
+              strokeWidth="1"
+            />
           </g>
         )}
       </svg>

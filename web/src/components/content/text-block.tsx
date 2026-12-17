@@ -81,7 +81,12 @@ export function TextBlock({
           {lines.length} {lines.length === 1 ? "line" : "lines"} · {fmtSize(text.length)}
         </span>
         <div className="flex shrink-0 items-center gap-1">
-          <CopyButton text={text} successMessage={`${label} copied`} variant="ghost" className="h-5 px-1.5 text-[10px]" />
+          <CopyButton
+            text={text}
+            successMessage={`${label} copied`}
+            variant="ghost"
+            className="h-5 px-1.5 text-[10px]"
+          />
           <Button
             type="button"
             variant="ghost"
@@ -121,10 +126,7 @@ export function TextBlock({
         }}
       >
         {lines.map((line, index) => (
-          <div
-            key={index}
-            className={cn("min-w-0", lineNumbers && "grid grid-cols-[2.25rem_minmax(0,1fr)] gap-2")}
-          >
+          <div key={index} className={cn("min-w-0", lineNumbers && "grid grid-cols-[2.25rem_minmax(0,1fr)] gap-2")}>
             {lineNumbers && (
               <span className="select-none border-r pr-2 text-right text-[10px] text-muted-foreground/70 tabular-nums">
                 {index + 1}

@@ -133,11 +133,11 @@ import { statusMeta } from "@/lib/status";
 import { appendFilledDescription } from "@/lib/task-fill";
 import type {
   AssetInterceptRuleInput,
-  H1Gateway,
   ChatAttachment,
   Company,
   DeleteTaskOptions,
   DeleteTaskResult,
+  H1Gateway,
   LLMProfile,
   Task,
   TaskArchive,
@@ -868,65 +868,65 @@ export default function TasksPage() {
                 Task feed
               </span>
               <div className="ticker-viewport min-w-0 flex-1">
-              <div className="ticker-track items-center">
-                <div className="flex shrink-0 items-center">
-                  {tickerTasks.map((task) => (
-                    <Link
-                      key={`task-feed-${task.id}`}
-                      prefetch={false}
-                      href={`/function/tasks/detail?id=${task.id}`}
-                      className="flex shrink-0 items-center gap-2 pr-8 font-mono text-[10px] text-muted-foreground transition-colors hover:text-foreground"
-                    >
-                      <span className="text-signal">#{task.id}</span>
-                      <span className="max-w-[24rem] truncate text-foreground/85">{task.description}</span>
-                      <span
-                        className={
-                          task.status === "running"
-                            ? "text-ion"
-                            : task.status === "done"
-                              ? "text-emerald-700 dark:text-emerald-400"
-                              : task.status === "failed"
-                                ? "text-rose-700 dark:text-rose-400"
-                                : "text-amber-800 dark:text-amber-400"
-                        }
+                <div className="ticker-track items-center">
+                  <div className="flex shrink-0 items-center">
+                    {tickerTasks.map((task) => (
+                      <Link
+                        key={`task-feed-${task.id}`}
+                        prefetch={false}
+                        href={`/function/tasks/detail?id=${task.id}`}
+                        className="flex shrink-0 items-center gap-2 pr-8 font-mono text-[10px] text-muted-foreground transition-colors hover:text-foreground"
                       >
-                        {statusMeta("task", task.status).label}
-                      </span>
-                      <span className="text-border" aria-hidden="true">
-                        /
-                      </span>
-                    </Link>
-                  ))}
-                </div>
-                <div className="flex shrink-0 items-center" aria-hidden="true">
-                  {tickerTasks.map((task) => (
-                    <span
-                      key={`task-feed-clone-${task.id}`}
-                      className="flex shrink-0 items-center gap-2 pr-8 font-mono text-[10px] text-muted-foreground"
-                    >
-                      <span className="text-signal">#{task.id}</span>
-                      <span className="max-w-[24rem] truncate text-foreground/85">{task.description}</span>
+                        <span className="text-signal">#{task.id}</span>
+                        <span className="max-w-[24rem] truncate text-foreground/85">{task.description}</span>
+                        <span
+                          className={
+                            task.status === "running"
+                              ? "text-ion"
+                              : task.status === "done"
+                                ? "text-emerald-700 dark:text-emerald-400"
+                                : task.status === "failed"
+                                  ? "text-rose-700 dark:text-rose-400"
+                                  : "text-amber-800 dark:text-amber-400"
+                          }
+                        >
+                          {statusMeta("task", task.status).label}
+                        </span>
+                        <span className="text-border" aria-hidden="true">
+                          /
+                        </span>
+                      </Link>
+                    ))}
+                  </div>
+                  <div className="flex shrink-0 items-center" aria-hidden="true">
+                    {tickerTasks.map((task) => (
                       <span
-                        className={
-                          task.status === "running"
-                            ? "text-ion"
-                            : task.status === "done"
-                              ? "text-emerald-700 dark:text-emerald-400"
-                              : task.status === "failed"
-                                ? "text-rose-700 dark:text-rose-400"
-                                : "text-amber-800 dark:text-amber-400"
-                        }
+                        key={`task-feed-clone-${task.id}`}
+                        className="flex shrink-0 items-center gap-2 pr-8 font-mono text-[10px] text-muted-foreground"
                       >
-                        {statusMeta("task", task.status).label}
+                        <span className="text-signal">#{task.id}</span>
+                        <span className="max-w-[24rem] truncate text-foreground/85">{task.description}</span>
+                        <span
+                          className={
+                            task.status === "running"
+                              ? "text-ion"
+                              : task.status === "done"
+                                ? "text-emerald-700 dark:text-emerald-400"
+                                : task.status === "failed"
+                                  ? "text-rose-700 dark:text-rose-400"
+                                  : "text-amber-800 dark:text-amber-400"
+                          }
+                        >
+                          {statusMeta("task", task.status).label}
+                        </span>
+                        <span className="text-border" aria-hidden="true">
+                          /
+                        </span>
                       </span>
-                      <span className="text-border" aria-hidden="true">
-                        /
-                      </span>
-                    </span>
-                  ))}
+                    ))}
+                  </div>
                 </div>
               </div>
-            </div>
               <span className="shrink-0 font-mono text-[9px] uppercase tracking-[0.1em] text-muted-foreground">
                 {tasks.length} tasks
               </span>
@@ -1451,13 +1451,29 @@ const TaskRow = React.memo(function TaskRow({
                   </span>
                   <span className="bg-muted flex h-[3px] w-14 overflow-hidden rounded-full" aria-hidden="true">
                     {findings.critical > 0 && (
-                      <span className="h-full bg-gradient-to-r from-rose-500 to-orange-400 shadow-[0_0_6px_rgb(255_56_96/0.6)]" style={{ flexGrow: findings.critical }} />
+                      <span
+                        className="h-full bg-gradient-to-r from-rose-500 to-orange-400 shadow-[0_0_6px_rgb(255_56_96/0.6)]"
+                        style={{ flexGrow: findings.critical }}
+                      />
                     )}
-                    {findings.high > 0 && <span className="h-full bg-gradient-to-r from-orange-500 to-amber-400 shadow-[0_0_6px_rgb(255_122_24/0.55)]" style={{ flexGrow: findings.high }} />}
+                    {findings.high > 0 && (
+                      <span
+                        className="h-full bg-gradient-to-r from-orange-500 to-amber-400 shadow-[0_0_6px_rgb(255_122_24/0.55)]"
+                        style={{ flexGrow: findings.high }}
+                      />
+                    )}
                     {findings.medium > 0 && (
-                      <span className="h-full bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_6px_rgb(255_176_32/0.5)]" style={{ flexGrow: findings.medium }} />
+                      <span
+                        className="h-full bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_6px_rgb(255_176_32/0.5)]"
+                        style={{ flexGrow: findings.medium }}
+                      />
                     )}
-                    {findings.low > 0 && <span className="h-full bg-gradient-to-r from-cyan-400 to-cyan-300 shadow-[0_0_6px_rgb(34_211_238/0.5)]" style={{ flexGrow: findings.low }} />}
+                    {findings.low > 0 && (
+                      <span
+                        className="h-full bg-gradient-to-r from-cyan-400 to-cyan-300 shadow-[0_0_6px_rgb(34_211_238/0.5)]"
+                        style={{ flexGrow: findings.low }}
+                      />
+                    )}
                   </span>
                 </>
               )}
@@ -1534,13 +1550,22 @@ const TaskRow = React.memo(function TaskRow({
             </span>
             <span className="bg-muted flex h-[3px] w-16 overflow-hidden rounded-full" aria-hidden="true">
               {findings.critical > 0 && (
-                <span className="h-full bg-gradient-to-r from-rose-500 to-orange-400 shadow-[0_0_6px_rgb(255_56_96/0.6)]" style={{ flexBasis: 0, flexGrow: findings.critical }} />
+                <span
+                  className="h-full bg-gradient-to-r from-rose-500 to-orange-400 shadow-[0_0_6px_rgb(255_56_96/0.6)]"
+                  style={{ flexBasis: 0, flexGrow: findings.critical }}
+                />
               )}
               {findings.high > 0 && (
-                <span className="h-full bg-gradient-to-r from-orange-500 to-amber-400 shadow-[0_0_6px_rgb(255_122_24/0.55)]" style={{ flexBasis: 0, flexGrow: findings.high }} />
+                <span
+                  className="h-full bg-gradient-to-r from-orange-500 to-amber-400 shadow-[0_0_6px_rgb(255_122_24/0.55)]"
+                  style={{ flexBasis: 0, flexGrow: findings.high }}
+                />
               )}
               {findings.medium > 0 && (
-                <span className="h-full bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_6px_rgb(255_176_32/0.5)]" style={{ flexBasis: 0, flexGrow: findings.medium }} />
+                <span
+                  className="h-full bg-gradient-to-r from-amber-400 to-yellow-300 shadow-[0_0_6px_rgb(255_176_32/0.5)]"
+                  style={{ flexBasis: 0, flexGrow: findings.medium }}
+                />
               )}
               {findings.low > 0 && (
                 <span className="h-full bg-slate-400" style={{ flexBasis: 0, flexGrow: findings.low }} />

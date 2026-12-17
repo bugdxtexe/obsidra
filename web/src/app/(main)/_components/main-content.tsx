@@ -133,10 +133,7 @@ export function MainContent({ children }: { children: ReactNode }) {
         id="main-content"
         className="app-canvas min-h-0 min-w-0 flex-1 overflow-x-clip overflow-y-auto p-4 has-data-[content-padding=false]:p-0 md:p-6 md:has-data-[content-padding=false]:p-0"
       >
-        <div
-          key={pathname.replace(/\/+$/, "") || "/"}
-          className="page-enter flex min-h-0 flex-1 flex-col"
-        >
+        <div key={pathname.replace(/\/+$/, "") || "/"} className="page-enter flex min-h-0 flex-1 flex-col">
           {children}
         </div>
       </div>

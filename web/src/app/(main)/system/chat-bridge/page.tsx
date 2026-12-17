@@ -198,14 +198,16 @@ export default function ChatBridgePage() {
               type="password"
               autoComplete="off"
               placeholder={
-                storedToken ? `Stored (${storedToken.replace(/^__masked__:?/, "") || "…"}); leave empty to keep it` : "123456789:AA…"
+                storedToken
+                  ? `Stored (${storedToken.replace(/^__masked__:?/, "") || "…"}); leave empty to keep it`
+                  : "123456789:AA…"
               }
               value={form.token}
               onChange={(e) => patch({ token: e.target.value })}
             />
             <p className="text-muted-foreground text-xs">
-              Create a bot with @BotFather and paste its token. Give Obsidra its own bot: a token used by another
-              poller or a webhook cannot be shared.
+              Create a bot with @BotFather and paste its token. Give Obsidra its own bot: a token used by another poller
+              or a webhook cannot be shared.
             </p>
           </div>
 
@@ -225,8 +227,8 @@ export default function ChatBridgePage() {
             </p>
             {form.enabled && chatCount === 0 && (
               <p className="text-amber-600 text-xs dark:text-amber-400">
-                No chat is allowed yet: the bot refuses every chat and replies with its chat ID. Add your chat ID
-                here to start using it.
+                No chat is allowed yet: the bot refuses every chat and replies with its chat ID. Add your chat ID here
+                to start using it.
               </p>
             )}
           </div>
@@ -242,9 +244,9 @@ export default function ChatBridgePage() {
               onChange={(e) => patch({ users: e.target.value })}
             />
             <p className="text-muted-foreground text-xs">
-              One per line. Needed only for groups: these users can give the bot commands in every allowed group.
-              Every member of an allowed group still sees what the bot sends there. A member who is refused gets
-              their user ID in the refusal.
+              One per line. Needed only for groups: these users can give the bot commands in every allowed group. Every
+              member of an allowed group still sees what the bot sends there. A member who is refused gets their user ID
+              in the refusal.
             </p>
             {form.enabled && groupAllowed && userCount === 0 && (
               <p className="text-amber-600 text-xs dark:text-amber-400">
@@ -264,8 +266,8 @@ export default function ChatBridgePage() {
               <Label htmlFor="cb-share">Send text excerpts</Label>
             </div>
             <p className="text-muted-foreground text-xs">
-              Off: answers of the main agent are announced with a link, and unnamed tasks are listed as (unnamed).
-              On: the bot also sends filtered excerpts of what agents and operators wrote. The filter masks common
+              Off: answers of the main agent are announced with a link, and unnamed tasks are listed as (unnamed). On:
+              the bot also sends filtered excerpts of what agents and operators wrote. The filter masks common
               credential shapes but cannot catch every one.
             </p>
           </div>
@@ -294,8 +296,8 @@ export default function ChatBridgePage() {
             </Button>
           </div>
           <p className="text-muted-foreground text-xs">
-            Commands: /tasks, /task &lt;id&gt;, /pause, /resume, /findings. Any other message goes to the main agent
-            of the chat&apos;s selected task, in the same conversation as the web chat, and the chat is told when it
+            Commands: /tasks, /task &lt;id&gt;, /pause, /resume, /findings. Any other message goes to the main agent of
+            the chat&apos;s selected task, in the same conversation as the web chat, and the chat is told when it
             answers.
           </p>
           <p className="text-muted-foreground text-xs">
@@ -303,8 +305,8 @@ export default function ChatBridgePage() {
             works once, only in that chat, and expires after 30 minutes.
           </p>
           <p className="text-muted-foreground text-xs">
-            The bot uses long polling, so Obsidra opens no inbound port. Messages it sends contain summaries and
-            links, never evidence bodies or credentials. Links use the Link-back URL from the notification settings.
+            The bot uses long polling, so Obsidra opens no inbound port. Messages it sends contain summaries and links,
+            never evidence bodies or credentials. Links use the Link-back URL from the notification settings.
           </p>
         </CardContent>
       </Card>

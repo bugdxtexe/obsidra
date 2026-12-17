@@ -6,12 +6,15 @@ export type Tone = "neutral" | "blue" | "green" | "amber" | "red" | "rose" | "vi
 export const toneClasses: Record<Tone, string> = {
   neutral: "bg-muted text-muted-foreground border-transparent",
   blue: "bg-cyan-500/15 text-cyan-800 shadow-[0_0_12px_-2px_rgb(34_211_238/0.45)] dark:text-cyan-200 border-cyan-400/35",
-  green: "bg-emerald-500/15 text-emerald-700 shadow-[0_0_12px_-2px_rgb(0_255_163/0.35)] dark:text-emerald-300 border-emerald-400/30",
-  amber: "bg-amber-500/15 text-amber-800 shadow-[0_0_12px_-2px_rgb(255_154_61/0.45)] dark:text-amber-300 border-amber-400/35",
+  green:
+    "bg-emerald-500/15 text-emerald-700 shadow-[0_0_12px_-2px_rgb(0_255_163/0.35)] dark:text-emerald-300 border-emerald-400/30",
+  amber:
+    "bg-amber-500/15 text-amber-800 shadow-[0_0_12px_-2px_rgb(255_154_61/0.45)] dark:text-amber-300 border-amber-400/35",
   red: "bg-red-500/15 text-red-700 shadow-[0_0_12px_-2px_rgb(255_56_96/0.5)] dark:text-red-300 border-red-400/35",
   // rose is used for "critical" - a solid high-emphasis fill, clearly above the soft red outline of "high".
   rose: "bg-gradient-to-r from-rose-600 via-[#ff3860] to-orange-500 text-white border-rose-400 shadow-[0_0_14px_-2px_rgb(255_56_96/0.75)] dark:text-white",
-  violet: "bg-[var(--signal-soft)] text-[var(--signal)] border-[var(--signal-line)] shadow-[0_0_12px_-2px_rgb(168_85_247/0.5)]",
+  violet:
+    "bg-[var(--signal-soft)] text-[var(--signal)] border-[var(--signal-line)] shadow-[0_0_12px_-2px_rgb(168_85_247/0.5)]",
   slate: "bg-slate-500/15 text-slate-700 dark:text-slate-300 border-slate-500/20",
 };
 

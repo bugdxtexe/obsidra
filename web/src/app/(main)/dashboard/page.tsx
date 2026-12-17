@@ -161,8 +161,10 @@ function StatusChip({
 }) {
   const tones = {
     ion: "border-cyan-400/35 bg-cyan-400/[0.09] text-ion shadow-[0_0_12px_-2px_rgb(34_211_238/0.5)]",
-    amber: "border-amber-400/35 bg-amber-400/[0.09] text-amber-800 shadow-[0_0_12px_-2px_rgb(255_154_61/0.45)] dark:text-amber-300",
-    signal: "border-[var(--signal-line)] bg-[var(--signal-soft)] text-signal shadow-[0_0_12px_-2px_rgb(168_85_247/0.5)]",
+    amber:
+      "border-amber-400/35 bg-amber-400/[0.09] text-amber-800 shadow-[0_0_12px_-2px_rgb(255_154_61/0.45)] dark:text-amber-300",
+    signal:
+      "border-[var(--signal-line)] bg-[var(--signal-soft)] text-signal shadow-[0_0_12px_-2px_rgb(168_85_247/0.5)]",
     muted: "border-border bg-muted/40 text-muted-foreground",
   } as const;
   return (
@@ -303,12 +305,14 @@ export default function DashboardPage() {
 
   // "Confirmed findings" must count triage-confirmed findings, not every row in the
   // list; the old count read findings.length (pending/quarantined included).
-  const confirmedFindings = React.useMemo(
-    () => findings.filter((f) => f.status === "confirmed"),
-    [findings],
-  );
+  const confirmedFindings = React.useMemo(() => findings.filter((f) => f.status === "confirmed"), [findings]);
   const confirmedBySev = React.useMemo(() => {
-    const out: { critical: number; high: number; medium: number; low: number } = { critical: 0, high: 0, medium: 0, low: 0 };
+    const out: { critical: number; high: number; medium: number; low: number } = {
+      critical: 0,
+      high: 0,
+      medium: 0,
+      low: 0,
+    };
     for (const f of confirmedFindings) out[f.severity] += 1;
     return out;
   }, [confirmedFindings]);

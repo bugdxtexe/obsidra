@@ -149,7 +149,10 @@ function ActionBadge({ action }: { action: InterceptAction }) {
   if (action === "allow") return <Badge variant="secondary">Allow</Badge>;
   if (action === "deny") return <Badge variant="destructive">Deny</Badge>;
   return (
-    <Badge variant="outline" className="border-amber-400/70 text-amber-600 shadow-[0_0_12px_-2px_rgb(255_154_61/0.55)] dark:text-amber-300">
+    <Badge
+      variant="outline"
+      className="border-amber-400/70 text-amber-600 shadow-[0_0_12px_-2px_rgb(255_154_61/0.55)] dark:text-amber-300"
+    >
       Ask
     </Badge>
   );
@@ -254,11 +257,15 @@ function JudgeCard() {
       {/* Enable switch - its own highlighted bar */}
       <div
         className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-3 ${
-          cfg.enabled ? "border-violet-400/60 bg-violet-50/40 shadow-[0_0_20px_-6px_rgb(168_85_247/0.55)] dark:bg-violet-950/20" : "bg-muted/40"
+          cfg.enabled
+            ? "border-violet-400/60 bg-violet-50/40 shadow-[0_0_20px_-6px_rgb(168_85_247/0.55)] dark:bg-violet-950/20"
+            : "bg-muted/40"
         }`}
       >
         <div className="flex items-center gap-2.5">
-          <BotIcon className={`h-5 w-5 shrink-0 ${cfg.enabled ? "text-violet-500 [filter:drop-shadow(0_0_6px_rgb(168_85_247/0.7))]" : "text-muted-foreground"}`} />
+          <BotIcon
+            className={`h-5 w-5 shrink-0 ${cfg.enabled ? "text-violet-500 [filter:drop-shadow(0_0_6px_rgb(168_85_247/0.7))]" : "text-muted-foreground"}`}
+          />
           <div>
             <p className="text-sm font-semibold leading-tight">Model fallback approval</p>
             <p className="text-xs text-muted-foreground mt-0.5">
@@ -642,7 +649,9 @@ export default function InterceptPage() {
              are touched by neither) ---- */}
       <div
         className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 ${
-          scopeTools.length === 0 ? "border-amber-400/60 bg-amber-50/50 shadow-[0_0_18px_-6px_rgb(255_154_61/0.5)] dark:bg-amber-950/20" : "bg-muted/40"
+          scopeTools.length === 0
+            ? "border-amber-400/60 bg-amber-50/50 shadow-[0_0_18px_-6px_rgb(255_154_61/0.5)] dark:bg-amber-950/20"
+            : "bg-muted/40"
         }`}
       >
         <div className="flex min-w-0 items-center gap-2 text-sm">

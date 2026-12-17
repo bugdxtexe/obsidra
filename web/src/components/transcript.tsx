@@ -411,7 +411,13 @@ function ToolBlock({
   React.useEffect(() => {
     if (!open || loadedKey.current === detailKey) return;
     let live = true;
-    const segs: { label: string; rawLabel: string; seq: number; kind: ContentSection["kind"]; tone: ContentSection["tone"] }[] = [];
+    const segs: {
+      label: string;
+      rawLabel: string;
+      seq: number;
+      kind: ContentSection["kind"];
+      tone: ContentSection["tone"];
+    }[] = [];
     if (use) {
       segs.push({
         label: toolName === "Bash" ? "Command" : "Arguments",
@@ -498,7 +504,11 @@ function ToolBlock({
     <section
       ref={targetRef}
       aria-label={focused ? `Focused tool call #${use?.seq}` : undefined}
-      className={focused ? "rounded-lg border-2 border-primary bg-primary/5 p-3 text-xs shadow-[0_0_18px_-6px_rgb(168_85_247/0.7)]" : "text-xs"}
+      className={
+        focused
+          ? "rounded-lg border-2 border-primary bg-primary/5 p-3 text-xs shadow-[0_0_18px_-6px_rgb(168_85_247/0.7)]"
+          : "text-xs"
+      }
     >
       <button type="button" onClick={toggle} className="flex w-full items-start gap-2 py-1 text-left hover:bg-muted/40">
         <span className="mt-0.5 text-muted-foreground">

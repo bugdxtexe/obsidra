@@ -26,7 +26,12 @@ const PAGE_SIZE = 100;
 
 function statusBadge(status?: number | null) {
   if (status == null) return <span className="text-muted-foreground">—</span>;
-  const cls = status < 300 ? "bg-emerald-500/15 text-emerald-400" : status < 400 ? "bg-amber-500/15 text-amber-400" : "bg-red-500/15 text-red-400";
+  const cls =
+    status < 300
+      ? "bg-emerald-500/15 text-emerald-400"
+      : status < 400
+        ? "bg-amber-500/15 text-amber-400"
+        : "bg-red-500/15 text-red-400";
   return <span className={`rounded px-1.5 py-0.5 font-mono text-xs ${cls}`}>{status}</span>;
 }
 
@@ -40,10 +45,18 @@ export default function ReconPage() {
   const [offset, setOffset] = React.useState(0);
   const [loadingHosts, setLoadingHosts] = React.useState(false);
   const [detail, setDetail] = React.useState<MSHostDetail | null>(null);
-  const [health, setHealth] = React.useState<Record<string, { events: number; accepted: number; deduped: number; errors: number; last_error?: string }> | null>(null);
+  const [health, setHealth] = React.useState<Record<
+    string,
+    { events: number; accepted: number; deduped: number; errors: number; last_error?: string }
+  > | null>(null);
   const [mode, setMode] = React.useState("quick");
   const [rounds, setRounds] = React.useState(2);
-  const [job, setJob] = React.useState<{ id: string; status: string; returncode: number | null; lines: string[] } | null>(null);
+  const [job, setJob] = React.useState<{
+    id: string;
+    status: string;
+    returncode: number | null;
+    lines: string[];
+  } | null>(null);
   const [syncMsg, setSyncMsg] = React.useState("");
   const [svcStatus, setSvcStatus] = React.useState<Awaited<ReturnType<typeof api.msServiceStatus>> | null>(null);
   const [newRoot, setNewRoot] = React.useState("");
@@ -59,8 +72,10 @@ export default function ReconPage() {
   const [hostQuery, setHostQuery] = React.useState("");
   const filteredHosts = hosts.filter((h) => {
     if (statusFilter === "2xx" && !(h.attrs?.status != null && h.attrs.status < 300)) return false;
-    if (statusFilter === "3xx" && !(h.attrs?.status != null && h.attrs.status >= 300 && h.attrs.status < 400)) return false;
-    if (statusFilter === "4xx" && !(h.attrs?.status != null && h.attrs.status >= 400 && h.attrs.status < 500)) return false;
+    if (statusFilter === "3xx" && !(h.attrs?.status != null && h.attrs.status >= 300 && h.attrs.status < 400))
+      return false;
+    if (statusFilter === "4xx" && !(h.attrs?.status != null && h.attrs.status >= 400 && h.attrs.status < 500))
+      return false;
     if (statusFilter === "5xx" && !(h.attrs?.status != null && h.attrs.status >= 500)) return false;
     if (statusFilter === "none" && h.attrs?.status != null) return false;
     if (hostQuery && !h.host.toLowerCase().includes(hostQuery.toLowerCase())) return false;
@@ -182,7 +197,8 @@ export default function ReconPage() {
     setSyncMsg("checking changes…");
     try {
       const r = await api.msDiffIngest(targetRoot);
-      const msg = `changes: ${r.new} new · ${r.dead} dead · ${r.flapping} flapping · ${r.events_created} feed events` +
+      const msg =
+        `changes: ${r.new} new · ${r.dead} dead · ${r.flapping} flapping · ${r.events_created} feed events` +
         (r.program ? ` · program ${r.program}` : "") +
         (r.warning ? ` · ${r.warning}` : "");
       setSyncMsg(msg);
@@ -323,7 +339,12 @@ export default function ReconPage() {
         <span className="font-semibold">Recon</span>
         <span className="text-muted-foreground text-sm">Mosaic verified hosts</span>
         <span className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
-        <select className={selectCls} value={targetRoot} onChange={(e) => setTargetRoot(e.target.value)} aria-label="Target">
+        <select
+          className={selectCls}
+          value={targetRoot}
+          onChange={(e) => setTargetRoot(e.target.value)}
+          aria-label="Target"
+        >
           {targets.map((t) => (
             <option key={t.root} value={t.root}>
               {t.root}
@@ -404,9 +425,15 @@ export default function ReconPage() {
                       <Badge variant={svc.active ? "default" : "outline"}>{svc.state}</Badge>
                       {svc.pid ? <span className="text-muted-foreground">pid {svc.pid}</span> : null}
                       <span className="ml-auto flex gap-1">
-                        <Button variant="outline" size="sm" onClick={() => svcControl(svc.service, "start")}>Start</Button>
-                        <Button variant="outline" size="sm" onClick={() => svcControl(svc.service, "restart")}>Restart</Button>
-                        <Button variant="destructive" size="sm" onClick={() => svcControl(svc.service, "stop")}>Stop</Button>
+                        <Button variant="outline" size="sm" onClick={() => svcControl(svc.service, "start")}>
+                          Start
+                        </Button>
+                        <Button variant="outline" size="sm" onClick={() => svcControl(svc.service, "restart")}>
+                          Restart
+                        </Button>
+                        <Button variant="destructive" size="sm" onClick={() => svcControl(svc.service, "stop")}>
+                          Stop
+                        </Button>
                       </span>
                     </div>
                   ))
@@ -427,13 +454,20 @@ export default function ReconPage() {
                 <div className="flex flex-wrap items-end gap-2 pt-1">
                   <div className="space-y-1">
                     <Label>Root domain</Label>
-                    <Input placeholder="example.com" value={newRoot} onChange={(e) => setNewRoot(e.target.value)} className="h-8" />
+                    <Input
+                      placeholder="example.com"
+                      value={newRoot}
+                      onChange={(e) => setNewRoot(e.target.value)}
+                      className="h-8"
+                    />
                   </div>
                   <div className="space-y-1">
                     <Label>Scope rules, one per line</Label>
                     <Input value={newRules} onChange={(e) => setNewRules(e.target.value)} className="h-8 w-64" />
                   </div>
-                  <Button size="sm" onClick={addTarget}>Add target</Button>
+                  <Button size="sm" onClick={addTarget}>
+                    Add target
+                  </Button>
                 </div>
                 <p className="text-xs text-muted-foreground">allow_wildcard / allow_host / deny_host. Deny wins.</p>
               </div>
@@ -449,7 +483,14 @@ export default function ReconPage() {
                   </div>
                   <div className="space-y-1">
                     <Label>Rounds</Label>
-                    <Input type="number" min={1} max={5} value={rounds} onChange={(e) => setRounds(Number(e.target.value) || 2)} className="h-8 w-16" />
+                    <Input
+                      type="number"
+                      min={1}
+                      max={5}
+                      value={rounds}
+                      onChange={(e) => setRounds(Number(e.target.value) || 2)}
+                      className="h-8 w-16"
+                    />
                   </div>
                   <Button size="sm" onClick={launch} disabled={!targetRoot}>
                     <PlayIcon className="mr-1.5 size-3.5" /> Launch
@@ -463,7 +504,11 @@ export default function ReconPage() {
                     <p className="flex items-center gap-2 text-sm">
                       <span>
                         Job <span className="font-mono">{job.id}</span> —{" "}
-                        {job.status === "running" ? <span className="text-amber-500">running</span> : <>done (rc={job.returncode})</>}
+                        {job.status === "running" ? (
+                          <span className="text-amber-500">running</span>
+                        ) : (
+                          <>done (rc={job.returncode})</>
+                        )}
                       </span>
                       {job.status === "running" && (
                         <Button variant="destructive" size="sm" onClick={cancelJob}>
@@ -471,7 +516,9 @@ export default function ReconPage() {
                         </Button>
                       )}
                     </p>
-                    <div className="max-h-40 overflow-auto rounded-md border bg-muted/40 p-2 font-mono text-xs whitespace-pre-wrap break-all">{job.lines.join("\n") || "(no output yet)"}</div>
+                    <div className="max-h-40 overflow-auto rounded-md border bg-muted/40 p-2 font-mono text-xs whitespace-pre-wrap break-all">
+                      {job.lines.join("\n") || "(no output yet)"}
+                    </div>
                   </div>
                 )}
               </div>
@@ -483,8 +530,8 @@ export default function ReconPage() {
               <div className="flex min-h-0 flex-col px-4 py-2">
                 {syncMsg && <p className="pb-1 text-sm text-emerald-500">{syncMsg}</p>}
                 <p className="pb-1.5 text-muted-foreground text-xs">
-                  {total.toLocaleString()} verified hosts · page {total === 0 ? 0 : Math.floor(offset / PAGE_SIZE) + 1} of{" "}
-                  {Math.max(1, Math.ceil(total / PAGE_SIZE))} · showing {filteredHosts.length} here
+                  {total.toLocaleString()} verified hosts · page {total === 0 ? 0 : Math.floor(offset / PAGE_SIZE) + 1}{" "}
+                  of {Math.max(1, Math.ceil(total / PAGE_SIZE))} · showing {filteredHosts.length} here
                 </p>
                 <div className="min-h-0 flex-1 overflow-auto">
                   <Table className="table-fixed w-full">
@@ -514,12 +561,19 @@ export default function ReconPage() {
                           onClick={() => openDetail(h.host)}
                         >
                           <TableCell className="max-w-72 truncate font-mono text-xs font-medium">
-                            <button type="button" className="max-w-full cursor-pointer truncate text-left hover:underline" onClick={() => openDetail(h.host)}>
+                            <button
+                              type="button"
+                              className="max-w-full cursor-pointer truncate text-left hover:underline"
+                              onClick={() => openDetail(h.host)}
+                            >
                               {h.host}
                             </button>
                           </TableCell>
                           <TableCell>{statusBadge(h.attrs?.status)}</TableCell>
-                          <TableCell className="max-w-0 truncate font-mono text-xs" title={h.ips.join(", ")}>{h.ips.slice(0, 2).join(", ")}{h.ips.length > 2 ? ` +${h.ips.length - 2}` : ""}</TableCell>
+                          <TableCell className="max-w-0 truncate font-mono text-xs" title={h.ips.join(", ")}>
+                            {h.ips.slice(0, 2).join(", ")}
+                            {h.ips.length > 2 ? ` +${h.ips.length - 2}` : ""}
+                          </TableCell>
                           <TableCell className="font-mono text-xs">{(h.ports ?? []).join(", ") || "—"}</TableCell>
                           <TableCell className="max-w-48 truncate">{h.attrs?.title ?? "—"}</TableCell>
                           <TableCell className="text-xs">{h.sources.join(", ")}</TableCell>
@@ -529,7 +583,9 @@ export default function ReconPage() {
                         <TableRow>
                           <TableCell colSpan={6} className="py-8 text-center text-muted-foreground">
                             {hosts.length === 0
-                              ? (loadingTargets || loadingHosts ? "Loading targets…" : "No verified hosts for this target yet. Run a scan from Manage.")
+                              ? loadingTargets || loadingHosts
+                                ? "Loading targets…"
+                                : "No verified hosts for this target yet. Run a scan from Manage."
                               : "No hosts match this filter on this page. Clear the filter or change page."}
                           </TableCell>
                         </TableRow>
@@ -538,10 +594,20 @@ export default function ReconPage() {
                   </Table>
                 </div>
                 <div className="flex items-center gap-2 pt-2">
-                  <Button variant="outline" size="sm" disabled={offset === 0 || loadingHosts} onClick={() => loadHosts(Math.max(0, offset - PAGE_SIZE))}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={offset === 0 || loadingHosts}
+                    onClick={() => loadHosts(Math.max(0, offset - PAGE_SIZE))}
+                  >
                     Previous
                   </Button>
-                  <Button variant="outline" size="sm" disabled={offset + PAGE_SIZE >= total || loadingHosts} onClick={() => loadHosts(offset + PAGE_SIZE)}>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={offset + PAGE_SIZE >= total || loadingHosts}
+                    onClick={() => loadHosts(offset + PAGE_SIZE)}
+                  >
                     Next
                   </Button>
                 </div>
@@ -626,7 +692,12 @@ export default function ReconPage() {
                 <div className="mt-4 space-y-2 border-t pt-3">
                   <div className="flex items-center justify-between">
                     <p className="font-medium text-sm">Findings</p>
-                    <select className={selectCls} value={findType} onChange={(e) => setFindType(e.target.value)} aria-label="Finding type">
+                    <select
+                      className={selectCls}
+                      value={findType}
+                      onChange={(e) => setFindType(e.target.value)}
+                      aria-label="Finding type"
+                    >
                       <option value="endpoint">Endpoints</option>
                       <option value="open-port">Open ports</option>
                       <option value="params">Parameters</option>
@@ -640,7 +711,9 @@ export default function ReconPage() {
                   <div className="space-y-1">
                     {findings.map((f, i) => (
                       <div key={`${f.value}-${i}`} className="rounded-md border px-2 py-1.5">
-                        <p className="truncate font-mono text-xs" title={f.value}>{f.value}</p>
+                        <p className="truncate font-mono text-xs" title={f.value}>
+                          {f.value}
+                        </p>
                         <p className="truncate text-muted-foreground text-xs">
                           {f.host}
                           {f.source_url ? ` · ${f.source_url}` : ""}

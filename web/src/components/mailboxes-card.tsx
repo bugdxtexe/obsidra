@@ -2,7 +2,15 @@
 
 import * as React from "react";
 
-import { CheckCircle2Icon, Loader2Icon, MailIcon, PlusIcon, RefreshCwIcon, Trash2Icon, XCircleIcon } from "lucide-react";
+import {
+  CheckCircle2Icon,
+  Loader2Icon,
+  MailIcon,
+  PlusIcon,
+  RefreshCwIcon,
+  Trash2Icon,
+  XCircleIcon,
+} from "lucide-react";
 import { toast } from "sonner";
 
 import { Badge } from "@/components/ui/badge";
@@ -131,7 +139,13 @@ export function MailboxesCard() {
               Mailboxes (IMAP + SMTP)
             </CardTitle>
             <div className="flex items-center gap-1.5">
-              <Button variant="ghost" size="icon-sm" disabled={loading} onClick={() => void load()} aria-label="Refresh mailboxes">
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                disabled={loading}
+                onClick={() => void load()}
+                aria-label="Refresh mailboxes"
+              >
                 <RefreshCwIcon className={loading ? "size-3.5 animate-spin" : "size-3.5"} />
               </Button>
               <Button variant="outline" size="sm" className="h-7 gap-1 text-xs" onClick={() => setOpen(true)}>
@@ -142,8 +156,8 @@ export function MailboxesCard() {
           </div>
           <CardDescription>
             Corporate &amp; custom-domain mailboxes available to <code>obsidra_mail</code> for B2B signups that reject
-            Gmail/mail.tm, unique <code>+tag</code> multi-account BOLA testing, fast IMAP OTP polling, and outbound SMTP.
-            Credentials are sealed at rest.
+            Gmail/mail.tm, unique <code>+tag</code> multi-account BOLA testing, fast IMAP OTP polling, and outbound
+            SMTP. Credentials are sealed at rest.
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-2">
@@ -172,16 +186,36 @@ export function MailboxesCard() {
                     </div>
                     <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] text-muted-foreground">
                       <span>{mb.email}</span>
-                      {mb.imap_host ? <span>· IMAP {mb.imap_host}:{mb.imap_port}</span> : null}
-                      {mb.smtp_host ? <span>· SMTP {mb.smtp_host}:{mb.smtp_port} ({mb.smtp_tls_mode})</span> : null}
+                      {mb.imap_host ? (
+                        <span>
+                          · IMAP {mb.imap_host}:{mb.imap_port}
+                        </span>
+                      ) : null}
+                      {mb.smtp_host ? (
+                        <span>
+                          · SMTP {mb.smtp_host}:{mb.smtp_port} ({mb.smtp_tls_mode})
+                        </span>
+                      ) : null}
                     </div>
                     {res ? (
                       <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px]">
-                        <span className={res.imap_ok ? "flex items-center gap-1 text-emerald-400" : "flex items-center gap-1 text-destructive"}>
+                        <span
+                          className={
+                            res.imap_ok
+                              ? "flex items-center gap-1 text-emerald-400"
+                              : "flex items-center gap-1 text-destructive"
+                          }
+                        >
                           {res.imap_ok ? <CheckCircle2Icon className="size-3" /> : <XCircleIcon className="size-3" />}
                           IMAP: {res.imap_ok ? res.imap_detail || "OK" : res.imap_error}
                         </span>
-                        <span className={res.smtp_ok ? "flex items-center gap-1 text-emerald-400" : "flex items-center gap-1 text-destructive"}>
+                        <span
+                          className={
+                            res.smtp_ok
+                              ? "flex items-center gap-1 text-emerald-400"
+                              : "flex items-center gap-1 text-destructive"
+                          }
+                        >
                           {res.smtp_ok ? <CheckCircle2Icon className="size-3" /> : <XCircleIcon className="size-3" />}
                           SMTP: {res.smtp_ok ? res.smtp_detail || "OK" : res.smtp_error}
                         </span>
@@ -232,7 +266,13 @@ export function MailboxesCard() {
             <div className="grid grid-cols-2 gap-2">
               <div className="flex flex-col gap-1">
                 <Label htmlFor="mb-name">Label</Label>
-                <Input id="mb-name" autoComplete="off" placeholder="PeakCode Zoho Pro" value={name} onChange={(e) => setName(e.target.value)} />
+                <Input
+                  id="mb-name"
+                  autoComplete="off"
+                  placeholder="PeakCode Zoho Pro"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                />
               </div>
               <div className="flex flex-col gap-1">
                 <Label htmlFor="mb-kind">Type</Label>
@@ -252,31 +292,64 @@ export function MailboxesCard() {
             <div className="grid grid-cols-2 gap-2">
               <div className="flex flex-col gap-1">
                 <Label htmlFor="mb-email">Email Address</Label>
-                <Input id="mb-email" autoComplete="off" placeholder="info@peakcodesolutions.com" value={email} onChange={(e) => setEmail(e.target.value)} />
+                <Input
+                  id="mb-email"
+                  autoComplete="off"
+                  placeholder="info@peakcodesolutions.com"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                />
               </div>
               <div className="flex flex-col gap-1">
                 <Label htmlFor="mb-pass">Password / App Password</Label>
-                <Input id="mb-pass" type="password" autoComplete="new-password" placeholder="Stored encrypted" value={password} onChange={(e) => setPassword(e.target.value)} />
+                <Input
+                  id="mb-pass"
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="Stored encrypted"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                />
               </div>
             </div>
             <div className="grid grid-cols-3 gap-2">
               <div className="col-span-2 flex flex-col gap-1">
                 <Label htmlFor="mb-imap">IMAP Host</Label>
-                <Input id="mb-imap" className="font-mono text-xs" value={imapHost} onChange={(e) => setImapHost(e.target.value)} />
+                <Input
+                  id="mb-imap"
+                  className="font-mono text-xs"
+                  value={imapHost}
+                  onChange={(e) => setImapHost(e.target.value)}
+                />
               </div>
               <div className="flex flex-col gap-1">
                 <Label htmlFor="mb-imap-port">IMAP Port</Label>
-                <Input id="mb-imap-port" className="font-mono text-xs" value={imapPort} onChange={(e) => setImapPort(e.target.value)} />
+                <Input
+                  id="mb-imap-port"
+                  className="font-mono text-xs"
+                  value={imapPort}
+                  onChange={(e) => setImapPort(e.target.value)}
+                />
               </div>
             </div>
             <div className="grid grid-cols-3 gap-2">
               <div className="flex flex-col gap-1">
                 <Label htmlFor="mb-smtp">SMTP Host</Label>
-                <Input id="mb-smtp" className="font-mono text-xs" value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} />
+                <Input
+                  id="mb-smtp"
+                  className="font-mono text-xs"
+                  value={smtpHost}
+                  onChange={(e) => setSmtpHost(e.target.value)}
+                />
               </div>
               <div className="flex flex-col gap-1">
                 <Label htmlFor="mb-smtp-port">SMTP Port</Label>
-                <Input id="mb-smtp-port" className="font-mono text-xs" value={smtpPort} onChange={(e) => setSmtpPort(e.target.value)} />
+                <Input
+                  id="mb-smtp-port"
+                  className="font-mono text-xs"
+                  value={smtpPort}
+                  onChange={(e) => setSmtpPort(e.target.value)}
+                />
               </div>
               <div className="flex flex-col gap-1">
                 <Label htmlFor="mb-smtp-mode">SMTP TLS</Label>

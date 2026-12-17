@@ -311,7 +311,9 @@ export default function SystemSettingsPage() {
       .then((s) => {
         apply(s);
         toast.success(
-          v ? "Sensitive Playwright browser actions auto-approved on active task leases" : "Sensitive browser actions ask for approval again",
+          v
+            ? "Sensitive Playwright browser actions auto-approved on active task leases"
+            : "Sensitive browser actions ask for approval again",
         );
       })
       .catch((e) => {
@@ -810,13 +812,12 @@ export default function SystemSettingsPage() {
               Browser policy
             </CardTitle>
             <CardDescription id="browser-policy-description">
-              Controls unattended Playwright browser actions and global redirect allowlists. When{" "}
-              <b>auto-approve</b> is on, sensitive browser actions (form fill, script evaluation, typing) run without
-              stopping for manual approval on held task leases.
+              Controls unattended Playwright browser actions and global redirect allowlists. When <b>auto-approve</b> is
+              on, sensitive browser actions (form fill, script evaluation, typing) run without stopping for manual
+              approval on held task leases.
               <br />
-              <b>Flow hosts</b> (comma-separated bare hostnames, e.g. SSO providers) and the{" "}
-              <b>collaborator host</b> allow redirects to be followed and observed without promoting those hosts into
-              task scope.
+              <b>Flow hosts</b> (comma-separated bare hostnames, e.g. SSO providers) and the <b>collaborator host</b>{" "}
+              allow redirects to be followed and observed without promoting those hosts into task scope.
             </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-4">
@@ -915,11 +916,7 @@ export default function SystemSettingsPage() {
                   disabled={!loaded || savingHackeroneUsername}
                   onChange={(e) => setHackeroneUsername(e.target.value)}
                 />
-                <Button
-                  type="button"
-                  onClick={saveHackeroneUsername}
-                  disabled={!loaded || savingHackeroneUsername}
-                >
+                <Button type="button" onClick={saveHackeroneUsername} disabled={!loaded || savingHackeroneUsername}>
                   Save
                 </Button>
               </div>
@@ -1116,7 +1113,11 @@ export default function SystemSettingsPage() {
               <div className="flex flex-col gap-2">
                 <Label htmlFor="brave-key" className="text-sm font-normal text-muted-foreground">
                   Brave Search API Key
-                  {braveKeySet && <span className="ml-2 text-xs font-medium text-emerald-500 [text-shadow:0_0_10px_rgb(0_255_163/0.5)] dark:text-emerald-300">Set</span>}
+                  {braveKeySet && (
+                    <span className="ml-2 text-xs font-medium text-emerald-500 [text-shadow:0_0_10px_rgb(0_255_163/0.5)] dark:text-emerald-300">
+                      Set
+                    </span>
+                  )}
                 </Label>
                 <div className="flex items-center gap-2">
                   <Input
@@ -1151,7 +1152,11 @@ export default function SystemSettingsPage() {
               <div className="flex flex-col gap-2">
                 <Label htmlFor="tavily-key" className="text-sm font-normal text-muted-foreground">
                   Tavily Search API Key
-                  {tavilyKeySet && <span className="ml-2 text-xs font-medium text-emerald-500 [text-shadow:0_0_10px_rgb(0_255_163/0.5)] dark:text-emerald-300">Set</span>}
+                  {tavilyKeySet && (
+                    <span className="ml-2 text-xs font-medium text-emerald-500 [text-shadow:0_0_10px_rgb(0_255_163/0.5)] dark:text-emerald-300">
+                      Set
+                    </span>
+                  )}
                 </Label>
                 <div className="flex items-center gap-2">
                   <Input

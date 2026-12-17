@@ -436,7 +436,11 @@ function JsonArray({
         if (isObj) {
           const defaultOpen = expandMode === "all" ? true : expandMode === "none" ? false : depth < 2 && idx < 4;
           return (
-            <details key={idx} open={defaultOpen} className="group/json rounded-md border border-border/50 bg-background/40 px-2 py-1">
+            <details
+              key={idx}
+              open={defaultOpen}
+              className="group/json rounded-md border border-border/50 bg-background/40 px-2 py-1"
+            >
               <summary className="inline-flex max-w-full cursor-pointer list-none items-baseline gap-1.5 text-[10px] hover:text-foreground [&::-webkit-details-marker]:hidden">
                 <ChevronRightIcon className="size-3 shrink-0 translate-y-0.5 text-muted-foreground group-open/json:hidden" />
                 <ChevronDownIcon className="hidden size-3 shrink-0 translate-y-0.5 text-signal group-open/json:inline" />
@@ -450,7 +454,10 @@ function JsonArray({
           );
         }
         return (
-          <div key={idx} className="flex min-w-0 items-baseline gap-2 rounded px-1 py-0.5 leading-relaxed hover:bg-muted/35">
+          <div
+            key={idx}
+            className="flex min-w-0 items-baseline gap-2 rounded px-1 py-0.5 leading-relaxed hover:bg-muted/35"
+          >
             <span className="shrink-0 select-none text-[10px] text-muted-foreground tabular-nums">{idx + 1}</span>
             <span className="min-w-0 flex-1 break-words">
               <JsonValue value={item} depth={depth + 1} expandMode={expandMode} query={query} />

@@ -136,7 +136,18 @@ export function EvidenceScreenshotDialog({
         highlights,
         redactions,
       }),
-    [headersText, layout, widthPreset, redactAuth, redactMode, showTimestamp, showResponseInfo, prettyJSON, highlights, redactions],
+    [
+      headersText,
+      layout,
+      widthPreset,
+      redactAuth,
+      redactMode,
+      showTimestamp,
+      showResponseInfo,
+      prettyJSON,
+      highlights,
+      redactions,
+    ],
   );
 
   React.useEffect(() => {
@@ -223,7 +234,20 @@ export function EvidenceScreenshotDialog({
         URL.revokeObjectURL(createdUrl);
       }
     };
-  }, [target, payloadKey, headersText, layout, widthPreset, redactAuth, redactMode, showTimestamp, showResponseInfo, prettyJSON, highlights, redactions]);
+  }, [
+    target,
+    payloadKey,
+    headersText,
+    layout,
+    widthPreset,
+    redactAuth,
+    redactMode,
+    showTimestamp,
+    showResponseInfo,
+    prettyJSON,
+    highlights,
+    redactions,
+  ]);
 
   const filename =
     target?.kind === "finding"
@@ -294,7 +318,11 @@ export function EvidenceScreenshotDialog({
               disabled={!blob || loading}
               onClick={() => void handleCopy()}
             >
-              {copied ? <CheckIcon className="size-3.5" data-icon="inline-start" /> : <CopyIcon className="size-3.5" data-icon="inline-start" />}
+              {copied ? (
+                <CheckIcon className="size-3.5" data-icon="inline-start" />
+              ) : (
+                <CopyIcon className="size-3.5" data-icon="inline-start" />
+              )}
               {copied ? "Copied" : "Copy"}
             </Button>
             <DialogDescription className="sr-only">
@@ -417,7 +445,14 @@ export function EvidenceScreenshotDialog({
                   onClick={() =>
                     setHighlights((prev) => [
                       ...prev,
-                      { id: nextRuleId(), pattern: "", target: "both", mode: "highlight", match_mode: "string", color: "#eab308" },
+                      {
+                        id: nextRuleId(),
+                        pattern: "",
+                        target: "both",
+                        mode: "highlight",
+                        match_mode: "string",
+                        color: "#eab308",
+                      },
                     ])
                   }
                 >
@@ -425,14 +460,19 @@ export function EvidenceScreenshotDialog({
                 </Button>
               </div>
               {highlights.map((rule) => (
-                <div key={rule.id} className="flex flex-col gap-1.5 rounded-md border border-[#3f434e] bg-[#1c1e24] p-2">
+                <div
+                  key={rule.id}
+                  className="flex flex-col gap-1.5 rounded-md border border-[#3f434e] bg-[#1c1e24] p-2"
+                >
                   <div className="flex items-center gap-1.5">
                     <Input
                       className="h-7 border-[#3f434e] bg-[#25272d] font-mono text-xs text-slate-100"
                       placeholder="String or regex..."
                       value={rule.pattern}
                       onChange={(e) =>
-                        setHighlights((prev) => prev.map((r) => (r.id === rule.id ? { ...r, pattern: e.target.value } : r)))
+                        setHighlights((prev) =>
+                          prev.map((r) => (r.id === rule.id ? { ...r, pattern: e.target.value } : r)),
+                        )
                       }
                     />
                     <Button
@@ -450,7 +490,9 @@ export function EvidenceScreenshotDialog({
                       value={rule.target}
                       onValueChange={(v) =>
                         setHighlights((prev) =>
-                          prev.map((r) => (r.id === rule.id ? { ...r, target: v as "request" | "response" | "both" } : r)),
+                          prev.map((r) =>
+                            r.id === rule.id ? { ...r, target: v as "request" | "response" | "both" } : r,
+                          ),
                         )
                       }
                     >
@@ -485,7 +527,9 @@ export function EvidenceScreenshotDialog({
                       className="h-7 w-7 shrink-0 cursor-pointer rounded border border-[#3f434e] bg-transparent p-0.5"
                       value={rule.color}
                       onChange={(e) =>
-                        setHighlights((prev) => prev.map((r) => (r.id === rule.id ? { ...r, color: e.target.value } : r)))
+                        setHighlights((prev) =>
+                          prev.map((r) => (r.id === rule.id ? { ...r, color: e.target.value } : r)),
+                        )
                       }
                     />
                   </div>
@@ -504,7 +548,14 @@ export function EvidenceScreenshotDialog({
                   onClick={() =>
                     setRedactions((prev) => [
                       ...prev,
-                      { id: nextRuleId(), pattern: "", target: "both", mode: "blur", match_mode: "string", replacement: "[REDACTED]" },
+                      {
+                        id: nextRuleId(),
+                        pattern: "",
+                        target: "both",
+                        mode: "blur",
+                        match_mode: "string",
+                        replacement: "[REDACTED]",
+                      },
                     ])
                   }
                 >
@@ -512,14 +563,19 @@ export function EvidenceScreenshotDialog({
                 </Button>
               </div>
               {redactions.map((rule) => (
-                <div key={rule.id} className="flex flex-col gap-1.5 rounded-md border border-[#3f434e] bg-[#1c1e24] p-2">
+                <div
+                  key={rule.id}
+                  className="flex flex-col gap-1.5 rounded-md border border-[#3f434e] bg-[#1c1e24] p-2"
+                >
                   <div className="flex items-center gap-1.5">
                     <Input
                       className="h-7 border-[#3f434e] bg-[#25272d] font-mono text-xs text-slate-100"
                       placeholder="Secret or regex..."
                       value={rule.pattern}
                       onChange={(e) =>
-                        setRedactions((prev) => prev.map((r) => (r.id === rule.id ? { ...r, pattern: e.target.value } : r)))
+                        setRedactions((prev) =>
+                          prev.map((r) => (r.id === rule.id ? { ...r, pattern: e.target.value } : r)),
+                        )
                       }
                     />
                     <Button
@@ -537,7 +593,9 @@ export function EvidenceScreenshotDialog({
                       value={rule.target}
                       onValueChange={(v) =>
                         setRedactions((prev) =>
-                          prev.map((r) => (r.id === rule.id ? { ...r, target: v as "request" | "response" | "both" } : r)),
+                          prev.map((r) =>
+                            r.id === rule.id ? { ...r, target: v as "request" | "response" | "both" } : r,
+                          ),
                         )
                       }
                     >
@@ -616,7 +674,11 @@ export function EvidenceScreenshotDialog({
                   </div>
                 ) : null}
                 {/* biome-ignore lint/performance/noImgElement: rendered PNG blob preview */}
-                <img src={previewUrl} alt="Caido-style HTTP evidence screenshot" className="h-auto max-w-full shadow-2xl" />
+                <img
+                  src={previewUrl}
+                  alt="Caido-style HTTP evidence screenshot"
+                  className="h-auto max-w-full shadow-2xl"
+                />
               </div>
             ) : null}
           </div>

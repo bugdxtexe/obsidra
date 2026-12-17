@@ -804,7 +804,13 @@ function ExplorationGraphInner({
       const summary = nodeSummary(n).toLowerCase();
       const idMatch = `#${n.id}` === q || n.id.toLowerCase().includes(q);
       const payloadMatch = (n.payload ?? "").toLowerCase().includes(q);
-      if (idMatch || summary.includes(q) || payloadMatch || viewKind(n).includes(q) || n.state.toLowerCase().includes(q)) {
+      if (
+        idMatch ||
+        summary.includes(q) ||
+        payloadMatch ||
+        viewKind(n).includes(q) ||
+        n.state.toLowerCase().includes(q)
+      ) {
         out.add(n.id);
       }
     }

@@ -79,7 +79,14 @@ async function saveState() {
 // by the previous incarnation are lost (their partials were memory-only).
 async function hydrate() {
   try {
-    const stored = await chrome.storage.session.get(["capturing", "tabId", "ingested", "failed", "skipped", "lastError"]);
+    const stored = await chrome.storage.session.get([
+      "capturing",
+      "tabId",
+      "ingested",
+      "failed",
+      "skipped",
+      "lastError",
+    ]);
     if (stored.capturing && stored.tabId != null) {
       session.capturing = true;
       session.tabId = stored.tabId;
@@ -108,7 +115,9 @@ async function getConfig() {
     "obsidraIncludeTokenParams",
   ]);
   return {
-    base: String(v.obsidraBase || "").trim().replace(/\/+$/, ""),
+    base: String(v.obsidraBase || "")
+      .trim()
+      .replace(/\/+$/, ""),
     token: String(v.obsidraToken || "").trim(),
     taskId: String(v.obsidraTaskId || "").trim(),
     includeIdentity: v.obsidraIncludeIdentity === true,

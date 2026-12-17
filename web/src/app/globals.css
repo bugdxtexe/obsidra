@@ -1180,7 +1180,9 @@ html[data-motion="paused"] .progress-shimmer::after {
 .obsidra-mark-lower,
 .obsidra-mark-blade,
 .obsidra-mark-glint {
-  transition: transform 280ms cubic-bezier(0.22, 1, 0.36, 1), opacity 220ms ease;
+  transition:
+    transform 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 220ms ease;
   transform-box: fill-box;
   transform-origin: center;
 }
@@ -1529,7 +1531,9 @@ html {
 
 /* Table rows sweep a neon wash + signal edge on hover. */
 [data-slot="table"] tbody [data-slot="table-row"] {
-  transition: background-color 150ms ease, box-shadow 150ms ease;
+  transition:
+    background-color 150ms ease,
+    box-shadow 150ms ease;
 }
 
 [data-slot="table"] tbody [data-slot="table-row"]:hover {
@@ -1566,10 +1570,14 @@ html {
 
 @keyframes grid-scroll {
   from {
-    background-position: 0 0, 0 0;
+    background-position:
+      0 0,
+      0 0;
   }
   to {
-    background-position: 0 44px, 0 44px;
+    background-position:
+      0 44px,
+      0 44px;
   }
 }
 

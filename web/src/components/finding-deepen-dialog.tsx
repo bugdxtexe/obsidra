@@ -92,9 +92,9 @@ export function FindingDeepenDialog({
           <DialogDescription className="break-words">
             {escalate ? (
               <>
-                Creates a priority-10 Worker intent in task #{taskId} to prove a higher-impact chain from this
-                finding and propose an escalated severity/report; the canonical finding stays unchanged until the
-                triager confirms the proposal:
+                Creates a priority-10 Worker intent in task #{taskId} to prove a higher-impact chain from this finding
+                and propose an escalated severity/report; the canonical finding stays unchanged until the triager
+                confirms the proposal:
               </>
             ) : (
               <>Creates a priority-10 Worker intent in task #{taskId} to re-verify this finding:</>

@@ -105,7 +105,9 @@ export function RetestsTab({ taskId }: { taskId: string }) {
         <Card className="min-w-0">
           <CardHeader>
             <CardTitle>Select a finding{data ? ` · ${data.total}` : ""}</CardTitle>
-            <CardDescription>Review retest history for this task findings, start a retest, or deepen / escalate one.</CardDescription>
+            <CardDescription>
+              Review retest history for this task findings, start a retest, or deepen / escalate one.
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex max-h-[32rem] flex-col overflow-y-auto">
             {!loaded && !error ? <Skeleton className="h-24 w-full" /> : null}
@@ -131,7 +133,9 @@ export function RetestsTab({ taskId }: { taskId: string }) {
               <Empty>
                 <EmptyHeader>
                   <EmptyTitle>No findings to follow up on</EmptyTitle>
-                  <EmptyDescription>Once this task finds something, retest, deepen, or escalate it here.</EmptyDescription>
+                  <EmptyDescription>
+                    Once this task finds something, retest, deepen, or escalate it here.
+                  </EmptyDescription>
                 </EmptyHeader>
               </Empty>
             ) : null}
@@ -172,7 +176,11 @@ export function RetestsTab({ taskId }: { taskId: string }) {
                     variant="outline"
                     size="sm"
                     disabled={!canFollowUp}
-                    title={canFollowUp ? "Create a priority-10 deepen intent for this finding" : "Deepen needs a standalone finding record"}
+                    title={
+                      canFollowUp
+                        ? "Create a priority-10 deepen intent for this finding"
+                        : "Deepen needs a standalone finding record"
+                    }
                     onClick={() => setFollowUpMode("deepen")}
                   >
                     <FlaskConicalIcon data-icon="inline-start" /> Deepen
@@ -202,9 +210,10 @@ export function RetestsTab({ taskId }: { taskId: string }) {
                 <Alert>
                   <AlertDescription className="flex items-start justify-between gap-3">
                     <span>
-                      {followUpNote.mode === "escalate" ? "Escalation" : "Deepen"} intent #{followUpNote.result.intent_id}{" "}
-                      {followUpNote.result.queued ? "queued" : "created"} in task #{followUpNote.result.task_id} as{" "}
-                      {followUpNote.result.state} — track it in the Sessions tab. The finding itself is unchanged
+                      {followUpNote.mode === "escalate" ? "Escalation" : "Deepen"} intent #
+                      {followUpNote.result.intent_id} {followUpNote.result.queued ? "queued" : "created"} in task #
+                      {followUpNote.result.task_id} as {followUpNote.result.state} — track it in the Sessions tab. The
+                      finding itself is unchanged
                       {followUpNote.mode === "escalate" ? " until the triager confirms the escalation proposal" : ""}.
                     </span>
                     <Button

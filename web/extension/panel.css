@@ -3,7 +3,9 @@
   --border: color-mix(in srgb, currentColor 18%, transparent);
 }
 body {
-  font: 12px/1.45 system-ui, sans-serif;
+  font:
+    12px / 1.45 system-ui,
+    sans-serif;
   margin: 0;
   padding: 10px;
   display: grid;
@@ -66,14 +68,13 @@ button:disabled {
   padding: 6px 8px;
   border-bottom: 1px solid var(--border);
 }
-ol {
+#requests {
   margin: 0;
   padding: 0;
-  list-style: none;
   max-height: 40vh;
   overflow: auto;
 }
-li {
+#requests > [role="option"] {
   padding: 5px 8px;
   border-bottom: 1px solid var(--border);
   cursor: pointer;
@@ -81,13 +82,13 @@ li {
   grid-template-columns: auto 1fr;
   gap: 6px;
 }
-li:last-child {
+#requests > [role="option"]:last-child {
   border-bottom: 0;
 }
-li[aria-selected="true"] {
+#requests > [role="option"][aria-selected="true"] {
   background: color-mix(in srgb, currentColor 10%, transparent);
 }
-li:focus-visible {
+#requests > [role="option"]:focus-visible {
   outline: 2px solid currentColor;
   outline-offset: -2px;
 }

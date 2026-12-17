@@ -29,7 +29,7 @@ import { StatCard } from "@/components/fx/stat-card";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { ChartContainer, ChartTooltip, ChartTooltipContent, type ChartConfig } from "@/components/ui/chart";
+import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } from "@/components/ui/chart";
 import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
 import type { SystemMetrics } from "@/lib/types";
@@ -111,7 +111,13 @@ function GaugeCard({
           </CardTitle>
         </CardHeader>
         <CardContent className="flex flex-col items-center gap-2 pt-2 pb-5">
-          <RadialGauge value={pct ?? 0} size={150} strokeWidth={10} color={levelColor(pct)} label={`${title} ${pct != null ? `${Math.round(pct)} percent` : "unavailable"}`}>
+          <RadialGauge
+            value={pct ?? 0}
+            size={150}
+            strokeWidth={10}
+            color={levelColor(pct)}
+            label={`${title} ${pct != null ? `${Math.round(pct)} percent` : "unavailable"}`}
+          >
             <div className="flex flex-col items-center">
               <CountUp
                 value={pct ?? null}
@@ -120,7 +126,9 @@ function GaugeCard({
                 duration={700}
                 className="text-3xl font-semibold tabular-nums tracking-tight"
               />
-              <span className="text-[10px] font-medium tracking-widest text-muted-foreground uppercase">utilization</span>
+              <span className="text-[10px] font-medium tracking-widest text-muted-foreground uppercase">
+                utilization
+              </span>
             </div>
           </RadialGauge>
           <p className="max-w-full truncate text-xs text-muted-foreground" title={sub}>
@@ -165,7 +173,10 @@ export default function SystemMonitorPage() {
       const m = await api.systemMetrics();
       setMetrics(m);
       setError(null);
-      setHistory((h) => [...h.slice(-(HISTORY_MAX - 1)), { t: m.sampled_at * 1000, cpu: m.cpu_percent, mem: m.memory.used_percent }]);
+      setHistory((h) => [
+        ...h.slice(-(HISTORY_MAX - 1)),
+        { t: m.sampled_at * 1000, cpu: m.cpu_percent, mem: m.memory.used_percent },
+      ]);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to load system metrics");
     } finally {
@@ -186,7 +197,9 @@ export default function SystemMonitorPage() {
   );
 
   const m = metrics;
-  const sampledAt = m ? new Date(m.sampled_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "—";
+  const sampledAt = m
+    ? new Date(m.sampled_at * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+    : "—";
   const loadBars = m
     ? [
         { label: "1 min", value: m.cpu.load1 },
@@ -217,8 +230,17 @@ export default function SystemMonitorPage() {
               <RefreshCw className="size-3.5" aria-hidden="true" />
               Refresh
             </Button>
-            <Button size="sm" variant={live ? "outline" : "default"} onClick={() => setLive((v) => !v)} aria-label={live ? "Pause live updates" : "Resume live updates"}>
-              {live ? <Pause className="size-3.5" aria-hidden="true" /> : <Play className="size-3.5" aria-hidden="true" />}
+            <Button
+              size="sm"
+              variant={live ? "outline" : "default"}
+              onClick={() => setLive((v) => !v)}
+              aria-label={live ? "Pause live updates" : "Resume live updates"}
+            >
+              {live ? (
+                <Pause className="size-3.5" aria-hidden="true" />
+              ) : (
+                <Play className="size-3.5" aria-hidden="true" />
+              )}
               {live ? "Pause" : "Resume"}
             </Button>
           </div>
@@ -227,7 +249,10 @@ export default function SystemMonitorPage() {
 
       {error && (
         <Reveal>
-          <div className="mb-4 rounded-lg border border-rose-400/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-300 shadow-[0_0_20px_-6px_rgb(255_56_96/0.55)]" role="alert">
+          <div
+            className="mb-4 rounded-lg border border-rose-400/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-300 shadow-[0_0_20px_-6px_rgb(255_56_96/0.55)]"
+            role="alert"
+          >
             Metrics unavailable: {error}
             {!m && " — the sampler may be warming up; retrying automatically while live."}
           </div>
@@ -274,12 +299,24 @@ export default function SystemMonitorPage() {
               <span className="flex items-center gap-2">
                 <span className="size-2.5 rounded-full bg-[var(--signal)] shadow-[0_0_8px_var(--signal)]" />
                 CPU
-                <CountUp value={m?.cpu_percent ?? null} format={fmtPct} fallback="—" duration={600} className="font-semibold tabular-nums" />
+                <CountUp
+                  value={m?.cpu_percent ?? null}
+                  format={fmtPct}
+                  fallback="—"
+                  duration={600}
+                  className="font-semibold tabular-nums"
+                />
               </span>
               <span className="flex items-center gap-2">
                 <span className="size-2.5 rounded-full bg-[var(--ion)] shadow-[0_0_8px_var(--ion)]" />
                 Memory
-                <CountUp value={m?.memory.used_percent ?? null} format={fmtPct} fallback="—" duration={600} className="font-semibold tabular-nums" />
+                <CountUp
+                  value={m?.memory.used_percent ?? null}
+                  format={fmtPct}
+                  fallback="—"
+                  duration={600}
+                  className="font-semibold tabular-nums"
+                />
               </span>
             </div>
           </CardHeader>
@@ -313,9 +350,18 @@ export default function SystemMonitorPage() {
                     tick={{ fontSize: 10 }}
                     tickMargin={6}
                     minTickGap={48}
-                    tickFormatter={(v: number) => new Date(v).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+                    tickFormatter={(v: number) =>
+                      new Date(v).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
+                    }
                   />
-                  <YAxis domain={[0, 100]} tickLine={false} axisLine={false} tick={{ fontSize: 10 }} width={40} tickFormatter={(v: number) => `${v}%`} />
+                  <YAxis
+                    domain={[0, 100]}
+                    tickLine={false}
+                    axisLine={false}
+                    tick={{ fontSize: 10 }}
+                    width={40}
+                    tickFormatter={(v: number) => `${v}%`}
+                  />
                   <ChartTooltip
                     cursor={{ stroke: "var(--border)", strokeDasharray: "3 3" }}
                     content={
@@ -327,12 +373,38 @@ export default function SystemMonitorPage() {
                             <span className="font-mono font-semibold tabular-nums">{Number(value).toFixed(1)}%</span>
                           </div>
                         )}
-                        labelFormatter={(v) => new Date(Number(v)).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}
+                        labelFormatter={(v) =>
+                          new Date(Number(v)).toLocaleTimeString([], {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                            second: "2-digit",
+                          })
+                        }
                       />
                     }
                   />
-                  <Area dataKey="cpu" type="monotone" stroke="var(--signal)" strokeWidth={2} fill="url(#sysCpuFill)" dot={false} isAnimationActive animationDuration={600} animationEasing="ease-out" />
-                  <Area dataKey="mem" type="monotone" stroke="var(--ion)" strokeWidth={2} fill="url(#sysMemFill)" dot={false} isAnimationActive animationDuration={600} animationEasing="ease-out" />
+                  <Area
+                    dataKey="cpu"
+                    type="monotone"
+                    stroke="var(--signal)"
+                    strokeWidth={2}
+                    fill="url(#sysCpuFill)"
+                    dot={false}
+                    isAnimationActive
+                    animationDuration={600}
+                    animationEasing="ease-out"
+                  />
+                  <Area
+                    dataKey="mem"
+                    type="monotone"
+                    stroke="var(--ion)"
+                    strokeWidth={2}
+                    fill="url(#sysMemFill)"
+                    dot={false}
+                    isAnimationActive
+                    animationDuration={600}
+                    animationEasing="ease-out"
+                  />
                 </AreaChart>
               </ChartContainer>
             )}
@@ -343,14 +415,68 @@ export default function SystemMonitorPage() {
       {/* Stat cards */}
       <Reveal delay={160}>
         <div className="mt-4 grid grid-cols-2 gap-4 lg:grid-cols-4">
-          <StatCard label="Goroutines" value={m?.go.goroutines ?? null} icon={Layers} tone="ion" hint="Go scheduler threads" />
-          <StatCard label="Heap in use" value={m?.go.heap_alloc_bytes ?? null} icon={MemoryStick} tone="signal" format={(v) => fmtBytes(v)} hint="live Go heap" />
-          <StatCard label="Process RSS" value={m?.process.rss_bytes ? m.process.rss_bytes : null} icon={Activity} tone="signal" format={(v) => fmtBytes(v)} hint={`pid ${m?.process.pid ?? "—"}`} />
-          <StatCard label="Open files" value={m?.process.open_fds ? m.process.open_fds : null} icon={FolderOpen} tone="muted" hint="file descriptors" />
-          <StatCard label="Process uptime" value={m?.process.uptime_seconds ? m.process.uptime_seconds : null} icon={Timer} tone="ion" format={(v) => fmtDuration(v)} hint="since server start" />
-          <StatCard label="Host uptime" value={m?.host.uptime_seconds ? m.host.uptime_seconds : null} icon={Clock} tone="muted" format={(v) => fmtDuration(v)} hint={m?.host.hostname || "this machine"} />
-          <StatCard label="Load (1m)" value={m?.cpu.load1 ?? null} icon={Gauge} tone="amber" format={(v) => v.toFixed(2)} hint={`across ${m?.cpu.logical_cores ?? "—"} threads`} />
-          <StatCard label="Database size" value={m?.app.db_size_bytes ? m.app.db_size_bytes : null} icon={Database} tone="signal" format={(v) => fmtBytes(v)} hint={m ? `${m.app.task_count} tasks · ${m.app.finding_count} findings` : undefined} />
+          <StatCard
+            label="Goroutines"
+            value={m?.go.goroutines ?? null}
+            icon={Layers}
+            tone="ion"
+            hint="Go scheduler threads"
+          />
+          <StatCard
+            label="Heap in use"
+            value={m?.go.heap_alloc_bytes ?? null}
+            icon={MemoryStick}
+            tone="signal"
+            format={(v) => fmtBytes(v)}
+            hint="live Go heap"
+          />
+          <StatCard
+            label="Process RSS"
+            value={m?.process.rss_bytes ? m.process.rss_bytes : null}
+            icon={Activity}
+            tone="signal"
+            format={(v) => fmtBytes(v)}
+            hint={`pid ${m?.process.pid ?? "—"}`}
+          />
+          <StatCard
+            label="Open files"
+            value={m?.process.open_fds ? m.process.open_fds : null}
+            icon={FolderOpen}
+            tone="muted"
+            hint="file descriptors"
+          />
+          <StatCard
+            label="Process uptime"
+            value={m?.process.uptime_seconds ? m.process.uptime_seconds : null}
+            icon={Timer}
+            tone="ion"
+            format={(v) => fmtDuration(v)}
+            hint="since server start"
+          />
+          <StatCard
+            label="Host uptime"
+            value={m?.host.uptime_seconds ? m.host.uptime_seconds : null}
+            icon={Clock}
+            tone="muted"
+            format={(v) => fmtDuration(v)}
+            hint={m?.host.hostname || "this machine"}
+          />
+          <StatCard
+            label="Load (1m)"
+            value={m?.cpu.load1 ?? null}
+            icon={Gauge}
+            tone="amber"
+            format={(v) => v.toFixed(2)}
+            hint={`across ${m?.cpu.logical_cores ?? "—"} threads`}
+          />
+          <StatCard
+            label="Database size"
+            value={m?.app.db_size_bytes ? m.app.db_size_bytes : null}
+            icon={Database}
+            tone="signal"
+            format={(v) => fmtBytes(v)}
+            hint={m ? `${m.app.task_count} tasks · ${m.app.finding_count} findings` : undefined}
+          />
         </div>
       </Reveal>
 
@@ -364,7 +490,11 @@ export default function SystemMonitorPage() {
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
-              <AnimBar pct={m?.memory.used_percent ?? 0} className="bg-gradient-to-r from-[var(--signal)] via-[var(--signal-2)] to-[var(--ion)]" title="Memory used" />
+              <AnimBar
+                pct={m?.memory.used_percent ?? 0}
+                className="bg-gradient-to-r from-[var(--signal)] via-[var(--signal-2)] to-[var(--ion)]"
+                title="Memory used"
+              />
               <dl className="divide-y divide-border/50">
                 <DetailRow label="Used" value={fmtBytes(m?.memory.used_bytes)} />
                 <DetailRow label="Available" value={fmtBytes(m?.memory.available_bytes)} />
@@ -379,7 +509,11 @@ export default function SystemMonitorPage() {
                       {fmtBytes(m.memory.swap_used_bytes)} / {fmtBytes(m.memory.swap_total_bytes)}
                     </span>
                   </div>
-                  <AnimBar pct={(m.memory.swap_used_bytes / m.memory.swap_total_bytes) * 100} className="bg-[var(--sunset)] shadow-[0_0_10px_-2px_rgb(255_154_61/0.7)]" title="Swap used" />
+                  <AnimBar
+                    pct={(m.memory.swap_used_bytes / m.memory.swap_total_bytes) * 100}
+                    className="bg-[var(--sunset)] shadow-[0_0_10px_-2px_rgb(255_154_61/0.7)]"
+                    title="Swap used"
+                  />
                 </div>
               )}
             </CardContent>
@@ -396,7 +530,14 @@ export default function SystemMonitorPage() {
             <CardContent className="space-y-4">
               <dl className="divide-y divide-border/50">
                 <DetailRow label="Model" value={m?.cpu.model || "—"} />
-                <DetailRow label="Cores" value={m ? `${m.cpu.logical_cores} logical${m.cpu.physical_cores ? ` · ${m.cpu.physical_cores} physical` : ""}` : "—"} />
+                <DetailRow
+                  label="Cores"
+                  value={
+                    m
+                      ? `${m.cpu.logical_cores} logical${m.cpu.physical_cores ? ` · ${m.cpu.physical_cores} physical` : ""}`
+                      : "—"
+                  }
+                />
               </dl>
               <div className="space-y-2.5">
                 {loadBars.map((b) => {
@@ -408,7 +549,17 @@ export default function SystemMonitorPage() {
                         <span className="text-muted-foreground">Load {b.label}</span>
                         <span className="font-mono tabular-nums">{b.value.toFixed(2)}</span>
                       </div>
-                      <AnimBar pct={pct} className={pct >= 90 ? "bg-[var(--destructive)] shadow-[0_0_10px_-2px_rgb(255_56_96/0.7)]" : pct >= 60 ? "bg-[var(--sunset)] shadow-[0_0_10px_-2px_rgb(255_154_61/0.65)]" : "bg-gradient-to-r from-[var(--signal)] via-[var(--signal-2)] to-[var(--ion)] shadow-[0_0_10px_-2px_rgb(168_85_247/0.5)]"} title={`Load ${b.label}`} />
+                      <AnimBar
+                        pct={pct}
+                        className={
+                          pct >= 90
+                            ? "bg-[var(--destructive)] shadow-[0_0_10px_-2px_rgb(255_56_96/0.7)]"
+                            : pct >= 60
+                              ? "bg-[var(--sunset)] shadow-[0_0_10px_-2px_rgb(255_154_61/0.65)]"
+                              : "bg-gradient-to-r from-[var(--signal)] via-[var(--signal-2)] to-[var(--ion)] shadow-[0_0_10px_-2px_rgb(168_85_247/0.5)]"
+                        }
+                        title={`Load ${b.label}`}
+                      />
                     </div>
                   );
                 })}
@@ -436,7 +587,13 @@ export default function SystemMonitorPage() {
                   </div>
                   <AnimBar
                     pct={d.used_percent}
-                    className={d.used_percent >= 90 ? "bg-[var(--destructive)] shadow-[0_0_10px_-2px_rgb(255_56_96/0.7)]" : d.used_percent >= 75 ? "bg-[var(--sunset)] shadow-[0_0_10px_-2px_rgb(255_154_61/0.65)]" : "bg-gradient-to-r from-[var(--signal)] via-[var(--signal-2)] to-[var(--ion)] shadow-[0_0_10px_-2px_rgb(168_85_247/0.5)]"}
+                    className={
+                      d.used_percent >= 90
+                        ? "bg-[var(--destructive)] shadow-[0_0_10px_-2px_rgb(255_56_96/0.7)]"
+                        : d.used_percent >= 75
+                          ? "bg-[var(--sunset)] shadow-[0_0_10px_-2px_rgb(255_154_61/0.65)]"
+                          : "bg-gradient-to-r from-[var(--signal)] via-[var(--signal-2)] to-[var(--ion)] shadow-[0_0_10px_-2px_rgb(168_85_247/0.5)]"
+                    }
                     title={`${d.path} used`}
                   />
                   <p className="text-[11px] text-muted-foreground">{fmtBytes(d.free_bytes)} free</p>

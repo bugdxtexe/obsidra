@@ -155,9 +155,7 @@ function MatchCell({ row, showReason = true }: { row: InterceptApprovalRow; show
           Model decision
         </Badge>
       ) : (
-        <span className="truncate">
-          {row.rule_name || ruleLabel}
-        </span>
+        <span className="truncate">{row.rule_name || ruleLabel}</span>
       )}
       {showReason ? (
         <p className="truncate text-muted-foreground text-xs" title={reason}>
@@ -333,7 +331,11 @@ function DecisionActions({ row, busy, decide }: { row: InterceptApprovalRow; bus
           aria-label="One-time code supplied to the agent"
         />
       ) : null}
-      <Button size="sm" disabled={busy} onClick={() => void decide(row.id, "allowed", isOperatorOTP ? note.trim() || undefined : undefined)}>
+      <Button
+        size="sm"
+        disabled={busy}
+        onClick={() => void decide(row.id, "allowed", isOperatorOTP ? note.trim() || undefined : undefined)}
+      >
         <CheckIcon data-icon="inline-start" />
         Allow
       </Button>

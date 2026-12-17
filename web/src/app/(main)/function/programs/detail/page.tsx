@@ -60,7 +60,8 @@ const NO_SCOPE: ProgramScopeEntry[] = [];
 const BAND_LABEL: Record<string, string> = { prime: "Prime", good: "Good", thin: "Thin", cold: "Cold" };
 
 const BAND_TONES: Record<string, string> = {
-  prime: "border-[var(--signal-line)] bg-[var(--signal-soft)] text-[var(--signal)] shadow-[0_0_14px_-2px_rgb(168_85_247/0.55)]",
+  prime:
+    "border-[var(--signal-line)] bg-[var(--signal-soft)] text-[var(--signal)] shadow-[0_0_14px_-2px_rgb(168_85_247/0.55)]",
   good: "border-emerald-400/40 bg-emerald-500/12 text-emerald-700 shadow-[0_0_12px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
   thin: "border-amber-400/45 bg-amber-500/12 text-amber-800 shadow-[0_0_12px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300",
   cold: "border-slate-500/25 bg-slate-500/10 text-slate-700 dark:text-slate-300",

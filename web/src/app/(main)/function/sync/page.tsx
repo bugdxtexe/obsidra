@@ -26,7 +26,6 @@ type SSStatus = {
   tools: string[];
 };
 
-
 export default function AssetSyncPage() {
   return (
     <div className="p-4 md:p-6">
@@ -154,7 +153,9 @@ function MosaicPanel() {
   const filteredTargets = targets.filter((t) => !search || t.root.toLowerCase().includes(search.toLowerCase()));
   const visibleTargets = filteredTargets.slice(0, 200);
   const toggleAll = () => {
-    setSelected((prev) => (prev.size === filteredTargets.length ? new Set() : new Set(filteredTargets.map((t) => t.root))));
+    setSelected((prev) =>
+      prev.size === filteredTargets.length ? new Set() : new Set(filteredTargets.map((t) => t.root)),
+    );
   };
   const chosenTypes = MS_ASSET_TYPES.filter((t) => assetTypes[t.key]).map((t) => t.key);
 
@@ -199,12 +200,14 @@ function MosaicPanel() {
               <code>mosaic mcp-serve</code>, default port 8091; API key optional for localhost).
             </p>
           ) : (
-            (status.enabled && status.reachable && (status.agent_bindings ?? 0) === 0 && (
+            status.enabled &&
+            status.reachable &&
+            (status.agent_bindings ?? 0) === 0 && (
               <p className="text-amber-800 dark:text-amber-400 text-sm">
-                Reachable, but not bound to any agent: the sync works, while agents cannot call Mosaic
-                tools until you enable this MCP in System → MCP / agent visibility.
+                Reachable, but not bound to any agent: the sync works, while agents cannot call Mosaic tools until you
+                enable this MCP in System → MCP / agent visibility.
               </p>
-            ))
+            )
           )}
           <div className="grid gap-3 md:grid-cols-2">
             <div className="space-y-1.5">
@@ -233,10 +236,7 @@ function MosaicPanel() {
             <CardTitle className="text-base">Choose data to sync</CardTitle>
           </CardHeader>
           <CardContent className="space-y-4">
-            <Tabs
-              value={dimension}
-              onValueChange={(v) => setDimension(v as "target" | "changed")}
-            >
+            <Tabs value={dimension} onValueChange={(v) => setDimension(v as "target" | "changed")}>
               <TabsList>
                 <TabsTrigger value="target">By target</TabsTrigger>
                 <TabsTrigger value="changed">By changed only</TabsTrigger>
@@ -315,7 +315,11 @@ function MosaicPanel() {
                         </TableCell>
                         <TableCell className="font-medium">
                           {t.root}
-                          {t.program ? <Badge variant="secondary" className="ml-2">{t.program}</Badge> : null}
+                          {t.program ? (
+                            <Badge variant="secondary" className="ml-2">
+                              {t.program}
+                            </Badge>
+                          ) : null}
                         </TableCell>
                         <TableCell>{t.rules?.length ?? 0}</TableCell>
                         <TableCell className="text-right">{t.verified ?? "n/a"}</TableCell>

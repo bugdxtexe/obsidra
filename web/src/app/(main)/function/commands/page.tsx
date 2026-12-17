@@ -62,7 +62,15 @@ function RunStatusBadge({ failed }: { failed: boolean }) {
           : "border-emerald-400/40 bg-emerald-500/12 text-emerald-800 shadow-[0_0_12px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
       )}
     >
-      <span aria-hidden="true" className={cn("size-1.5 rounded-full", failed ? "bg-rose-500 shadow-[0_0_7px_rgb(255_56_96/0.9)]" : "bg-emerald-400 shadow-[0_0_7px_rgb(0_255_163/0.85)]")} />
+      <span
+        aria-hidden="true"
+        className={cn(
+          "size-1.5 rounded-full",
+          failed
+            ? "bg-rose-500 shadow-[0_0_7px_rgb(255_56_96/0.9)]"
+            : "bg-emerald-400 shadow-[0_0_7px_rgb(0_255_163/0.85)]",
+        )}
+      />
       {failed ? "Failed" : "OK"}
     </span>
   );
@@ -204,7 +212,11 @@ export default function CommandsPage() {
             label="OK"
             dot="bg-emerald-400 shadow-[0_0_7px_rgb(0_255_163/0.85)]"
             value={<CountUp value={loading && loaded === 0 ? null : okCount} />}
-            tone={okCount > 0 ? "text-emerald-800 [text-shadow:0_0_10px_rgb(0_255_163/0.4)] dark:text-emerald-300" : undefined}
+            tone={
+              okCount > 0
+                ? "text-emerald-800 [text-shadow:0_0_10px_rgb(0_255_163/0.4)] dark:text-emerald-300"
+                : undefined
+            }
           />
           <StripMetric
             label="Failed"

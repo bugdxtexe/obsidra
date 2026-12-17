@@ -82,7 +82,15 @@ function FindingDetailInner() {
 
   // Verdict provenance: who set the current state, when, and every recorded transition.
   const [events, setEvents] = React.useState<
-    { id: string; kind: string; actor: string; from_status?: string; to_status?: string; note?: string; created_at: string }[]
+    {
+      id: string;
+      kind: string;
+      actor: string;
+      from_status?: string;
+      to_status?: string;
+      note?: string;
+      created_at: string;
+    }[]
   >([]);
   React.useEffect(() => {
     if (!finding?.finding_id) {
@@ -140,9 +148,7 @@ function FindingDetailInner() {
   // Split the structured verdict out of the legacy reason shape: new rows carry the checklist in
   // missing_evidence, old rows still have it glued onto the reason text.
   const markerAt = (finding?.acceptance_reason ?? "").indexOf("Missing evidence:");
-  const reasonHeadline = ((finding?.acceptance_reason ?? "")
-    .slice(0, markerAt >= 0 ? markerAt : undefined)
-    .trim());
+  const reasonHeadline = (finding?.acceptance_reason ?? "").slice(0, markerAt >= 0 ? markerAt : undefined).trim();
   const missingEvidence =
     finding?.missing_evidence && finding.missing_evidence.length > 0
       ? finding.missing_evidence
@@ -340,7 +346,9 @@ function FindingDetailInner() {
                       {finding.verification_status ? ` · verification: ${finding.verification_status}` : ""}
                     </div>
                     {reasonHeadline ? (
-                      <div className="mt-1 whitespace-pre-wrap break-words text-xs leading-relaxed">{reasonHeadline}</div>
+                      <div className="mt-1 whitespace-pre-wrap break-words text-xs leading-relaxed">
+                        {reasonHeadline}
+                      </div>
                     ) : null}
                     {missingEvidence.length > 0 ? (
                       <ul className="mt-1 list-disc space-y-0.5 pl-4 text-xs leading-relaxed">
@@ -352,7 +360,9 @@ function FindingDetailInner() {
                       </ul>
                     ) : null}
                     {finding.verification_note ? (
-                      <div className="mt-1 text-xs text-muted-foreground">Verification: {finding.verification_note}</div>
+                      <div className="mt-1 text-xs text-muted-foreground">
+                        Verification: {finding.verification_note}
+                      </div>
                     ) : null}
                   </div>
                 ) : null}

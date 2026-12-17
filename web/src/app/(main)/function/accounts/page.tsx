@@ -55,7 +55,10 @@ function StatusCell({ row }: { row: VaultAccount }) {
         {row.status || "unknown"}
       </Badge>
       {row.verification_error && (
-        <span className="inline-flex text-amber-500 [filter:drop-shadow(0_0_5px_rgb(255_154_61/0.7))] dark:text-amber-300" title={row.verification_error}>
+        <span
+          className="inline-flex text-amber-500 [filter:drop-shadow(0_0_5px_rgb(255_154_61/0.7))] dark:text-amber-300"
+          title={row.verification_error}
+        >
           <TriangleAlertIcon className="size-3.5" aria-hidden="true" />
         </span>
       )}

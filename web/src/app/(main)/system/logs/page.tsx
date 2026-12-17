@@ -224,8 +224,14 @@ export default function LogsPage() {
             Clear
           </Button>
           <span className="ml-auto text-xs text-muted-foreground">
-            {counts.total} lines · <span className="text-amber-600 [text-shadow:0_0_10px_rgb(255_154_61/0.4)] dark:text-amber-300">{counts.warn} warnings</span> ·{" "}
-            <span className="text-red-600 [text-shadow:0_0_10px_rgb(255_56_96/0.45)] dark:text-rose-300">{counts.error} errors</span>
+            {counts.total} lines ·{" "}
+            <span className="text-amber-600 [text-shadow:0_0_10px_rgb(255_154_61/0.4)] dark:text-amber-300">
+              {counts.warn} warnings
+            </span>{" "}
+            ·{" "}
+            <span className="text-red-600 [text-shadow:0_0_10px_rgb(255_56_96/0.45)] dark:text-rose-300">
+              {counts.error} errors
+            </span>
           </span>
         </div>
 

@@ -118,11 +118,7 @@ export function HuntRadarVisual({
           {/* Sweeping radar wedge — rotates only while hunts are genuinely running */}
           {active && (
             <g className="obsidra-radar-sweep">
-              <path
-                d="M60 60 L60 4 A56 56 0 0 1 106 28 Z"
-                fill="var(--signal)"
-                fillOpacity="0.14"
-              />
+              <path d="M60 60 L60 4 A56 56 0 0 1 106 28 Z" fill="var(--signal)" fillOpacity="0.14" />
               <line x1="60" y1="60" x2="60" y2="4" stroke="var(--ion)" strokeWidth="1.2" strokeOpacity="0.7" />
             </g>
           )}

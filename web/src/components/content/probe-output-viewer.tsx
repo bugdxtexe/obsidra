@@ -17,7 +17,8 @@ const BADGE_TONE: Record<ProbeBadge["tone"], string> = {
   ok: "border-emerald-400/45 bg-emerald-500/12 text-emerald-700 shadow-[0_0_10px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
   info: "border-cyan-400/45 bg-cyan-500/12 text-cyan-700 shadow-[0_0_10px_-2px_rgb(34_211_238/0.5)] dark:text-cyan-300",
   warn: "border-amber-400/45 bg-amber-500/12 text-amber-700 shadow-[0_0_10px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300",
-  error: "border-rose-400/45 bg-rose-500/12 text-rose-700 shadow-[0_0_10px_-2px_rgb(255_56_96/0.55)] dark:text-rose-300",
+  error:
+    "border-rose-400/45 bg-rose-500/12 text-rose-700 shadow-[0_0_10px_-2px_rgb(255_56_96/0.55)] dark:text-rose-300",
   neutral: "border-border bg-muted text-muted-foreground",
 };
 
@@ -67,13 +68,7 @@ export function ProbeSegmentsList({
           <div className="flex min-w-0 flex-col gap-2 p-2.5">
             {seg.blocks.map((blk, bi) => {
               if (blk.kind === "json") {
-                return (
-                  <ScrollableJson
-                    key={bi}
-                    value={blk.value}
-                    label={`${seg.title ?? label} JSON`}
-                  />
-                );
+                return <ScrollableJson key={bi} value={blk.value} label={`${seg.title ?? label} JSON`} />;
               }
               if (blk.kind === "http") {
                 return <HttpMessageViewer key={bi} raw={blk.raw} label={`${seg.title ?? label} HTTP`} compact />;

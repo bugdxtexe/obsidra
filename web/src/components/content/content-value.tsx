@@ -64,15 +64,7 @@ function SectionBody({ section }: { section: ContentSection }) {
   }
 
   if (section.kind === "prose") {
-    return (
-      <TextBlock
-        text={section.text}
-        label={section.label}
-        prose
-        error={isError}
-        maxHeight="max-h-96"
-      />
-    );
+    return <TextBlock text={section.text} label={section.label} prose error={isError} maxHeight="max-h-96" />;
   }
 
   // Auto-detect inside the section so JSON tool args, JSON responses, HTTP dumps,
@@ -154,7 +146,12 @@ function SectionedView({
             <BracesIcon aria-hidden="true" /> Raw
           </Button>
         </fieldset>
-        <CopyButton text={rawText} successMessage={`${label} copied`} variant="ghost" className="h-6 px-2 text-[10px]" />
+        <CopyButton
+          text={rawText}
+          successMessage={`${label} copied`}
+          variant="ghost"
+          className="h-6 px-2 text-[10px]"
+        />
       </div>
 
       {view === "raw" ? (
@@ -167,10 +164,7 @@ function SectionedView({
             return (
               <li
                 key={keys[index]}
-                className={cn(
-                  "overflow-hidden rounded-lg border bg-card/70",
-                  isError && "border-destructive/35",
-                )}
+                className={cn("overflow-hidden rounded-lg border bg-card/70", isError && "border-destructive/35")}
               >
                 <div className="flex min-w-0 flex-wrap items-center gap-2 border-b bg-muted/20 px-3 py-1.5">
                   <span className="shrink-0 font-mono text-[9px] text-muted-foreground tabular-nums">

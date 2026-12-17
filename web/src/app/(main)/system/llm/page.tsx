@@ -161,7 +161,10 @@ function healthOf(p: LLMProfile, m?: LLMPoolMember): Health {
       hint: m.last_error,
     };
   }
-  return { label: "OK", cls: "border-emerald-400/60 text-emerald-600 shadow-[0_0_12px_-2px_rgb(0_255_163/0.5)] dark:text-emerald-300" };
+  return {
+    label: "OK",
+    cls: "border-emerald-400/60 text-emerald-600 shadow-[0_0_12px_-2px_rgb(0_255_163/0.5)] dark:text-emerald-300",
+  };
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -313,7 +316,10 @@ function PoolSheet({
                         </span>
                         <span className="font-medium">{m.name}</span>
                         {m.active && (
-                          <Badge variant="outline" className="border-amber-400/60 text-amber-600 shadow-[0_0_12px_-2px_rgb(255_176_32/0.55)] dark:text-amber-300">
+                          <Badge
+                            variant="outline"
+                            className="border-amber-400/60 text-amber-600 shadow-[0_0_12px_-2px_rgb(255_176_32/0.55)] dark:text-amber-300"
+                          >
                             Active
                           </Badge>
                         )}
@@ -576,7 +582,10 @@ function ProfileSheet({
           <SheetTitle className="flex items-center gap-2">
             {isNew ? "New model profile" : `Edit: ${profile?.name}`}
             {profile?.is_default && (
-              <Badge variant="outline" className="border-amber-400/60 text-amber-600 shadow-[0_0_12px_-2px_rgb(255_176_32/0.55)] dark:text-amber-300">
+              <Badge
+                variant="outline"
+                className="border-amber-400/60 text-amber-600 shadow-[0_0_12px_-2px_rgb(255_176_32/0.55)] dark:text-amber-300"
+              >
                 Active
               </Badge>
             )}
@@ -1038,7 +1047,10 @@ export default function LLMPage() {
             <Button size="sm" variant="outline" onClick={() => setPoolOpen(true)}>
               <ZapIcon /> Polling config
               {poolOn && (
-                <Badge variant="outline" className="ml-1 border-emerald-400/60 text-emerald-600 shadow-[0_0_12px_-2px_rgb(0_255_163/0.5)] dark:text-emerald-300">
+                <Badge
+                  variant="outline"
+                  className="ml-1 border-emerald-400/60 text-emerald-600 shadow-[0_0_12px_-2px_rgb(0_255_163/0.5)] dark:text-emerald-300"
+                >
                   On
                 </Badge>
               )}
@@ -1067,7 +1079,8 @@ export default function LLMPage() {
                   onClick={() => openEditor(p)}
                   className={cn(
                     "cursor-pointer gap-0 py-4 outline-none transition-colors hover:border-foreground/30",
-                    p.is_default && "border-amber-400/60 bg-gradient-to-r from-amber-400/15 to-transparent shadow-[0_0_20px_-6px_rgb(255_176_32/0.55)]",
+                    p.is_default &&
+                      "border-amber-400/60 bg-gradient-to-r from-amber-400/15 to-transparent shadow-[0_0_20px_-6px_rgb(255_176_32/0.55)]",
                   )}
                 >
                   <CardContent className="grid gap-2 px-4">
@@ -1075,7 +1088,9 @@ export default function LLMPage() {
                       <StarIcon
                         className={cn(
                           "mt-0.5 size-4 shrink-0",
-                          p.is_default ? "fill-amber-400 text-amber-400 [filter:drop-shadow(0_0_6px_rgb(255_176_32/0.85))]" : "text-muted-foreground",
+                          p.is_default
+                            ? "fill-amber-400 text-amber-400 [filter:drop-shadow(0_0_6px_rgb(255_176_32/0.85))]"
+                            : "text-muted-foreground",
                         )}
                       />
                       <div className="min-w-0 flex-1">

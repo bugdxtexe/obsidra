@@ -2,8 +2,9 @@
 
 import { useEffect, useState } from "react";
 
-import { CircleAlertIcon } from "lucide-react";
 import { useRouter } from "next/navigation";
+
+import { CircleAlertIcon } from "lucide-react";
 
 import { AnimatedWords } from "@/components/fx/animated-words";
 import { Button } from "@/components/ui/button";

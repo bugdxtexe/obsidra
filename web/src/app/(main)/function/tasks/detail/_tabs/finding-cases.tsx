@@ -46,8 +46,8 @@ export function FindingCasesSection({ taskId }: { taskId: string }) {
         <CardTitle className="flex items-center gap-2 text-sm font-medium">
           <LayersIcon className="size-4 text-primary" /> Consolidated cases
           <span className="text-muted-foreground text-xs font-normal">
-            {consolidated.length} consolidated issue{consolidated.length === 1 ? "" : "s"} ·{" "}
-            {duplicateReports} duplicate report{duplicateReports === 1 ? "" : "s"}
+            {consolidated.length} consolidated issue{consolidated.length === 1 ? "" : "s"} · {duplicateReports}{" "}
+            duplicate report{duplicateReports === 1 ? "" : "s"}
           </span>
         </CardTitle>
         <CardDescription className="sr-only">Findings grouped by issue</CardDescription>

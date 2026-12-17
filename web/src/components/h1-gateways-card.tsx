@@ -177,7 +177,13 @@ export function H1GatewaysCard() {
               HackerOne Gateways (Auto WARP)
             </CardTitle>
             <div className="flex items-center gap-1.5">
-              <Button variant="ghost" size="icon-sm" aria-label="Refresh gateways" disabled={loading} onClick={() => void load(true)}>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label="Refresh gateways"
+                disabled={loading}
+                onClick={() => void load(true)}
+              >
                 <RefreshCwIcon className={loading ? "size-3.5 animate-spin" : "size-3.5"} />
               </Button>
               <Button variant="outline" size="sm" className="h-7 gap-1 text-xs" onClick={() => setAdding(true)}>
@@ -188,8 +194,8 @@ export function H1GatewaysCard() {
           </div>
           <CardDescription>
             Zero-touch Cloudflare WARP sidecars per HackerOne Gateway program. Tasks matching a program&apos;s domains
-            automatically enroll via Playwright + IMAP 6-digit PIN and route isolated SOCKS5 traffic without touching VPS
-            SSH or other tasks.
+            automatically enroll via Playwright + IMAP 6-digit PIN and route isolated SOCKS5 traffic without touching
+            VPS SSH or other tasks.
           </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-col gap-3">
@@ -375,11 +381,7 @@ export function H1GatewaysCard() {
           {tokenTarget ? (
             <div className="flex flex-col gap-3">
               <Button variant="outline" size="sm" asChild className="w-fit gap-1.5">
-                <a
-                  href={`https://${tokenTarget.team_name}.cloudflareaccess.com/warp`}
-                  target="_blank"
-                  rel="noreferrer"
-                >
+                <a href={`https://${tokenTarget.team_name}.cloudflareaccess.com/warp`} target="_blank" rel="noreferrer">
                   <ExternalLinkIcon className="size-3.5" />
                   Open {tokenTarget.team_name}.cloudflareaccess.com/warp
                 </a>

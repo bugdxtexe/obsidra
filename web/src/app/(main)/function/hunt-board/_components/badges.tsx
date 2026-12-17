@@ -31,8 +31,10 @@ export function ScoreBadge({ score }: { score: HuntScore }) {
 
 function submissionTone(state?: string | null): string {
   const key = labelKey(state);
-  if (key === "open") return "border-emerald-400/40 bg-emerald-500/12 text-emerald-700 shadow-[0_0_12px_-2px_rgb(0_255_163/0.5)] dark:text-emerald-300";
-  if (key === "paused") return "border-amber-400/45 bg-amber-500/12 text-amber-800 shadow-[0_0_12px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300";
+  if (key === "open")
+    return "border-emerald-400/40 bg-emerald-500/12 text-emerald-700 shadow-[0_0_12px_-2px_rgb(0_255_163/0.5)] dark:text-emerald-300";
+  if (key === "paused")
+    return "border-amber-400/45 bg-amber-500/12 text-amber-800 shadow-[0_0_12px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300";
   if (key === "closed") return "border-slate-500/25 bg-slate-500/10 text-slate-700 dark:text-slate-300";
   return "border-border bg-muted/40 text-muted-foreground";
 }
@@ -53,7 +55,8 @@ export function SubmissionBadge({ state }: { state?: string | null }) {
 // Verdict colors mean something: emerald is worth acting on now, cyan is worth a look,
 // slate is low value, muted is a skip. The label always renders beside the color.
 export const VERDICT_TONES: Record<VerdictTone, string> = {
-  emerald: "border-emerald-400/45 bg-emerald-500/12 text-emerald-700 shadow-[0_0_12px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
+  emerald:
+    "border-emerald-400/45 bg-emerald-500/12 text-emerald-700 shadow-[0_0_12px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
   cyan: "border-cyan-400/45 bg-cyan-500/12 text-cyan-800 shadow-[0_0_12px_-2px_rgb(34_211_238/0.5)] dark:text-cyan-300",
   slate: "border-slate-500/25 bg-slate-500/10 text-slate-700 dark:text-slate-300",
   muted: "border-border bg-muted/40 text-muted-foreground",

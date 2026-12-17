@@ -272,13 +272,45 @@ export function ObsidraLogo({
         {/* Dual seam lens-flare glints (bottom-left cut & top-right cut) */}
         <g className="obsidra-mark-glint">
           <g transform="translate(36, 65)">
-            <line x1="-8" y1="0" x2="8" y2="0" stroke="#f0abfc" strokeWidth={showDetail ? 1.1 : 1.4} strokeLinecap="round" />
-            <line x1="0" y1="-4.5" x2="0" y2="4.5" stroke="#ffffff" strokeWidth={showDetail ? 0.9 : 1.2} strokeLinecap="round" />
+            <line
+              x1="-8"
+              y1="0"
+              x2="8"
+              y2="0"
+              stroke="#f0abfc"
+              strokeWidth={showDetail ? 1.1 : 1.4}
+              strokeLinecap="round"
+            />
+            <line
+              x1="0"
+              y1="-4.5"
+              x2="0"
+              y2="4.5"
+              stroke="#ffffff"
+              strokeWidth={showDetail ? 0.9 : 1.2}
+              strokeLinecap="round"
+            />
             <circle cx="0" cy="0" r={showDetail ? 1.7 : 2.1} fill="#ffffff" />
           </g>
           <g transform="translate(86, 26)">
-            <line x1="-6" y1="0" x2="6" y2="0" stroke="#c4b5fd" strokeWidth={showDetail ? 0.95 : 1.2} strokeLinecap="round" />
-            <line x1="0" y1="-3.5" x2="0" y2="3.5" stroke="#ffffff" strokeWidth={showDetail ? 0.8 : 1.0} strokeLinecap="round" />
+            <line
+              x1="-6"
+              y1="0"
+              x2="6"
+              y2="0"
+              stroke="#c4b5fd"
+              strokeWidth={showDetail ? 0.95 : 1.2}
+              strokeLinecap="round"
+            />
+            <line
+              x1="0"
+              y1="-3.5"
+              x2="0"
+              y2="3.5"
+              stroke="#ffffff"
+              strokeWidth={showDetail ? 0.8 : 1.0}
+              strokeLinecap="round"
+            />
             <circle cx="0" cy="0" r={showDetail ? 1.3 : 1.6} fill="#ffffff" />
           </g>
         </g>

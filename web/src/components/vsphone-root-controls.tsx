@@ -236,7 +236,10 @@ export function VSPhoneRootControls({
                   <span className="flex-1 truncate text-foreground" title={item.app_name}>
                     {item.app_name}
                   </span>
-                  <span className="flex-1 truncate font-mono text-[11px] text-muted-foreground" title={item.package_name}>
+                  <span
+                    className="flex-1 truncate font-mono text-[11px] text-muted-foreground"
+                    title={item.package_name}
+                  >
                     {item.package_name}
                   </span>
                 </button>
@@ -253,7 +256,11 @@ export function VSPhoneRootControls({
           disabled={selected.size === 0 || busy !== ""}
           onClick={() => void handlePerAppRoot(0)}
         >
-          {busy === "close-root" ? <Loader2Icon className="size-3 animate-spin" /> : <ShieldOffIcon className="size-3" />}
+          {busy === "close-root" ? (
+            <Loader2Icon className="size-3 animate-spin" />
+          ) : (
+            <ShieldOffIcon className="size-3" />
+          )}
           Close ROOT ({selected.size})
         </Button>
         <Button
@@ -263,7 +270,11 @@ export function VSPhoneRootControls({
           disabled={selected.size === 0 || busy !== ""}
           onClick={() => void handlePerAppRoot(1)}
         >
-          {busy === "open-root" ? <Loader2Icon className="size-3 animate-spin" /> : <ShieldCheckIcon className="size-3" />}
+          {busy === "open-root" ? (
+            <Loader2Icon className="size-3 animate-spin" />
+          ) : (
+            <ShieldCheckIcon className="size-3" />
+          )}
           Open ROOT
         </Button>
         <Button

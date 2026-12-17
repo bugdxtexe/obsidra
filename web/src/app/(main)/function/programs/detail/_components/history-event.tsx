@@ -30,7 +30,10 @@ import { BountyDiffTable } from "./bounty-diff-table";
 import { AssetTypeChip, BountyMark, CHANGE_TEXT, ChangePill, type ChangeTone, SeverityChip } from "./scope-chips";
 
 const EVENT_KIND_META: Record<string, { label: string; tone: string }> = {
-  first_seen: { label: "first seen", tone: "border-cyan-400/45 bg-cyan-500/12 text-cyan-800 shadow-[0_0_10px_-2px_rgb(34_211_238/0.45)] dark:text-cyan-300" },
+  first_seen: {
+    label: "first seen",
+    tone: "border-cyan-400/45 bg-cyan-500/12 text-cyan-800 shadow-[0_0_10px_-2px_rgb(34_211_238/0.45)] dark:text-cyan-300",
+  },
   scope_baselined: {
     label: "baseline",
     tone: "border-slate-500/25 bg-slate-500/10 text-slate-700 dark:text-slate-300",
@@ -39,8 +42,14 @@ const EVENT_KIND_META: Record<string, { label: string; tone: string }> = {
     label: "launched",
     tone: "border-emerald-400/45 bg-emerald-500/12 text-emerald-700 shadow-[0_0_10px_-2px_rgb(0_255_163/0.45)] dark:text-emerald-300",
   },
-  paused: { label: "paused", tone: "border-amber-400/45 bg-amber-500/12 text-amber-800 shadow-[0_0_10px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300" },
-  reopened: { label: "reopened", tone: "border-cyan-400/45 bg-cyan-500/12 text-cyan-800 shadow-[0_0_10px_-2px_rgb(34_211_238/0.45)] dark:text-cyan-300" },
+  paused: {
+    label: "paused",
+    tone: "border-amber-400/45 bg-amber-500/12 text-amber-800 shadow-[0_0_10px_-2px_rgb(255_154_61/0.5)] dark:text-amber-300",
+  },
+  reopened: {
+    label: "reopened",
+    tone: "border-cyan-400/45 bg-cyan-500/12 text-cyan-800 shadow-[0_0_10px_-2px_rgb(34_211_238/0.45)] dark:text-cyan-300",
+  },
   scope_changed: { label: "scope", tone: "border-[var(--signal-line)] bg-[var(--signal-soft)] text-[var(--signal)]" },
   policy_changed: {
     label: "policy",

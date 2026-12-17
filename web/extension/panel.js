@@ -72,22 +72,22 @@ function render() {
   const list = el("requests");
   list.textContent = "";
   state.requests.forEach((entry, index) => {
-    const li = document.createElement("li");
-    li.setAttribute("role", "option");
-    li.setAttribute("aria-selected", index === state.selected ? "true" : "false");
+    const option = document.createElement("div");
+    option.setAttribute("role", "option");
+    option.setAttribute("aria-selected", index === state.selected ? "true" : "false");
     // Roving tabindex (FE-13): the selected row (or the first) is tabbable;
     // arrow keys move selection + focus (see the list keydown handler below).
     const focusIndex = state.selected < 0 ? 0 : state.selected;
-    li.tabIndex = index === focusIndex ? 0 : -1;
+    option.tabIndex = index === focusIndex ? 0 : -1;
     const method = document.createElement("span");
     method.className = "method";
     method.textContent = entry.request?.method || "?";
     const url = document.createElement("span");
     url.className = "url";
     url.textContent = entry.request?.url || "";
-    li.append(method, url);
-    li.addEventListener("click", () => selectRequest(index, false));
-    list.append(li);
+    option.append(method, url);
+    option.addEventListener("click", () => selectRequest(index, false));
+    list.append(option);
   });
 }
 
@@ -99,7 +99,7 @@ function selectRequest(index, focus) {
   const entry = state.requests[index];
   setStatus(`selected ${entry.request?.method} ${entry.request?.url}`);
   if (focus) {
-    const row = document.querySelectorAll("#requests li")[index];
+    const row = document.querySelectorAll('#requests [role="option"]')[index];
     row?.focus();
   }
 }
