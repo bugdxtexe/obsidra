@@ -412,6 +412,22 @@ export default function EvolutionCenterPage() {
     }
   };
 
+  const evidenceView = React.useMemo(() => {
+    if (!candidateEvidence) return null;
+    const data = candidateEvidence.data as {
+      benchmark_evidence?: { verified?: boolean; refs?: Record<string, unknown>[]; errors?: string[] };
+      snapshots?: Record<string, unknown>[];
+    };
+    const be = data.benchmark_evidence || {};
+    return {
+      id: candidateEvidence.id,
+      verified: be.verified === true,
+      refs: Array.isArray(be.refs) ? be.refs : [],
+      errors: Array.isArray(be.errors) ? be.errors : [],
+      snapshots: Array.isArray(data.snapshots) ? data.snapshots : [],
+    };
+  }, [candidateEvidence]);
+
   const trendPoints = React.useMemo(
     () =>
       [...panels.snapshots].reverse().map((s) => {
@@ -1023,12 +1039,25 @@ export default function EvolutionCenterPage() {
               {panels.candidates.length === 0 && (
                 <div className="text-muted-foreground text-xs">No candidates (empty or unavailable).</div>
               )}
-              {candidateEvidence && (
+              {evidenceView && (
                 <div className="mt-2 rounded border p-2">
-                  <div className="mb-1 text-xs font-semibold">Candidate #{candidateEvidence.id} evidence</div>
-                  <pre className="max-h-40 overflow-auto text-[10px] whitespace-pre-wrap">
-                    {JSON.stringify(candidateEvidence.data, null, 2)}
-                  </pre>
+                  <div className="mb-1 text-xs font-semibold">
+                    Candidate #{evidenceView.id} evidence · {evidenceView.verified ? "verified" : "unverified"} ·{" "}
+                    {evidenceView.refs.length} ref(s) · {evidenceView.snapshots.length} snapshot(s)
+                  </div>
+                  {evidenceView.refs.map((ref, idx) => (
+                    <div key={String(ref.run_key ?? idx)} className="border-b py-1 text-xs last:border-b-0">
+                      {text(ref.status, "unknown")} · {text(ref.run_key, "—")} · {text(ref.reason, "")}
+                    </div>
+                  ))}
+                  {evidenceView.errors.map((err, idx) => (
+                    <div key={`err-${idx}`} className="text-xs text-red-500">
+                      {err}
+                    </div>
+                  ))}
+                  {evidenceView.refs.length === 0 && evidenceView.errors.length === 0 && (
+                    <div className="text-muted-foreground text-xs">No benchmark references pinned yet.</div>
+                  )}
                 </div>
               )}
             </div>
