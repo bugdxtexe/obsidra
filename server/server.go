@@ -2431,6 +2431,15 @@ func (s *Server) taskCoverage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cov.Enabled = true
+	// T098: expose the shared advisory risk-tier projection on the coverage read
+	// path (additive; failures are logged and never fail coverage).
+	if pg := s.rsiDB(); pg != nil {
+		if proj, perr := pg.RiskTierProjection(r.Context()); perr == nil {
+			cov.RiskTiers = &proj
+		} else {
+			log.Printf("[coverage] risk tier projection failed task=%d: %v", taskID, perr)
+		}
+	}
 	writeJSON(w, 200, cov)
 }
 

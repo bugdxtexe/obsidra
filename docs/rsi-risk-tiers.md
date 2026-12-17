@@ -36,3 +36,8 @@ Capability snapshots include an additive `findings_by_risk_tier` map (window fin
 ## Triage-tool classification
 
 `set_finding_triage` accepts an optional `risk_tier` (`R0`–`R4`). The tier is validated before any write (invalid tiers are refused with no triage change) and applied with the verdict as an audited `SetFindingRiskTier` call; it remains advisory metadata and never affects scope/egress/proof gates. Coverage/prioritization read-surface projections remain the only T098 follow-ups.
+
+## Coverage and dashboard projections (T098 closure)
+
+- `GET /api/tasks/{id}/coverage` (enabled coverage) attaches the shared `risk_tiers` projection as an additive field alongside existing coverage math; projection failure is logged and never fails coverage.
+- `GET /api/rsi/dashboard` already returns `risk_tiers` (definitions + counts); capability snapshots carry `findings_by_risk_tier`; finding list/detail/export DTOs carry `risk_tier`; `set_finding_triage` accepts optional `risk_tier`. All are advisory-only and never affect coverage math, scope, egress, proof or prioritization gates.

@@ -384,6 +384,10 @@ type Coverage struct {
 	// shapes seen in recorded facts. Asset coverage counts any fact anchor, so this
 	// route-level number is the honest second figure.
 	ObservedTemplates int `json:"observed_templates"`
+	// RiskTiers is the additive advisory R0-R4 projection (definitions + live
+	// counts) attached to coverage reads when the server has a projection; it
+	// never affects coverage math or scope/egress decisions.
+	RiskTiers *RiskTierProjection `json:"risk_tiers,omitempty"`
 }
 
 // CoverageEnabled reports whether a task has the asset-coverage feature turned on
