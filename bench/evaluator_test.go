@@ -26,9 +26,9 @@ func TestEvaluateCampaignComputesRecallPrecisionAndExactFirstLossStage(t *testin
 			"GET bench.example.test/api/v2/public/trap/{id}": true,
 		},
 		CanonicalInputs: map[string]bool{
-			"GET bench.example.test/api/v2/invoices/{id}|path|invoices.{id}":  true,
-			"POST bench.example.test/api/v2/admin/export|json_path|format":    true,
-			"PATCH bench.example.test/api/v2/profile|json_path|display_name":  true, // missed json_path|role!
+			"GET bench.example.test/api/v2/invoices/{id}|path|invoices.{id}": true,
+			"POST bench.example.test/api/v2/admin/export|json_path|format":   true,
+			"PATCH bench.example.test/api/v2/profile|json_path|display_name": true, // missed json_path|role!
 		},
 		ExecutedMatrixCells: map[string]bool{
 			"GET bench.example.test/api/v2/invoices/{id}|cross_tenant": true,

@@ -1259,6 +1259,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("PUT /api/rsi/critic/mode", s.rsiCriticModePut)
 	mux.HandleFunc("GET /api/rsi/critic/reviews", s.rsiCriticReviewsList)
 	mux.HandleFunc("POST /api/rsi/findings/{id}/challenge", s.rsiFindingChallenge)
+	mux.HandleFunc("POST /api/rsi/findings/{id}/counterevidence", s.rsiFindingCounterevidence)
 	mux.HandleFunc("GET /api/rsi/findings/{id}/acceptance", s.rsiFindingAcceptance)
 	mux.HandleFunc("GET /api/rsi/dashboard", s.rsiDashboard)
 	mux.HandleFunc("GET /api/rsi/schedules", s.rsiSchedules)

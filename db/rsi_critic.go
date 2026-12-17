@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Continuous critic (US6): evidence-grounded adversarial review of a finding.
@@ -575,5 +576,143 @@ ORDER BY f.id DESC LIMIT $2`, cutoff, limit-len(out))
 			return nil, err
 		}
 	}
+	seen := make(map[int64]bool, len(out))
+	for _, c := range out {
+		seen[c.FindingID] = true
+	}
+	// 4) Counterevidence: a durable counterevidence event newer than the sweep
+	// window on a deliverable finding with no review at the current evidence
+	// version (operator/agent-submitted challenge evidence).
+	if len(out) < limit {
+		rows4, err := d.QueryContext(ctx, `
+SELECT f.id, COALESCE(f.task_id,0), f.evidence_version, MAX(e.note)
+FROM findings_events e JOIN findings f ON f.id=e.finding_id
+WHERE e.kind='counterevidence' AND e.created_at >= $1
+  AND f.status IN ('confirmed','resolved','risk_accepted','fixed')
+  AND NOT EXISTS (SELECT 1 FROM finding_critic_reviews cr WHERE cr.finding_id=f.id AND cr.evidence_version=f.evidence_version)
+GROUP BY f.id, f.task_id, f.evidence_version
+ORDER BY f.id DESC LIMIT $2`, since, limit-len(out))
+		if err != nil {
+			return nil, err
+		}
+		for rows4.Next() {
+			var c CriticSweepCandidate
+			var note string
+			if err := rows4.Scan(&c.FindingID, &c.TaskID, &c.EvidenceVersion, &note); err != nil {
+				rows4.Close()
+				return nil, err
+			}
+			if seen[c.FindingID] {
+				continue
+			}
+			seen[c.FindingID] = true
+			c.Trigger = CriticTriggerCounterevidence
+			c.Reason = "counterevidence recorded: " + strings.TrimSpace(note)
+			if len([]rune(c.Reason)) > 500 {
+				c.Reason = string([]rune(c.Reason)[:500])
+			}
+			c.Evidence = map[string]any{
+				"trigger": c.Trigger, "finding_id": c.FindingID, "task_id": c.TaskID, "evidence_version": c.EvidenceVersion,
+				"reason": c.Reason,
+			}
+			out = append(out, c)
+			if len(out) >= limit {
+				break
+			}
+		}
+		rows4.Close()
+		if err := rows4.Err(); err != nil {
+			return nil, err
+		}
+	}
+	// 5) Contradiction: a contradicts edge linked to the finding's graph node
+	// (newer than the sweep window) on a deliverable finding with no review at
+	// the current evidence version.
+	if len(out) < limit {
+		rows5, err := d.QueryContext(ctx, `
+SELECT DISTINCT f.id, COALESCE(f.task_id,0), f.evidence_version
+FROM findings f
+JOIN tasks t ON t.id=f.task_id
+JOIN exploration_edges e ON e.exploration_id=t.exploration_id AND e.rel='contradicts'
+  AND (e.src_id=f.node_id OR e.dst_id=f.node_id)
+WHERE f.node_id IS NOT NULL
+  AND f.status IN ('confirmed','resolved','risk_accepted','fixed')
+  AND e.created_at >= $1
+  AND NOT EXISTS (SELECT 1 FROM finding_critic_reviews cr WHERE cr.finding_id=f.id AND cr.evidence_version=f.evidence_version)
+ORDER BY f.id DESC LIMIT $2`, since, limit-len(out))
+		if err != nil {
+			return nil, err
+		}
+		for rows5.Next() {
+			var c CriticSweepCandidate
+			if err := rows5.Scan(&c.FindingID, &c.TaskID, &c.EvidenceVersion); err != nil {
+				rows5.Close()
+				return nil, err
+			}
+			if seen[c.FindingID] {
+				continue
+			}
+			seen[c.FindingID] = true
+			c.Trigger = CriticTriggerContradiction
+			c.Reason = "contradiction edge linked to finding"
+			c.Evidence = map[string]any{
+				"trigger": c.Trigger, "finding_id": c.FindingID, "task_id": c.TaskID, "evidence_version": c.EvidenceVersion,
+				"reason": c.Reason,
+			}
+			out = append(out, c)
+			if len(out) >= limit {
+				break
+			}
+		}
+		rows5.Close()
+		if err := rows5.Err(); err != nil {
+			return nil, err
+		}
+	}
 	return out, nil
+}
+
+// RecordFindingCounterevidence durably records operator/agent counterevidence
+// against a finding (findings_events kind='counterevidence' + audit). The critic
+// sweeper selects findings with recent counterevidence that have no review at
+// their current evidence_version (T099). It does not mutate finding status; the
+// critic verdict/transition path owns that.
+func (d *DB) RecordFindingCounterevidence(ctx context.Context, findingID int64, note, actor string) (int64, error) {
+	if d == nil {
+		return 0, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if findingID <= 0 {
+		return 0, fmt.Errorf("%w: finding_id is required", ErrCriticInvalid)
+	}
+	note = strings.TrimSpace(note)
+	if note == "" || strings.ContainsRune(note, 0) || utf8.RuneCountInString(note) > 1000 {
+		return 0, fmt.Errorf("%w: counterevidence note must be 1..1000 characters and control-free", ErrCriticInvalid)
+	}
+	actor = defaultActor(actor)
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	var exists int64
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM findings WHERE id=$1 FOR UPDATE`, findingID).Scan(&exists); err != nil {
+		return 0, err
+	}
+	var eventID int64
+	if err := tx.QueryRowContext(ctx, `INSERT INTO findings_events(finding_id,kind,actor,field,note) VALUES($1,'counterevidence',$2,'counterevidence',$3) RETURNING id`, findingID, actor, note).Scan(&eventID); err != nil {
+		return 0, err
+	}
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
+		Actor: actor, Action: "finding.counterevidence", ObjectKind: "finding", ObjectID: fmt.Sprintf("%d", findingID), Reason: note,
+		After: map[string]any{"event_id": eventID},
+	}); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return eventID, nil
 }

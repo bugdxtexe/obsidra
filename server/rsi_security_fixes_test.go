@@ -94,6 +94,7 @@ func TestNewRSIRoutesRequireAuth(t *testing.T) {
 		{"critic mode put", s.rsiCriticModePut},
 		{"critic reviews", s.rsiCriticReviewsList},
 		{"finding challenge", s.rsiFindingChallenge},
+		{"finding counterevidence", s.rsiFindingCounterevidence},
 		{"finding acceptance", s.rsiFindingAcceptance},
 		{"dashboard", s.rsiDashboard},
 		{"schedules", s.rsiSchedules},

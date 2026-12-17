@@ -147,6 +147,60 @@ func (s *Server) rsiCriticModeGet(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"mode": res.Mode, "effective_mode": res.Mode, "source": res.Source})
 }
 
+// POST /api/rsi/findings/{id}/counterevidence durably records operator
+// counterevidence against a finding; the critic sweeper picks it up as a
+// counterevidence trigger once per evidence version. It never mutates finding
+// status directly.
+func (s *Server) rsiFindingCounterevidence(w http.ResponseWriter, r *http.Request) {
+	findingID, err := strconvParsePositiveID(r.PathValue("id"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid finding id")
+		return
+	}
+	raw, err := readRSIBody(r, rsiHardeningBodyMaxBytes)
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		writeErr(w, http.StatusBadRequest, "request body is required")
+		return
+	}
+	var req struct {
+		Reason   string `json:"reason"`
+		Evidence string `json:"evidence"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		writeErr(w, http.StatusBadRequest, "invalid JSON body")
+		return
+	}
+	note := strings.TrimSpace(strings.TrimSpace(req.Reason) + " " + strings.TrimSpace(req.Evidence))
+	if note == "" || strings.ContainsRune(note, 0) || utf8.RuneCountInString(note) > 1000 {
+		writeErr(w, http.StatusBadRequest, "reason or evidence is required (control-free, at most 1000 characters)")
+		return
+	}
+	pg := s.rsiDB()
+	if pg == nil {
+		writeRSINoDB(w)
+		return
+	}
+	actor := rsiOperatorActor()
+	eventID, err := pg.RecordFindingCounterevidence(r.Context(), findingID, note, actor)
+	if err != nil {
+		switch {
+		case errors.Is(err, db.ErrCriticInvalid):
+			writeErr(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, sql.ErrNoRows):
+			writeErr(w, http.StatusNotFound, "finding not found")
+		default:
+			log.Printf("[rsi] counterevidence finding #%d failed: %v", findingID, err)
+			writeErr(w, http.StatusInternalServerError, "record counterevidence failed")
+		}
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "finding_id": findingID, "event_id": eventID})
+}
+
 // PUT /api/rsi/critic/mode
 func (s *Server) rsiCriticModePut(w http.ResponseWriter, r *http.Request) {
 	raw, err := readRSIBody(r, rsiHardeningBodyMaxBytes)

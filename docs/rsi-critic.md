@@ -1,6 +1,6 @@
 # RSI continuous critic, retest downgrade and cold-review binding
 
-Status: **Slice 6 (US6) implemented** — schema v68 (`finding_critic_reviews`, retest downgrade columns, finding cold-acceptance columns), operator/challenge endpoints, automatic sweeper (retest-downgrade, post-accept-evidence, periodic), lesson claim retraction, capability-fact retraction, and production alert/critic wiring notes. Remaining follow-ups: counterevidence/contradiction-edge trigger sources and production critic-provider wiring (on-mode fails closed until a provider is wired). See `tasks.md` notes.
+Status: **Slice 6 (US6) implemented** — schema v68 (`finding_critic_reviews`, retest downgrade columns, finding cold-acceptance columns), operator/challenge/counterevidence endpoints, automatic sweeper (retest-downgrade, post-accept-evidence, periodic stale-review, durable counterevidence, contradiction edges), lesson-claim retraction and capability-fact retraction. Remaining follow-up: production critic-provider wiring (on-mode fails closed until a provider is wired). See `tasks.md` notes.
 
 ## Critic modes
 
@@ -68,3 +68,9 @@ When a deliverable finding (`confirmed|resolved|risk_accepted|fixed`) carries a 
 ### Capability-fact retraction (T099/T100)
 
 Critic overturn/downgrade and inconclusive retest downgrades annotate capability facts (`exploration_nodes.kind='fact'`, `payload.subtype='capability'`) that reference the finding node via `proving_ids` or a `derived_from` edge: `verified=false`, `retracted=true`, `retracted_reason`, `retracted_by_finding_id`, `retracted_at`; each node gets an audit row (`capability.retracted`) and the finding gets a `capability_retracted` event. Inconclusive retests also reset `verification_status` to `not_assessed` with a field-change event. Capability nodes remain in the graph as audited history (never deleted). `TestCapabilityRetractionOnCriticAndRetestDowngrade` covers both paths.
+
+### Trigger sources and counterevidence submission (T099)
+
+- `counterevidence`: `POST /api/rsi/findings/{id}/counterevidence` with `{reason, evidence}` records a durable `findings_events(kind=counterevidence)` row + `finding.counterevidence` audit without mutating finding status; the sweeper selects it once per evidence version (no provider → fail-closed `blocked` review in on-mode; shadow records heuristic verdict).
+- `contradiction`: a `contradicts` edge (created within the sweep lookback) linked to the finding's graph node selects the finding for review.
+- Existing `retest_downgrade`, `post_accept_evidence`, `operator` challenge, and `periodic` (reviewed before, stale latest review, no review at current evidence version) triggers complete the trigger selector. Duplicate findings across triggers are de-duplicated per sweep.

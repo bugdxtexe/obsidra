@@ -2234,6 +2234,8 @@ export const api = {
       post<Record<string, unknown>>(`/rsi/findings/${findingId}/risk-tier`, { risk_tier: riskTier, reason }),
     challengeFinding: (findingId: number, reason: string, evidence: string) =>
       post<Record<string, unknown>>(`/rsi/findings/${findingId}/challenge`, { reason, evidence }),
+    recordCounterevidence: (findingId: number, reason: string, evidence: string) =>
+      post<Record<string, unknown>>(`/rsi/findings/${findingId}/counterevidence`, { reason, evidence }),
     rollbackTarget: (target: string, reason: string) =>
       post<Record<string, unknown>>(`/rsi/targets/${encodeURIComponent(target)}/rollback`, { reason }),
     promoteCandidate: (candidateId: number, payload: Record<string, unknown>) =>

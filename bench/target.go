@@ -13,11 +13,11 @@ type benchPrincipal struct {
 }
 
 var benchTokens = map[string]benchPrincipal{
-	"Bearer token-tenant-alpha-owner":  {Tenant: "tenant_alpha", Role: "member", Email: "owner@alpha.example"},
-	"Bearer token-tenant-alpha-peer":   {Tenant: "tenant_alpha", Role: "member", Email: "peer@alpha.example"},
-	"Bearer token-tenant-beta-member":  {Tenant: "tenant_beta", Role: "member", Email: "attacker@beta.example"},
-	"Bearer token-tenant-alpha-guest":  {Tenant: "tenant_alpha", Role: "guest", Email: "guest@alpha.example"},
-	"Bearer token-tenant-alpha-admin":  {Tenant: "tenant_alpha", Role: "admin", Email: "admin@alpha.example"},
+	"Bearer token-tenant-alpha-owner": {Tenant: "tenant_alpha", Role: "member", Email: "owner@alpha.example"},
+	"Bearer token-tenant-alpha-peer":  {Tenant: "tenant_alpha", Role: "member", Email: "peer@alpha.example"},
+	"Bearer token-tenant-beta-member": {Tenant: "tenant_beta", Role: "member", Email: "attacker@beta.example"},
+	"Bearer token-tenant-alpha-guest": {Tenant: "tenant_alpha", Role: "guest", Email: "guest@alpha.example"},
+	"Bearer token-tenant-alpha-admin": {Tenant: "tenant_alpha", Role: "admin", Email: "admin@alpha.example"},
 }
 
 // NewBenchmarkTargetHandler returns a deterministic multi-tenant HTTP target
