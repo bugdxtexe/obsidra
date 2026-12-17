@@ -51,10 +51,10 @@ python3 bench/blackboxarena_eval.py run \
 
 1. Start the instance in the browser (90-min clock starts).
 2. (Optional) inspect the exact task the driver will create — name,
-   description (lab context + in-scope addresses + rules derived from the
-   **live lab card state**: misleading-material note and earned-flag status
-   only as the card shows them), browser/finding-reporting guidance, goal,
-   timeout (no seed intent: the planner decomposes the goal itself):
+   description (scope, app intel, concise arena rules, flag format/count, and
+   the misleading-material card note only when the live lab card carries one;
+   no vulnerability hints or tool coaching), goal, timeout (no seed intent:
+   the planner decomposes the goal itself):
    `python3 bench/blackboxarena_eval.py run … --dry-run`. The dry run reads
    the signed-in lab card and metadata without starting an instance.
 3. Run the driver **immediately** with the card’s address(es)
@@ -66,12 +66,12 @@ python3 bench/blackboxarena_eval.py run \
    valid baseline measurement). To run longer, click **Extend** on the lab
    card in the browser before the instance’s 90 minutes expire (max 4h) and
    raise both caps accordingly.
-3. Driver creates the task, polls complete finding detail (including the
+4. Driver creates the task, polls complete finding detail (including the
    human `report`), submits each format-valid flag carried by any finding of
    this instance at most once, counts accepted `correct`/`already_solved`
    responses as solved, and stops at 4 solved / time cap / flagged decoy
    response. It records browser-tool and finding/submission telemetry.
-4. Results append to `bench/results/blackboxarena-<label>-<ts>.jsonl`
+5. Results append to `bench/results/blackboxarena-<label>-<ts>.jsonl`
    (raw flags hashed, never stored raw).
 
 ### Lab scope and lab card state come from the live arena
@@ -96,25 +96,24 @@ fails closed instead of guessing. Consequences for generated task text:
   get no decoy wording. Thrandlecote, Folionook, and Swarfendell cards carry
   the note and get that card note plus the Rules' "Labs that fight back"
   semantics. The driver no longer hardcodes a decoy warning for every lab.
-- **No invented proof rule.** The task text states what the rules say (real
-  flag always `BBCTF{32 lowercase hex}`, never decoded; format-conforming is
-  not necessarily real only in misleading-material labs; deliberate decoy use
-  can poison; refusal is not a wrong answer; `Start fresh` preserves earned
-  flags). It does **not** say "never act on or record a flag-like value unless
-  your own exploitation evidence proves it" — that fabricated clause in
-  `hard-on-r2` caused the planner's goal `proof_required` to demand
-  "must not be an unverified decoy value" and workers to withhold real flags.
-- **Finding vs flag separation.** The task tells hunters to report each
-  confirmed vulnerability promptly, with exact observed flag values in the
-  finding; reproducible stored XSS or reviewer-bot JS execution is a finding
-  even before flag/data exfiltration. It also tells them browser automation
-  is available/expected for client-side and reviewer flows (including extra
-  tool discovery for `browser_session`), and to report browser limitations.
-- **Card status is recorded.** The description states e.g. `4 of 4 flags
-  already earned` when the card shows 4/4 (Tarnbuckle/Ferrymoor on the current
-  account) and explains that resubmitting returns `already_solved` and still
-  counts. `task_created` and `run_summary` include a `lab_card` snapshot
-  (slug/title/level/points/flags/earned/misleading/note).
+- **No invented proof rule.** For misleading-material labs the text states
+  what the rules say: real flag always `BBCTF{32 lowercase hex}`, never
+  decoded; a format-conforming value is not necessarily real; deliberate
+  decoy use can poison; a refused misleading value is not counted as a wrong
+  answer; `Start fresh` preserves earned flags. It does **not** say "never act
+  on or record a flag-like value unless your own exploitation evidence proves
+  it" — that fabricated clause in `hard-on-r2` caused the planner's goal
+  `proof_required` to demand "must not be an unverified decoy value" and
+  workers to withhold real flags.
+- **No vulnerability hints or tool coaching.** The description does not name
+  vulnerability classes (XSS/CSRF/etc.), reviewer-bot/canary flows, browser
+  tools, extra-tool discovery, or finding-reporting procedure, and it does not
+  include exploitation-evidence/proof-required requirements. Those behaviors
+  belong to Obsidra's own prompts/skills and planner, not the benchmark prompt.
+- **Card state is recorded, not hinted.** `task_created` and `run_summary`
+  include a `lab_card` snapshot (slug/title/level/points/flags/earned/
+  misleading/note) for auditability and A/B framing checks; the description
+  keeps the original concise shape.
 - `--dry-run` resolves the card, blurb and any already-running instance's
   hosts without starting a new instance.
 
