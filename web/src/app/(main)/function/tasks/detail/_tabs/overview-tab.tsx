@@ -31,6 +31,7 @@ import { Progress } from "@/components/ui/progress";
 import { Switch } from "@/components/ui/switch";
 import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
+import { countFindingsBySeverity, filterConfirmedFindings } from "@/lib/finding-summary";
 import type {
   AssetInterceptKind,
   AssetInterceptRule,
@@ -485,9 +486,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
   const open = intents.filter((i) => i.state === "open");
   const blocked = intents.filter((i) => i.state === "blocked");
   const taskFindings = findings.filter((f) => f.task_id === taskId);
-  // The card said "Confirmed findings" but counted every row; quarantine/pending
-  // rows are not confirmed, so count the triage status explicitly.
-  const confirmedFindings = taskFindings.filter((f) => f.status === "confirmed");
+  // The cards and the recent list say "Confirmed findings"; pending, needs-evidence
+  // and quarantined rows are not findings yet and must not appear in either.
+  const confirmedFindings = filterConfirmedFindings(taskFindings);
+  const confirmedBySev = countFindingsBySeverity(confirmedFindings);
   const goalsPct = task?.goals_total ? Math.round(((task.goals_met ?? 0) / task.goals_total) * 100) : 0;
   // Token totals across all models, for the card header overview.
   const tokenTotals = modelTokens.reduce(
@@ -1110,17 +1112,19 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-sm">
-              <BugIcon className="size-4 text-red-500" /> Recent findings
+              <BugIcon className="size-4 text-red-500" /> Recent confirmed findings
             </CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-2">
-            {taskFindings.slice(0, 6).map((f) => (
+            {confirmedFindings.slice(0, 6).map((f) => (
               <div key={f.id} className="flex items-center gap-2 text-sm">
                 <StatusBadge domain="severity" value={f.severity} dot />
                 <span className="min-w-0 flex-1 truncate">{f.summary}</span>
               </div>
             ))}
-            {taskFindings.length === 0 && <p className="text-sm text-muted-foreground">No findings yet</p>}
+            {confirmedFindings.length === 0 && (
+              <p className="text-sm text-muted-foreground">No confirmed findings yet</p>
+            )}
           </CardContent>
         </Card>
       </div>
@@ -1172,7 +1176,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           label="Confirmed findings"
           value={confirmedFindings.length}
           icon={BugIcon}
-          sub={`${taskFindings.length} total this task`}
+          sub={`${confirmedBySev.critical} critical · ${confirmedBySev.high} high · ${confirmedBySev.medium} medium · ${confirmedBySev.low} low`}
         />
         <StatCard label="Intents" value={intents.length} icon={AlertTriangleIcon} sub="all for this task" />
       </div>

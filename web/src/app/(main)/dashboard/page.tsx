@@ -33,6 +33,7 @@ import { type ChartConfig, ChartContainer, ChartTooltip, ChartTooltipContent } f
 import { Progress } from "@/components/ui/progress";
 import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
+import { countFindingsBySeverity, filterConfirmedFindings, recentConfirmedFindings } from "@/lib/finding-summary";
 import type {
   Activity,
   Agent,
@@ -295,27 +296,11 @@ export default function DashboardPage() {
     return m;
   }, [tasks]);
 
-  const findingsBySev = React.useMemo(() => {
-    const m = { critical: 0, high: 0, medium: 0, low: 0 };
-    for (const f of findings) {
-      if (f.severity in m) m[f.severity as keyof typeof m]++;
-    }
-    return m;
-  }, [findings]);
-
   // "Confirmed findings" must count triage-confirmed findings, not every row in the
-  // list; the old count read findings.length (pending/quarantined included).
-  const confirmedFindings = React.useMemo(() => findings.filter((f) => f.status === "confirmed"), [findings]);
-  const confirmedBySev = React.useMemo(() => {
-    const out: { critical: number; high: number; medium: number; low: number } = {
-      critical: 0,
-      high: 0,
-      medium: 0,
-      low: 0,
-    };
-    for (const f of confirmedFindings) out[f.severity] += 1;
-    return out;
-  }, [confirmedFindings]);
+  // list (pending/needs_evidence/quarantined rows are still awaiting triage). The
+  // hint, feed and panel below must use the same confirmed set, not the raw list.
+  const confirmedFindings = React.useMemo(() => filterConfirmedFindings(findings), [findings]);
+  const confirmedBySev = React.useMemo(() => countFindingsBySeverity(confirmedFindings), [confirmedFindings]);
 
   const sortedTasks = React.useMemo(
     () =>
@@ -325,10 +310,7 @@ export default function DashboardPage() {
     [tasks],
   );
 
-  const recentFindings = React.useMemo(
-    () => [...findings].sort((a, b) => Date.parse(b.ts) - Date.parse(a.ts)).slice(0, 8),
-    [findings],
-  );
+  const recentFindings = React.useMemo(() => recentConfirmedFindings(findings, 8), [findings]);
 
   const recentActivity = React.useMemo(
     () =>
@@ -804,7 +786,7 @@ export default function DashboardPage() {
           icon={FindingsCardIcon}
           tone="rose"
           href="/function/findings"
-          hint={`${findings.length} total · ${confirmedBySev.critical} critical · ${confirmedBySev.high} high · ${confirmedBySev.medium} medium`}
+          hint={`${confirmedBySev.critical} critical · ${confirmedBySev.high} high · ${confirmedBySev.medium} medium · ${confirmedBySev.low} low`}
         >
           <div className="mt-auto flex h-1 gap-0.5 overflow-hidden rounded-full bg-muted">
             {(
@@ -1296,7 +1278,7 @@ export default function DashboardPage() {
               </span>
               <span className="text-[12px] font-semibold tracking-tight">Findings</span>
               <span className="font-mono text-[9px] uppercase tracking-[0.1em] text-muted-foreground">
-                {findings.length} confirmed
+                {confirmedFindings.length} confirmed
               </span>
             </div>
             <Link

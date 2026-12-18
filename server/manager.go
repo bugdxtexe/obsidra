@@ -1502,6 +1502,16 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	        ELSE NULL
 	    END,
 	    paused=false,
+	    paused_at=NULL,
+	    active_seconds=CASE
+	        WHEN $2 IN ('done','failed','timeout')
+	          THEN active_seconds + COALESCE(EXTRACT(EPOCH FROM (now() - active_since)), 0)
+	        ELSE active_seconds
+	    END,
+	    active_since=CASE
+	        WHEN $2 IN ('done','failed','timeout') THEN NULL
+	        ELSE COALESCE(active_since, now())
+	    END,
 	    queued=$3,
 	    queued_at=CASE
 	        WHEN NOT $3 THEN NULL
@@ -1577,7 +1587,12 @@ func (m *Manager) ApplyTaskPause(id string) error {
 	}
 	var mode string
 	err = m.pg.QueryRow(`UPDATE tasks
-		SET paused=true, queued=false, queued_at=NULL
+		SET paused=true,
+		    queued=false,
+		    queued_at=NULL,
+		    active_seconds=active_seconds + COALESCE(EXTRACT(EPOCH FROM (now() - active_since)), 0),
+		    active_since=NULL,
+		    paused_at=COALESCE(paused_at, now())
 		WHERE id=$1 AND deleted_at IS NULL AND paused=false
 		  AND status NOT IN ('done','failed','timeout')
 		RETURNING COALESCE(queue_mode,'')`, n).Scan(&mode)

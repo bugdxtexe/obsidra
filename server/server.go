@@ -2418,6 +2418,17 @@ func (s *Server) getTask(w http.ResponseWriter, r *http.Request) {
 	archiveBlockers, _ := s.m.PG().TaskArchiveBlockers()
 	logPhase("getTask", "archive-blockers", t1)
 	applyTaskArchiveBlocker(&dto, archiveBlockers)
+	// taskDTO carries only lifecycle fields; the detail timer also needs the paused/
+	// active clock state that listTasks hydrates in batch. Without these fields a
+	// paused task's detail page kept counting from created_at (and counted the
+	// wall-clock budget down) while the task was actually frozen.
+	if pausedAt, err := s.m.PG().TaskPausedAt(t.ExpID); err == nil {
+		dto.PausedUnix = pausedAt
+	}
+	if active, err := s.m.PG().TaskActiveTime(t.ExpID); err == nil {
+		dto.ActiveSeconds = active.Seconds
+		dto.ActiveSince = active.Since
+	}
 	writeJSON(w, 200, dto)
 }
 

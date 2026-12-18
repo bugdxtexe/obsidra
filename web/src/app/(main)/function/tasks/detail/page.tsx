@@ -49,6 +49,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
+import { computeTaskTiming } from "@/lib/task-timing";
 import type { LLMProfile, Task } from "@/lib/types";
 
 import { AssetsTab } from "./_tabs/assets-tab";
@@ -402,6 +403,9 @@ function TaskDetailInner() {
     try {
       await api.controlTask(id, next ? "pause" : "resume");
       setPaused(next);
+      // Pull the banked active_seconds / paused_unix now instead of waiting for
+      // the next poll so the frozen timer updates on the same click.
+      load();
       toast.success(next ? "Exploration paused" : "Exploration resumed");
     } catch (e) {
       toast.error("Operation failed: " + (e as Error).message);
@@ -483,32 +487,8 @@ function TaskDetailInner() {
   const sev = task.findings ?? { critical: 0, high: 0, medium: 0, low: 0 };
   const totalFindings = sev.critical + sev.high + sev.medium + sev.low;
 
-  const endRefUnix =
-    terminal && task.completed_unix && task.completed_unix > 0
-      ? task.completed_unix
-      : paused && task.paused_unix && task.paused_unix > 0
-        ? task.paused_unix
-        : nowUnix;
-  const liveSpan =
-    !terminal && !paused && task.active_since_unix && task.active_since_unix > 0
-      ? Math.max(0, nowUnix - task.active_since_unix)
-      : 0;
-  const activeElapsedSec =
-    (task.active_seconds ?? 0) > 0 || liveSpan > 0
-      ? (task.active_seconds ?? 0) + liveSpan
-      : task.created_unix
-        ? Math.max(0, endRefUnix - task.created_unix)
-        : 0;
-
   const timeoutSec = task.timeout_seconds ?? 0;
-  const deadlineUnix = task.deadline_unix ?? 0;
-  const remainingSec = deadlineUnix > 0 ? Math.max(0, deadlineUnix - (terminal ? endRefUnix : nowUnix)) : null;
-  const budgetPctUsed =
-    timeoutSec > 0 && remainingSec !== null
-      ? Math.min(100, Math.max(0, Math.round(((timeoutSec - remainingSec) / timeoutSec) * 100)))
-      : timeoutSec > 0
-        ? Math.min(100, Math.round((activeElapsedSec / timeoutSec) * 100))
-        : null;
+  const { activeElapsedSec, remainingSec, budgetPctUsed } = computeTaskTiming(task, paused, nowUnix);
 
   return (
     <Tabs value={tab} onValueChange={setTab} className="flex flex-1 flex-col gap-0">

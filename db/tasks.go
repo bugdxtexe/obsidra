@@ -881,6 +881,18 @@ FROM tasks`)
 	return out, rows.Err()
 }
 
+// TaskActiveTime is the one-task form of ActiveSecondsByExploration, used by the
+// task-detail endpoint so its elapsed clock sees the same paused/active state as
+// the task list.
+func (d *DB) TaskActiveTime(explorationID int64) (ActiveTime, error) {
+	var secs float64
+	var since int64
+	err := d.QueryRow(`SELECT COALESCE(active_seconds,0),
+       COALESCE(EXTRACT(EPOCH FROM active_since)::bigint, 0)
+FROM tasks WHERE exploration_id=$1`, explorationID).Scan(&secs, &since)
+	return ActiveTime{Seconds: secs, Since: since}, err
+}
+
 // ActiveTime is accumulated running seconds plus the start of the current span (0 when
 // the task is not currently running).
 type ActiveTime struct {
