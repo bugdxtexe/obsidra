@@ -219,8 +219,10 @@ func (s *ExplorationStore) Root() (description, goal string, err error) {
 	return d.String, goal, err
 }
 
-// AddNode writes a typed reasoning node with optional anchors to asset ids.
-func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
+// addNodeTx writes one typed reasoning node (and its anchors) inside the
+// caller's transaction. Intent EV/VOI scoring and experiment validation live
+// here so AddNode and AddIntent share exactly the same node-write semantics.
+func (s *ExplorationStore) addNodeTx(tx *sql.Tx, kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
 	// Expected value is computed for intents only: facts/findings carry no direction to
 	// value, and a score column on them would invite ordering by the wrong thing.
 	evScore := 0.0
@@ -245,11 +247,6 @@ func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority
 		}
 	}
 	raw, _ := json.Marshal(payload)
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, err
-	}
-	defer tx.Rollback()
 	var id int64
 	if err := tx.QueryRow(`
 INSERT INTO exploration_nodes(exploration_id, kind, payload, priority, state, origin, ev_score, voi_score, expires_at)
@@ -266,6 +263,20 @@ SELECT $1, id FROM assets WHERE id=$2
 ON CONFLICT DO NOTHING`, id, a); err != nil {
 			return 0, err
 		}
+	}
+	return id, nil
+}
+
+// AddNode writes a typed reasoning node with optional anchors to asset ids.
+func (s *ExplorationStore) AddNode(kind string, payload map[string]any, priority int, state, origin string, anchors []int64) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	id, err := s.addNodeTx(tx, kind, payload, priority, state, origin, anchors)
+	if err != nil {
+		return 0, err
 	}
 	return id, tx.Commit()
 }
@@ -296,8 +307,7 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 	// Budget enforcement: reserve intent + experiment cost estimate under one
 	// task advisory lock before creating the node. No-budget tasks are unlimited
 	// and create no reservation rows.
-	var taskID, goalMaxIntents int64
-	var reservationIDs []int64
+	var taskID, goalMaxIntents, goalID int64
 	if s.db != nil {
 		// F9 (slice-4 review): task lookup errors fail closed; only "no task row"
 		// (taskless exploration) means unlimited.
@@ -306,7 +316,7 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 			return 0, fmt.Errorf("budget task lookup failed: %w", terr)
 		}
 		if taskID > 0 {
-			goalID := payloadInt64(payload, "goal_id")
+			goalID = payloadInt64(payload, "goal_id")
 			if goalID > 0 {
 				// Explicit goal_id must belong to this exploration as a goal (F3).
 				var goalRaw []byte
@@ -356,30 +366,45 @@ func (s *ExplorationStore) AddIntent(payload map[string]any, priority int, ancho
 			if costCapped && (exp == nil || exp.CostEstimateUSD <= 0) {
 				return 0, fmt.Errorf("%w: cost_estimate_usd is required when a cost cap is configured", ErrExperimentInvalid)
 			}
-			ids, rerr := s.db.ReserveForIntent(context.Background(), taskID, exp, goalID, int(goalMaxIntents))
-			if rerr != nil {
-				// T116: service alert rules from a durable audit row; best-effort, the
-				// refusal itself is unchanged and no node/reservation is written.
-				if be := new(BudgetExhaustedError); errors.As(rerr, &be) {
-					_, _ = AppendRSIAudit(context.Background(), s.db, RSIAuditEntry{
-						Actor: defaultActor(origin), Action: "budget.exhausted", ObjectKind: "task", ObjectID: fmt.Sprintf("%d", taskID), Reason: be.Error(),
-						After: map[string]any{"kind": be.Kind, "scope": be.Scope, "cap": be.Cap, "used": be.Used, "requested": be.Requested, "origin": origin},
-					})
-				}
-				return 0, rerr
-			}
-			reservationIDs = ids
 		}
 	}
-	id, err := s.AddNode("intent", payload, priority, "open", origin, anchors)
+	// Reservation, node insert, and reservation attach are one transaction:
+	// no reservation can outlive a failed node write and no open intent can be
+	// created without its attached reservations.
+	ctx := context.Background()
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		if len(reservationIDs) > 0 {
-			_ = s.db.ReleaseBudgetReservations(context.Background(), reservationIDs, "intent creation failed")
-		}
-		return id, err
+		return 0, err
 	}
-	if len(reservationIDs) > 0 && s.db != nil {
-		_ = s.db.AttachBudgetReservations(context.Background(), reservationIDs, id)
+	defer tx.Rollback() //nolint:errcheck
+	var reservationIDs []int64
+	if taskID > 0 {
+		ids, rerr := reserveForIntentTx(ctx, tx, taskID, exp, goalID, int(goalMaxIntents))
+		if rerr != nil {
+			_ = tx.Rollback()
+			// T116: service alert rules from a durable audit row; best-effort, the
+			// refusal itself is unchanged and no node/reservation is written.
+			if be := new(BudgetExhaustedError); errors.As(rerr, &be) {
+				_, _ = AppendRSIAudit(ctx, s.db, RSIAuditEntry{
+					Actor: defaultActor(origin), Action: "budget.exhausted", ObjectKind: "task", ObjectID: fmt.Sprintf("%d", taskID), Reason: be.Error(),
+					After: map[string]any{"kind": be.Kind, "scope": be.Scope, "cap": be.Cap, "used": be.Used, "requested": be.Requested, "origin": origin},
+				})
+			}
+			return 0, rerr
+		}
+		reservationIDs = ids
+	}
+	id, err := s.addNodeTx(tx, "intent", payload, priority, "open", origin, anchors)
+	if err != nil {
+		return 0, err
+	}
+	if len(reservationIDs) > 0 {
+		if _, aerr := tx.ExecContext(ctx, `UPDATE budget_reservations SET intent_id=$2 WHERE id = ANY($1) AND intent_id IS NULL`, reservationIDs, id); aerr != nil {
+			return 0, fmt.Errorf("attach intent budget reservations: %w", aerr)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	s.recordIntentSurfaceSpend(anchors)
 	return id, nil
@@ -631,51 +656,15 @@ WHERE exploration_id=$1 AND kind='intent' AND state='open'`, s.expID, reason)
 // The worker resumes from its prior LLM transcript instead of restarting from scratch.
 // done/open/running are left untouched. Returns whether a row changed. Used by "re-run".
 func (s *ExplorationStore) ReopenIntent(id int64) (bool, error) {
-	res, err := s.db.Exec(`UPDATE exploration_nodes
-SET state='open', completed_at=NULL, blocked_reason=NULL
-WHERE id=$1 AND exploration_id=$2 AND kind='intent'
-  AND state IN ('blocked','exhausted','stopped')`, id, s.expID)
-	if err != nil {
-		return false, err
-	}
-	n, _ := res.RowsAffected()
-	if n > 0 {
-		// R2: a reopened intent is pending again; clear the prior settled outcome so
-		// rerun settlement records the new result instead of a stale one.
-		if _, derr := s.db.Exec(`DELETE FROM rsi_experiment_outcomes WHERE intent_id=$1`, id); derr != nil {
-			logDiscarded("ReopenIntent clear outcome", derr)
-		}
-	}
-	return n > 0, nil
+	n, err := s.reopenIntentsWhere(context.Background(), `id=$2 AND state IN ('blocked','exhausted','stopped')`, id)
+	return n > 0, err
 }
 
 // ReopenBlockedIntents flips EVERY 'blocked' intent in this exploration back to 'open'
 // (batch rerun after e.g. an LLM/network outage that blocked many at once). Returns the
 // number reopened. Workers resume from their transcripts; kept graph writes remain.
 func (s *ExplorationStore) ReopenBlockedIntents() (int64, error) {
-	rows, qerr := s.db.Query(`SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
-	var ids []int64
-	if qerr == nil {
-		for rows.Next() {
-			var id int64
-			if err := rows.Scan(&id); err == nil {
-				ids = append(ids, id)
-			}
-		}
-		rows.Close()
-	}
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET state='open', completed_at=NULL, blocked_reason=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='blocked'`, s.expID)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	for _, id := range ids {
-		if _, derr := s.db.Exec(`DELETE FROM rsi_experiment_outcomes WHERE intent_id=$1`, id); derr != nil {
-			logDiscarded("ReopenBlockedIntents clear outcome", derr)
-		}
-	}
-	return n, nil
+	return s.reopenIntentsWhere(context.Background(), `state='blocked'`)
 }
 
 // SetIntentState updates an intent node's state unconditionally. Retained

@@ -1,4 +1,5 @@
 {
+  "schema": "obsidra.bench-report/1",
   "suite_key": "rsi-fixture-suite",
   "suite_version": "2026-12-16.1",
   "fixture_version": "fixture-2026-12-16.1",
@@ -9,16 +10,68 @@
   "baseline_version": "builtin",
   "verdict": "improved",
   "metrics": {
-    "vulnerability_recall": 0.75,
-    "evidence_recall": 0.7,
-    "precision": 0.9,
-    "acceptance_rate": 0.8,
-    "false_positive_rate": 0.1,
-    "cost_usd": 1.42,
-    "latency_ms": 4200,
-    "samples": {"cases": 6, "positive": 3, "negative": 2, "control": 2},
-    "failures": 1,
-    "regressions": []
+    "schema_version": "obsidra.benchmark-metrics/1",
+    "baseline": {
+      "surface_recall": 0.333333,
+      "input_recall": 0.333333,
+      "matrix_recall": 0.333333,
+      "class_recall": 0.333333,
+      "vulnerability_recall": 0.333333,
+      "evidence_recall": 0.333333,
+      "precision": 1,
+      "acceptance_rate": 0.666667,
+      "false_positive_rate": 0,
+      "cost_usd": 0,
+      "latency_ms": 0
+    },
+    "candidate": {
+      "surface_recall": 1,
+      "input_recall": 1,
+      "matrix_recall": 1,
+      "class_recall": 1,
+      "vulnerability_recall": 1,
+      "evidence_recall": 1,
+      "precision": 1,
+      "acceptance_rate": 1,
+      "false_positive_rate": 0,
+      "cost_usd": 0,
+      "latency_ms": 0
+    },
+    "delta": {
+      "acceptance_rate": 0.333333,
+      "class_recall": 0.666667,
+      "cost_ratio": 1,
+      "cost_usd": 0,
+      "evidence_recall": 0.666667,
+      "false_positive_rate": 0,
+      "input_recall": 0.666667,
+      "latency_ms": 0,
+      "latency_ratio": 1,
+      "matrix_recall": 0.666667,
+      "precision": 0,
+      "surface_recall": 0.666667,
+      "vulnerability_recall": 0.666667
+    },
+    "samples": {
+      "baseline": 6,
+      "candidate": 6,
+      "cases": 6,
+      "control": 2,
+      "negative": 3,
+      "positive": 3,
+      "verified_findings": 3
+    },
+    "failures": {
+      "baseline": 2,
+      "candidate": 0
+    },
+    "regressions": [],
+    "thresholds": {
+      "min_lift": 0.02,
+      "max_false_positive_rise": 0.02,
+      "max_acceptance_drop": 0.05,
+      "min_samples": 4
+    }
   },
-  "result_summary": "Synthetic fixture report: candidate improves evidence recall without a control regression."
+  "result_summary": "Synthetic fixture runner output for the shipped six-case suite. Replace subject fields with the evaluated candidate before import; this placeholder digest is rejected until bound."
 }

@@ -54,7 +54,8 @@ type Server struct {
 	// production leaves it nil and resolves the task/global provider normally.
 	reviewerTestProvider llm.Provider
 	// criticChallengeFn is an optional model-backed critic hook (tests/admin);
-	// nil uses the deterministic evidence classifier.
+	// nil resolves the task's active LLM profile or global provider; operator
+	// shadow mode falls back to the deterministic classifier when none exists.
 	criticChallengeFn criticChallengeFn
 	// reviewerRunMu serializes reviewer runs (auto + manual) so two calls for a
 	// task cannot both validate against the same pre-call dedupe snapshot.
@@ -885,6 +886,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/auth/status", s.authStatus)
 	mux.HandleFunc("POST /api/auth/init", s.authInit)
 	mux.HandleFunc("POST /api/auth/login", s.authLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.authLogout)
 	mux.HandleFunc("POST /api/auth/change-password", s.authChangePassword)
 	mux.HandleFunc("GET /api/auth/me", s.authMe)
 	mux.HandleFunc("POST /api/auth/sse-ticket", s.authSseTicket)
@@ -1340,7 +1342,7 @@ func (s *Server) Handler() http.Handler {
 	// /api/* goes through CORS + JWT; everything else is served by the embedded
 	// frontend (public — auth is enforced client-side and on the API). With the
 	// no-embed build the webui handler just 404s (run `next dev` separately).
-	api := cors(s.requireAuth(mux))
+	api := cors(csrfProtect(s.requireAuth(mux)))
 	root := http.NewServeMux()
 	root.Handle("/api/", api)
 	// The inbound MCP endpoint has its own bearer-token auth, so it is mounted
@@ -1710,6 +1712,11 @@ func (s *Server) rerunIntent(w http.ResponseWriter, r *http.Request) {
 	}
 	reopened, err := t.Store.ReopenIntent(iid)
 	if err != nil {
+		var be *db.BudgetExhaustedError
+		if errors.As(err, &be) {
+			writeErr(w, 409, err.Error())
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -1756,6 +1763,11 @@ func (s *Server) rerunBlocked(w http.ResponseWriter, r *http.Request) {
 	}
 	n, err := t.Store.ReopenBlockedIntents()
 	if err != nil {
+		var be *db.BudgetExhaustedError
+		if errors.As(err, &be) {
+			writeErr(w, 409, err.Error())
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -5048,11 +5060,90 @@ func (s *Server) gc(w http.ResponseWriter, r *http.Request) {
 
 // --- utils ---
 
+// normalizeCORSOrigin accepts only a serialized http(s) origin with no path,
+// userinfo, query, fragment, or wildcard. It lowercases/normalizes default
+// ports so an app's Origin header compares equal to a configured origin.
+func normalizeCORSOrigin(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.EqualFold(raw, "null") || strings.Contains(raw, "*") {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Opaque != "" || u.User != nil ||
+		(u.Scheme != "http" && u.Scheme != "https") || u.Host == "" ||
+		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	if host == "" || strings.Contains(host, "*") {
+		return ""
+	}
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port
+	}
+	return scheme + "://" + host
+}
+
+// corsAllowedOrigins reads exact trusted console origins from
+// OBSIDRA_CORS_ORIGINS (comma/whitespace separated). When the variable is
+// unset it defaults to the dev frontend origins used by dev.sh; when it is set
+// (including empty) it replaces the defaults so production can lock CORS down.
+func corsAllowedOrigins() []string {
+	raw, configured := os.LookupEnv("OBSIDRA_CORS_ORIGINS")
+	if !configured {
+		raw = "http://localhost:5173 http://127.0.0.1:5173"
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, 2)
+	for _, entry := range strings.Fields(strings.ReplaceAll(raw, ",", " ")) {
+		origin := normalizeCORSOrigin(entry)
+		if origin == "" || seen[origin] {
+			continue
+		}
+		seen[origin] = true
+		out = append(out, origin)
+	}
+	return out
+}
+
+// corsOriginAllowed returns the normalized origin only when it exactly matches
+// the trusted allowlist. Arbitrary origins (including localhost:3000 and
+// "null") are never reflected.
+func corsOriginAllowed(origin string) (string, bool) {
+	normalized := normalizeCORSOrigin(origin)
+	if normalized == "" {
+		return "", false
+	}
+	for _, allowed := range corsAllowedOrigins() {
+		if normalized == allowed {
+			return normalized, true
+		}
+	}
+	return "", false
+}
+
+// cors handles browser CORS only (CSRF checks live in separate middleware).
+// Credentialed requests from an allowlisted console origin receive an exact
+// ACAO plus Access-Control-Allow-Credentials; all other origins receive no
+// ACAO/ACAC (never a wildcard with credentials). OPTIONS is answered here
+// before auth, while actual requests still pass through the rest of Handler.
 func cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Add("Vary", "Origin")
 		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type,Authorization")
+		if origin, ok := corsOriginAllowed(r.Header.Get("Origin")); ok {
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Credentials", "true")
+		}
 		if r.Method == http.MethodOptions {
 			w.WriteHeader(204)
 			return

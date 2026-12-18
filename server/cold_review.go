@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -314,7 +315,7 @@ func (s *Server) runColdReviewWithProvider(ctx context.Context, findingID int64,
 
 	out.ColdVerified = out.Validator != nil && out.Validator.Verdict == "accept" &&
 		out.Owner != nil && out.Owner.Verdict == "accept" &&
-		(out.CleanReplay == nil || out.CleanReplay.Verdict != "not_reproduced")
+		out.CleanReplay != nil && coldReplayPasses(out.CleanReplay.Verdict)
 	return out, nil
 }
 
@@ -433,7 +434,7 @@ func (s *Server) coldReviewForVersion(ctx context.Context, f *db.DBFinding) (Col
 		return out, false, nil
 	}
 	out.ColdVerified = out.Validator.Verdict == "accept" && out.Owner.Verdict == "accept" &&
-		out.CleanReplay.Verdict != "not_reproduced"
+		out.CleanReplay != nil && coldReplayPasses(out.CleanReplay.Verdict)
 	return out, true, nil
 }
 
@@ -483,10 +484,24 @@ func (s *Server) coldReviewAcceptVeto(ctx context.Context, f *db.DBFinding) stri
 	return coldReviewVetoMessage(out, f)
 }
 
+// coldReplayPasses is the explicit allowlist of clean-replay verdicts that
+// permit acceptance. Anything else — inconclusive, not_reproduced,
+// replay_failed, empty, or an unknown future/legacy verdict — is a veto even
+// when the validator and component owner both accept.
+func coldReplayPasses(verdict string) bool {
+	switch strings.ToLower(strings.TrimSpace(verdict)) {
+	case "replay_stable", "replay_ok", "poc_verified":
+		return true
+	default:
+		return false
+	}
+}
+
 // coldReviewVetoMessage turns a cold outcome into a triager-facing veto.
 // Acceptance requires all three roles (independent validator, component owner,
-// clean replay) and no non-accept verdict; a missing role is itself a veto
-// (fail-closed), and any non-accept verdict is a hard veto.
+// clean replay), validator/owner accept, and an allowlisted clean-replay
+// verdict; a missing role or missing replay pass is itself a veto
+// (fail-closed), and any non-accept/non-passing verdict is a hard veto.
 func coldReviewVetoMessage(out ColdReviewOutcome, f *db.DBFinding) string {
 	var missing []string
 	if out.Validator == nil {
@@ -516,7 +531,7 @@ func coldReviewVetoMessage(out ColdReviewOutcome, f *db.DBFinding) string {
 		}
 		reasons = append(reasons, msg)
 	}
-	if out.CleanReplay != nil && out.CleanReplay.Verdict == "not_reproduced" {
+	if out.CleanReplay != nil && !coldReplayPasses(out.CleanReplay.Verdict) {
 		reasons = append(reasons, fmt.Sprintf("clean replay verdict=%q: %s", out.CleanReplay.Verdict, out.CleanReplay.Summary))
 	}
 	if len(reasons) == 0 && len(missing) == 0 {
@@ -632,12 +647,15 @@ func (s *Server) buildColdReviewPacket(ctx context.Context, f *db.DBFinding) str
 	if f.Description != "" {
 		fmt.Fprintf(&b, "\nDescription:\n%s\n", clipColdText(redact(f.Description), 2000))
 	}
-	body := f.Report
-	if body == "" {
-		body = f.Evidence
+	// Report and Evidence carry different claims: the report is the argued
+	// write-up, Evidence is the PoC/command/output the writer supplied. When
+	// both exist the cold readers must see both (previously Evidence was
+	// silently dropped whenever Report was non-empty).
+	if report := strings.TrimSpace(f.Report); report != "" {
+		fmt.Fprintf(&b, "\nReport:\n%s\n", clipColdText(redact(report), 5000))
 	}
-	if body != "" {
-		fmt.Fprintf(&b, "\nReport / PoC Evidence:\n%s\n", clipColdText(redact(body), 5000))
+	if evidence := strings.TrimSpace(f.Evidence); evidence != "" {
+		fmt.Fprintf(&b, "\nPoC Evidence:\n%s\n", clipColdText(redact(evidence), 5000))
 	}
 
 	tr, err := s.m.pg.GetFindingTraffic(ctx, f.ID)
@@ -645,12 +663,38 @@ func (s *Server) buildColdReviewPacket(ctx context.Context, f *db.DBFinding) str
 		b.WriteString("\nBound Traffic Evidence: NONE (no recorded HTTP exchanges bound to this finding)\n")
 		return b.String()
 	}
-	b.WriteString("\nBound Traffic Evidence:\n")
+	// Decisive bindings (proof/verification/baseline) come first regardless of
+	// bind order, so a proof placed after supporting exchanges cannot become
+	// invisible to the cold validator/owner. Supporting bindings fill the
+	// remaining budget and any omission is stated explicitly with role counts.
+	ranked := append([]db.FindingTrafficBinding(nil), tr.Bindings...)
+	roleRank := func(role string) int {
+		switch role {
+		case "proof":
+			return 0
+		case "verification":
+			return 1
+		case "baseline":
+			return 2
+		default:
+			return 3
+		}
+	}
+	sort.SliceStable(ranked, func(i, j int) bool { return roleRank(ranked[i].Role) < roleRank(ranked[j].Role) })
+	var roleCounts = map[string]int{}
+	for _, bind := range ranked {
+		roleCounts[bind.Role]++
+	}
+	fmt.Fprintf(&b, "\nBound Traffic Evidence: %d binding(s) (proof=%d verification=%d baseline=%d supporting=%d; decisive roles listed first):\n",
+		len(ranked), roleCounts["proof"], roleCounts["verification"], roleCounts["baseline"], roleCounts["supporting"])
 	store := s.evidenceStore()
-	for i, bind := range tr.Bindings {
-		if i >= 8 {
-			b.WriteString("- ...[more bindings omitted]\n")
-			break
+	omitted := map[string]int{}
+	omittedTotal := 0
+	for i, bind := range ranked {
+		if i >= coldPacketMaxBindings {
+			omitted[bind.Role]++
+			omittedTotal++
+			continue
 		}
 		snap := bind.Snapshot
 		fmt.Fprintf(&b, "- [%s] exchange=%s method=%s url=%s status=%d snapshot=%s\n",
@@ -668,8 +712,17 @@ func (s *Server) buildColdReviewPacket(ctx context.Context, f *db.DBFinding) str
 			fmt.Fprintf(&b, "  response_head: %s\n", clipColdText(redact(snap.RespHead), 500))
 		}
 	}
+	if omittedTotal > 0 {
+		fmt.Fprintf(&b, "- ...[%d binding(s) omitted from this packet to keep it bounded: proof=%d verification=%d baseline=%d supporting=%d; omitted roles are counted here, not silent]\n",
+			omittedTotal, omitted["proof"], omitted["verification"], omitted["baseline"], omitted["supporting"])
+	}
 	return b.String()
 }
+
+// coldPacketMaxBindings bounds the cold packet so a large evidence set cannot
+// exhaust the reviewer context. Decisive roles are ordered first; omitted
+// bindings are always reported with role counts.
+const coldPacketMaxBindings = 32
 
 func clipColdText(s string, max int) string {
 	if len([]rune(s)) <= max {

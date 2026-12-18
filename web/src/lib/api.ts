@@ -7,6 +7,8 @@ import { auth } from "@/lib/auth";
 import type { ChatMention } from "@/lib/chat-mentions";
 import { MOCK } from "@/lib/mock/enabled";
 import { mockHandle } from "@/lib/mock/handler";
+import { buildInitPasswordRequest } from "@/lib/setup-token";
+import { sseUrl } from "@/lib/sse-url";
 import type {
   ActiveFindingRetest,
   Activity,
@@ -211,22 +213,8 @@ export async function http<T>(path: string, init?: RequestInit): Promise<T> {
   return r.json();
 }
 
-// sseUrl builds a URL for Server-Sent Events streams.
-//
-// Production (static export / Docker): the Go backend serves the web UI *and* the
-// SSE streams on the same port, so we default to a same-origin (relative) URL.
-// This is what makes reverse-proxy deploys work: a page loaded from
-// https://<domain>/ connects to https://<domain>/api/..., which the proxy forwards
-// to the backend — no need to expose :8787 publicly. Hardcoding :8787 here used to
-// break exactly that (https://<domain>:8787/... is unreachable when only 443 is open).
-//
-// Dev (next dev): SSE must NOT go through the Next.js `/api` rewrite — that proxy
-// buffers the streamed response, so event frames never reach the browser (the
-// EventSource opens but receives 0 messages). So in dev only we connect straight
-// to the Go backend on :8787, whose CORS is open.
-//
-// Override either default with NEXT_PUBLIC_SSE_BASE (set it to "" to force same-origin).
-// Token is appended as ?token= because SSE can't carry cookies cross-origin.
+// SSE URLs use same-origin cookies (or the dev backend cookie on :8787 with
+// credentialed EventSource); see lib/sse-url.ts. No query credentials.
 // mockReport returns a canned Markdown report for the demo.
 function mockReport(_task?: string): string {
   return `# Obsidra Penetration Test Report - Acme Corp
@@ -250,68 +238,11 @@ function mockReport(_task?: string): string {
 > (demo) This report is generated from mock data and is for UI demonstration only.`;
 }
 
-function sseBase(): string {
-  return (
-    process.env.NEXT_PUBLIC_SSE_BASE ??
-    (process.env.NODE_ENV !== "production" && typeof window !== "undefined"
-      ? `${window.location.protocol}//${window.location.hostname}:8787`
-      : "")
-  );
-}
-
-// FE-2: single-use 60s SSE tickets minted by POST /api/auth/sse-ticket bound
-// to the validated session, so cross-origin dev EventSource URLs never carry
-// the long-lived JWT. Same-origin deployments just send the HttpOnly cookie
-// and need no credential in the URL at all; the legacy ?token= fallback
-// (streaming routes only, server-side) covers the not-yet-primed cache.
-let sseTicket: { id: string; expiresAt: number } | null = null;
-let sseTicketPromise: Promise<string | null> | null = null;
-
-async function fetchSseTicket(): Promise<string | null> {
-  if (sseTicket && sseTicket.expiresAt > Date.now() + 5000) return sseTicket.id;
-  if (sseTicketPromise !== null) return sseTicketPromise;
-  sseTicketPromise = (async () => {
-    try {
-      const token = getToken();
-      const r = await fetch(`${sseBase()}/api/auth/sse-ticket`, {
-        method: "POST",
-        credentials: "include",
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
-      if (!r.ok) return null;
-      const j = (await r.json()) as { ticket?: string; expires_in?: number };
-      if (!j.ticket) return null;
-      sseTicket = { id: j.ticket, expiresAt: Date.now() + (j.expires_in ?? 60) * 1000 - 5000 };
-      return j.ticket;
-    } catch {
-      return null;
-    } finally {
-      sseTicketPromise = null;
-    }
-  })();
-  return sseTicketPromise;
-}
-
-/** Warm the SSE ticket cache (call after login / on app mount). */
-export function primeSseTicket(): void {
-  void fetchSseTicket();
-}
-
-export function sseUrl(path: string): string {
-  const base = sseBase();
-  const sep = path.includes("?") ? "&" : "?";
-  if (sseTicket && sseTicket.expiresAt > Date.now()) {
-    return `${base}${path}${sep}ticket=${encodeURIComponent(sseTicket.id)}`;
-  }
-  void fetchSseTicket();
-  const token = getToken();
-  return token ? `${base}${path}${sep}token=${encodeURIComponent(token)}` : `${base}${path}`;
-}
+export { sseUrl };
 
 // Task files download through the authenticated file API. Same-origin (incl.
 // the dev rewrite proxy) the HttpOnly session cookie authenticates the
-// navigation, so no credential rides in the URL (FE-2: ?token= is accepted
-// server-side on streaming routes only).
+// navigation, so no credential rides in the URL.
 export function taskFileDownloadUrl(taskId: string, path: string): string {
   return `/api/tasks/${encodeURIComponent(taskId)}/files/download?path=${encodeURIComponent(path)}`;
 }
@@ -360,7 +291,10 @@ export const api = {
   // ---- auth ----
   authStatus: () => get<{ initialized: boolean }>("/auth/status"),
   login: (username: string, password: string) => post<{ token: string }>("/auth/login", { username, password }),
-  initPassword: (password: string) => post<{ token: string }>("/auth/init", { password }),
+  initPassword: (password: string, setupToken = "") => {
+    const request = buildInitPasswordRequest(password, setupToken);
+    return http<{ token: string }>(request.path, request.init);
+  },
   changePassword: (oldPassword: string, newPassword: string) =>
     post<{ ok: boolean }>("/auth/change-password", { old_password: oldPassword, new_password: newPassword }),
 
@@ -2258,7 +2192,7 @@ export const api = {
       get<{ tiers: Record<string, unknown>[]; counts: Record<string, number>; advisory_only: boolean }>(
         "/rsi/risk-tiers",
       ),
-    capabilitySnapshots: () => get<{ snapshots: Record<string, unknown>[] }>("/rsi/capability/snapshots?limit=10"),
+    capabilitySnapshots: () => get<{ snapshots: Record<string, unknown>[] }>("/rsi/capability?limit=10"),
     kbEntries: () => get<{ entries: Record<string, unknown>[] }>("/rsi/kb?limit=10"),
     legislation: () => get<{ proposals: Record<string, unknown>[] }>("/rsi/legislation?limit=10"),
     learnings: () => get<{ learnings: Record<string, unknown>[] }>("/rsi/learnings?limit=10"),

@@ -132,11 +132,14 @@ type IntentValueInput struct {
 }
 
 // VOIInput drives the deterministic value-of-information component. Uncertainty
-// is in [0,1] (default 0.5). CompetingHypotheses is the number of competing
-// hypotheses this experiment distinguishes.
+// is in [0,1] (default 0.5 when absent). UncertaintyPresent distinguishes an
+// explicit zero from an omitted value, so certainty is not silently inflated to
+// the 0.5 prior. CompetingHypotheses is the number of competing hypotheses this
+// experiment distinguishes.
 type VOIInput struct {
 	ValueEstimateUSD    float64
 	Uncertainty         float64
+	UncertaintyPresent  bool
 	CompetingHypotheses int
 }
 
@@ -169,7 +172,11 @@ func (v *IntentValue) applyVOI(voi *VOIInput) {
 	}
 	unc := voi.Uncertainty
 	if unc <= 0 {
-		unc = voiDefaultUncertainty
+		if voi.UncertaintyPresent {
+			unc = 0
+		} else {
+			unc = voiDefaultUncertainty
+		}
 	}
 	if unc > 1 {
 		unc = 1
@@ -287,12 +294,14 @@ func IntentValueFromPayload(payload map[string]any) IntentValueInput {
 	}
 	if exp, present, err := ParseExperimentPayload(payload); err == nil && present && exp != nil {
 		unc := 0.5
+		uncPresent := false
 		if rawVoi, ok := payload["experiment"].(map[string]any); ok {
 			if u, ok := numberFromMap(rawVoi, "uncertainty"); ok {
 				unc = u
+				uncPresent = true
 			}
 		}
-		in.VOI = &VOIInput{ValueEstimateUSD: exp.ValueEstimateUSD, Uncertainty: unc, CompetingHypotheses: len(exp.CompetingHypothesisIDs)}
+		in.VOI = &VOIInput{ValueEstimateUSD: exp.ValueEstimateUSD, Uncertainty: unc, UncertaintyPresent: uncPresent, CompetingHypotheses: len(exp.CompetingHypothesisIDs)}
 	}
 	return in
 }

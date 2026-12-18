@@ -292,6 +292,8 @@ observations behind both, per class, together with how often the planner named a
 
 The frontend and the API/SSE are both served by the same backend port (`:8787` by default), and the realtime activity stream uses a **same-origin** address by default, so **`NEXT_PUBLIC_SSE_BASE` needs no configuration**; just expose 443 publicly and keep 8787 on the internal network. The shipped Compose file binds 8787/8788 to loopback for exactly this reason — do not widen that binding.
 
+SSE connections authenticate with the HttpOnly session cookie. The console opens every `EventSource` with credentials and never puts the JWT or a ticket in the stream URL, so the browser's own cookie handling (including automatic reconnect) is the credential path. In development, `next dev` on `:5173` connects directly to the backend on `:8787`; the server allows credentialed CORS for the exact origins in `OBSIDRA_CORS_ORIGINS` (comma-separated, e.g. `https://console.example.com`; unset defaults to `http://localhost:5173` and `http://127.0.0.1:5173`; setting it replaces the defaults; an empty value disables the cross-origin allowlist). Allowed origins are echoed exactly with `Access-Control-Allow-Credentials: true`; arbitrary origins are never reflected.
+
 SSE is a long-lived connection with continuous pushes, so the reverse proxy **must disable buffering**, otherwise the browser connects but never receives events (the activity stream spins forever). Nginx example:
 
 ```nginx
@@ -315,9 +317,9 @@ server {
 }
 ```
 
-> Set `NEXT_PUBLIC_SSE_BASE` **at build time** only when SSE must come from an origin different from the page (e.g. a separate subdomain); the variable is baked into the static bundle by `next build` and setting it while the container runs has no effect.
+> Set `NEXT_PUBLIC_SSE_BASE` **at build time** only when SSE must come from an origin different from the page (e.g. a separate same-site subdomain); the variable is baked into the static bundle by `next build` and setting it while the container runs has no effect. Add the console page origin to `OBSIDRA_CORS_ORIGINS` so the credentialed `EventSource` is allowed. The session cookie is `SameSite=Lax`, so the SSE origin must be same-site with the console (same scheme and registrable domain; port may differ); cross-site SSE is not supported by the cookie-authenticated console client. `/api/auth/sse-ticket` and stream-only `?ticket=`/`?token=` query auth remain available for non-browser clients but are not used by the bundled console.
 
-> **Login throttling behind this proxy:** set `OBSIDRA_TRUSTED_PROXIES` to the proxy's address (e.g. `127.0.0.1/32` for the same-host nginx above) and have the proxy send `proxy_set_header X-Forwarded-For $remote_addr;`. The login and change-password limiters then key on the real client; without it they key on the proxy's address (everyone shares one bucket) and the header is ignored. A direct loopback caller may still run first-run setup without the setup token, but a request arriving *through* this proxy carries the public `Host` and must present the token printed on the server console.
+> **Login throttling behind this proxy:** set `OBSIDRA_TRUSTED_PROXIES` to the proxy's address (e.g. `127.0.0.1/32` for the same-host nginx above) and have the proxy send `proxy_set_header X-Forwarded-For $remote_addr;`. The login and change-password limiters then key on the real client; without it they key on the proxy's address (everyone shares one bucket) and the header is ignored. A direct loopback caller may still run first-run setup without the setup token, but a request arriving *through* this proxy carries the public `Host` and must present the token printed on the server console — paste it into the **Setup token** field on the first-run setup page.
 
 ---
 
@@ -333,7 +335,7 @@ Click "Retest" in each finding row's action area, or "Start retest" in the "Vuln
 
 The first start of the new backend seeds an editable "vulnerability retest" (`retester`) agent whose prompt, LLM, budget and tools can be configured in agent management. It uses its bound LLM by default, or the globally active configuration when unbound. When a retest session finishes successfully with the conclusion "fixed", the system sets the finding's handling status to "fixed" automatically; running, failed, stopped or other conclusions keep the original status. The original evidence and report are always kept. You can also pick "fixed" manually from the status dropdown. While a finding is being retested, the existing session is reused; after a stop, failure or service restart you can start another.
 
-This version's history is viewed through the finding detail and the session, and is not yet part of finding report exports or task archives, nor is traffic automatically linked. Demo mode only produces clearly marked simulated records and never contacts a real target.
+Retest history is kept on the finding detail and in the retest session, and PostgreSQL task archives preserve and restore `finding_retests`. Finding report exports (Markdown/CSV/JSON) still omit full retest history, and traffic is not linked automatically. A completed `fixed` verdict does not promote dismissed/unproven triage states (`false_positive`, `ignored`, `duplicate`, `quarantined`, `needs_evidence`, `needs_review`). Demo mode only produces clearly marked simulated records and never contacts a real target.
 
 ### Running and testing locally
 
@@ -344,13 +346,13 @@ This version's history is viewed through the finding detail and the session, and
 - Backend: `go run ./cmd/obsidra` (without `-tags embedui` the frontend is not embedded)
 - Frontend: `cd web && npm run dev` (`/api` is reverse-proxied to the backend, with hot reload)
 - Tests: `go test ./...`
-- Mock preview (no backend): `cd web && NEXT_PUBLIC_MOCK=1 npm run dev`
+- Mock preview (no backend): `cd web && NEXT_PUBLIC_MOCK=1 npm run dev` — includes synthetic Evolution Center/RSI panels and operator flows (demo state only; no RSI evidence or live targets).
 
 ---
 
 ## System architecture
 
-Obsidra is an **LLM multi-agent autonomous black-box bug bounty platform**: a Go monolith backend (with an embedded Next.js console) plus PostgreSQL and a recording MITM proxy (`:8788`), where agent capabilities come from `obsidra-sdk` (`agentcore` / `tool` / `permission` / `harness` / `memory` / `transcript`). Browser-engine containers are launched through a digest-pinned, restricted Docker socket-proxy (`tecnativa/docker-socket-proxy:3.4`); the backend holds no direct host-socket mount by default. Authentication is an HttpOnly session cookie, with short-lived single-use tickets for SSE streams. For full architectural detail, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Obsidra is an **LLM multi-agent autonomous black-box bug bounty platform**: a Go monolith backend (with an embedded Next.js console) plus PostgreSQL and a recording MITM proxy (`:8788`), where agent capabilities come from `obsidra-sdk` (`agentcore` / `tool` / `permission` / `harness` / `memory` / `transcript`). Browser-engine containers are launched through a digest-pinned, restricted Docker socket-proxy (`tecnativa/docker-socket-proxy:3.4`); the backend holds no direct host-socket mount by default. Authentication is an HttpOnly session cookie; browser SSE streams use the cookie via credentialed `EventSource` with an exact-origin CORS allowlist (`OBSIDRA_CORS_ORIGINS`). For full architectural detail, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 Core capabilities built around the dual-graph engine:
 - **Deterministic policy & scope enforcement:** program out-of-scope exclusions (`task_scope_exclusion`) are always hard-blocked by `guard` even in default `ScopeModeWarn`; mandatory researcher headers (`X-HackerOne`, custom `User-Agent`) and per-host RPS rate limits are enforced directly on the wire inside `:8788`.
@@ -367,7 +369,7 @@ flowchart TB
     UI["Dashboard · Tasks · Sessions · Structured Evidence · Findings · Assets · Traffic · Approvals · Skills (166) · Settings"]
   end
   subgraph SRV["Server (Go net/http)"]
-    API["REST /api/* · HttpOnly Cookie Auth + SSE Tickets · Immediate-Flush SSE"]
+    API["REST /api/* · HttpOnly Cookie Auth · Credentialed SSE · Immediate-Flush SSE"]
     ENG["Event-Driven Engine (Planner Loop + N Workers)"]
     MGR["Manager (Lifecycle · Policy Seeding · Proxy Upstream Policy)"]
     DISC["Traffic Discovery (2m) · Auto JS/Chunk/Sourcemap Miner"]
@@ -416,7 +418,7 @@ flowchart TB
 | Layer | Responsibility |
 | --- | --- |
 | **Frontend** | Next.js static export embedded into the single binary with `go:embed`; live fleet telemetry, structured tool/probe/JSON evidence viewer, tasks/assets/coverage graph, traffic inspector, and human-in-the-loop chat |
-| **server** | `net/http` routing + HttpOnly cookie auth (single-use SSE tickets for streams; `Authorization: Bearer` still accepted for API clients) + immediate-flush SSE; `Manager` owns task lifecycle, runtime policy seeding, and 2-minute traffic discovery (endpoint/auth/JS/sourcemap automation) |
+| **server** | `net/http` routing + HttpOnly cookie auth (credentialed cookie SSE with explicit-origin CORS; `Authorization: Bearer` still accepted for API clients; stream-only tickets/query token remain for non-browser clients) + immediate-flush SSE; `Manager` owns task lifecycle, runtime policy seeding, and 2-minute traffic discovery (endpoint/auth/JS/sourcemap automation) |
 | **engine** | one `plannerLoop` plus N parallel worker goroutines per task; event-driven claiming, timeouts/pause/drain, and triager/retester lanes |
 | **agent** | goals / planner / worker / triager / retester / mainagent on `obsidra-sdk` with auto-routed skills, worker capability ledger, and deterministic `SynthesizeChainOpportunities` |
 | **db** | asset graph, canonical route/input matrix, passive auth/object matrix, scope exclusions, and exploration graph in Postgres (`pgx`); idempotently migrated on every start via `go:embed` |

@@ -1,36 +1,79 @@
 # Obsidra Tencent TSec Benchmark evaluation image -- one-command local build + run.
-# Independent of the production docker-compose.yml (multi-service: obsidra+postgres).
+# Independent of the production docker-compose.yml (it has its own postgres
+# service and volume). Everything is built from this repository; no host
+# networking and no externally supplied Dockerfile are required.
 # Usage:
-#   cp bench/.env.example bench/.env   # fill in LLM_API_KEY / BENCHMARK_TOKEN etc.
-#   docker compose -f docker-compose.bench.yml up --build      # build and run in the foreground (watch logs)
-#   docker compose -f docker-compose.bench.yml up --build -d   # background
-#   docker compose -f docker-compose.bench.yml logs -f
-#   docker compose -f docker-compose.bench.yml down            # stop (add -v to delete the data volume too)
-# Browser: http://localhost:18787 (log in with ADMIN_PASSWORD)
+#   cp bench/.env.example bench/.env   # set POSTGRES_PASSWORD (local placeholder is fine)
+#   docker compose --env-file bench/.env -f docker-compose.bench.yml up --build
+#   docker compose --env-file bench/.env -f docker-compose.bench.yml up --build -d
+#   docker compose --env-file bench/.env -f docker-compose.bench.yml logs -f
+#   docker compose --env-file bench/.env -f docker-compose.bench.yml down     # add -v to delete bench volumes
+#
+# Console:    http://127.0.0.1:18787   (first run: use the setup token printed on stderr)
+# Proxy:      http://127.0.0.1:18788   (authorized lab capture proxy; loopback only)
+# Target:     http://127.0.0.1:18081   (intentionally vulnerable fixture; loopback only)
+# In-network target name for scoped benchmark tasks: http://bench-target:18080
+# The admin password is not an environment variable: it is set once through
+# /api/auth/init, which prints a one-time setup token to the container's stderr
+# on first boot. Retrieve it with `docker compose ... logs obsidra-bench`.
+# See bench/README.md for a runnable smoke walkthrough.
 
 services:
+  postgres:
+    # postgres:16-alpine pinned by digest (same base as docker-compose.yml).
+    image: postgres@sha256:81e77a4833487b8132fe4b00bedd39dc3f74b8641e387f19312a48f7de218c2e
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-obsidra}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in bench/.env and run with --env-file bench/.env}
+      POSTGRES_DB: ${POSTGRES_DB:-obsidra_bench}
+    volumes:
+      - obsidra_bench_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-obsidra} -d ${POSTGRES_DB:-obsidra_bench}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: "no"
+
   obsidra-bench:
     build:
       context: .
       dockerfile: Dockerfile.bench
     image: obsidra-bench:latest
-    container_name: obsidra-bench
+    init: true
+    depends_on:
+      postgres:
+        condition: service_healthy
     env_file:
       - bench/.env
+    environment:
+      OBSIDRA_PG_DSN: postgres://${POSTGRES_USER:-obsidra}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in bench/.env}@postgres:5432/${POSTGRES_DB:-obsidra_bench}?sslmode=disable
+      OBSIDRA_SKILL_DIR: /app/skills
     # IN-5: NO host networking. network_mode: host previously put the
     # container on the host stack, exposing its PostgreSQL (5432) and console
     # on ALL host interfaces. Default bridge networking with loopback-bound
-    # published ports only (host ports shifted to avoid colliding with a
-    # production obsidra stack on the same machine):
-    #   18787 -> 8787 (UI/API), 18788 -> 8788 (capture proxy),
-    #   15432 -> 5432 (PostgreSQL, if the bench target exposes one)
-    # WARNING: if a benchmark target genuinely needs host/VPN reachability,
-    # use a separate override file knowingly — never commit host networking.
+    # published ports only. PostgreSQL is not published to the host at all.
     ports:
-      - "127.0.0.1:18787:8787"
-      - "127.0.0.1:18788:8788"
-      - "127.0.0.1:15432:5432"
+      - "127.0.0.1:${BENCH_HTTP_PORT:-18787}:8787"
+      - "127.0.0.1:${BENCH_PROXY_PORT:-18788}:8788"
+    volumes:
+      - obsidra_bench_data:/app/data
+    restart: "no"
+
+  bench-target:
+    # Same image; serves the deterministic seeded-vulnerability fixture.
+    # The fixture binds all interfaces only inside the private Compose network,
+    # and the host port is published on 127.0.0.1 only.
+    build:
+      context: .
+      dockerfile: Dockerfile.bench
+    image: obsidra-bench:latest
+    entrypoint: ["/app/benchtarget"]
+    command: ["-addr", "0.0.0.0:18080", "-allow-non-loopback"]
+    ports:
+      - "127.0.0.1:${BENCH_TARGET_PORT:-18081}:18080"
     restart: "no"
 
 volumes:
   obsidra_bench_data:
+  obsidra_bench_pgdata:

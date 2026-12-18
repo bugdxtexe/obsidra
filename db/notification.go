@@ -502,7 +502,7 @@ func (d *DB) SetFindingStatusWithNotify(ctx context.Context, id int64, status st
 		// commit (best-effort; the status change is already durable).
 		if outcome := findingStatusLessonOutcome(status); outcome != "" {
 			ref := id
-			d.associateFindingLessonOutcome(ctx, id, outcome, "finding_status", &ref, "system")
+			d.associateFindingLessonOutcome(ctx, id, outcome, "finding_status", &ref, "system", false)
 		}
 	}
 	return from, found, notified, err

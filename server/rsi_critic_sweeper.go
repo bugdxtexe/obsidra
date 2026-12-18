@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"log"
 	"strings"
 	"time"
@@ -37,6 +38,13 @@ func (s *Server) runRSICriticSweeper(ctx context.Context) {
 // criticSweepWindow bounds how far back durable trigger evidence is considered.
 const criticSweepWindow = 24 * time.Hour
 
+// criticBlockedRetryBackoff bounds how often a failing configured provider may
+// append blocked sweep rows for the same trigger key. A no-provider
+// (provider_unconfigured) blocked state is recorded once per evidence version
+// instead, because the candidate remains retryable and a later configured
+// provider must be able to review it immediately.
+const criticBlockedRetryBackoff = time.Hour
+
 // runRSICriticSweeperTick performs one bounded critic sweep pass and returns
 // the reviews created.
 func (s *Server) runRSICriticSweeperTick(ctx context.Context, now time.Time) []db.CriticReview {
@@ -52,7 +60,7 @@ func (s *Server) runRSICriticSweeperTick(ctx context.Context, now time.Time) []d
 	if perr != nil || paused {
 		return nil
 	}
-	cands, err := pg.CriticSweepCandidates(ctx, now.Add(-criticSweepWindow), 20)
+	cands, err := pg.CriticSweepCandidates(ctx, now.Add(-criticSweepWindow), 20, mode)
 	if err != nil {
 		log.Printf("[rsi] critic sweep candidates failed: %v", err)
 		return nil
@@ -66,47 +74,57 @@ func (s *Server) runRSICriticSweeperTick(ctx context.Context, now time.Time) []d
 		if ferr != nil || f == nil {
 			continue
 		}
-		verdict, reason := db.CriticVerdictBlocked, "provider_unconfigured: critic provider not wired; failing closed"
-		if s.criticChallengeFn != nil {
-			framed := db.CriticPromptEvidence(cand.Evidence)
-			v, rr, cerr := s.criticChallengeFn(ctx, framed)
-			if cerr != nil {
-				verdict, reason = db.CriticVerdictBlocked, "provider_error: critic invocation failed; failing closed"
-			} else {
-				verdict, reason = strings.ToLower(strings.TrimSpace(v)), strings.TrimSpace(rr)
-				switch verdict {
-				case db.CriticVerdictUpheld, db.CriticVerdictDowngrade, db.CriticVerdictOverturn, db.CriticVerdictBlocked:
-				default:
-					verdict, reason = db.CriticVerdictBlocked, "malformed critic verdict; failing closed"
+		framed := db.CriticPromptEvidence(cand.Evidence)
+		verdict, reason, configured := s.criticChallenge(ctx, cand.TaskID, framed)
+		if !configured {
+			// Automatic triggers have no operator to interpret ambiguity: without
+			// a provider, fail closed and leave the evidence version retryable.
+			verdict, reason = db.CriticVerdictBlocked, "provider_unconfigured: critic provider not wired; failing closed"
+		}
+		// EVAL-08: bounded blocked retries. On-mode blocked rows stay retryable
+		// (they are not settled reviews), but each tick must not append another
+		// audit row: without a provider only one blocked row per evidence version
+		// is recorded; a configured-but-failing provider is retried at most once
+		// per backoff window for the key. A provider_unconfigured row does not
+		// delay a review once a provider becomes available.
+		if verdict == db.CriticVerdictBlocked {
+			blockedAt, blockedReason, hasBlocked, berr := pg.LatestCriticBlockedAt(ctx, cand.FindingID, cand.Trigger, cand.EvidenceVersion, mode)
+			if berr != nil {
+				log.Printf("[rsi] critic sweep blocked-state lookup #%d (%s) failed: %v", cand.FindingID, cand.Trigger, berr)
+				continue
+			}
+			if hasBlocked {
+				if !configured {
+					continue
+				}
+				if !strings.HasPrefix(blockedReason, "provider_unconfigured") && now.Sub(blockedAt) < criticBlockedRetryBackoff {
+					continue
 				}
 			}
-		}
-		if len(reason) > 2000 {
-			reason = string([]rune(reason)[:2000])
 		}
 		previous := f.Status
 		expectedNew := previous
 		if mode == db.RSICriticModeOn {
-			switch verdict {
-			case db.CriticVerdictDowngrade:
-				expectedNew = db.FindingNeedsReview
-			case db.CriticVerdictOverturn:
-				expectedNew = db.FindingFalsePositive
-			}
+			// Keep the recorded prediction in step with the transition that
+			// ApplyCriticFindingTransition actually applies (downgrade keeps a
+			// fixed/false_positive finding in its current status).
+			expectedNew = db.CriticTransitionNewStatus(previous, verdict)
 		}
-		review, created, rerr := pg.RecordCriticReview(ctx, db.CriticReviewInput{
+		// EV-11: the review insert and the bounded on-mode transition commit (or
+		// roll back) together. A transition failure must not leave a settled
+		// non-blocked review that would suppress the retry.
+		review, _, _, _, rerr := pg.RecordCriticReviewAndApplyIfCurrent(ctx, db.CriticReviewInput{
 			FindingID: cand.FindingID, Trigger: cand.Trigger, EvidenceVersion: cand.EvidenceVersion,
 			Verdict: verdict, PreviousStatus: previous, NewStatus: expectedNew, Evidence: cand.Evidence,
 			Reason: reason, Actor: "critic", Mode: mode,
-		})
+		}, cand.EvidenceVersion, previous, f.Severity)
 		if rerr != nil {
-			log.Printf("[rsi] critic sweep review #%d (%s) failed: %v", cand.FindingID, cand.Trigger, rerr)
-			continue
-		}
-		if created && mode == db.RSICriticModeOn && (verdict == db.CriticVerdictDowngrade || verdict == db.CriticVerdictOverturn) {
-			if _, _, _, aerr := pg.ApplyCriticFindingTransition(ctx, cand.FindingID, verdict, reason, "critic"); aerr != nil {
-				log.Printf("[rsi] critic sweep transition #%d failed: %v", cand.FindingID, aerr)
+			if errors.Is(rerr, db.ErrCriticStaleReview) {
+				log.Printf("[rsi] critic sweep review #%d (%s) stale: %v", cand.FindingID, cand.Trigger, rerr)
+			} else {
+				log.Printf("[rsi] critic sweep review #%d (%s) failed: %v", cand.FindingID, cand.Trigger, rerr)
 			}
+			continue
 		}
 		out = append(out, review)
 	}

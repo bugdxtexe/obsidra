@@ -24,14 +24,14 @@ func rsiPromotedForPolicy(t *testing.T, s *Server, pg *db.DB, prefix, target, ro
 	ctx := context.Background()
 	cid, _ := rsiServerFixture(t, s, pg, prefix, target, root)
 	ev, err := pg.CreateShadowEvaluation(ctx, db.ShadowEvaluationInput{
-		CandidateID: cid, Evaluator: "fixture-runner/1", SuiteKey: "rsi-fixture-suite", SuiteVersion: "1", FixtureVersion: "fx", BaselineVersion: "builtin", CreatedBy: "operator",
+		CandidateID: cid, Evaluator: db.ShadowEvaluatorBenchReportImport, SuiteKey: "rsi-fixture-suite", SuiteVersion: "1", FixtureVersion: "fx", BaselineVersion: "builtin", CreatedBy: "operator",
 	})
 	if err != nil {
 		t.Fatalf("create eval: %v", err)
 	}
 	done, err := pg.CompleteShadowEvaluation(ctx, ev.ID, db.ShadowEvalCompleted, db.BenchmarkVerdictImproved,
-		json.RawMessage(`{"baseline":{},"candidate":{"acceptance_rate":0.9},"delta":{},"samples":{"cases":6},"failures":{"baseline":1,"candidate":0},"regressions":[]}`),
-		json.RawMessage(`{"evaluator_version":"fixture-runner/1"}`), "", "operator")
+		json.RawMessage(recallJSON(t, recallBenchmarkMetricsValid())),
+		json.RawMessage(`{"evaluator_version":"bench-report-import/1"}`), "", "operator")
 	if err != nil {
 		t.Fatalf("complete eval: %v", err)
 	}
@@ -55,7 +55,7 @@ func rsiSetAutoPolicy(t *testing.T, pg *db.DB, target, policy string) {
 
 func rsiSynthEval(cid int64, verdict, metrics string, completed *time.Time) db.ShadowEvaluation {
 	return db.ShadowEvaluation{
-		ID: atomic.AddInt64(&rsiSynthEvalSeq, 1), CandidateID: cid, Status: db.ShadowEvalCompleted,
+		ID: atomic.AddInt64(&rsiSynthEvalSeq, 1), CandidateID: cid, Evaluator: db.ShadowEvaluatorBenchReportImport, Status: db.ShadowEvalCompleted,
 		Verdict: verdict, Metrics: json.RawMessage(metrics), CompletedAt: completed,
 	}
 }
@@ -267,7 +267,9 @@ func TestAutoRollbackMinVerifiedFindingsViaImportedReport(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	report := fmt.Sprintf(`{"suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","evaluator":"bench-report-import/1","subject_kind":"candidate","subject_version":"v1","subject_sha256":%q,"verdict":"regressed","metrics":{"acceptance_rate":0.8,"samples":{"cases":6,"verified_findings":3},"failures":{"candidate":1},"regressions":[]}}`, digest)
+	regressed := recallRegressedMetrics()
+	regressed["samples"] = map[string]any{"cases": 6, "positive": 3, "negative": 3, "control": 2, "baseline": 6, "candidate": 6, "verified_findings": 3}
+	report := fmt.Sprintf(`{"schema":"obsidra.bench-report/1","suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","evaluator":"bench-report-import/1","subject_kind":"candidate","subject_version":"v1","subject_sha256":%q,"verdict":"regressed","metrics":%s}`, digest, recallJSON(t, regressed))
 	if err := os.WriteFile(filepath.Join(root, "regressed-vf.json"), []byte(report), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +293,9 @@ func TestAutoRollbackMinVerifiedFindingsViaImportedReport(t *testing.T) {
 	rsiSetAutoPolicy(t, pg, target2, `{"auto_rollback":true,"min_samples":2,"min_verified_findings":2}`)
 	cand2, _ := pg.GetStrategyCandidate(ctx, cid2)
 	digest2, _ := db.StrategyArtifactDigest(cand2.Patch)
-	report2 := fmt.Sprintf(`{"suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","subject_kind":"candidate","subject_version":"v1","subject_sha256":%q,"verdict":"regressed","metrics":{"acceptance_rate":0.8,"samples":{"cases":6},"failures":{"candidate":1},"regressions":[]}}`, digest2)
+	regressed2 := recallRegressedMetrics()
+	regressed2["samples"] = map[string]any{"cases": 6, "positive": 3, "negative": 3, "control": 2, "baseline": 6, "candidate": 6}
+	report2 := fmt.Sprintf(`{"schema":"obsidra.bench-report/1","suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","evaluator":"bench-report-import/1","subject_kind":"candidate","subject_version":"v1","subject_sha256":%q,"verdict":"regressed","metrics":%s}`, digest2, recallJSON(t, regressed2))
 	if err := os.WriteFile(filepath.Join(root, "regressed-novf.json"), []byte(report2), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -304,5 +308,43 @@ func TestAutoRollbackMinVerifiedFindingsViaImportedReport(t *testing.T) {
 	rbs2 := rsiPolicyActiveAndRollbacks(t, pg, target2, version2)
 	if len(rbs2) != 0 {
 		t.Fatalf("missing verified_findings must fail closed, got rollbacks %+v", rbs2)
+	}
+}
+
+// Imported reports may express cost via the allowlisted cost_ratio metric
+// instead of an absolute cost_usd pair. The auto-rollback threshold is defined
+// on delta.cost_ratio, so the importer must carry that value into delta.
+func TestAutoRollbackMaxCostRatioViaImportedReport(t *testing.T) {
+	s, pg := rsiTestServerWithDB(t)
+	ctx := context.Background()
+	root := t.TempDir()
+	t.Setenv("OBSIDRA_RSI_ARTIFACT_ROOTS", root)
+	prefix := fmt.Sprintf("rsiimpcostratio%d", time.Now().UnixNano())
+	target := "tool-guidance:" + prefix
+	cid, versionID := rsiPromotedForPolicy(t, s, pg, prefix, target, root)
+	rsiSetAutoPolicy(t, pg, target, `{"auto_rollback":true,"max_cost_ratio":2}`)
+	cand, err := pg.GetStrategyCandidate(ctx, cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := db.StrategyArtifactDigest(cand.Patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	costMetrics := recallImprovedMetrics()
+	costMetrics["cost_ratio"] = 5
+	report := fmt.Sprintf(`{"schema":"obsidra.bench-report/1","suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","evaluator":"bench-report-import/1","subject_kind":"candidate","subject_version":"v1","subject_sha256":%q,"verdict":"improved","metrics":%s}`, digest, recallJSON(t, costMetrics))
+	if err := os.WriteFile(filepath.Join(root, "cost-ratio.json"), []byte(report), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := rsiMemoryCall(s.rsiEvaluationCreate, http.MethodPost, fmt.Sprintf("/api/rsi/candidates/%d/evaluations", cid),
+		`{"evaluator":"bench-report-import/1","report_ref":"cost-ratio.json","suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","async":false}`,
+		map[string]string{"id": fmt.Sprint(cid)})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("imported cost_ratio evaluation = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rbs := rsiPolicyActiveAndRollbacks(t, pg, target, 0)
+	if len(rbs) != 1 || rbs[0].Outcome != db.RollbackOutcomeSucceeded || rbs[0].Trigger != db.RollbackTriggerAutomatic || rbs[0].FromVersionID == nil || *rbs[0].FromVersionID != versionID {
+		t.Fatalf("auto rollback via imported cost_ratio = %+v", rbs)
 	}
 }

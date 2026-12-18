@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"obsidra/bench"
 )
 
 // RSI shadow-evaluation and strategy-activation layer (US2 / schema v64).
@@ -28,6 +30,15 @@ const (
 	ShadowEvalCompleted  = "completed"
 	ShadowEvalFailed     = "failed"
 	ShadowEvalIncomplete = "incomplete"
+
+	// ShadowEvaluatorFixtureRunner is the offline static-transcript mechanics
+	// smoke runner. It has no dependency on the candidate patch and is
+	// deliberately not registered as strategy evidence.
+	ShadowEvaluatorFixtureRunner = "fixture-runner/1"
+	// ShadowEvaluatorBenchReportImport is a subject-digest-bound imported
+	// benchmark report. It is the currently registered candidate-bound
+	// evaluator for promotion and automatic rollback decisions.
+	ShadowEvaluatorBenchReportImport = "bench-report-import/1"
 
 	StrategyActionPromote  = "promote"
 	StrategyActionRollback = "rollback"
@@ -356,6 +367,39 @@ func getShadowEvaluationForUpdateQ(ctx context.Context, q rsiQueryer, id int64) 
 	return e, err
 }
 
+// ShadowEvaluationRegisteredEvidence reports whether ev.Evaluator is
+// registered as candidate-bound strategy evidence. The static fixture runner
+// is intentionally excluded: its transcript produces identical metrics for
+// every candidate patch and must never authorize promotion or rollback.
+func ShadowEvaluationRegisteredEvidence(ev ShadowEvaluation) bool {
+	switch strings.TrimSpace(ev.Evaluator) {
+	case ShadowEvaluatorBenchReportImport:
+		return true
+	default:
+		return false
+	}
+}
+
+// evaluationExpectationsMismatch compares the evaluation's declared corpus
+// and evaluator with the candidate patch's optional suite expectations. The
+// same expectations already bind benchmark evidence; EVAL-04 requires a
+// shadow evaluation used for promotion to come from that same corpus.
+func evaluationExpectationsMismatch(cand StrategyCandidate, evaluator, suiteKey, suiteVersion, fixtureVersion string) string {
+	expect := candidatePatchExpectations(cand.Patch)
+	pairs := []struct{ name, got, want string }{
+		{"evaluator", strings.TrimSpace(evaluator), expect.evaluator},
+		{"suite_key", strings.TrimSpace(suiteKey), expect.suiteKey},
+		{"suite_version", strings.TrimSpace(suiteVersion), expect.suiteVersion},
+		{"fixture_version", strings.TrimSpace(fixtureVersion), expect.fixtureVersion},
+	}
+	for _, p := range pairs {
+		if p.want != "" && p.got != p.want {
+			return fmt.Sprintf("evaluation %s %q does not match candidate patch expectation %q", p.name, p.got, p.want)
+		}
+	}
+	return ""
+}
+
 // CreateShadowEvaluation validates and stores a pending evaluation.
 func (d *DB) CreateShadowEvaluation(ctx context.Context, in ShadowEvaluationInput) (ShadowEvaluation, error) {
 	if d == nil {
@@ -392,6 +436,9 @@ func (d *DB) CreateShadowEvaluation(ctx context.Context, in ShadowEvaluationInpu
 			return ShadowEvaluation{}, fmt.Errorf("%w: candidate_id %d not found", ErrInvalidEvaluation, in.CandidateID)
 		}
 		return ShadowEvaluation{}, err
+	}
+	if mismatch := evaluationExpectationsMismatch(cand, in.Evaluator, in.SuiteKey, in.SuiteVersion, in.FixtureVersion); mismatch != "" {
+		return ShadowEvaluation{}, fmt.Errorf("%w: %s", ErrInvalidEvaluation, mismatch)
 	}
 	digest, err := StrategyArtifactDigest(cand.Patch)
 	if err != nil {
@@ -467,7 +514,7 @@ func (d *DB) CompleteShadowEvaluation(ctx context.Context, id int64, status, ver
 		return ShadowEvaluation{}, fmt.Errorf("%w: non-completed evaluations may only use verdict blocked or empty", ErrInvalidEvaluation)
 	}
 	if utf8.RuneCountInString(errorText) > 2000 {
-		errorText = errorText[:2000]
+		errorText = string([]rune(errorText)[:2000])
 	}
 	metrics = bytes.TrimSpace(metrics)
 	if len(metrics) == 0 {
@@ -728,11 +775,23 @@ func ValidateStrategyArtifact(target string, raw json.RawMessage) (json.RawMessa
 			seen[p] = true
 		}
 	}
-	digest, err := CanonicalJSONDigest(trimmed)
+	// EVAL-06: JSONB rewrites numeric literals (1e-1 -> 0.1, 1e2 -> 100,
+	// -0.0 -> 0.0, ...). Digest and store the JSONB-equivalent numeric form so
+	// the version created here stays integrity-valid and resolvable after the
+	// JSONB round-trip. For already-normalized artifacts (e.g. a candidate
+	// patch loaded back from JSONB) this is an identity transform.
+	normalized, nerr := normalizeStrategyArtifactNumbers(trimmed)
+	if nerr != nil {
+		return nil, "", fmt.Errorf("%w: artifact numeric normalization: %v", ErrInvalidStrategyVersion, nerr)
+	}
+	if len(normalized) > maxSize {
+		return nil, "", fmt.Errorf("%w: normalized artifact exceeds %d bytes", ErrInvalidStrategyVersion, maxSize)
+	}
+	digest, err := CanonicalJSONDigest(normalized)
 	if err != nil {
 		return nil, "", fmt.Errorf("%w: artifact digest: %v", ErrInvalidStrategyVersion, err)
 	}
-	return json.RawMessage(trimmed), digest, nil
+	return json.RawMessage(normalized), digest, nil
 }
 
 func filepathIsAbs(p string) bool {
@@ -1394,13 +1453,41 @@ func selectPromotionEvaluationQ(ctx context.Context, q rsiQueryer, candidateID, 
 		}
 		return ev, nil
 	}
-	row := q.QueryRowContext(ctx, `SELECT `+shadowEvalFields+` FROM rsi_shadow_evaluations
-WHERE candidate_id=$1 AND status='completed' ORDER BY id DESC LIMIT 1`, candidateID)
-	ev, err := scanShadowEvaluation(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ShadowEvaluation{}, fmt.Errorf("%w: no completed shadow evaluation for candidate #%d; run POST /api/rsi/candidates/%d/evaluations first", ErrPromotionEvaluationRequired, candidateID, candidateID)
+	rows, err := q.QueryContext(ctx, `SELECT `+shadowEvalFields+` FROM rsi_shadow_evaluations
+WHERE candidate_id=$1 AND status='completed' ORDER BY id DESC`, candidateID)
+	if err != nil {
+		return ShadowEvaluation{}, err
 	}
-	return ev, err
+	defer rows.Close() //nolint:errcheck
+	skippedUnregistered := false
+	skippedEvaluator := ""
+	for rows.Next() {
+		ev, err := scanShadowEvaluation(rows)
+		if err != nil {
+			return ShadowEvaluation{}, err
+		}
+		if ShadowEvaluationRegisteredEvidence(ev) {
+			return ev, nil
+		}
+		if !skippedUnregistered {
+			skippedEvaluator = strings.TrimSpace(ev.Evaluator)
+			if skippedEvaluator == "" {
+				skippedEvaluator = "(missing evaluator)"
+			}
+			skippedUnregistered = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return ShadowEvaluation{}, err
+	}
+	if skippedUnregistered {
+		detail := fmt.Sprintf("got unregistered evaluator %q", skippedEvaluator)
+		if skippedEvaluator == ShadowEvaluatorFixtureRunner {
+			detail = fmt.Sprintf("got synthetic evaluator %q (a static smoke test that cannot justify promotion)", skippedEvaluator)
+		}
+		return ShadowEvaluation{}, fmt.Errorf("%w: candidate #%d has no completed shadow evaluation from a registered candidate-bound evaluator; %s; supply a bench-report-import/1 subject-bound report", ErrPromotionEvaluationRequired, candidateID, detail)
+	}
+	return ShadowEvaluation{}, fmt.Errorf("%w: no completed shadow evaluation for candidate #%d; run POST /api/rsi/candidates/%d/evaluations first", ErrPromotionEvaluationRequired, candidateID, candidateID)
 }
 
 // evaluationEligibleForPromotion checks verdict and regression flags.
@@ -1408,6 +1495,13 @@ WHERE candidate_id=$1 AND status='completed' ORDER BY id DESC LIMIT 1`, candidat
 // non-empty operator note (human override/acknowledgement); regressed/blocked
 // are never eligible.
 func evaluationEligibleForPromotion(ev ShadowEvaluation, note string) error {
+	if !ShadowEvaluationRegisteredEvidence(ev) {
+		evaluator := strings.TrimSpace(ev.Evaluator)
+		if evaluator == "" {
+			evaluator = "(missing evaluator)"
+		}
+		return fmt.Errorf("%w: evaluation #%d uses evaluator %q, which is not registered as candidate-bound strategy evidence; fixture-runner/1 is a synthetic smoke test and cannot justify promotion", ErrPromotionEvaluationRequired, ev.ID, evaluator)
+	}
 	if ev.Status != ShadowEvalCompleted {
 		return fmt.Errorf("%w: evaluation #%d status is %s, not completed", ErrPromotionEvaluationRequired, ev.ID, ev.Status)
 	}
@@ -1428,18 +1522,23 @@ func evaluationEligibleForPromotion(ev ShadowEvaluation, note string) error {
 	default:
 		return fmt.Errorf("%w: evaluation #%d has unknown verdict %q", ErrPromotionEvaluationRequired, ev.ID, ev.Verdict)
 	}
-	var metrics struct {
-		Regressions []struct {
-			Metric   string `json:"metric"`
-			Severity string `json:"severity"`
-		} `json:"regressions"`
+	// R-09/EVAL-03: revalidate the stored registered metrics and derived verdict
+	// at promotion, and reject unknown/omitted regression severities rather than
+	// letting an unrecognized label slip past the blocking check.
+	normalized, verr := bench.ValidateBenchmarkMetrics(ev.Verdict, ev.Metrics, nil)
+	if verr != nil {
+		return fmt.Errorf("%w: evaluation #%d metrics failed validation: %v", ErrPromotionEvaluationRequired, ev.ID, verr)
 	}
-	if len(ev.Metrics) > 0 && json.Unmarshal(ev.Metrics, &metrics) == nil {
-		for _, r := range metrics.Regressions {
-			sev := strings.ToLower(strings.TrimSpace(r.Severity))
-			if sev == "blocking" || sev == "error" || sev == "critical" || sev == "regression" {
-				return fmt.Errorf("%w: evaluation #%d has an unresolved regression on %s", ErrPromotionEvaluationRequired, ev.ID, r.Metric)
-			}
+	for _, r := range normalized.Regressions {
+		sev := strings.ToLower(strings.TrimSpace(r.Severity))
+		switch sev {
+		case "blocking", "regression":
+			return fmt.Errorf("%w: evaluation #%d has an unresolved regression on %s", ErrPromotionEvaluationRequired, ev.ID, r.Metric)
+		case "warning", "info":
+		case "":
+			return fmt.Errorf("%w: evaluation #%d has a regression on %s with missing severity", ErrPromotionEvaluationRequired, ev.ID, r.Metric)
+		default:
+			return fmt.Errorf("%w: evaluation #%d has an unrecognized regression severity %q", ErrPromotionEvaluationRequired, ev.ID, r.Severity)
 		}
 	}
 	return nil
@@ -1454,6 +1553,9 @@ func promoteCandidateInTx(ctx context.Context, tx *sql.Tx, cand StrategyCandidat
 	}
 	if err := evaluationEligibleForPromotion(ev, note); err != nil {
 		return nil, nil, nil, err
+	}
+	if mismatch := evaluationExpectationsMismatch(cand, ev.Evaluator, ev.SuiteKey, ev.SuiteVersion, ev.FixtureVersion); mismatch != "" {
+		return nil, nil, nil, fmt.Errorf("%w: %s", ErrPromotionEvaluationRequired, mismatch)
 	}
 	if ev.Target != cand.Target {
 		return nil, nil, nil, fmt.Errorf("%w: evaluation target %q does not match candidate target %q", ErrPromotionEvaluationRequired, ev.Target, cand.Target)

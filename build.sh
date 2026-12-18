@@ -87,7 +87,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
-command -v go >/dev/null 2>&1 || die "Go not detected (the project requires Go 1.26 or newer)"
+command -v go >/dev/null 2>&1 || die "Go not detected (the project requires Go 1.27.5 or newer)"
 
 OBSIDRA_GOSUMDB="${OBSIDRA_GOSUMDB:-sum.golang.org}"
 if [ -z "${OBSIDRA_BUILD_VERSION:-}" ]; then

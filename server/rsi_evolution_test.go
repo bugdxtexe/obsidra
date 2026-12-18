@@ -1,12 +1,19 @@
 package server
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"obsidra/db"
 )
@@ -234,5 +241,89 @@ func TestRSICandidateTransitionMapsBenchmarkError(t *testing.T) {
 	err := fmt.Errorf("%w: benchmarked -> shadow", db.ErrBenchmarkEvidenceRequired)
 	if !errors.Is(err, db.ErrBenchmarkEvidenceRequired) {
 		t.Fatal("benchmark sentinel lost")
+	}
+}
+
+func TestRSICandidateBenchmarkWithdrawnRefOnShadowConflicts(t *testing.T) {
+	s, pg := rsiTestServerWithDB(t)
+	ctx := context.Background()
+	prefix := fmt.Sprintf("rsishadowref%d", time.Now().UnixNano())
+	root := t.TempDir()
+	t.Setenv("OBSIDRA_RSI_ARTIFACT_ROOTS", root)
+	t.Cleanup(func() {
+		_, _ = pg.Exec(`DELETE FROM rsi_candidate_evidence_snapshots WHERE candidate_id IN (SELECT id FROM rsi_strategy_candidates WHERE title LIKE $1)`, prefix+"%")
+		_, _ = pg.Exec(`DELETE FROM rsi_strategy_candidates WHERE title LIKE $1`, prefix+"%")
+	})
+
+	cid, _, err := pg.InsertStrategyCandidate(ctx, db.StrategyCandidate{
+		Title: prefix + "-candidate", Target: "planner-prompt", Hypothesis: "shadow withdrawn ref handler fixture",
+		Patch: json.RawMessage(`{"summary":"shadow withdrawn ref fixture"}`), CreatedBy: "operator",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.TransitionStrategyCandidate(ctx, cid, db.CandidateStatusBenchmarked, "operator", "selected"); err != nil {
+		t.Fatal(err)
+	}
+	cand, err := pg.GetStrategyCandidate(ctx, cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest, err := db.StrategyArtifactDigest(cand.Patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recordRun := func(key string) {
+		t.Helper()
+		content := `{"fixture":"` + key + `"}`
+		name := "runs/" + strings.ReplaceAll(key, ":", "_") + ".json"
+		p := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sum := sha256.Sum256([]byte(content))
+		if _, err := pg.RecordBenchmarkRun(ctx, db.BenchmarkRunInput{
+			RunKey: key, Target: "planner-prompt", SubjectKind: db.BenchmarkSubjectCandidate, CandidateID: &cid,
+			SubjectVersion: "v1", SubjectSHA256: digest, Evaluator: db.ShadowEvaluatorBenchReportImport,
+			SuiteKey: "rsi-fixture-suite", SuiteVersion: "2026-12-16.1", FixtureVersion: "fixture-2026-12-16.1",
+			BaselineVersion: "builtin", Metrics: json.RawMessage(recallJSON(t, recallBenchmarkMetricsValid())),
+			ResultSummary: "fixture summary", Verdict: db.BenchmarkVerdictImproved, Status: db.BenchmarkStatusCompleted,
+			ArtifactRef: name, ArtifactSHA256: hex.EncodeToString(sum[:]), CreatedBy: "operator",
+		}); err != nil {
+			t.Fatalf("record benchmark run %s: %v", key, err)
+		}
+	}
+
+	validKey := "bench:" + prefix + ":valid"
+	withdrawnKey := "bench:" + prefix + ":withdrawn"
+	recordRun(validKey)
+	recordRun(withdrawnKey)
+	if err := pg.SetStrategyCandidateBenchmark(ctx, cid, json.RawMessage(`["`+validKey+`"]`), "verified ref"); err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.TransitionStrategyCandidate(ctx, cid, db.CandidateStatusShadow, "operator", "verified evidence"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.WithdrawBenchmarkRun(ctx, withdrawnKey, "operator", "bad fixture"); err != nil {
+		t.Fatalf("withdraw unreferenced run: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/rsi/candidates/"+fmt.Sprint(cid)+"/benchmark",
+		strings.NewReader(`{"benchmark_refs":["`+withdrawnKey+`"],"benchmark_notes":"withdrawn ref"}`))
+	req.SetPathValue("id", fmt.Sprint(cid))
+	rec := httptest.NewRecorder()
+	s.rsiCandidateBenchmark(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("shadow withdrawn ref save = %d body=%s, want 409", rec.Code, rec.Body.String())
+	}
+	after, err := pg.GetStrategyCandidate(ctx, cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after.BenchmarkRefs) != `["`+validKey+`"]` {
+		t.Fatalf("refs changed on refusal: %s", after.BenchmarkRefs)
 	}
 }

@@ -1,9 +1,9 @@
 module obsidra
 
-go 1.26.3
+go 1.27.5
 
 require (
-	github.com/andybalholm/brotli v1.2.1
+	github.com/andybalholm/brotli v1.2.7
 	github.com/aws/aws-sdk-go-v2 v1.47.5
 	github.com/aws/aws-sdk-go-v2/config v1.33.13
 	github.com/aws/aws-sdk-go-v2/credentials v1.20.13
@@ -21,9 +21,9 @@ require (
 	github.com/refraction-networking/utls v1.8.2
 	github.com/ulikunitz/xz v0.5.15
 	github.com/weppos/publicsuffix-go v0.40.3-0.20250408071509-6074bbe7fd39
-	golang.org/x/crypto v0.58.0
-	golang.org/x/net v0.62.0
-	golang.org/x/text v0.43.0
+	golang.org/x/crypto v0.60.0
+	golang.org/x/net v0.64.0
+	golang.org/x/text v0.44.0
 	modernc.org/sqlite v1.52.0
 	obsidra-sdk v0.0.0
 )
@@ -82,12 +82,12 @@ require (
 	github.com/tidwall/match v1.2.0 // indirect
 	github.com/tidwall/pretty v1.2.1 // indirect
 	github.com/tklauser/go-sysconf v0.3.15 // indirect
-	github.com/yuin/goldmark v1.7.4
+	github.com/yuin/goldmark v1.7.17
 	go.uber.org/multierr v1.11.0 // indirect
 	golang.org/x/exp v0.0.0-20250106191152-7588d65b2ba8 // indirect
 	golang.org/x/mod v0.43.0 // indirect
 	golang.org/x/sync v0.25.0 // indirect
-	golang.org/x/sys v0.49.0
+	golang.org/x/sys v0.50.0
 	golang.org/x/tools v0.52.0 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
 	modernc.org/libc v1.72.3 // indirect

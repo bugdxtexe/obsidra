@@ -1,0 +1,46 @@
+package llmrec
+
+import (
+	"database/sql"
+	"fmt"
+	"os"
+	"testing"
+
+	_ "github.com/jackc/pgx/v5/stdlib"
+	"obsidra/db"
+)
+
+// TestMain serializes llmrec's shared-database tests with the db, server and
+// agent suites. These tests clear and insert llm_usage rows in the ordinary
+// test database; that can deadlock against the archive suite's table-wide lock.
+func TestMain(m *testing.M) {
+	os.Exit(runWithTestDBLock(m))
+}
+
+func runWithTestDBLock(m *testing.M) int {
+	dsn := os.Getenv("OBSIDRA_PG_DSN")
+	if dsn == "" {
+		return m.Run()
+	}
+	conn, err := sql.Open("pgx", dsn)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "llmrec tests: postgres is not reachable (%s); failing the suite\n", dsn)
+		return 1
+	}
+	defer conn.Close()
+	if conn.Ping() != nil {
+		if created, cerr := db.Open(dsn); cerr == nil {
+			_ = created.Close()
+		}
+		if conn.Ping() != nil {
+			fmt.Fprintf(os.Stderr, "llmrec tests: postgres is not reachable (%s); failing the suite\n", dsn)
+			return 1
+		}
+	}
+	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
+		fmt.Fprintf(os.Stderr, "llmrec tests: acquire suite lock: %v; failing the suite\n", err)
+		return 1
+	}
+	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
+	return m.Run()
+}

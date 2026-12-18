@@ -22,6 +22,22 @@ type fakeLegislationStore struct {
 	kbAdded   []db.KBEntry
 	kbByTitle map[string]int64
 	markErr   error
+	// afterGet runs after GetLegislationProposal snapshots the row, letting a
+	// test simulate a concurrent dismissal/expiry landing before apply.
+	afterGet     func(*fakeLegislationStore)
+	applyCalls   int
+	markCalls    int
+	applyOptions []db.LegislationApplyOptions
+	audits       []fakeLegislationAudit
+}
+
+type fakeLegislationAudit struct {
+	Actor    string
+	Action   string
+	ObjectID int64
+	KBID     int64
+	TaskID   int64
+	Source   string
 }
 
 func newFakeLegislationStore() *fakeLegislationStore {
@@ -41,6 +57,7 @@ func (f *fakeLegislationStore) AddKBEntry(_ context.Context, e db.KBEntry) (int6
 		return 0, fmt.Errorf("kb: an entry titled %q already exists", e.Title)
 	}
 	f.nextID++
+	e.ID = f.nextID
 	f.kbByTitle[e.Title] = f.nextID
 	f.kbAdded = append(f.kbAdded, e)
 	return f.nextID, nil
@@ -60,16 +77,22 @@ func (f *fakeLegislationStore) ListLegislationProposals(_ context.Context, statu
 }
 
 func (f *fakeLegislationStore) GetLegislationProposal(_ context.Context, id int64) (*db.LegislationProposal, error) {
+	var out *db.LegislationProposal
 	for i := range f.proposals {
 		if f.proposals[i].ID == id {
 			p := f.proposals[i]
-			return &p, nil
+			out = &p
+			break
 		}
 	}
-	return nil, nil
+	if f.afterGet != nil {
+		f.afterGet(f)
+	}
+	return out, nil
 }
 
 func (f *fakeLegislationStore) MarkLegislationApplied(_ context.Context, id, kbID int64) error {
+	f.markCalls++
 	if f.markErr != nil {
 		return f.markErr
 	}
@@ -84,6 +107,65 @@ func (f *fakeLegislationStore) MarkLegislationApplied(_ context.Context, id, kbI
 		}
 	}
 	return errors.New("legislation: missing")
+}
+
+// ApplyLegislationProposal mirrors the PG transaction: lock/recheck the current
+// proposal state (never the snapshot returned by Get), refuse non-pending or
+// expired drafts without touching the KB, create the KB entry with attribution,
+// mark the proposal applied, and record the apply audit.
+func (f *fakeLegislationStore) ApplyLegislationProposal(_ context.Context, id int64, actor string, expiresAt *time.Time, opts ...db.LegislationApplyOptions) (db.LegislationProposal, error) {
+	f.applyCalls++
+	var opt db.LegislationApplyOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	f.applyOptions = append(f.applyOptions, opt)
+	idx := -1
+	for i := range f.proposals {
+		if f.proposals[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		return db.LegislationProposal{}, fmt.Errorf("legislation: proposal %d not found", id)
+	}
+	p := &f.proposals[idx]
+	if p.Status != "pending" {
+		return db.LegislationProposal{}, fmt.Errorf("invalid legislation lifecycle: proposal %d is already %s (not pending); refusing to apply again", id, p.Status)
+	}
+	now := time.Now()
+	if p.ExpiresAt != nil && !p.ExpiresAt.After(now) {
+		p.Status = "expired"
+		return db.LegislationProposal{}, fmt.Errorf("invalid legislation lifecycle: proposal %d is already expired (not pending); refusing to apply", id)
+	}
+	source := strings.TrimSpace(opt.Source)
+	if source == "" {
+		source = fmt.Sprintf("legislation:%d", id)
+	}
+	if _, dup := f.kbByTitle[p.Title]; dup {
+		return db.LegislationProposal{}, fmt.Errorf("legislation: a KB entry titled %q already exists", p.Title)
+	}
+	f.nextID++
+	kbID := f.nextID
+	f.kbByTitle[p.Title] = kbID
+	f.kbAdded = append(f.kbAdded, db.KBEntry{
+		ID: kbID, Title: p.Title, Description: p.Description, Detail: p.Detail,
+		Commands: append([]string(nil), p.Commands...), Tags: append([]string(nil), p.Tags...),
+		Source: source, TaskID: opt.TaskID,
+	})
+	p.Status = "applied"
+	p.AppliedKBID = kbID
+	p.AppliedBy = actor
+	appliedAt := now
+	p.AppliedAt = &appliedAt
+	if expiresAt != nil {
+		p.ExpiresAt = expiresAt
+	}
+	f.audits = append(f.audits, fakeLegislationAudit{
+		Actor: actor, Action: "legislation.apply", ObjectID: id, KBID: kbID, TaskID: opt.TaskID, Source: source,
+	})
+	return *p, nil
 }
 
 func seedPendingProposal(f *fakeLegislationStore) db.LegislationProposal {
@@ -121,6 +203,15 @@ func legislationWiredToolSet(t *testing.T, store *fakeLegislationStore) *ToolSet
 	return ts
 }
 
+// legislationOwnerToolSet builds the owner-facing (interactive main agent) run
+// that is authorized to apply a reviewed legislation draft (F-L06).
+func legislationOwnerToolSet(t *testing.T, store *fakeLegislationStore) *ToolSet {
+	t.Helper()
+	ts := NewToolSet(&db.ExplorationStore{}, "human")
+	ts.SetLegislation(store)
+	return ts
+}
+
 func TestLegislationToolsAbsentWhenUnwired(t *testing.T) {
 	ts := NewToolSet(nil, "worker")
 	if got := ts.legislationTools(); got != nil {
@@ -136,13 +227,14 @@ func TestLegislationToolsAbsentWhenUnwired(t *testing.T) {
 func TestLegislationListAndApply(t *testing.T) {
 	store := newFakeLegislationStore()
 	p := seedPendingProposal(store)
-	ts := legislationWiredToolSet(t, store)
+	ts := legislationOwnerToolSet(t, store)
 
 	tools := ts.legislationTools()
-	if len(tools) != 2 {
-		t.Fatalf("legislationTools = %d tools, want 2 (list/apply)", len(tools))
+	if len(tools) != 3 {
+		t.Fatalf("owner legislationTools = %d tools, want 3 (list/preview/apply)", len(tools))
 	}
 	list := findLegislationTool(t, tools, "legislation_list")
+	preview := findLegislationTool(t, tools, "legislation_preview")
 	apply := findLegislationTool(t, tools, "legislation_apply")
 
 	// List returns a brief: title/status present, detail body absent.
@@ -156,6 +248,12 @@ func TestLegislationListAndApply(t *testing.T) {
 	}
 	if strings.Contains(out, "SECRETDETAILMARKER") {
 		t.Fatalf("legislation_list leaked detail body (briefs only): %s", out)
+	}
+
+	// Preview (F-L06) shows the complete draft; apply is gated on it.
+	res, err = preview.Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"id":%d}`, p.ID)), nil)
+	if err != nil || res.IsError || !strings.Contains(res.Flatten(), "SECRETDETAILMARKER") {
+		t.Fatalf("legislation_preview did not return full draft: err=%v res=%s", err, res.Flatten())
 	}
 
 	// Apply creates the KB entry from the proposal and marks it applied.
@@ -196,5 +294,120 @@ func TestLegislationListAndApply(t *testing.T) {
 	}
 	if !strings.Contains(res.Flatten(), "not found") {
 		t.Fatalf("unknown-id apply = %s, want not-found error", res.Flatten())
+	}
+}
+
+// A dismissal landing between the tool's pending lookup and its apply write
+// must not create an active KB entry that no applied_kb_id/rollback reaches.
+func TestLegislationApplyDismissedAfterLookupCreatesNoOrphanKB(t *testing.T) {
+	store := newFakeLegislationStore()
+	p := seedPendingProposal(store)
+	store.afterGet = func(f *fakeLegislationStore) {
+		f.proposals[0].Status = "dismissed"
+		f.proposals[0].DismissedBy = "operator"
+		f.proposals[0].DismissReason = "duplicate draft"
+	}
+	ts := legislationOwnerToolSet(t, store)
+	preview := findLegislationTool(t, ts.legislationTools(), "legislation_preview")
+	if res, err := preview.Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"id":%d}`, p.ID)), nil); err != nil || res.IsError {
+		t.Fatalf("legislation_preview before dismissal: %v %s", err, res.Flatten())
+	}
+	apply := findLegislationTool(t, ts.legislationTools(), "legislation_apply")
+	res, err := apply.Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"id":%d}`, p.ID)), nil)
+	if err != nil {
+		t.Fatalf("legislation_apply call: %v", err)
+	}
+	out := res.Flatten()
+	if !strings.Contains(out, `"error"`) || (!strings.Contains(out, "already") && !strings.Contains(out, "not pending") && !strings.Contains(out, "dismissed")) {
+		t.Fatalf("dismissed apply = %s, want already-dismissed/not-pending error", out)
+	}
+	if len(store.kbAdded) != 0 {
+		t.Fatalf("dismissed proposal created orphan KB entry: %+v", store.kbAdded)
+	}
+	if store.proposals[0].Status != "dismissed" || store.proposals[0].AppliedKBID != 0 {
+		t.Fatalf("dismissed proposal mutated by apply: %+v", store.proposals[0])
+	}
+	for _, a := range store.audits {
+		if a.Action == "legislation.apply" {
+			t.Fatalf("dismissed proposal wrote an apply audit: %+v", a)
+		}
+	}
+}
+
+// Expiry landing between the tool's pending lookup and its apply write must
+// also leave no orphan KB entry and transition the proposal to expired.
+func TestLegislationApplyExpiredAfterLookupCreatesNoOrphanKB(t *testing.T) {
+	store := newFakeLegislationStore()
+	p := seedPendingProposal(store)
+	past := time.Now().Add(-time.Minute)
+	store.afterGet = func(f *fakeLegislationStore) {
+		f.proposals[0].ExpiresAt = &past
+	}
+	ts := legislationOwnerToolSet(t, store)
+	preview := findLegislationTool(t, ts.legislationTools(), "legislation_preview")
+	if res, err := preview.Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"id":%d}`, p.ID)), nil); err != nil || res.IsError {
+		t.Fatalf("legislation_preview before expiry: %v %s", err, res.Flatten())
+	}
+	apply := findLegislationTool(t, ts.legislationTools(), "legislation_apply")
+	res, err := apply.Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"id":%d}`, p.ID)), nil)
+	if err != nil {
+		t.Fatalf("legislation_apply call: %v", err)
+	}
+	out := res.Flatten()
+	if !strings.Contains(out, `"error"`) || !strings.Contains(out, "expired") {
+		t.Fatalf("expired apply = %s, want expired error", out)
+	}
+	if len(store.kbAdded) != 0 {
+		t.Fatalf("expired proposal created orphan KB entry: %+v", store.kbAdded)
+	}
+	if store.proposals[0].Status != "expired" || store.proposals[0].AppliedKBID != 0 {
+		t.Fatalf("expired proposal not left expired without applied KB id: %+v", store.proposals[0])
+	}
+	for _, a := range store.audits {
+		if a.Action == "legislation.apply" {
+			t.Fatalf("expired proposal wrote an apply audit: %+v", a)
+		}
+	}
+}
+
+// Apply must go through one atomic store operation with the tool's task/source
+// attribution and an audit row, never the AddKBEntry + Mark split.
+func TestLegislationApplyAtomicAttributionAndAudit(t *testing.T) {
+	store := newFakeLegislationStore()
+	p := seedPendingProposal(store)
+	ts := legislationOwnerToolSet(t, store)
+	ts.SetTaskID(4242)
+	preview := findLegislationTool(t, ts.legislationTools(), "legislation_preview")
+	if res, err := preview.Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"id":%d}`, p.ID)), nil); err != nil || res.IsError {
+		t.Fatalf("legislation_preview: %v %s", err, res.Flatten())
+	}
+	apply := findLegislationTool(t, ts.legislationTools(), "legislation_apply")
+	res, err := apply.Call(context.Background(), json.RawMessage(fmt.Sprintf(`{"id":%d}`, p.ID)), nil)
+	if err != nil {
+		t.Fatalf("legislation_apply call: %v", err)
+	}
+	out := res.Flatten()
+	if !strings.Contains(out, `"applied":true`) {
+		t.Fatalf("legislation_apply result = %s, want applied:true", out)
+	}
+	if store.applyCalls != 1 || store.markCalls != 0 {
+		t.Fatalf("applyCalls=%d markCalls=%d, want one atomic store apply and no separate mark", store.applyCalls, store.markCalls)
+	}
+	if len(store.kbAdded) != 1 {
+		t.Fatalf("kbAdded = %d, want 1", len(store.kbAdded))
+	}
+	kb := store.kbAdded[0]
+	if kb.TaskID != 4242 || kb.Source != "legislation:kb" {
+		t.Fatalf("kb attribution task_id=%d source=%q, want 4242 / legislation:kb", kb.TaskID, kb.Source)
+	}
+	if store.proposals[0].Status != "applied" || store.proposals[0].AppliedKBID != kb.ID {
+		t.Fatalf("proposal after apply = %+v, want applied with kb_id=%d", store.proposals[0], kb.ID)
+	}
+	if len(store.audits) != 1 {
+		t.Fatalf("apply audits = %+v, want one legislation.apply audit", store.audits)
+	}
+	a := store.audits[0]
+	if a.Action != "legislation.apply" || a.ObjectID != p.ID || a.KBID != kb.ID || a.TaskID != 4242 || a.Source != "legislation:kb" || a.Actor == "" {
+		t.Fatalf("apply audit = %+v, want action/object/kb/task/source/actor filled", a)
 	}
 }

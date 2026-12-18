@@ -57,13 +57,41 @@ type artifactReceiptRun struct {
 	ControlOutput  string
 }
 
+// artifactReceiptTransport builds the fetch transport for host-fetched artifacts.
+// netguard.CheckURL at the tool boundary is a point-in-time DNS/IP check; this
+// transport wires netguard.ValidatingDialContext so every dial (initial request
+// and same-origin redirect) re-resolves and refuses a blocked address. The
+// process environment proxy is disabled: a proxied fetch would let the proxy
+// resolve the target, bypassing the dial-time check.
+func artifactReceiptTransport() *http.Transport {
+	var tr *http.Transport
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		tr = base.Clone()
+	} else {
+		tr = &http.Transport{}
+	}
+	tr.Proxy = nil
+	tr.DialContext = netguard.ValidatingDialContext(nil)
+	return tr
+}
+
+// artifactReceiptHTTPClient is the production artifact-fetch client.
+func artifactReceiptHTTPClient(timeout time.Duration) *http.Client {
+	return &http.Client{Timeout: timeout, Transport: artifactReceiptTransport()}
+}
+
 // fetchArtifact downloads the artifact with a byte cap and returns its bytes and sha256.
 // It never follows a redirect off the original origin: an artifact URL that 302s elsewhere
-// is not the artifact the operator scoped.
+// is not the artifact the operator scoped. A nil-transport (or default-transport) client
+// gets the validating dialer, so a caller cannot accidentally reintroduce the
+// check-time-only DNS gap.
 func fetchArtifact(ctx context.Context, client *http.Client, rawURL string) ([]byte, string, error) {
 	parsed, err := url.Parse(rawURL)
 	if err != nil || parsed.Host == "" {
 		return nil, "", fmt.Errorf("artifact_url is not an absolute URL")
+	}
+	if client == nil {
+		client = artifactReceiptHTTPClient(receiptDefaultTimeout)
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, parsed.String(), nil)
 	if err != nil {
@@ -71,6 +99,9 @@ func fetchArtifact(ctx context.Context, client *http.Client, rawURL string) ([]b
 	}
 	origin := parsed.Scheme + "://" + parsed.Host
 	hc := *client
+	if hc.Transport == nil || hc.Transport == http.DefaultTransport {
+		hc.Transport = artifactReceiptTransport()
+	}
 	hc.CheckRedirect = func(next *http.Request, via []*http.Request) error {
 		if len(via) == 0 {
 			return nil
@@ -330,7 +361,7 @@ func (s *Server) toolRecordArtifactReceipt() actool.CoreTool {
 			// Same authority the agent already has in this task, so the receipt
 			// command inherits its uid sandbox rather than the server's root identity.
 			sbEnv := agent.SandboxIdentityForTask(s.m.dir, taskID, "").Env()
-			receipt, runErr := executeArtifactReceipt(ctx, &http.Client{Timeout: timeout + 15*time.Second}, parsed.String(), a.Command, a.Expected, timeout, sbEnv)
+			receipt, runErr := executeArtifactReceipt(ctx, artifactReceiptHTTPClient(timeout+15*time.Second), parsed.String(), a.Command, a.Expected, timeout, sbEnv)
 			if runErr != nil {
 				return actool.Errorf(runErr.Error()), nil
 			}

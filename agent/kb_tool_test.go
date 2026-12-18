@@ -21,7 +21,7 @@ func kbTestToolSet(t *testing.T) (*ToolSet, *db.DB) {
 	}
 	d, err := db.Open(dsn)
 	if err != nil {
-		t.Skipf("postgres unavailable: %v", err)
+		t.Fatalf("postgres unavailable: %v", err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
 	expID, err := d.CreateExploration("kb tool test", "roundtrip")

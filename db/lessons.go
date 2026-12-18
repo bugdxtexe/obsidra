@@ -330,6 +330,9 @@ func upsertLessonQ(ctx context.Context, q sqlExecQuerier, key, kind, cue, action
 			updated_at=now(),
 			-- F4 (slice-5 review): a retired lesson is never auto-un-retired by
 			-- extraction; re-admission requires an explicit operator restore.
+			-- feedback_baseline_at is deliberately NOT touched here: extracting
+			-- the same finding again must not reset which adverse/improved
+			-- outcomes count (F-L01/F-L08); only RestoreLesson resets it.
 			status=rsi_lessons.status
 		RETURNING id`, key, kind, cue, action, categoryID, companyID).Scan(&id)
 	return id, err
@@ -594,8 +597,8 @@ func (d *DB) TaskLessons(ctx context.Context, taskID int64, limit int) ([]Lesson
 		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND (u.injected OR u.mode <> 'inject')) AS used_count,
 		       (SELECT COALESCE(MAX(u.last_seen_at), l.updated_at) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND (u.injected OR u.mode <> 'inject')) AS last_seen_at,
 		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected) AS exposure_count,
-		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='adverse' AND u.last_seen_at > l.updated_at) AS adverse_count,
-		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='improved' AND u.last_seen_at > l.updated_at) AS improved_count,
+		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='adverse' AND NOT u.outcome_provisional AND u.last_seen_at > l.feedback_baseline_at) AS adverse_count,
+		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='improved' AND NOT u.outcome_provisional AND u.last_seen_at > l.feedback_baseline_at) AS improved_count,
 		       (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.used) AS used_flag
 		FROM rsi_lessons l
 		WHERE l.status <> 'retired'

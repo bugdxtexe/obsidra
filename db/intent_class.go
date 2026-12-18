@@ -150,12 +150,44 @@ func IntentClassFromSummary(summary string) string {
 	}
 	for _, s := range intentClassSignals {
 		for _, sig := range s.signals {
-			if strings.Contains(text, sig) {
+			if signalMatches(text, sig) {
 				return s.class
 			}
 		}
 	}
 	return ""
+}
+
+// signalMatches reports whether sig occurs in text as its own token. A signal that starts or
+// ends with an ASCII letter or digit must not be glued to another letter or digit there:
+// "rce" matches "RCE via the upload" but not "source", and "ato" matches "ATO via reset" but
+// not "operator". Signals bordered by punctuation ("$gt", "../", "__proto__") keep plain
+// substring matching on that side.
+func signalMatches(text, sig string) bool {
+	for from := 0; from < len(text); {
+		i := strings.Index(text[from:], sig)
+		if i < 0 {
+			return false
+		}
+		i += from
+		ok := true
+		if isASCIIAlnum(sig[0]) && i > 0 && isASCIIAlnum(text[i-1]) {
+			ok = false
+		}
+		end := i + len(sig)
+		if isASCIIAlnum(sig[len(sig)-1]) && end < len(text) && isASCIIAlnum(text[end]) {
+			ok = false
+		}
+		if ok {
+			return true
+		}
+		from = i + 1
+	}
+	return false
+}
+
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
 }
 
 // IntentEscalationFromSummary recovers the escalation fields from an intent summary

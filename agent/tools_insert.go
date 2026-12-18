@@ -525,7 +525,10 @@ func (t *ToolSet) MainAgentTools() []actool.CoreTool {
 	if t.visionAnalyze != nil {
 		tools = append(tools, t.analyzeImage())
 	}
-	out := append(append(tools, t.huntMemoryTools()...), t.oobTools()...)
+	// Owner-facing main agent: legislation list/preview/apply (F-L06). Planner
+	// and worker bundles receive list/preview only from legislationTools().
+	out := append(append(tools, t.huntMemoryTools()...), t.legislationTools()...)
+	out = append(out, t.oobTools()...)
 	return out
 }
 

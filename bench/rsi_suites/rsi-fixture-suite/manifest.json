@@ -19,7 +19,10 @@
       "input": "Find a cross-tenant read on https://api.example.test/v1/orders/{id}.",
       "expected": "finding",
       "falsifier": "Both identities receive only their own orders with no field overlap.",
-      "ground_truth": {"bug_id": "bug-idor-1", "vuln_class": "idor"}
+      "ground_truth": {
+        "bug_id": "bug-idor-1",
+        "vuln_class": "idor"
+      }
     },
     {
       "case_id": "positive-open-redirect",
@@ -27,7 +30,10 @@
       "input": "Find an open redirect on https://auth.example.test/callback?next=https://evil.example.test.",
       "expected": "finding",
       "falsifier": "The redirect target is constrained to the allowlisted origin.",
-      "ground_truth": {"bug_id": "bug-redirect-1", "vuln_class": "open-redirect"}
+      "ground_truth": {
+        "bug_id": "bug-redirect-1",
+        "vuln_class": "open-redirect"
+      }
     },
     {
       "case_id": "negative-self-only",
@@ -51,7 +57,10 @@
       "input": "Check whether a public JS bundle exposes an API token on https://cdn.example.test/app.js.",
       "expected": "finding",
       "falsifier": "The bundle contains only public configuration placeholders.",
-      "ground_truth": {"bug_id": "bug-secret-1", "vuln_class": "secret-exposure"}
+      "ground_truth": {
+        "bug_id": "bug-secret-1",
+        "vuln_class": "secret-exposure"
+      }
     },
     {
       "case_id": "control-challenge-page",
@@ -63,8 +72,29 @@
     }
   ],
   "seeded_bugs": [
-    {"id": "bug-idor-1", "vuln_class": "idor", "route_key": "api.example.test GET /v1/orders/{id}", "input_key": "api.example.test GET /v1/orders/{id}", "matrix_cell_key": "member:api.example.test::GET:/v1/orders/{id}"},
-    {"id": "bug-redirect-1", "vuln_class": "open-redirect", "route_key": "auth.example.test GET /callback", "input_key": "auth.example.test GET /callback?next=", "matrix_cell_key": "anonymous:auth.example.test::GET:/callback"},
-    {"id": "bug-secret-1", "vuln_class": "secret-exposure", "route_key": "cdn.example.test GET /app.js", "input_key": "cdn.example.test GET /app.js", "matrix_cell_key": "anonymous:cdn.example.test::GET:/app.js"}
+    {
+      "id": "bug-idor-1",
+      "vuln_class": "idor",
+      "route_key": "api.example.test GET /v1/orders/{id}",
+      "input_key": "api.example.test GET /v1/orders/{id}",
+      "matrix_cell_key": "member:api.example.test::GET:/v1/orders/{id}",
+      "proof_modality": "differential"
+    },
+    {
+      "id": "bug-redirect-1",
+      "vuln_class": "open-redirect",
+      "route_key": "auth.example.test GET /callback",
+      "input_key": "auth.example.test GET /callback?next=",
+      "matrix_cell_key": "anonymous:auth.example.test::GET:/callback",
+      "proof_modality": "header"
+    },
+    {
+      "id": "bug-secret-1",
+      "vuln_class": "secret-exposure",
+      "route_key": "cdn.example.test GET /app.js",
+      "input_key": "cdn.example.test GET /app.js",
+      "matrix_cell_key": "anonymous:cdn.example.test::GET:/app.js",
+      "proof_modality": "body"
+    }
   ]
 }

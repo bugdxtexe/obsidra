@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"strings"
@@ -596,30 +597,7 @@ WHERE id=$2 AND exploration_id=$3 AND kind='intent' AND state IN ('blocked','exh
 }
 
 func (s *ExplorationStore) ReopenIntentsByBlockedReason(reason string) (int64, error) {
-	// N1: capture ids so stale settled outcomes are cleared on every reopen path,
-	// matching ReopenIntent/ReopenBlockedIntents.
-	rows, qerr := s.db.Query(`SELECT id FROM exploration_nodes WHERE exploration_id=$1 AND kind='intent' AND state='blocked' AND blocked_reason=$2`, s.expID, reason)
-	var ids []int64
-	if qerr == nil {
-		for rows.Next() {
-			var id int64
-			if err := rows.Scan(&id); err == nil {
-				ids = append(ids, id)
-			}
-		}
-		rows.Close()
-	}
-	res, err := s.db.Exec(`UPDATE exploration_nodes
-SET state='open', blocked_reason=NULL, completed_at=NULL
-WHERE exploration_id=$1 AND kind='intent' AND state='blocked' AND blocked_reason=$2`, s.expID, reason)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	for _, id := range ids {
-		if _, derr := s.db.Exec(`DELETE FROM rsi_experiment_outcomes WHERE intent_id=$1`, id); derr != nil {
-			logDiscarded("ReopenIntentsByBlockedReason clear outcome", derr)
-		}
-	}
-	return n, nil
+	// N1: the shared helper clears stale settled outcomes and re-establishes
+	// released cost reservations atomically on every reopen path.
+	return s.reopenIntentsWhere(context.Background(), `state='blocked' AND blocked_reason=$2`, reason)
 }

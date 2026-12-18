@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -179,6 +180,17 @@ func scanSchedule(sc interface{ Scan(...any) error }) (RSISchedule, error) {
 	return s, nil
 }
 
+// scheduleAuditSummary is the bounded, secret-free snapshot recorded in
+// schedule create/update/delete audits. It includes every security-relevant
+// schedule field so an operator can reconstruct dispatch behavior changes.
+func scheduleAuditSummary(s RSISchedule) map[string]any {
+	return map[string]any{
+		"name": s.Name, "kind": s.Kind, "cadence": s.Cadence, "at_time": s.AtTime,
+		"day_of_week": s.DayOfWeek, "timezone": s.Timezone, "window_days": s.WindowDays,
+		"enabled": s.Enabled, "last_error": s.LastError,
+	}
+}
+
 // CreateRSISchedule validates and inserts a schedule with computed next_run_at.
 func (d *DB) CreateRSISchedule(ctx context.Context, in RSIScheduleInput, actor string) (RSISchedule, error) {
 	if d == nil {
@@ -196,16 +208,26 @@ func (d *DB) CreateRSISchedule(ctx context.Context, in RSIScheduleInput, actor s
 		return RSISchedule{}, err
 	}
 	var id int64
-	if err := d.QueryRowContext(ctx, `INSERT INTO rsi_schedules(name,kind,cadence,at_time,day_of_week,timezone,window_days,enabled,next_run_at,created_by,updated_by)
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return RSISchedule{}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if err := tx.QueryRowContext(ctx, `INSERT INTO rsi_schedules(name,kind,cadence,at_time,day_of_week,timezone,window_days,enabled,next_run_at,created_by,updated_by)
 VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10) RETURNING id`,
 		in.Name, in.Kind, in.Cadence, in.AtTime, in.DayOfWeek, in.Timezone, in.WindowDays, in.Enabled, next, actor).Scan(&id); err != nil {
 		return RSISchedule{}, err
 	}
-	sch, err := d.GetRSISchedule(ctx, id)
+	sch, err := scanSchedule(tx.QueryRowContext(ctx, `SELECT `+scheduleCols+` FROM rsi_schedules WHERE id=$1`, id))
 	if err != nil {
 		return RSISchedule{}, err
 	}
-	_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: actor, Action: "schedule.create", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id), After: map[string]any{"name": in.Name, "cadence": in.Cadence, "enabled": in.Enabled}})
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{Actor: actor, Action: "schedule.create", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id), After: scheduleAuditSummary(sch)}); err != nil {
+		return RSISchedule{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return RSISchedule{}, err
+	}
 	return sch, nil
 }
 
@@ -234,7 +256,19 @@ func (d *DB) UpdateRSISchedule(ctx context.Context, id int64, in RSIScheduleInpu
 	if err != nil {
 		return RSISchedule{}, err
 	}
-	res, err := d.ExecContext(ctx, `UPDATE rsi_schedules SET name=$2,kind=$3,cadence=$4,at_time=$5,day_of_week=$6,timezone=$7,window_days=$8,enabled=$9,next_run_at=$10,updated_by=$11,last_error=CASE WHEN $9 THEN last_error ELSE '' END WHERE id=$1`,
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return RSISchedule{}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	old, err := scanSchedule(tx.QueryRowContext(ctx, `SELECT `+scheduleCols+` FROM rsi_schedules WHERE id=$1 FOR UPDATE`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return RSISchedule{}, sql.ErrNoRows
+	}
+	if err != nil {
+		return RSISchedule{}, err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE rsi_schedules SET name=$2,kind=$3,cadence=$4,at_time=$5,day_of_week=$6,timezone=$7,window_days=$8,enabled=$9,next_run_at=$10,updated_by=$11,last_error=CASE WHEN $9 THEN last_error ELSE '' END WHERE id=$1`,
 		id, in.Name, in.Kind, in.Cadence, in.AtTime, in.DayOfWeek, in.Timezone, in.WindowDays, in.Enabled, next, actor)
 	if err != nil {
 		return RSISchedule{}, err
@@ -242,25 +276,47 @@ func (d *DB) UpdateRSISchedule(ctx context.Context, id int64, in RSIScheduleInpu
 	if n, _ := res.RowsAffected(); n == 0 {
 		return RSISchedule{}, sql.ErrNoRows
 	}
-	sch, err := d.GetRSISchedule(ctx, id)
+	sch, err := scanSchedule(tx.QueryRowContext(ctx, `SELECT `+scheduleCols+` FROM rsi_schedules WHERE id=$1`, id))
 	if err != nil {
 		return RSISchedule{}, err
 	}
-	_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: actor, Action: "schedule.update", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id), After: map[string]any{"name": in.Name, "enabled": in.Enabled, "cadence": in.Cadence}})
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{Actor: actor, Action: "schedule.update", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id), Before: scheduleAuditSummary(old), After: scheduleAuditSummary(sch)}); err != nil {
+		return RSISchedule{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return RSISchedule{}, err
+	}
 	return sch, nil
 }
 
 // DeleteRSISchedule removes a schedule (snapshots keep schedule_id NULL via FK).
 func (d *DB) DeleteRSISchedule(ctx context.Context, id int64, actor string) error {
-	res, err := d.ExecContext(ctx, `DELETE FROM rsi_schedules WHERE id=$1`, id)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	old, err := scanSchedule(tx.QueryRowContext(ctx, `SELECT `+scheduleCols+` FROM rsi_schedules WHERE id=$1 FOR UPDATE`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return sql.ErrNoRows
+	}
+	if err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM rsi_schedules WHERE id=$1`, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return sql.ErrNoRows
 	}
-	_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: defaultActor(actor), Action: "schedule.delete", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id)})
-	return nil
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{Actor: defaultActor(actor), Action: "schedule.delete", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id), Before: scheduleAuditSummary(old), After: map[string]any{"deleted": true}}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ListRSISchedules lists schedules ordered by id.
@@ -307,18 +363,25 @@ func (d *DB) DueRSISchedules(ctx context.Context, now time.Time, limit int) ([]R
 
 // ScheduleRunResult summarizes one RunSchedule call.
 type ScheduleRunResult struct {
-	ScheduleID int64     `json:"schedule_id"`
-	WindowKey  string    `json:"window_key"`
-	SnapshotID int64     `json:"snapshot_id,omitempty"`
-	Created    bool      `json:"created"`
-	Skipped    bool      `json:"skipped,omitempty"`
-	Error      string    `json:"error,omitempty"`
-	RanAt      time.Time `json:"ran_at"`
+	ScheduleID       int64            `json:"schedule_id"`
+	Kind             string           `json:"kind,omitempty"`
+	WindowKey        string           `json:"window_key"`
+	SnapshotID       int64            `json:"snapshot_id,omitempty"`
+	Created          bool             `json:"created"`
+	Skipped          bool             `json:"skipped,omitempty"`
+	Error            string           `json:"error,omitempty"`
+	AlertEvents      []RSIAlertEvent  `json:"alert_events,omitempty"`
+	AlertEventsFired int              `json:"alert_events_fired,omitempty"`
+	KPIs             []RSIMetricValue `json:"kpis,omitempty"`
+	RanAt            time.Time        `json:"ran_at"`
 }
 
-// RunSchedule executes one enabled schedule idempotently: one capability
-// snapshot per (schedule_id, window_key) even across restarts/retries. Failures
-// record last_error and advance next_run_at; automation pause suppresses runs.
+// RunSchedule executes one enabled schedule according to its kind:
+// capability_snapshot creates at most one snapshot per (schedule_id, window_key)
+// even across restarts/retries; alert_eval evaluates enabled alert rules;
+// metric_recompute recomputes derived KPIs for the schedule's lookback window
+// without persisting a snapshot. Failures record last_error and advance
+// next_run_at; automation pause suppresses runs.
 func (d *DB) RunSchedule(ctx context.Context, id int64, now time.Time, actor string) (ScheduleRunResult, error) {
 	res := ScheduleRunResult{ScheduleID: id, RanAt: now.UTC()}
 	if d == nil {
@@ -330,6 +393,10 @@ func (d *DB) RunSchedule(ctx context.Context, id int64, now time.Time, actor str
 	sch, err := d.GetRSISchedule(ctx, id)
 	if err != nil {
 		return res, err
+	}
+	res.Kind = sch.Kind
+	if res.Kind == "" {
+		res.Kind = scheduleKindCapabilitySnapshot
 	}
 	res.WindowKey = ScheduleWindowKey(sch.Cadence, now, sch.Timezone)
 	next, nerr := ComputeNextRun(sch.Cadence, sch.AtTime, sch.Timezone, sch.DayOfWeek, now)
@@ -356,14 +423,67 @@ func (d *DB) RunSchedule(ctx context.Context, id int64, now time.Time, actor str
 		if len(res.Error) > 500 {
 			res.Error = res.Error[:500]
 		}
-		if _, uerr := d.ExecContext(ctx, `UPDATE rsi_schedules SET last_run_at=$2, next_run_at=$3, last_error=$4, updated_by=$5 WHERE id=$1`, id, now.UTC(), next, res.Error, defaultActor(actor)); uerr != nil {
+		// A failure stays due for the next scheduler tick (bounded by the tick
+		// interval, not a tight loop) so transient DB/compute errors retry
+		// instead of skipping a full daily/weekly cadence.
+		retryAt := now.UTC()
+		if _, uerr := d.ExecContext(ctx, `UPDATE rsi_schedules SET last_run_at=$2, next_run_at=$3, last_error=$4, updated_by=$5 WHERE id=$1`, id, now.UTC(), retryAt, res.Error, defaultActor(actor)); uerr != nil {
 			logDiscarded("RunSchedule record failure", uerr)
 		}
-		_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: defaultActor(actor), Action: "schedule.failed", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id), Reason: res.Error, After: map[string]any{"window_key": res.WindowKey}})
+		if _, aerr := AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: defaultActor(actor), Action: "schedule.failed", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id), Reason: res.Error, After: map[string]any{"window_key": res.WindowKey}}); aerr != nil {
+			logDiscarded("RunSchedule record failure audit", aerr)
+		}
 		return res, cause
 	}
 	windowEnd := now.UTC()
 	windowStart := windowEnd.Add(-time.Duration(sch.WindowDays) * 24 * time.Hour)
+	recordRun := func(after map[string]any) error {
+		tx, err := d.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback() //nolint:errcheck
+		if _, err := tx.ExecContext(ctx, `UPDATE rsi_schedules SET last_run_at=$2, next_run_at=$3, last_error='', updated_by=$4 WHERE id=$1`, id, now.UTC(), next, defaultActor(actor)); err != nil {
+			return err
+		}
+		if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
+			Actor: defaultActor(actor), Action: "schedule.run", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id), After: after,
+		}); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	switch sch.Kind {
+	case scheduleKindAlertEval:
+		fired, err := d.EvaluateAlertRules(ctx, now.UTC(), "schedule:"+sch.Name)
+		if err != nil {
+			return fail(fmt.Errorf("evaluate alert rules: %w", err))
+		}
+		res.AlertEvents = fired
+		res.AlertEventsFired = len(fired)
+		if err := recordRun(map[string]any{
+			"kind": scheduleKindAlertEval, "window_key": res.WindowKey, "alert_events_fired": len(fired),
+		}); err != nil {
+			return fail(fmt.Errorf("record alert schedule run: %w", err))
+		}
+		return res, nil
+	case scheduleKindMetricRecompute:
+		kpis, err := d.ComputeDerivedKPIs(ctx, windowStart, windowEnd)
+		if err != nil {
+			return fail(fmt.Errorf("recompute derived KPIs: %w", err))
+		}
+		res.KPIs = kpis
+		if err := recordRun(map[string]any{
+			"kind": scheduleKindMetricRecompute, "window_key": res.WindowKey, "kpi_count": len(kpis),
+		}); err != nil {
+			return fail(fmt.Errorf("record metric schedule run: %w", err))
+		}
+		return res, nil
+	case scheduleKindCapabilitySnapshot, "":
+		// Handled below.
+	default:
+		return fail(fmt.Errorf("unsupported schedule kind %q", sch.Kind))
+	}
 	metrics, err := d.ComputeCapabilitySnapshot(ctx, windowStart, windowEnd, "schedule:"+sch.Name)
 	if err != nil {
 		return fail(fmt.Errorf("compute capability snapshot: %w", err))
@@ -374,7 +494,7 @@ func (d *DB) RunSchedule(ctx context.Context, id int64, now time.Time, actor str
 	}
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
-		return res, err
+		return fail(fmt.Errorf("begin capability snapshot transaction: %w", err))
 	}
 	defer tx.Rollback() //nolint:errcheck
 	var snapID int64
@@ -385,32 +505,44 @@ RETURNING id`, windowStart, windowEnd, "schedule:"+sch.Name, string(raw), sch.ID
 	if errors.Is(err, sql.ErrNoRows) {
 		// Already created for this window (restart/retry/idempotent replay): return the existing snapshot, no duplicate.
 		if qerr := tx.QueryRowContext(ctx, `SELECT id FROM rsi_capability_snapshots WHERE schedule_id=$1 AND window_key=$2`, sch.ID, res.WindowKey).Scan(&snapID); qerr != nil {
-			return res, qerr
+			_ = tx.Rollback()
+			return fail(fmt.Errorf("read replayed capability snapshot: %w", qerr))
 		}
 		res.SnapshotID = snapID
 		res.Created = false
 		if _, err := tx.ExecContext(ctx, `UPDATE rsi_schedules SET last_run_at=$2, next_run_at=$3, last_error='', updated_by=$4 WHERE id=$1`, id, now.UTC(), next, defaultActor(actor)); err != nil {
-			return res, err
+			_ = tx.Rollback()
+			return fail(fmt.Errorf("record replayed schedule run: %w", err))
+		}
+		if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
+			Actor: defaultActor(actor), Action: "schedule.run", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id),
+			After: map[string]any{"kind": scheduleKindCapabilitySnapshot, "window_key": res.WindowKey, "snapshot_id": snapID, "trigger": "schedule", "created": false, "replayed": true},
+		}); err != nil {
+			_ = tx.Rollback()
+			return fail(fmt.Errorf("record replayed schedule run audit: %w", err))
 		}
 		if err := tx.Commit(); err != nil {
-			return res, err
+			return fail(fmt.Errorf("commit replayed schedule run: %w", err))
 		}
 		return res, nil
 	}
 	if err != nil {
-		return fail(err)
+		_ = tx.Rollback()
+		return fail(fmt.Errorf("persist capability snapshot: %w", err))
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE rsi_schedules SET last_run_at=$2, next_run_at=$3, last_error='', updated_by=$4 WHERE id=$1`, id, now.UTC(), next, defaultActor(actor)); err != nil {
-		return res, err
+		_ = tx.Rollback()
+		return fail(fmt.Errorf("record capability schedule run: %w", err))
 	}
 	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
 		Actor: defaultActor(actor), Action: "schedule.run", ObjectKind: "schedule", ObjectID: fmt.Sprintf("%d", id),
-		After: map[string]any{"window_key": res.WindowKey, "snapshot_id": snapID, "trigger": "schedule"},
+		After: map[string]any{"kind": scheduleKindCapabilitySnapshot, "window_key": res.WindowKey, "snapshot_id": snapID, "trigger": "schedule"},
 	}); err != nil {
-		return res, err
+		_ = tx.Rollback()
+		return fail(fmt.Errorf("record capability schedule run audit: %w", err))
 	}
 	if err := tx.Commit(); err != nil {
-		return res, err
+		return fail(fmt.Errorf("commit capability snapshot: %w", err))
 	}
 	res.SnapshotID = snapID
 	res.Created = true
@@ -468,6 +600,246 @@ var validAlertKinds = map[string]bool{
 	"budget_exhausted": true, "schedule_failed": true, "task_failed": true,
 }
 
+func alertConfigNumber(v any) (float64, bool) {
+	switch x := v.(type) {
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return 0, false
+		}
+		return x, true
+	case int:
+		return float64(x), true
+	case int64:
+		return float64(x), true
+	case json.Number:
+		f, err := x.Float64()
+		if err != nil || math.IsNaN(f) || math.IsInf(f, 0) {
+			return 0, false
+		}
+		return f, true
+	}
+	return 0, false
+}
+
+func alertConfigInt(v any) (int, bool) {
+	f, ok := alertConfigNumber(v)
+	if !ok || f != math.Trunc(f) {
+		return 0, false
+	}
+	return int(f), true
+}
+
+// validateAlertRuleConfig enforces per-kind alert config schema so every
+// accepted key has evaluator semantics (OPS-11). Legacy rows already stored
+// with inert keys stay readable; only new writes are refused.
+func validateAlertRuleConfig(kind string, cfg map[string]any) error {
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		return fmt.Errorf("%w: config must be a JSON object <= 8KB", ErrAlertInvalid)
+	}
+	normalized := map[string]any{}
+	if err := json.Unmarshal(raw, &normalized); err != nil {
+		return fmt.Errorf("%w: config must be a JSON object <= 8KB", ErrAlertInvalid)
+	}
+	for k, v := range normalized {
+		switch k {
+		case "metric":
+			if kind == "evaluation_regressed" {
+				return fmt.Errorf("%w: config key %q is unsupported for kind %s", ErrAlertInvalid, k, kind)
+			}
+			s, ok := v.(string)
+			if !ok || strings.TrimSpace(s) == "" || utf8.RuneCountInString(strings.TrimSpace(s)) > 128 {
+				return fmt.Errorf("%w: config.metric must be a non-empty string <=128 chars", ErrAlertInvalid)
+			}
+		case "window_minutes":
+			n, ok := alertConfigInt(v)
+			if !ok || n < 1 || n > 1440 {
+				return fmt.Errorf("%w: config.window_minutes must be an integer in 1..1440", ErrAlertInvalid)
+			}
+		case "reason":
+			s, ok := v.(string)
+			s = strings.TrimSpace(s)
+			if !ok || s == "" || utf8.RuneCountInString(s) > 300 {
+				return fmt.Errorf("%w: config.reason must be a non-empty string <=300 chars", ErrAlertInvalid)
+			}
+		case "threshold":
+			switch kind {
+			case "capability_drop", "evaluation_regressed":
+				f, ok := alertConfigNumber(v)
+				if !ok || f <= 0 || f > 1 {
+					return fmt.Errorf("%w: config.threshold must be a number in (0,1]", ErrAlertInvalid)
+				}
+			default:
+				n, ok := alertConfigInt(v)
+				if !ok || n < 1 || n > 1000 {
+					return fmt.Errorf("%w: config.threshold must be an integer in 1..1000 for kind %s", ErrAlertInvalid, kind)
+				}
+			}
+		case "max_drop":
+			if kind != "capability_drop" {
+				return fmt.Errorf("%w: config key %q is unsupported for kind %s", ErrAlertInvalid, k, kind)
+			}
+			f, ok := alertConfigNumber(v)
+			if !ok || f <= 0 || f > 1 {
+				return fmt.Errorf("%w: config.max_drop must be a number in (0,1]", ErrAlertInvalid)
+			}
+		case "min_samples":
+			if kind != "evaluation_regressed" {
+				return fmt.Errorf("%w: config key %q is unsupported for kind %s", ErrAlertInvalid, k, kind)
+			}
+			n, ok := alertConfigInt(v)
+			if !ok || n < 1 {
+				return fmt.Errorf("%w: config.min_samples must be an integer >= 1", ErrAlertInvalid)
+			}
+		case "max_error_rate":
+			if kind != "evaluation_regressed" {
+				return fmt.Errorf("%w: config key %q is unsupported for kind %s", ErrAlertInvalid, k, kind)
+			}
+			f, ok := alertConfigNumber(v)
+			if !ok || f < 0 || f > 1 {
+				return fmt.Errorf("%w: config.max_error_rate must be a number in [0,1]", ErrAlertInvalid)
+			}
+		case "min_verified_findings":
+			if kind != "evaluation_regressed" {
+				return fmt.Errorf("%w: config key %q is unsupported for kind %s", ErrAlertInvalid, k, kind)
+			}
+			n, ok := alertConfigInt(v)
+			if !ok || n < 1 {
+				return fmt.Errorf("%w: config.min_verified_findings must be an integer >= 1", ErrAlertInvalid)
+			}
+		default:
+			return fmt.Errorf("%w: unsupported config key %q", ErrAlertInvalid, k)
+		}
+	}
+	return nil
+}
+
+type alertRuleConfig struct {
+	windowMinutes          int
+	metric                 string
+	hasMetric              bool
+	maxDrop                float64
+	hasMaxDrop             bool
+	threshold              float64
+	hasThreshold           bool
+	minSamples             float64
+	hasMinSamples          bool
+	maxErrorRate           float64
+	hasMaxErrorRate        bool
+	minVerifiedFindings    float64
+	hasMinVerifiedFindings bool
+	reason                 string
+}
+
+// parseAlertRuleConfig is deliberately lenient for legacy rows: invalid or
+// inapplicable values are ignored here because new writes are rejected by
+// validateAlertRuleConfig.
+func parseAlertRuleConfig(raw json.RawMessage) alertRuleConfig {
+	cfg := alertRuleConfig{windowMinutes: 60, metric: "findings_created", maxDrop: 0.2}
+	if len(raw) == 0 {
+		return cfg
+	}
+	m := map[string]any{}
+	if json.Unmarshal(raw, &m) != nil {
+		return cfg
+	}
+	if v, ok := alertConfigNumber(m["window_minutes"]); ok && v >= 1 && v <= 1440 {
+		cfg.windowMinutes = int(v)
+	}
+	if s, ok := m["metric"].(string); ok && strings.TrimSpace(s) != "" {
+		cfg.metric = strings.TrimSpace(s)
+		cfg.hasMetric = true
+	}
+	if v, ok := alertConfigNumber(m["max_drop"]); ok && v > 0 && v <= 1 {
+		cfg.maxDrop = v
+		cfg.hasMaxDrop = true
+	}
+	if v, ok := alertConfigNumber(m["threshold"]); ok {
+		cfg.threshold = v
+		cfg.hasThreshold = true
+	}
+	// capability_drop: threshold aliases max_drop when max_drop is absent.
+	if !cfg.hasMaxDrop && cfg.hasThreshold && cfg.threshold > 0 && cfg.threshold <= 1 {
+		cfg.maxDrop = cfg.threshold
+	}
+	if v, ok := alertConfigNumber(m["min_samples"]); ok && v > 0 {
+		cfg.minSamples = v
+		cfg.hasMinSamples = true
+	}
+	if v, ok := alertConfigNumber(m["max_error_rate"]); ok && v >= 0 && v <= 1 {
+		cfg.maxErrorRate = v
+		cfg.hasMaxErrorRate = true
+	}
+	if v, ok := alertConfigNumber(m["min_verified_findings"]); ok && v >= 1 {
+		cfg.minVerifiedFindings = v
+		cfg.hasMinVerifiedFindings = true
+	}
+	if s, ok := m["reason"].(string); ok && strings.TrimSpace(s) != "" {
+		cfg.reason = strings.TrimSpace(s)
+	}
+	return cfg
+}
+
+// alertMetricNumber walks a decoded metrics object with a fixed key path.
+func alertMetricNumber(m map[string]any, path ...string) (float64, bool) {
+	var cur any = m
+	for _, key := range path {
+		mm, ok := cur.(map[string]any)
+		if !ok {
+			return 0, false
+		}
+		cur, ok = mm[key]
+		if !ok {
+			return 0, false
+		}
+	}
+	return alertConfigNumber(cur)
+}
+
+// evaluationRegressedQualifies applies the optional evidence gates configured
+// on an evaluation_regressed rule. A configured gate whose evidence is missing
+// fails closed (does not alert).
+func evaluationRegressedQualifies(cfg alertRuleConfig, rawMetrics []byte) bool {
+	if !cfg.hasMinSamples && !cfg.hasMaxErrorRate && !cfg.hasMinVerifiedFindings && !cfg.hasThreshold {
+		return true
+	}
+	m := map[string]any{}
+	if len(rawMetrics) > 0 {
+		if json.Unmarshal(rawMetrics, &m) != nil {
+			return false
+		}
+	}
+	if cfg.hasMinSamples {
+		cases, ok := alertMetricNumber(m, "samples", "cases")
+		if !ok || cases < cfg.minSamples {
+			return false
+		}
+	}
+	if cfg.hasMaxErrorRate {
+		cases, okCases := alertMetricNumber(m, "samples", "cases")
+		fails, okFails := alertMetricNumber(m, "failures", "candidate")
+		if !okCases || !okFails || cases <= 0 || fails/cases > cfg.maxErrorRate {
+			return false
+		}
+	}
+	if cfg.hasMinVerifiedFindings {
+		vf, ok := alertMetricNumber(m, "samples", "verified_findings")
+		if !ok {
+			vf, ok = alertMetricNumber(m, "candidate", "verified_findings")
+		}
+		if !ok || vf < cfg.minVerifiedFindings {
+			return false
+		}
+	}
+	if cfg.hasThreshold {
+		delta, ok := alertMetricNumber(m, "delta", "acceptance_rate")
+		if !ok || delta > -cfg.threshold {
+			return false
+		}
+	}
+	return true
+}
+
 func validateAlertRuleInput(in *RSIAlertRuleInput) error {
 	in.Name = strings.TrimSpace(in.Name)
 	if in.Name == "" || utf8.RuneCountInString(in.Name) > 120 {
@@ -502,12 +874,8 @@ func validateAlertRuleInput(in *RSIAlertRuleInput) error {
 	if err != nil || len(raw) > 8<<10 {
 		return fmt.Errorf("%w: config must be a JSON object <= 8KB", ErrAlertInvalid)
 	}
-	for k := range in.Config {
-		switch k {
-		case "metric", "threshold", "min_samples", "window_minutes", "max_drop", "max_error_rate", "min_verified_findings", "reason":
-		default:
-			return fmt.Errorf("%w: unsupported config key %q", ErrAlertInvalid, k)
-		}
+	if err := validateAlertRuleConfig(in.Kind, in.Config); err != nil {
+		return err
 	}
 	return nil
 }
@@ -527,6 +895,25 @@ func scanAlertRule(sc interface{ Scan(...any) error }) (RSIAlertRule, error) {
 	return r, nil
 }
 
+// alertRuleAuditSummary is the bounded snapshot recorded in alert-rule
+// create/update/delete audits. Config values are already allowlisted scalar
+// threshold/annotation fields (channel webhook URLs/tokens live on the channel
+// row, not here); channel routing is recorded as ids only.
+func alertRuleAuditSummary(r RSIAlertRule) map[string]any {
+	cfg := map[string]any{}
+	if len(r.Config) > 0 {
+		logDiscarded("alert rule audit config decode", json.Unmarshal(r.Config, &cfg))
+	}
+	channels := r.ChannelIDs
+	if channels == nil {
+		channels = []int64{}
+	}
+	return map[string]any{
+		"name": r.Name, "kind": r.Kind, "severity": r.Severity, "config": cfg,
+		"cooldown_seconds": r.CooldownSeconds, "channel_ids": channels, "enabled": r.Enabled,
+	}
+}
+
 // CreateRSIAlertRule validates and inserts an alert rule.
 func (d *DB) CreateRSIAlertRule(ctx context.Context, in RSIAlertRuleInput, actor string) (RSIAlertRule, error) {
 	if d == nil {
@@ -541,16 +928,26 @@ func (d *DB) CreateRSIAlertRule(ctx context.Context, in RSIAlertRuleInput, actor
 	actor = defaultActor(actor)
 	cfg, _ := json.Marshal(in.Config)
 	var id int64
-	if err := d.QueryRowContext(ctx, `INSERT INTO rsi_alert_rules(name,kind,severity,config,cooldown_seconds,channel_ids,enabled,created_by,updated_by)
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return RSIAlertRule{}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if err := tx.QueryRowContext(ctx, `INSERT INTO rsi_alert_rules(name,kind,severity,config,cooldown_seconds,channel_ids,enabled,created_by,updated_by)
 VALUES($1,$2,$3,$4::jsonb,$5,$6,$7,$8,$8) RETURNING id`,
 		in.Name, in.Kind, in.Severity, string(cfg), in.CooldownSeconds, int64ArrayLiteral(in.ChannelIDs), in.Enabled, actor).Scan(&id); err != nil {
 		return RSIAlertRule{}, err
 	}
-	r, err := d.GetRSIAlertRule(ctx, id)
+	r, err := scanAlertRule(tx.QueryRowContext(ctx, `SELECT `+alertRuleCols+` FROM rsi_alert_rules WHERE id=$1`, id))
 	if err != nil {
 		return RSIAlertRule{}, err
 	}
-	_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: actor, Action: "alert_rule.create", ObjectKind: "alert_rule", ObjectID: fmt.Sprintf("%d", id), After: map[string]any{"name": in.Name, "kind": in.Kind, "severity": in.Severity, "enabled": in.Enabled}})
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{Actor: actor, Action: "alert_rule.create", ObjectKind: "alert_rule", ObjectID: fmt.Sprintf("%d", id), After: alertRuleAuditSummary(r)}); err != nil {
+		return RSIAlertRule{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return RSIAlertRule{}, err
+	}
 	return r, nil
 }
 
@@ -573,7 +970,19 @@ func (d *DB) UpdateRSIAlertRule(ctx context.Context, id int64, in RSIAlertRuleIn
 	}
 	actor = defaultActor(actor)
 	cfg, _ := json.Marshal(in.Config)
-	res, err := d.ExecContext(ctx, `UPDATE rsi_alert_rules SET name=$2,kind=$3,severity=$4,config=$5::jsonb,cooldown_seconds=$6,channel_ids=$7,enabled=$8,updated_by=$9 WHERE id=$1`,
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return RSIAlertRule{}, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	old, err := scanAlertRule(tx.QueryRowContext(ctx, `SELECT `+alertRuleCols+` FROM rsi_alert_rules WHERE id=$1 FOR UPDATE`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return RSIAlertRule{}, sql.ErrNoRows
+	}
+	if err != nil {
+		return RSIAlertRule{}, err
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE rsi_alert_rules SET name=$2,kind=$3,severity=$4,config=$5::jsonb,cooldown_seconds=$6,channel_ids=$7,enabled=$8,updated_by=$9 WHERE id=$1`,
 		id, in.Name, in.Kind, in.Severity, string(cfg), in.CooldownSeconds, int64ArrayLiteral(in.ChannelIDs), in.Enabled, actor)
 	if err != nil {
 		return RSIAlertRule{}, err
@@ -581,25 +990,47 @@ func (d *DB) UpdateRSIAlertRule(ctx context.Context, id int64, in RSIAlertRuleIn
 	if n, _ := res.RowsAffected(); n == 0 {
 		return RSIAlertRule{}, sql.ErrNoRows
 	}
-	r, err := d.GetRSIAlertRule(ctx, id)
+	r, err := scanAlertRule(tx.QueryRowContext(ctx, `SELECT `+alertRuleCols+` FROM rsi_alert_rules WHERE id=$1`, id))
 	if err != nil {
 		return RSIAlertRule{}, err
 	}
-	_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: actor, Action: "alert_rule.update", ObjectKind: "alert_rule", ObjectID: fmt.Sprintf("%d", id), After: map[string]any{"name": in.Name, "enabled": in.Enabled}})
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{Actor: actor, Action: "alert_rule.update", ObjectKind: "alert_rule", ObjectID: fmt.Sprintf("%d", id), Before: alertRuleAuditSummary(old), After: alertRuleAuditSummary(r)}); err != nil {
+		return RSIAlertRule{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return RSIAlertRule{}, err
+	}
 	return r, nil
 }
 
 // DeleteRSIAlertRule removes a rule (events cascade).
 func (d *DB) DeleteRSIAlertRule(ctx context.Context, id int64, actor string) error {
-	res, err := d.ExecContext(ctx, `DELETE FROM rsi_alert_rules WHERE id=$1`, id)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	old, err := scanAlertRule(tx.QueryRowContext(ctx, `SELECT `+alertRuleCols+` FROM rsi_alert_rules WHERE id=$1 FOR UPDATE`, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return sql.ErrNoRows
+	}
+	if err != nil {
+		return err
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM rsi_alert_rules WHERE id=$1`, id)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return sql.ErrNoRows
 	}
-	_, _ = AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: defaultActor(actor), Action: "alert_rule.delete", ObjectKind: "alert_rule", ObjectID: fmt.Sprintf("%d", id)})
-	return nil
+	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{Actor: defaultActor(actor), Action: "alert_rule.delete", ObjectKind: "alert_rule", ObjectID: fmt.Sprintf("%d", id), Before: alertRuleAuditSummary(old), After: map[string]any{"deleted": true}}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // ListRSIAlertRules lists rules ordered by id.
@@ -666,11 +1097,47 @@ var allowlistedAlertContext = map[string]bool{
 	"schedule_id": true, "metric": true, "value": true, "threshold": true, "reason": true, "status": true, "count": true, "source_id": true,
 }
 
+// normalizeAlertSourceID accepts only non-negative integer source ids (int
+// types, integral floats or numeric strings). A malformed source_id is dropped
+// at write time so it can never poison the watermark cast at read time.
+func normalizeAlertSourceID(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int:
+		if x >= 0 {
+			return int64(x), true
+		}
+	case int64:
+		if x >= 0 {
+			return x, true
+		}
+	case float64:
+		if x >= 0 && x == math.Trunc(x) && x <= float64(math.MaxInt64) {
+			return int64(x), true
+		}
+	case json.Number:
+		if n, err := strconv.ParseInt(x.String(), 10, 64); err == nil && n >= 0 {
+			return n, true
+		}
+	case string:
+		s := strings.TrimSpace(x)
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil && n >= 0 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
 // SanitizeAlertContext filters/truncates an alert context map.
 func SanitizeAlertContext(in map[string]any) map[string]any {
 	out := map[string]any{}
 	for k, v := range in {
 		if !allowlistedAlertContext[k] {
+			continue
+		}
+		if k == "source_id" {
+			if n, ok := normalizeAlertSourceID(v); ok {
+				out[k] = n
+			}
 			continue
 		}
 		switch x := v.(type) {
@@ -745,6 +1212,12 @@ func (d *DB) FireAlertEvent(ctx context.Context, ruleID int64, dedupeKey string,
 		// F4: a refire starts a fresh delivery cycle, so attempts reset too and the
 		// 10-attempt cap cannot leave a pending event unretryable.
 		if _, err := tx.ExecContext(ctx, `UPDATE rsi_alert_events SET severity=$2, context=$3::jsonb, last_fired_at=$4, notification_status='pending', notification_error='', delivery_attempts=0, updated_at=now() WHERE id=$1`, existing.ID, severity, string(ctxJSON), now.UTC()); err != nil {
+			return RSIAlertEvent{}, false, err
+		}
+		// A refire starts a fresh notification cycle: forget which channels
+		// accepted the previous cycle so every configured channel is notified
+		// again for the new burst.
+		if _, err := tx.ExecContext(ctx, `DELETE FROM rsi_alert_event_deliveries WHERE event_id=$1`, existing.ID); err != nil {
 			return RSIAlertEvent{}, false, err
 		}
 		if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{Actor: defaultActor(actor), Action: "alert.fired", ObjectKind: "alert_event", ObjectID: fmt.Sprintf("%d", existing.ID), After: map[string]any{"rule_id": ruleID, "dedupe_key": dedupeKey, "refired": true}}); err != nil {
@@ -866,8 +1339,96 @@ func (d *DB) ResolveAlertEvent(ctx context.Context, id int64, reason, actor stri
 	return d.GetAlertEvent(ctx, id)
 }
 
+const alertEventDeliveryCols = `event_id,channel_id,status,attempts,last_error,updated_at`
+
+// RSIAlertEventDelivery is one channel's durable delivery state for an alert
+// event. A channel with status 'sent' has already accepted the event and must
+// not be sent it again when the event's other channels are retried.
+type RSIAlertEventDelivery struct {
+	EventID   int64     `json:"event_id"`
+	ChannelID int64     `json:"channel_id"`
+	Status    string    `json:"status"`
+	Attempts  int       `json:"attempts"`
+	LastError string    `json:"last_error,omitempty"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func scanAlertEventDelivery(sc interface{ Scan(...any) error }) (RSIAlertEventDelivery, error) {
+	var d RSIAlertEventDelivery
+	err := sc.Scan(&d.EventID, &d.ChannelID, &d.Status, &d.Attempts, &d.LastError, &d.UpdatedAt)
+	return d, err
+}
+
+// ListAlertEventDeliveries returns the per-channel delivery states for one
+// alert event, ordered by channel id.
+func (d *DB) ListAlertEventDeliveries(ctx context.Context, eventID int64) ([]RSIAlertEventDelivery, error) {
+	if d == nil {
+		return nil, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if eventID <= 0 {
+		return nil, fmt.Errorf("%w: event_id must be positive", ErrAlertInvalid)
+	}
+	rows, err := d.QueryContext(ctx, `SELECT `+alertEventDeliveryCols+` FROM rsi_alert_event_deliveries WHERE event_id=$1 ORDER BY channel_id ASC`, eventID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []RSIAlertEventDelivery{}
+	for rows.Next() {
+		delivery, err := scanAlertEventDelivery(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, delivery)
+	}
+	return out, rows.Err()
+}
+
+// RecordAlertChannelDelivery upserts one channel's outcome for an alert event,
+// incrementing that channel's attempt count atomically. Errors are trimmed and
+// bounded to 500 runes like MarkAlertDelivery; a sent row clears last_error.
+func (d *DB) RecordAlertChannelDelivery(ctx context.Context, eventID, channelID int64, status, errMsg string) (RSIAlertEventDelivery, error) {
+	if d == nil {
+		return RSIAlertEventDelivery{}, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if eventID <= 0 || channelID <= 0 {
+		return RSIAlertEventDelivery{}, fmt.Errorf("%w: event_id and channel_id must be positive", ErrAlertInvalid)
+	}
+	switch status {
+	case "sent", "failed", "skipped":
+	default:
+		return RSIAlertEventDelivery{}, fmt.Errorf("%w: channel delivery status must be sent, failed or skipped", ErrAlertInvalid)
+	}
+	errMsg = strings.TrimSpace(errMsg)
+	if status == "sent" {
+		errMsg = ""
+	}
+	if utf8.RuneCountInString(errMsg) > 500 {
+		errMsg = string([]rune(errMsg)[:500])
+	}
+	got, err := scanAlertEventDelivery(d.QueryRowContext(ctx, `
+INSERT INTO rsi_alert_event_deliveries(event_id,channel_id,status,attempts,last_error,updated_at)
+VALUES($1,$2,$3,1,$4,now())
+ON CONFLICT (event_id,channel_id) DO UPDATE
+SET status=EXCLUDED.status, attempts=rsi_alert_event_deliveries.attempts+1, last_error=EXCLUDED.last_error, updated_at=now()
+RETURNING `+alertEventDeliveryCols, eventID, channelID, status, errMsg))
+	if err != nil {
+		return RSIAlertEventDelivery{}, err
+	}
+	return got, nil
+}
+
 // MarkAlertDelivery records one delivery attempt outcome (sent/failed) with
-// bounded error text; used by channel delivery and retry paths.
+// bounded error text; used by channel delivery and retry paths. The attempt
+// counter is capped at 10. An event still pending at the cap (for example after
+// RetryAlertEvent moved attempts from 9 to 10) can be finalized once: the
+// counter stays clamped at 10 and the row leaves the pending queue.
 func (d *DB) MarkAlertDelivery(ctx context.Context, eventID int64, status, errMsg string) (RSIAlertEvent, error) {
 	if d == nil {
 		return RSIAlertEvent{}, fmt.Errorf("no database")
@@ -879,9 +1440,11 @@ func (d *DB) MarkAlertDelivery(ctx context.Context, eventID int64, status, errMs
 	if utf8.RuneCountInString(errMsg) > 500 {
 		errMsg = string([]rune(errMsg)[:500])
 	}
-	// F4: enforce the delivery-attempt cap atomically for all delivery updates.
-	res, err := d.ExecContext(ctx, `UPDATE rsi_alert_events SET notification_status=$2, notification_error=$3, delivery_attempts=delivery_attempts+1, updated_at=now()
-WHERE id=$1 AND delivery_attempts < 10`, eventID, status, errMsg)
+	// F4/H5: enforce the delivery-attempt cap atomically for all delivery updates,
+	// while still allowing a pending event at the cap to be finalized exactly
+	// once without pushing delivery_attempts above 10.
+	res, err := d.ExecContext(ctx, `UPDATE rsi_alert_events SET notification_status=$2, notification_error=$3, delivery_attempts=LEAST(delivery_attempts+1, 10), updated_at=now()
+WHERE id=$1 AND (delivery_attempts < 10 OR (delivery_attempts = 10 AND notification_status='pending'))`, eventID, status, errMsg)
 	if err != nil {
 		return RSIAlertEvent{}, err
 	}
@@ -1099,7 +1662,7 @@ func (d *DB) ComputeDerivedKPIs(ctx context.Context, from, to time.Time) ([]RSIM
   COALESCE(SUM(CASE WHEN jsonb_typeof(metrics->'delta'->'acceptance_rate')='number' THEN (metrics->'delta'->>'acceptance_rate')::double precision ELSE 0 END),0),
   COUNT(*) FILTER (WHERE jsonb_typeof(metrics->'delta'->'acceptance_rate')='number'),
   COUNT(*)
-FROM rsi_shadow_evaluations WHERE status='completed' AND created_at >= $1 AND created_at < $2`, from, to).Scan(&liftSum, &liftN, &completedEval); err != nil {
+FROM rsi_shadow_evaluations WHERE status='completed' AND COALESCE(completed_at,created_at) >= $1 AND COALESCE(completed_at,created_at) < $2`, from, to).Scan(&liftSum, &liftN, &completedEval); err != nil {
 		return nil, fmt.Errorf("benchmark_lift query: %w", err)
 	}
 	switch {
@@ -1112,7 +1675,7 @@ FROM rsi_shadow_evaluations WHERE status='completed' AND created_at >= $1 AND cr
 	}
 	// shadow_acceptance_rate
 	var improved, completed float64
-	if err := d.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE verdict='improved'), COUNT(*) FROM rsi_shadow_evaluations WHERE status='completed' AND created_at >= $1 AND created_at < $2`, from, to).Scan(&improved, &completed); err != nil {
+	if err := d.QueryRowContext(ctx, `SELECT COUNT(*) FILTER (WHERE verdict='improved'), COUNT(*) FROM rsi_shadow_evaluations WHERE status='completed' AND COALESCE(completed_at,created_at) >= $1 AND COALESCE(completed_at,created_at) < $2`, from, to).Scan(&improved, &completed); err != nil {
 		return nil, fmt.Errorf("shadow_acceptance_rate query: %w", err)
 	}
 	if completed == 0 {
@@ -1350,226 +1913,285 @@ func (d *DB) EvaluateAlertRules(ctx context.Context, now time.Time, actor string
 		return nil, err
 	}
 	var fired []RSIAlertEvent
+	var ruleErrs []error
 	for _, rule := range rules {
 		if !rule.Enabled {
 			continue
 		}
-		windowMinutes := 60
-		if len(rule.Config) > 0 {
-			var cfg map[string]any
-			if json.Unmarshal(rule.Config, &cfg) == nil {
-				if v, ok := cfg["window_minutes"].(float64); ok && v >= 1 && v <= 1440 {
-					windowMinutes = int(v)
-				}
-			}
-		}
-		lookback := now.UTC().Add(-time.Duration(windowMinutes) * time.Minute)
-
-		// Source watermark: highest source_id already recorded for this rule/kind.
-		var maxProcessed int64
-		if qerr := d.QueryRowContext(ctx, `SELECT COALESCE(MAX(COALESCE((context->>'source_id')::bigint,0)),0) FROM rsi_alert_events WHERE rule_id=$1 AND context->>'kind'=$2`, rule.ID, rule.Kind).Scan(&maxProcessed); qerr != nil {
-			return nil, qerr
-		}
-		// Cooldown: suppress new bursts while the latest firing event is still
-		// inside its cooldown window (sources wait and coalesce for the next burst).
-		var lastFired sql.NullTime
-		if qerr := d.QueryRowContext(ctx, `SELECT last_fired_at FROM rsi_alert_events WHERE rule_id=$1 AND status='firing' ORDER BY last_fired_at DESC, id DESC LIMIT 1`, rule.ID).Scan(&lastFired); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
-			return nil, qerr
-		}
-		if lastFired.Valid && rule.CooldownSeconds > 0 && now.Sub(lastFired.Time) < time.Duration(rule.CooldownSeconds)*time.Second {
+		ruleFired, rerr := d.evaluateAlertRule(ctx, rule, now, actor)
+		if rerr != nil {
+			// One bad rule/row must not abort independent rules in the same tick:
+			// log/aggregate the error, keep evaluating the rest, and surface the
+			// partial failure to the caller afterward.
+			logDiscarded("evaluate alert rule", rerr)
+			ruleErrs = append(ruleErrs, fmt.Errorf("alert rule %d: %w", rule.ID, rerr))
 			continue
 		}
+		fired = append(fired, ruleFired...)
+	}
+	return fired, errors.Join(ruleErrs...)
+}
 
-		type candidate struct {
-			sourceID int64
-			ctx      map[string]any
-		}
-		var cands []candidate
-		switch rule.Kind {
-		case "rollback":
-			rows, qerr := d.QueryContext(ctx, `SELECT id, action, object_id, reason FROM rsi_audit_log
+// evaluateAlertRule evaluates one enabled rule and returns only the events it
+// newly fired. It is isolated per rule so a malformed row or transient error
+// in one rule cannot block later rules.
+func (d *DB) evaluateAlertRule(ctx context.Context, rule RSIAlertRule, now time.Time, actor string) ([]RSIAlertEvent, error) {
+	cfg := parseAlertRuleConfig(rule.Config)
+	windowMinutes := cfg.windowMinutes
+	// Source watermark: highest numeric source_id already recorded for this
+	// rule/kind. Guard the cast so legacy malformed context values read as 0
+	// instead of aborting evaluation.
+	var maxProcessed int64
+	if qerr := d.QueryRowContext(ctx, `SELECT COALESCE(MAX(CASE
+  WHEN COALESCE(context->>'source_id','') ~ '^[0-9]{1,19}$'
+   AND (context->>'source_id')::numeric <= 9223372036854775807
+  THEN (context->>'source_id')::bigint ELSE 0 END),0)
+FROM rsi_alert_events WHERE rule_id=$1 AND context->>'kind'=$2`, rule.ID, rule.Kind).Scan(&maxProcessed); qerr != nil {
+		return nil, qerr
+	}
+	// Cooldown: suppress new bursts while the latest firing event is still
+	// inside its cooldown window (sources wait and coalesce for the next burst).
+	var lastFired sql.NullTime
+	if qerr := d.QueryRowContext(ctx, `SELECT last_fired_at FROM rsi_alert_events WHERE rule_id=$1 AND status='firing' ORDER BY last_fired_at DESC, id DESC LIMIT 1`, rule.ID).Scan(&lastFired); qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+		return nil, qerr
+	}
+	// Sources that arrive while a cooldown suppresses evaluation must still
+	// be found once firing is allowed again. A cooldown can outlast the
+	// configured window (or a tick/restart can delay the next pass), so the
+	// lookback reaches back to the previous firing, not merely now-window.
+	lookback := now.UTC().Add(-time.Duration(windowMinutes) * time.Minute)
+	if lastFired.Valid && rule.CooldownSeconds > 0 && lastFired.Time.Before(lookback) {
+		lookback = lastFired.Time
+	}
+	if lastFired.Valid && rule.CooldownSeconds > 0 && now.Sub(lastFired.Time) < time.Duration(rule.CooldownSeconds)*time.Second {
+		return nil, nil
+	}
+
+	type candidate struct {
+		sourceID int64
+		ctx      map[string]any
+	}
+	var cands []candidate
+	switch rule.Kind {
+	case "rollback":
+		rows, qerr := d.QueryContext(ctx, `SELECT id, action, object_id, reason FROM rsi_audit_log
 WHERE action IN ('strategy.rollback','strategy.rollback.failed') AND created_at >= $1 AND id > $2 ORDER BY id ASC LIMIT 20`, lookback, maxProcessed)
-			if qerr != nil {
-				return nil, qerr
-			}
-			for rows.Next() {
-				var id int64
-				var action, obj, reason string
-				if err := rows.Scan(&id, &action, &obj, &reason); err != nil {
-					rows.Close()
-					return nil, err
-				}
-				c := map[string]any{"status": action, "reason": reason}
-				if rid, perr := strconvParseInt64(obj); perr == nil && rid > 0 {
-					c["rollback_id"] = rid
-				}
-				cands = append(cands, candidate{sourceID: id, ctx: c})
-			}
-			rows.Close()
-		case "evaluation_regressed":
-			rows, qerr := d.QueryContext(ctx, `SELECT id, candidate_id FROM rsi_shadow_evaluations
-WHERE status='completed' AND verdict='regressed' AND COALESCE(completed_at,created_at) >= $1 AND id > $2 ORDER BY id ASC LIMIT 20`, lookback, maxProcessed)
-			if qerr != nil {
-				return nil, qerr
-			}
-			for rows.Next() {
-				var id, cid int64
-				if err := rows.Scan(&id, &cid); err != nil {
-					rows.Close()
-					return nil, err
-				}
-				cands = append(cands, candidate{sourceID: id, ctx: map[string]any{"evaluation_id": id, "metric": "verdict", "reason": "shadow evaluation regressed", "status": "regressed"}})
-			}
-			rows.Close()
-		case "schedule_failed":
-			rows, qerr := d.QueryContext(ctx, `SELECT id, object_id, reason FROM rsi_audit_log WHERE action='schedule.failed' AND created_at >= $1 AND id > $2 ORDER BY id ASC LIMIT 20`, lookback, maxProcessed)
-			if qerr != nil {
-				return nil, qerr
-			}
-			for rows.Next() {
-				var id int64
-				var obj, reason string
-				if err := rows.Scan(&id, &obj, &reason); err != nil {
-					rows.Close()
-					return nil, err
-				}
-				c := map[string]any{"reason": reason, "status": "failed"}
-				if sid, perr := strconvParseInt64(obj); perr == nil && sid > 0 {
-					c["schedule_id"] = sid
-				}
-				cands = append(cands, candidate{sourceID: id, ctx: c})
-			}
-			rows.Close()
-		case "budget_exhausted":
-			rows, qerr := d.QueryContext(ctx, `SELECT id, object_id, reason FROM rsi_audit_log WHERE action='budget.exhausted' AND created_at >= $1 AND id > $2 ORDER BY id ASC LIMIT 20`, lookback, maxProcessed)
-			if qerr != nil {
-				return nil, qerr
-			}
-			for rows.Next() {
-				var id int64
-				var obj, reason string
-				if err := rows.Scan(&id, &obj, &reason); err != nil {
-					rows.Close()
-					return nil, err
-				}
-				c := map[string]any{"reason": reason, "status": "budget_exhausted"}
-				if tid, perr := strconvParseInt64(obj); perr == nil && tid > 0 {
-					c["task_id"] = tid
-				}
-				cands = append(cands, candidate{sourceID: id, ctx: c})
-			}
-			rows.Close()
-		case "task_failed":
-			rows, qerr := d.QueryContext(ctx, `SELECT id, COALESCE(name,'') FROM tasks WHERE status='failed' AND created_at >= $1 AND id > $2 ORDER BY id ASC LIMIT 20`, lookback, maxProcessed)
-			if qerr != nil {
-				return nil, qerr
-			}
-			for rows.Next() {
-				var id int64
-				var name string
-				if err := rows.Scan(&id, &name); err != nil {
-					rows.Close()
-					return nil, err
-				}
-				cands = append(cands, candidate{sourceID: id, ctx: map[string]any{"task_id": id, "status": "failed", "reason": "task failed"}})
-			}
-			rows.Close()
-		case "capability_drop":
-			metric := "findings_created"
-			maxDrop := 0.2
-			if len(rule.Config) > 0 {
-				var cfg map[string]any
-				if json.Unmarshal(rule.Config, &cfg) == nil {
-					if m, ok := cfg["metric"].(string); ok && strings.TrimSpace(m) != "" {
-						metric = strings.TrimSpace(m)
-					}
-					if v, ok := cfg["max_drop"].(float64); ok && v > 0 && v <= 1 {
-						maxDrop = v
-					}
-				}
-			}
-			srows, qerr := d.QueryContext(ctx, `SELECT id, window_end, metrics FROM rsi_capability_snapshots ORDER BY window_end DESC, id DESC LIMIT 2`)
-			if qerr != nil {
-				return nil, qerr
-			}
-			type snap struct {
-				id     int64
-				end    time.Time
-				values map[string]float64
-			}
-			var snaps []snap
-			for srows.Next() {
-				var id int64
-				var end time.Time
-				var raw []byte
-				if err := srows.Scan(&id, &end, &raw); err != nil {
-					srows.Close()
-					return nil, err
-				}
-				vals := map[string]float64{}
-				var m map[string]any
-				if json.Unmarshal(raw, &m) == nil {
-					for k, v := range m {
-						if f, ok := v.(float64); ok {
-							vals[k] = f
-						}
-					}
-				}
-				snaps = append(snaps, snap{id: id, end: end, values: vals})
-			}
-			srows.Close()
-			if err := srows.Err(); err != nil {
+		if qerr != nil {
+			return nil, qerr
+		}
+		for rows.Next() {
+			var id int64
+			var action, obj, reason string
+			if err := rows.Scan(&id, &action, &obj, &reason); err != nil {
+				rows.Close()
 				return nil, err
 			}
-			if len(snaps) == 2 {
-				latest, prev := snaps[0], snaps[1]
-				cur, okCur := latest.values[metric]
-				oldV, okOld := prev.values[metric]
-				if okCur && okOld && oldV > 0 && latest.id > maxProcessed && !latest.end.Before(lookback) {
-					drop := (oldV - cur) / oldV
-					if drop >= maxDrop {
-						cands = append(cands, candidate{
-							sourceID: latest.id,
-							ctx: map[string]any{
-								"metric": metric, "value": cur, "threshold": maxDrop, "status": "capability_drop",
-								"reason": fmt.Sprintf("capability metric %s dropped from %.4g to %.4g", metric, oldV, cur),
-							},
-						})
+			c := map[string]any{"status": action, "reason": reason}
+			if rid, perr := strconvParseInt64(obj); perr == nil && rid > 0 {
+				c["rollback_id"] = rid
+			}
+			cands = append(cands, candidate{sourceID: id, ctx: c})
+		}
+		rows.Close()
+	case "evaluation_regressed":
+		// Completion-order watermark: an older-created evaluation may complete
+		// after a newer one. Track completion time in microseconds (same shape
+		// as task_failed) instead of the creation/row id.
+		rows, qerr := d.QueryContext(ctx, `SELECT id, candidate_id, metrics,
+  (EXTRACT(EPOCH FROM COALESCE(completed_at,created_at)) * 1000000)::bigint
+FROM rsi_shadow_evaluations
+WHERE status='completed' AND verdict='regressed'
+  AND COALESCE(completed_at,created_at) >= $1
+  AND (EXTRACT(EPOCH FROM COALESCE(completed_at,created_at)) * 1000000)::bigint > $2
+ORDER BY COALESCE(completed_at,created_at) ASC, id ASC LIMIT 20`, lookback, maxProcessed)
+		if qerr != nil {
+			return nil, qerr
+		}
+		for rows.Next() {
+			var id, cid int64
+			var metricsRaw []byte
+			var sourceID int64
+			if err := rows.Scan(&id, &cid, &metricsRaw, &sourceID); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			if !evaluationRegressedQualifies(cfg, metricsRaw) {
+				continue
+			}
+			cands = append(cands, candidate{sourceID: sourceID, ctx: map[string]any{"evaluation_id": id, "metric": "verdict", "reason": "shadow evaluation regressed", "status": "regressed"}})
+		}
+		rows.Close()
+	case "schedule_failed":
+		rows, qerr := d.QueryContext(ctx, `SELECT id, object_id, reason FROM rsi_audit_log WHERE action='schedule.failed' AND created_at >= $1 AND id > $2 ORDER BY id ASC LIMIT 20`, lookback, maxProcessed)
+		if qerr != nil {
+			return nil, qerr
+		}
+		for rows.Next() {
+			var id int64
+			var obj, reason string
+			if err := rows.Scan(&id, &obj, &reason); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			c := map[string]any{"reason": reason, "status": "failed"}
+			if sid, perr := strconvParseInt64(obj); perr == nil && sid > 0 {
+				c["schedule_id"] = sid
+			}
+			cands = append(cands, candidate{sourceID: id, ctx: c})
+		}
+		rows.Close()
+	case "budget_exhausted":
+		rows, qerr := d.QueryContext(ctx, `SELECT id, object_id, reason FROM rsi_audit_log WHERE action='budget.exhausted' AND created_at >= $1 AND id > $2 ORDER BY id ASC LIMIT 20`, lookback, maxProcessed)
+		if qerr != nil {
+			return nil, qerr
+		}
+		for rows.Next() {
+			var id int64
+			var obj, reason string
+			if err := rows.Scan(&id, &obj, &reason); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			c := map[string]any{"reason": reason, "status": "budget_exhausted"}
+			if tid, perr := strconvParseInt64(obj); perr == nil && tid > 0 {
+				c["task_id"] = tid
+			}
+			cands = append(cands, candidate{sourceID: id, ctx: c})
+		}
+		rows.Close()
+	case "task_failed":
+		// A failure is new when its completion/failure time is inside the
+		// window, not when the task was created: long-running tasks often
+		// fail much later. Use the completion time in microseconds as the
+		// watermark so a lower-id task failing after a higher-id task is
+		// not skipped either.
+		rows, qerr := d.QueryContext(ctx, `
+SELECT id, COALESCE(name,''), (EXTRACT(EPOCH FROM COALESCE(completed_at, updated_at)) * 1000000)::bigint
+FROM tasks
+WHERE status='failed'
+  AND COALESCE(completed_at, updated_at) >= $1
+  AND (EXTRACT(EPOCH FROM COALESCE(completed_at, updated_at)) * 1000000)::bigint > $2
+ORDER BY COALESCE(completed_at, updated_at) ASC, id ASC LIMIT 20`, lookback, maxProcessed)
+		if qerr != nil {
+			return nil, qerr
+		}
+		for rows.Next() {
+			var id int64
+			var name string
+			var sourceID int64
+			if err := rows.Scan(&id, &name, &sourceID); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			cands = append(cands, candidate{sourceID: sourceID, ctx: map[string]any{"task_id": id, "status": "failed", "reason": "task failed"}})
+		}
+		rows.Close()
+	case "capability_drop":
+		srows, qerr := d.QueryContext(ctx, `SELECT id, window_end, metrics FROM rsi_capability_snapshots ORDER BY window_end DESC, id DESC LIMIT 2`)
+		if qerr != nil {
+			return nil, qerr
+		}
+		type snap struct {
+			id     int64
+			end    time.Time
+			values map[string]float64
+		}
+		var snaps []snap
+		for srows.Next() {
+			var id int64
+			var end time.Time
+			var raw []byte
+			if err := srows.Scan(&id, &end, &raw); err != nil {
+				srows.Close()
+				return nil, err
+			}
+			vals := map[string]float64{}
+			var m map[string]any
+			if json.Unmarshal(raw, &m) == nil {
+				for k, v := range m {
+					if f, ok := v.(float64); ok {
+						vals[k] = f
 					}
 				}
 			}
-		default:
-			continue
+			snaps = append(snaps, snap{id: id, end: end, values: vals})
 		}
-		if len(cands) == 0 {
-			continue
+		srows.Close()
+		if err := srows.Err(); err != nil {
+			return nil, err
 		}
-		// Coalesce every new source for this rule/kind into one burst event.
-		merged := map[string]any{}
-		for k, v := range cands[0].ctx {
-			merged[k] = v
-		}
-		maxID := cands[0].sourceID
-		for _, c := range cands[1:] {
-			if c.sourceID > maxID {
-				maxID = c.sourceID
+		if len(snaps) == 2 {
+			latest, prev := snaps[0], snaps[1]
+			cur, okCur := latest.values[cfg.metric]
+			oldV, okOld := prev.values[cfg.metric]
+			if okCur && okOld && oldV > 0 && latest.id > maxProcessed && !latest.end.Before(lookback) {
+				drop := (oldV - cur) / oldV
+				if drop >= cfg.maxDrop {
+					cands = append(cands, candidate{
+						sourceID: latest.id,
+						ctx: map[string]any{
+							"metric": cfg.metric, "value": cur, "threshold": cfg.maxDrop, "status": "capability_drop",
+							"reason": fmt.Sprintf("capability metric %s dropped from %.4g to %.4g", cfg.metric, oldV, cur),
+						},
+					})
+				}
 			}
 		}
-		merged["count"] = len(cands)
-		merged["source_id"] = maxID
-		dedupe := fmt.Sprintf("%s:burst:%d", rule.Kind, maxID)
-		ev, suppressed, ferr := d.FireAlertEvent(ctx, rule.ID, dedupe, merged, now, actor)
-		if ferr != nil {
-			if errors.Is(ferr, ErrAlertDisabled) || errors.Is(ferr, ErrAlertInvalid) {
-				continue
-			}
-			return nil, ferr
+	default:
+		return nil, nil
+	}
+	// Non-capability/non-evaluation kinds: threshold is the minimum number of
+	// matching sources in the burst (default 1 = unchanged).
+	if rule.Kind != "capability_drop" && rule.Kind != "evaluation_regressed" && cfg.hasThreshold {
+		minCount := int(math.Ceil(cfg.threshold))
+		if minCount < 1 {
+			minCount = 1
 		}
-		if !suppressed {
-			fired = append(fired, ev)
+		if minCount > 1 && len(cands) < minCount {
+			return nil, nil
 		}
 	}
-	return fired, nil
+	if len(cands) == 0 {
+		return nil, nil
+	}
+	// Coalesce every new source for this rule/kind into one burst event.
+	merged := map[string]any{}
+	for k, v := range cands[0].ctx {
+		merged[k] = v
+	}
+	maxID := cands[0].sourceID
+	for _, c := range cands[1:] {
+		if c.sourceID > maxID {
+			maxID = c.sourceID
+		}
+	}
+	merged["count"] = len(cands)
+	merged["source_id"] = maxID
+	if cfg.hasMetric && rule.Kind != "capability_drop" {
+		if _, exists := merged["metric"]; !exists {
+			merged["metric"] = cfg.metric
+		}
+	}
+	if cfg.reason != "" {
+		base, _ := merged["reason"].(string)
+		if strings.TrimSpace(base) == "" {
+			merged["reason"] = cfg.reason
+		} else {
+			merged["reason"] = strings.TrimSpace(base) + " — " + cfg.reason
+		}
+	}
+	dedupe := fmt.Sprintf("%s:burst:%d", rule.Kind, maxID)
+	ev, suppressed, ferr := d.FireAlertEvent(ctx, rule.ID, dedupe, merged, now, actor)
+	if ferr != nil {
+		if errors.Is(ferr, ErrAlertDisabled) || errors.Is(ferr, ErrAlertInvalid) {
+			return nil, nil
+		}
+		return nil, ferr
+	}
+	if !suppressed {
+		return []RSIAlertEvent{ev}, nil
+	}
+	return nil, nil
 }
 
 func strconvParseInt64(s string) (int64, error) {
@@ -1599,7 +2221,9 @@ func (d *DB) ListEnabledAlertRules(ctx context.Context) ([]RSIAlertRule, error) 
 
 // ListPendingAlertEvents returns alert events awaiting channel delivery, oldest
 // first (T116). A retry resets notification_status to pending; the delivery worker
-// claims at most limit events per tick.
+// claims at most limit events per tick. Only rows at or below the 10-attempt cap
+// are returned because MarkAlertDelivery can only finalize those; a pending row
+// above the cap must never be picked up and re-delivered on every tick.
 func (d *DB) ListPendingAlertEvents(ctx context.Context, limit int) ([]RSIAlertEvent, error) {
 	if d == nil {
 		return nil, fmt.Errorf("no database")
@@ -1607,7 +2231,7 @@ func (d *DB) ListPendingAlertEvents(ctx context.Context, limit int) ([]RSIAlertE
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
-	rows, err := d.QueryContext(ctx, `SELECT `+alertEventCols+` FROM rsi_alert_events WHERE notification_status='pending' ORDER BY id ASC LIMIT $1`, limit)
+	rows, err := d.QueryContext(ctx, `SELECT `+alertEventCols+` FROM rsi_alert_events WHERE notification_status='pending' AND delivery_attempts <= 10 ORDER BY id ASC LIMIT $1`, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1621,4 +2245,82 @@ func (d *DB) ListPendingAlertEvents(ctx context.Context, limit int) ([]RSIAlertE
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// alertDeliveryClaimLockBase namespaces per-event delivery-claim advisory locks
+// away from the task reservation locks (which use small positive task ids).
+const alertDeliveryClaimLockBase int64 = 0x5253490000000000
+
+// AlertDeliveryClaim is one in-flight delivery claim over a pending alert
+// event. While the claim is held, other server processes calling
+// ClaimPendingAlertEvent for the same event get nil (not claimed) and skip it
+// this tick. Release must be called (defer) when delivery finishes; closing the
+// pinned connection also releases the session-level advisory lock.
+type AlertDeliveryClaim struct {
+	Event RSIAlertEvent
+	conn  *sql.Conn
+	key   int64
+}
+
+// ClaimPendingAlertEvent atomically claims one pending event for delivery using
+// a session-level PostgreSQL advisory lock held on a dedicated connection. It
+// re-checks pending status/attempt cap after acquiring the lock so an event
+// already finalized, retried, or resolved is not delivered twice. A nil claim
+// with nil error means another process holds the claim (or the event is no
+// longer pending): the caller should skip it this tick.
+func (d *DB) ClaimPendingAlertEvent(ctx context.Context, eventID int64) (*AlertDeliveryClaim, error) {
+	if d == nil {
+		return nil, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if eventID <= 0 {
+		return nil, nil
+	}
+	conn, err := d.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	key := alertDeliveryClaimLockBase + eventID
+	var locked bool
+	if err := conn.QueryRowContext(ctx, `SELECT pg_try_advisory_lock($1)`, key).Scan(&locked); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if !locked {
+		// Another process owns the claim for this event.
+		_ = conn.Close()
+		return nil, nil
+	}
+	releaseConn := func() {
+		if _, err := conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, key); err != nil {
+			logDiscarded(fmt.Sprintf("release alert delivery claim %d", eventID), err)
+		}
+		_ = conn.Close()
+	}
+	ev, err := scanAlertEvent(conn.QueryRowContext(ctx, `SELECT `+alertEventCols+` FROM rsi_alert_events WHERE id=$1 AND notification_status='pending' AND delivery_attempts <= 10`, eventID))
+	if errors.Is(err, sql.ErrNoRows) {
+		releaseConn()
+		return nil, nil
+	}
+	if err != nil {
+		releaseConn()
+		return nil, err
+	}
+	return &AlertDeliveryClaim{Event: ev, conn: conn, key: key}, nil
+}
+
+// Release unlocks and returns the pinned claim connection. It is safe to call
+// more than once and uses a fresh context so shutdown/cancellation cannot leak
+// the advisory lock into the connection pool.
+func (c *AlertDeliveryClaim) Release(ctx context.Context) {
+	if c == nil || c.conn == nil {
+		return
+	}
+	if _, err := c.conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, c.key); err != nil {
+		logDiscarded(fmt.Sprintf("release alert delivery claim for event %d", c.Event.ID), err)
+	}
+	_ = c.conn.Close()
+	c.conn = nil
 }

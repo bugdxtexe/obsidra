@@ -65,9 +65,9 @@ func TestCriticCounterevidenceAndContradictionTriggers(t *testing.T) {
 	}
 	// Once a review at the current evidence version exists, it is not selected again.
 	if _, created, err := d.RecordCriticReview(ctx, CriticReviewInput{
-		FindingID: fid, Trigger: CriticTriggerCounterevidence, EvidenceVersion: 0, Verdict: CriticVerdictBlocked,
-		PreviousStatus: FindingConfirmed, NewStatus: FindingConfirmed, Evidence: map[string]any{"reason": "no provider"},
-		Reason: "no provider", Actor: "critic", Mode: "shadow",
+		FindingID: fid, Trigger: CriticTriggerCounterevidence, EvidenceVersion: 0, Verdict: CriticVerdictUpheld,
+		PreviousStatus: FindingConfirmed, NewStatus: FindingConfirmed, Evidence: map[string]any{"reason": "counterevidence reviewed"},
+		Reason: "records still support the finding", Actor: "critic", Mode: "on",
 	}); err != nil || !created {
 		t.Fatalf("record counterevidence review created=%v err=%v", created, err)
 	}

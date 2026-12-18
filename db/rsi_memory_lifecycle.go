@@ -197,6 +197,69 @@ func (d *DB) ListKBEntries(ctx context.Context, status string, limit int, before
 	return out, hasMore, nil
 }
 
+// ListKBEntriesFiltered is ListKBEntries with the operator q filter evaluated in
+// SQL before LIMIT (F-L11): matching on title/description/tags, newest first,
+// keyset cursor id < beforeID, hasMore from a limit+1 fetch. Filtering after the
+// page slice previously returned empty/short pages whenever matches were older.
+func (d *DB) ListKBEntriesFiltered(ctx context.Context, status string, limit int, beforeID int64, q string) ([]KBEntry, bool, error) {
+	if d == nil {
+		return nil, false, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	status = strings.ToLower(strings.TrimSpace(status))
+	switch status {
+	case "", "active", "retired":
+	default:
+		return nil, false, fmt.Errorf("%w: unknown status %q", ErrKBEntryLifecycle, status)
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	where := []string{"1=1"}
+	args := []any{}
+	if status != "" {
+		args = append(args, status)
+		where = append(where, fmt.Sprintf("status=$%d", len(args)))
+	}
+	if beforeID > 0 {
+		args = append(args, beforeID)
+		where = append(where, fmt.Sprintf("id < $%d", len(args)))
+	}
+	if ql := strings.ToLower(strings.TrimSpace(q)); ql != "" {
+		args = append(args, ql)
+		// strpos is literal substring matching (no LIKE wildcard interpretation),
+		// matching the operator endpoint's previous case-insensitive semantics.
+		where = append(where, fmt.Sprintf("strpos(lower(title || ' ' || description || ' ' || COALESCE(tags::text,'')), $%d) > 0", len(args)))
+	}
+	args = append(args, limit+1)
+	rows, err := d.QueryContext(ctx, fmt.Sprintf(`SELECT `+kbEntryCols+` FROM kb_entries WHERE %s ORDER BY id DESC LIMIT $%d`, strings.Join(where, " AND "), len(args)), args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	out := []KBEntry{}
+	for rows.Next() {
+		e, err := scanKBEntry(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, nil
+}
+
 func retireKBEntryTx(ctx context.Context, tx *sql.Tx, id int64, actor, reason string) (bool, error) {
 	res, err := tx.ExecContext(ctx, `UPDATE kb_entries SET status='retired', retired_at=now(), retired_by=$2, retirement_reason=$3, updated_at=now()
 WHERE id=$1 AND status='active'`, id, actor, reason)
@@ -529,9 +592,22 @@ func (d *DB) RollbackLegislationProposal(ctx context.Context, id int64, actor, r
 	return updated, nil
 }
 
+// LegislationApplyOptions carries caller attribution for the KB entry an
+// apply creates. The zero value keeps the database-level defaults: task_id 0
+// and source "legislation:<proposal id>".
+type LegislationApplyOptions struct {
+	TaskID int64
+	Source string
+}
+
 // ApplyLegislationProposal creates the KB entry for a pending proposal and
-// marks it applied (actor/expiry/audit) in one transaction.
-func (d *DB) ApplyLegislationProposal(ctx context.Context, id int64, actor string, expiresAt *time.Time) (LegislationProposal, error) {
+// marks it applied (actor/expiry/audit) in one transaction. The proposal row is
+// locked and rechecked for pending status AND expiry under that lock before any
+// KB insert, so a concurrent dismissal/expiry between a caller's lookup/sweep
+// and this call cannot leave an orphan active KB entry that rollback cannot
+// reach. Optional opts attribute the KB entry (and apply audit) to a task and
+// source; when Source is empty the legacy "legislation:<id>" source is used.
+func (d *DB) ApplyLegislationProposal(ctx context.Context, id int64, actor string, expiresAt *time.Time, opts ...LegislationApplyOptions) (LegislationProposal, error) {
 	if d == nil {
 		return LegislationProposal{}, fmt.Errorf("no database")
 	}
@@ -539,8 +615,13 @@ func (d *DB) ApplyLegislationProposal(ctx context.Context, id int64, actor strin
 		ctx = context.Background()
 	}
 	actor = defaultActor(actor)
-	if _, err := d.ExpireLegislationProposals(ctx); err != nil {
-		return LegislationProposal{}, err
+	var opt LegislationApplyOptions
+	if len(opts) > 0 {
+		opt = opts[0]
+	}
+	source := strings.TrimSpace(opt.Source)
+	if source == "" {
+		source = fmt.Sprintf("legislation:%d", id)
 	}
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
@@ -555,7 +636,29 @@ func (d *DB) ApplyLegislationProposal(ctx context.Context, id int64, actor strin
 		return LegislationProposal{}, err
 	}
 	if p.Status != legislationStatusPending {
-		return LegislationProposal{}, fmt.Errorf("%w: proposal %d is %s, not pending", ErrLegislationLifecycle, id, p.Status)
+		return LegislationProposal{}, fmt.Errorf("%w: proposal %d is already %s (not pending); refusing to apply again", ErrLegislationLifecycle, id, p.Status)
+	}
+	// Recheck expiry under the row lock. The lazy sweep runs in its own
+	// transaction, so a proposal can become due between a caller's lookup/sweep
+	// and this lock; an expired draft must never gain a KB entry.
+	var expired bool
+	if err := tx.QueryRowContext(ctx, `SELECT expires_at IS NOT NULL AND expires_at <= clock_timestamp() FROM legislation_proposals WHERE id=$1`, id).Scan(&expired); err != nil {
+		return LegislationProposal{}, err
+	}
+	if expired {
+		if _, err := tx.ExecContext(ctx, `UPDATE legislation_proposals SET status='expired', updated_at=now() WHERE id=$1`, id); err != nil {
+			return LegislationProposal{}, err
+		}
+		if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
+			Actor: "legislation-expiry", Action: "legislation.expire", ObjectKind: "legislation_proposal", ObjectID: fmt.Sprintf("%d", id),
+			Before: map[string]any{"status": legislationStatusPending}, After: map[string]any{"status": legislationStatusExpired, "applied_kb_id": int64(0)},
+		}); err != nil {
+			return LegislationProposal{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return LegislationProposal{}, err
+		}
+		return LegislationProposal{}, fmt.Errorf("%w: proposal %d is already expired (not pending); refusing to apply", ErrLegislationLifecycle, id)
 	}
 	if err := validateLegislationProposal(p); err != nil {
 		return LegislationProposal{}, err
@@ -570,21 +673,21 @@ func (d *DB) ApplyLegislationProposal(ctx context.Context, id int64, actor strin
 	}
 	var kbID int64
 	err = tx.QueryRowContext(ctx, `INSERT INTO kb_entries(title,description,detail,commands,tags,source,task_id)
-VALUES($1,$2,$3,$4::jsonb,$5::jsonb,$6,0) ON CONFLICT(title) DO NOTHING RETURNING id`,
-		strings.TrimSpace(p.Title), p.Description, p.Detail, string(commands), string(tags), fmt.Sprintf("legislation:%d", id)).Scan(&kbID)
+VALUES($1,$2,$3,$4::jsonb,$5::jsonb,$6,$7) ON CONFLICT(title) DO NOTHING RETURNING id`,
+		strings.TrimSpace(p.Title), p.Description, p.Detail, string(commands), string(tags), source, opt.TaskID).Scan(&kbID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return LegislationProposal{}, fmt.Errorf("legislation: a KB entry titled %q already exists", strings.TrimSpace(p.Title))
 	}
 	if err != nil {
 		return LegislationProposal{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE legislation_proposals SET status='applied', applied_kb_id=$2, applied_at=now(), applied_by=$3, expires_at=COALESCE($4, expires_at), updated_at=now() WHERE id=$1`,
+	if _, err := tx.ExecContext(ctx, `UPDATE legislation_proposals SET status='applied', applied_kb_id=$2, applied_at=now(), applied_by=$3, expires_at=COALESCE($4, expires_at), updated_at=now() WHERE id=$1 AND status='pending'`,
 		id, kbID, actor, expiresAt); err != nil {
 		return LegislationProposal{}, err
 	}
 	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
 		Actor: actor, Action: "legislation.apply", ObjectKind: "legislation_proposal", ObjectID: fmt.Sprintf("%d", id),
-		After: map[string]any{"status": legislationStatusApplied, "applied_kb_id": kbID},
+		After: map[string]any{"status": legislationStatusApplied, "applied_kb_id": kbID, "task_id": opt.TaskID, "source": source},
 	}); err != nil {
 		return LegislationProposal{}, err
 	}
@@ -633,8 +736,16 @@ type TargetLearningFilter struct {
 
 // ListTargetLearnings lists target learnings across scopes for operator views.
 func (d *DB) ListTargetLearnings(ctx context.Context, f TargetLearningFilter, limit int) ([]TargetLearning, error) {
+	out, _, err := d.ListTargetLearningsPage(ctx, f, limit, 0)
+	return out, err
+}
+
+// ListTargetLearningsPage is the operator pagination form: newest first with a
+// keyset cursor applied in SQL (id < beforeID) and hasMore from a limit+1 fetch
+// (F-L11). ListTargetLearnings keeps its existing call signature and ordering.
+func (d *DB) ListTargetLearningsPage(ctx context.Context, f TargetLearningFilter, limit int, beforeID int64) ([]TargetLearning, bool, error) {
 	if d == nil {
-		return nil, fmt.Errorf("no database")
+		return nil, false, fmt.Errorf("no database")
 	}
 	if ctx == nil {
 		ctx = context.Background()
@@ -659,34 +770,44 @@ func (d *DB) ListTargetLearnings(ctx context.Context, f TargetLearningFilter, li
 	}
 	if s := strings.TrimSpace(f.ScopeKind); s != "" {
 		if s != LearningScopeTask && s != LearningScopeCompany && s != LearningScopeProgram {
-			return nil, fmt.Errorf("%w: unknown scope_kind %q", ErrTargetLearningLifecycle, s)
+			return nil, false, fmt.Errorf("%w: unknown scope_kind %q", ErrTargetLearningLifecycle, s)
 		}
 		add("scope_kind=$%d", s)
 	}
 	if s := strings.TrimSpace(f.Status); s != "" {
 		if s != "active" && s != "expired" {
-			return nil, fmt.Errorf("%w: unknown status %q", ErrTargetLearningLifecycle, s)
+			return nil, false, fmt.Errorf("%w: unknown status %q", ErrTargetLearningLifecycle, s)
 		}
 		add("status=$%d", s)
 	}
 	if h := strings.ToLower(strings.TrimSpace(f.Host)); h != "" {
 		add("host=$%d", h)
 	}
-	args = append(args, limit)
+	if beforeID > 0 {
+		add("id < $%d", beforeID)
+	}
+	args = append(args, limit+1)
 	rows, err := d.QueryContext(ctx, fmt.Sprintf(`SELECT `+targetLearningCols+` FROM target_learnings WHERE %s ORDER BY id DESC LIMIT $%d`, strings.Join(where, " AND "), len(args)), args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	out := []TargetLearning{}
 	for rows.Next() {
 		l, err := scanTargetLearning(rows)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		out = append(out, l)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, nil
 }
 
 // SetTargetLearningScope narrows/assigns a learning's scope with audit. Task

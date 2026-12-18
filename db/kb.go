@@ -251,7 +251,10 @@ func (d *DB) SearchKBEntriesOpts(ctx context.Context, query, tag string, limit i
 	if limit > 20 {
 		limit = 20
 	}
-	rows, err := d.QueryContext(ctx, `SELECT `+kbEntryCols+` FROM kb_entries ORDER BY id LIMIT $1`, kbSearchLoadLimit)
+	// F-L14: load the NEWEST bounded window (id DESC). Agent-written kb_add rows
+	// are monotonically newer; ascending order made every entry past the oldest
+	// kbSearchLoadLimit rows permanently invisible to search and usage feedback.
+	rows, err := d.QueryContext(ctx, `SELECT `+kbEntryCols+` FROM kb_entries ORDER BY id DESC LIMIT $1`, kbSearchLoadLimit)
 	if err != nil {
 		return nil, err
 	}

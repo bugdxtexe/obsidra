@@ -51,8 +51,8 @@ Thumbs.db
 # Event logs produced by scheduler runs/simulations (test artifacts, do not commit)
 *-events.csv
 
-# Bench Dockerfiles (local artifacts, do not commit)
-/Dockerfile.bench
+# Local experimental bench image variant (the supported bench image is tracked
+# at /Dockerfile.bench)
 /Dockerfile.bench.v2
 # local agent-workflow session state (never part of the project)
 .superpowers/

@@ -16,9 +16,7 @@ func TestT101AutomaticColdBindingInvalidationOnEvidenceChange(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.ExecContext(ctx, `INSERT INTO finding_cold_reviews(finding_id,role,verdict,summary) VALUES($1,'cold_triager','accepted','cold review')`, fid); err != nil {
-		t.Fatal(err)
-	}
+	seedAuditColdReviews(t, d, fid)
 	b, err := d.RecordColdAcceptanceBinding(ctx, fid, "operator", "bind")
 	if err != nil || !b.Valid {
 		t.Fatalf("bind = %+v err=%v", b, err)
@@ -67,6 +65,7 @@ func TestT101AutomaticColdBindingInvalidationOnEvidenceChange(t *testing.T) {
 	if _, err := d.ExecContext(ctx, `UPDATE findings SET report='## proof report' WHERE id=$1`, fid); err != nil {
 		t.Fatal(err)
 	}
+	seedAuditColdReviews(t, d, fid)
 	if b2, err := d.RecordColdAcceptanceBinding(ctx, fid, "operator", "rebind for status test"); err != nil || !b2.Valid {
 		t.Fatalf("rebind = %+v err=%v", b2, err)
 	}
@@ -82,6 +81,7 @@ func TestT101AutomaticColdBindingInvalidationOnEvidenceChange(t *testing.T) {
 		t.Fatalf("status invalidation event count = %d, want 2", events)
 	}
 	// Packet-affecting field edit (severity) invalidates too.
+	seedAuditColdReviews(t, d, fid)
 	if b3, err := d.RecordColdAcceptanceBinding(ctx, fid, "operator", "rebind for severity test"); err != nil || !b3.Valid {
 		t.Fatalf("rebind severity = %+v err=%v", b3, err)
 	}
@@ -97,6 +97,7 @@ func TestT101AutomaticColdBindingInvalidationOnEvidenceChange(t *testing.T) {
 		t.Fatalf("severity invalidation event count = %d, want 3", events)
 	}
 	// Critic downgrade clears a binding (severity and status both change).
+	seedAuditColdReviews(t, d, fid)
 	if b4, err := d.RecordColdAcceptanceBinding(ctx, fid, "operator", "rebind for critic test"); err != nil || !b4.Valid {
 		t.Fatalf("rebind critic = %+v err=%v", b4, err)
 	}
@@ -122,9 +123,7 @@ func TestT101AutomaticColdBindingInvalidationOnEvidenceChange(t *testing.T) {
 	if _, err := d.SetFindingStatus(fid2, FindingConfirmed); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.ExecContext(ctx, `INSERT INTO finding_cold_reviews(finding_id,role,verdict,summary) VALUES($1,'cold_triager','accepted','cold review')`, fid2); err != nil {
-		t.Fatal(err)
-	}
+	seedAuditColdReviews(t, d, fid2)
 	if b5, err := d.RecordColdAcceptanceBinding(ctx, fid2, "operator", "bind for regrade"); err != nil || !b5.Valid {
 		t.Fatalf("rebind regrade = %+v err=%v", b5, err)
 	}

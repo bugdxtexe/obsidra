@@ -203,9 +203,9 @@ func rsiServerFixture(t *testing.T, s *Server, pg *db.DB, prefix, target, root s
 	runKey := prefix + "-run"
 	run, err := pg.RecordBenchmarkRun(ctx, db.BenchmarkRunInput{
 		RunKey: runKey, Target: target, SubjectKind: db.BenchmarkSubjectCandidate, CandidateID: &cid,
-		SubjectVersion: "v1", SubjectSHA256: digest, Evaluator: "fixture-runner/1",
+		SubjectVersion: "v1", SubjectSHA256: digest, Evaluator: db.ShadowEvaluatorBenchReportImport,
 		SuiteKey: "rsi-fixture-suite", SuiteVersion: "2026-12-16.1", FixtureVersion: "fixture-2026-12-16.1",
-		Metrics: jsonRaw(`{"vulnerability_recall":0.75,"samples":{"cases":6}}`), ResultSummary: "fixture",
+		Metrics: jsonRaw(recallJSON(t, recallBenchmarkMetricsValid())), ResultSummary: "fixture",
 		Verdict: db.BenchmarkVerdictImproved, Status: db.BenchmarkStatusCompleted,
 		ArtifactRef: "fixtures/" + prefix + "-run.json", ArtifactSHA256: hex.EncodeToString(sum[:]), CreatedBy: "operator",
 	})
@@ -249,7 +249,18 @@ func TestRSIEvaluationPromotionAndRollbackHandlersWithDB(t *testing.T) {
 		}
 	}
 
-	// Create + run a synchronous fixture evaluation.
+	cand, err := pg.GetStrategyCandidate(ctx, cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidateDigest, err := db.StrategyArtifactDigest(cand.Patch)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create + run a synchronous fixture evaluation. It is recorded as a
+	// completed mechanics smoke result, but R-02's gate refuses it as strategy
+	// evidence because its transcript is independent of the candidate patch.
 	rec := call(s.rsiEvaluationCreate, http.MethodPost, "/api/rsi/candidates/"+fmt.Sprint(cid)+"/evaluations", `{"async":false}`, map[string]string{"id": fmt.Sprint(cid)})
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("create evaluation = %d body=%s", rec.Code, rec.Body.String())
@@ -265,6 +276,10 @@ func TestRSIEvaluationPromotionAndRollbackHandlersWithDB(t *testing.T) {
 	if !strings.Contains(string(evResp.Evaluation.Reproducibility), "suite_manifest_sha256") {
 		t.Fatalf("reproducibility missing manifest hash: %s", evResp.Evaluation.Reproducibility)
 	}
+	if !strings.Contains(string(evResp.Evaluation.Reproducibility), "synthetic_fixture_smoke") ||
+		!strings.Contains(string(evResp.Evaluation.Reproducibility), `"strategy_evidence_registered":false`) {
+		t.Fatalf("fixture reproducibility does not label synthetic smoke status: %s", evResp.Evaluation.Reproducibility)
+	}
 	// Evaluation list/get.
 	rec = call(s.rsiEvaluationList, http.MethodGet, "/api/rsi/evaluations?candidate_id="+fmt.Sprint(cid), "", nil)
 	if rec.Code != http.StatusOK {
@@ -275,10 +290,53 @@ func TestRSIEvaluationPromotionAndRollbackHandlersWithDB(t *testing.T) {
 		t.Fatalf("get evaluation = %d", rec.Code)
 	}
 
-	// Promotion without evaluation_id uses the latest completed evaluation and
-	// records version/activation/target provenance.
+	// Neither the default latest-completed selection nor an explicit id may
+	// promote a candidate from fixture-runner smoke metrics, even with a note.
 	rec = call(s.rsiCandidateTransition, http.MethodPost, "/api/rsi/candidates/"+fmt.Sprint(cid)+"/transition",
-		`{"to":"promoted","decided_by":"operator","note":"promote fixture"}`, map[string]string{"id": fmt.Sprint(cid)})
+		`{"to":"promoted","decided_by":"operator","note":"override synthetic smoke"}`, map[string]string{"id": fmt.Sprint(cid)})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "fixture-runner/1") {
+		t.Fatalf("fixture promotion without id = %d body=%s, want 400 naming fixture-runner/1", rec.Code, rec.Body.String())
+	}
+	rec = call(s.rsiCandidateTransition, http.MethodPost, "/api/rsi/candidates/"+fmt.Sprint(cid)+"/transition",
+		`{"to":"promoted","decided_by":"operator","note":"override synthetic smoke","evaluation_id":`+fmt.Sprint(evalID)+`}`,
+		map[string]string{"id": fmt.Sprint(cid)})
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "fixture-runner/1") && !strings.Contains(rec.Body.String(), "candidate-bound") {
+		t.Fatalf("explicit fixture promotion = %d body=%s, want candidate-bound-evaluator refusal", rec.Code, rec.Body.String())
+	}
+	if candShadow, err := pg.GetStrategyCandidate(ctx, cid); err != nil || candShadow.Status != db.CandidateStatusShadow {
+		t.Fatalf("candidate after refused synthetic promotions = %+v err=%v, want shadow", candShadow, err)
+	}
+	if active, err := pg.ResolveActiveStrategy(ctx, target); err != nil || active != nil {
+		t.Fatalf("active after refused synthetic promotions = %+v err=%v, want builtin nil", active, err)
+	}
+
+	// A subject-digest-bound imported report is currently registered strategy
+	// evidence. Promotion uses its evaluation id and records the expected
+	// version/activation/target provenance.
+	goodMetrics := recallJSON(t, recallImprovedMetrics())
+	if err := os.WriteFile(filepath.Join(root, "bound-promotion.json"), []byte(rsiImportReportJSON(candidateDigest, "improved", goodMetrics)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec = call(s.rsiEvaluationCreate, http.MethodPost, "/api/rsi/candidates/"+fmt.Sprint(cid)+"/evaluations",
+		`{"evaluator":"bench-report-import/1","report_ref":"bound-promotion.json","suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","async":false}`,
+		map[string]string{"id": fmt.Sprint(cid)})
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("bound import evaluation = %d body=%s", rec.Code, rec.Body.String())
+	}
+	var importResp struct {
+		Evaluation db.ShadowEvaluation `json:"evaluation"`
+	}
+	decode(rec, &importResp)
+	if importResp.Evaluation.Status != db.ShadowEvalCompleted || importResp.Evaluation.Verdict != db.BenchmarkVerdictImproved {
+		t.Fatalf("bound import evaluation = %+v", importResp.Evaluation)
+	}
+	boundEvalID := importResp.Evaluation.ID
+	if !strings.Contains(string(importResp.Evaluation.Reproducibility), `"strategy_evidence_registered":true`) {
+		t.Fatalf("bound report reproducibility missing registered evidence marker: %s", importResp.Evaluation.Reproducibility)
+	}
+	rec = call(s.rsiCandidateTransition, http.MethodPost, "/api/rsi/candidates/"+fmt.Sprint(cid)+"/transition",
+		`{"to":"promoted","decided_by":"operator","note":"promote bound report","evaluation_id":`+fmt.Sprint(boundEvalID)+`}`,
+		map[string]string{"id": fmt.Sprint(cid)})
 	if rec.Code != http.StatusOK {
 		t.Fatalf("promote transition = %d body=%s", rec.Code, rec.Body.String())
 	}
@@ -289,6 +347,9 @@ func TestRSIEvaluationPromotionAndRollbackHandlersWithDB(t *testing.T) {
 	decode(rec, &promoted)
 	if promoted.Status != db.CandidateStatusPromoted || promoted.Activation == nil || promoted.Activation.Action != db.StrategyActionPromote || promoted.Activation.VersionID == nil {
 		t.Fatalf("promoted response = %+v", promoted)
+	}
+	if promoted.Activation.EvaluationID == nil || *promoted.Activation.EvaluationID != boundEvalID {
+		t.Fatalf("promotion evaluation provenance = %+v, want candidate-bound evaluation #%d", promoted.Activation.EvaluationID, boundEvalID)
 	}
 	versionID := *promoted.Activation.VersionID
 
@@ -346,7 +407,7 @@ func TestRSIEvaluationPromotionAndRollbackHandlersWithDB(t *testing.T) {
 }
 
 func rsiImportReportJSON(subjectSHA, verdict, metricsJSON string) string {
-	return fmt.Sprintf(`{"suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","evaluator":"bench-report-import/1","subject_kind":"candidate","subject_version":"cand-v1","subject_sha256":%q,"verdict":%q,"metrics":%s}`,
+	return fmt.Sprintf(`{"schema":"obsidra.bench-report/1","suite_key":"rsi-fixture-suite","suite_version":"1.0","fixture_version":"fx-1.0","evaluator":"bench-report-import/1","subject_kind":"candidate","subject_version":"cand-v1","subject_sha256":%q,"verdict":%q,"metrics":%s}`,
 		subjectSHA, verdict, metricsJSON)
 }
 
@@ -366,7 +427,7 @@ func TestRSIImportEvaluationWithDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	goodMetrics := `{"vulnerability_recall":0.8,"evidence_recall":0.8,"acceptance_rate":0.9,"samples":{"cases":6,"verified_findings":3},"failures":{"candidate":0},"regressions":[]}`
+	goodMetrics := recallJSON(t, recallImprovedMetrics())
 	if err := os.WriteFile(filepath.Join(root, "import.json"), []byte(rsiImportReportJSON(digest, "improved", goodMetrics)), 0o600); err != nil {
 		t.Fatal(err)
 	}

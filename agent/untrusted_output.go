@@ -47,12 +47,14 @@ var promptInjectionPatterns = []injectionPattern{
 // snippets are included alongside whole-response reads: traffic_blob pages
 // arbitrary captured response bytes, and js_search returns target JS snippets.
 var untrustedTargetTools = map[string]bool{
-	"WebFetch":     true,
-	"traffic_get":  true,
-	"traffic_blob": true,
-	"js_read":      true,
-	"js_search":    true,
-	"web_search":   true,
+	"WebFetch":        true,
+	"traffic_get":     true,
+	"traffic_blob":    true,
+	"js_read":         true,
+	"js_search":       true,
+	"js_inventory":    true,
+	"js_deep_analyze": true,
+	"web_search":      true,
 }
 
 // untrustedPlatformErrorTools are untrusted tools whose error results have been

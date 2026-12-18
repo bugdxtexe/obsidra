@@ -49,6 +49,7 @@ const (
 	BlindspotSourceDreamer  = "dreamer"
 	BlindspotSourceReviewer = "reviewer"
 	BlindspotSourcePlanner  = "planner"
+	BlindspotSourceWorker   = "worker"
 	BlindspotSourceConflict = "conflict"
 	BlindspotSourceEdge     = "edge"
 	BlindspotSourceOperator = "operator"
@@ -870,7 +871,7 @@ func (d *DB) UpsertBlindspot(ctx context.Context, in BlindspotInput) (Blindspot,
 		return Blindspot{}, false, fmt.Errorf("%w: detail exceeds %d characters", ErrBlindspotInvalid, blindspotDetailMax)
 	}
 	switch in.Source {
-	case BlindspotSourceDreamer, BlindspotSourceReviewer, BlindspotSourcePlanner, BlindspotSourceConflict, BlindspotSourceEdge, BlindspotSourceOperator:
+	case BlindspotSourceDreamer, BlindspotSourceReviewer, BlindspotSourcePlanner, BlindspotSourceWorker, BlindspotSourceConflict, BlindspotSourceEdge, BlindspotSourceOperator:
 	default:
 		return Blindspot{}, false, fmt.Errorf("%w: unknown source %q", ErrBlindspotInvalid, in.Source)
 	}
@@ -1595,10 +1596,14 @@ func recordFactMemoryTx(ctx context.Context, tx *sql.Tx, in FactMemoryInput, aut
 		if err != nil {
 			return res, err
 		}
-		if row != nil && row.State != "origin" {
-			candidates = append(candidates, *row)
-			seen[row.ID] = true
+		if row == nil {
+			return res, fmt.Errorf("%w: supersedes fact %d not found in exploration %d", ErrFactMemoryInvalid, in.SupersedesFactID, in.ExplorationID)
 		}
+		if row.State == "origin" || row.Origin == "origin" {
+			return res, fmt.Errorf("%w: the task origin fact cannot be superseded", ErrFactMemoryInvalid)
+		}
+		candidates = append(candidates, *row)
+		seen[row.ID] = true
 	}
 	same, err := listCurrentFactsByClaimTx(ctx, tx, in.ExplorationID, claim)
 	if err != nil {
@@ -1630,6 +1635,23 @@ func recordFactMemoryTx(ctx context.Context, tx *sql.Tx, in FactMemoryInput, aut
 			continue
 		}
 		supersede = append(supersede, old.ID)
+	}
+	// F-L09: an explicit contradiction target with a different claim is not in the
+	// same-claim candidate set; load it directly (same semantics as RecordFactMemory)
+	// so operator-approved contradiction evidence is persisted, never dropped.
+	if in.ContradictsFactID > 0 && !seen[in.ContradictsFactID] {
+		row, err := getFactRowTx(ctx, tx, in.ExplorationID, in.ContradictsFactID)
+		if err != nil {
+			return res, err
+		}
+		if row == nil {
+			return res, fmt.Errorf("%w: contradicts fact %d not found in exploration %d", ErrFactMemoryInvalid, in.ContradictsFactID, in.ExplorationID)
+		}
+		if row.State == "origin" || row.Origin == "origin" {
+			return res, fmt.Errorf("%w: the task origin fact cannot be contradicted", ErrFactMemoryInvalid)
+		}
+		conflicts = append(conflicts, row.ID)
+		blocked = append(blocked, row.ID)
 	}
 	now := time.Now().UTC()
 	payload := map[string]any{"summary": in.Summary, "claim_key": claim, "confidence": conf, "recorded_at": now.Format(time.RFC3339)}
@@ -1719,6 +1741,12 @@ func applyRelationProposalTx(ctx context.Context, tx *sql.Tx, p MemoryProposal, 
 	if fromRow == nil || toRow == nil {
 		return 0, 0, fmt.Errorf("%w: relation endpoints must be facts in the same exploration", ErrMemoryProposalInvalid)
 	}
+	// F-L04: the task origin fact is the immutable root of provenance. Relation
+	// proposals must not supersede, contradict or otherwise annotate it (same
+	// invariant as RecordFactMemory).
+	if fromRow.State == "origin" || fromRow.Origin == "origin" || toRow.State == "origin" || toRow.Origin == "origin" {
+		return 0, 0, fmt.Errorf("%w: relation proposals may not involve the task origin fact", ErrFactSupersedeForbidden)
+	}
 	// F1: relation endpoints must be current/non-retracted; stale (superseded or
 	// retracted) facts cannot be sources/targets of new relation effects.
 	stale := func(row *currentFactRow) bool {
@@ -1787,7 +1815,7 @@ func applyBlindspotProposalTx(ctx context.Context, tx *sql.Tx, p MemoryProposal,
 	}
 	source := strings.ToLower(strings.TrimSpace(firstString(m, "source")))
 	switch source {
-	case BlindspotSourceDreamer, BlindspotSourceReviewer, BlindspotSourcePlanner, BlindspotSourceConflict, BlindspotSourceEdge, BlindspotSourceOperator:
+	case BlindspotSourceDreamer, BlindspotSourceReviewer, BlindspotSourcePlanner, BlindspotSourceWorker, BlindspotSourceConflict, BlindspotSourceEdge, BlindspotSourceOperator:
 	default:
 		if actor == "obsidra" || actor == "operator" {
 			source = BlindspotSourceOperator
@@ -1921,6 +1949,14 @@ reviewed_by=$6, reviewed_at=$7, review_reason=$8 WHERE id=$1`,
 			// contradiction annotations and relation edges. History is retained;
 			// observed/verified facts are never retracted by rejection.
 			if err := retractAppliedProposalEffectsTx(ctx, tx, p, id, reason, now); err != nil {
+				return MemoryProposal{}, err
+			}
+		}
+		if p.Kind == MemoryProposalKindBlindspot {
+			// Advice rejection is durable beyond the proposal row: dismiss the
+			// matching blindspot and withdraw this batch's Dreamer lesson evidence
+			// (applied or still-pending advice; shadow mode has no lesson rows).
+			if err := retractDreamerAdviceEffectsTx(ctx, tx, p, id, actor, reason, now); err != nil {
 				return MemoryProposal{}, err
 			}
 		}
@@ -2155,6 +2191,90 @@ func retractAppliedProposalEffectsTx(ctx context.Context, tx *sql.Tx, p MemoryPr
 	return nil
 }
 
+// retractDreamerAdviceEffectsTx makes an operator's rejection of a Dreamer advice
+// proposal durable (F-L03): the matching blindspot is dismissed (if still open or
+// reviewed) and only that advice's Dreamer-source lesson evidence (this batch +
+// lesson action) is withdrawn. Lessons left without live evidence are retired;
+// shared lessons with other live evidence remain. The proposal row and its
+// rejected status remain the durable suppression key for later batches.
+func retractDreamerAdviceEffectsTx(ctx context.Context, tx *sql.Tx, p MemoryProposal, proposalID int64, actor, reason string, now time.Time) error {
+	m := decodeFactPayload(p.Payload)
+	summary := memoryProposalSummary(p)
+	if summary == "" {
+		return nil
+	}
+	category := strings.ToLower(strings.TrimSpace(firstString(m, "category")))
+	switch category {
+	case BlindspotCategoryGap, BlindspotCategoryUnknown, BlindspotCategoryContradiction, BlindspotCategoryMissingEvidence, BlindspotCategoryOther:
+	default:
+		category = BlindspotCategoryGap
+	}
+	key := firstString(m, "dedupe_key")
+	if key == "" {
+		key = BlindspotDedupeKey(fmt.Sprintf("task:%d|company:%d|exp:%d", p.TaskID, firstInt64(m, "company_id"), p.ExplorationID), category, summary)
+	}
+	note := strings.TrimSpace(reason)
+	if utf8.RuneCountInString(note) > memoryReasonMax {
+		note = string([]rune(note)[:memoryReasonMax])
+	}
+	var blindspotID int64
+	var blindspotStatus string
+	berr := tx.QueryRowContext(ctx, `SELECT id,status FROM rsi_blindspots WHERE dedupe_key=$1 FOR UPDATE`, key).Scan(&blindspotID, &blindspotStatus)
+	if berr != nil && !errors.Is(berr, sql.ErrNoRows) {
+		return berr
+	}
+	if berr == nil && (blindspotStatus == BlindspotStatusOpen || blindspotStatus == BlindspotStatusReviewed) {
+		if _, err := tx.ExecContext(ctx, `UPDATE rsi_blindspots
+SET status='dismissed', resolved_by=$2, resolved_at=$3,
+  resolution_note=CASE WHEN $4<>'' THEN $4 ELSE resolution_note END, updated_at=now()
+WHERE id=$1`, blindspotID, defaultActor(actor), now, note); err != nil {
+			return err
+		}
+		if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
+			Actor: defaultActor(actor), Action: "blindspot.transition", ObjectKind: "blindspot", ObjectID: fmt.Sprintf("%d", blindspotID), Reason: note,
+			Before: map[string]any{"status": blindspotStatus}, After: map[string]any{"status": BlindspotStatusDismissed, "memory_proposal_id": proposalID},
+		}); err != nil {
+			return err
+		}
+	}
+	// Withdraw the advice's lesson evidence by its exact source batch and lesson
+	// action. Other advice from the same batch or other batches stays intact.
+	if p.BatchID <= 0 {
+		return nil
+	}
+	action := lessonText(summary, lessonActionMax)
+	if action == "" {
+		return nil
+	}
+	if err := lockLessonRowsQ(ctx, tx, `
+SELECT l.id FROM rsi_lessons l
+WHERE l.kind='caution' AND lower(l.action)=lower($2)
+  AND l.id IN (SELECT e.lesson_id FROM rsi_lesson_evidence e
+               WHERE e.withdrawn_at IS NULL AND e.source_kind='dreamer' AND e.source_id=$1)
+ORDER BY l.id FOR UPDATE`, p.BatchID, action); err != nil {
+		return err
+	}
+	rows, err := tx.QueryContext(ctx, `
+UPDATE rsi_lesson_evidence e
+SET withdrawn_at=now()
+FROM rsi_lessons l
+WHERE e.lesson_id=l.id
+  AND e.withdrawn_at IS NULL
+  AND e.source_kind='dreamer'
+  AND e.source_id=$1
+  AND l.kind='caution'
+  AND lower(l.action)=lower($2)
+RETURNING e.lesson_id`, p.BatchID, action)
+	if err != nil {
+		return err
+	}
+	ids, err := collectLessonIDs(rows)
+	if err != nil {
+		return err
+	}
+	return retireLessonsIfEmptyQ(ctx, tx, ids)
+}
+
 // autoApplyMemoryProposalTx auto-applies an eligible fact/relation proposal for
 // Dreamer "on" writebacks. Blindspot proposals are always queued (pending) so
 // operators see them; rejected same-claim fact proposals are never reapplied.
@@ -2282,6 +2402,18 @@ func storeDreamerMemoryProposalsTx(ctx context.Context, tx *sql.Tx, taskID, expI
 				return merr
 			}
 			rawPayload = marshaled
+		}
+		if kind == MemoryProposalKindBlindspot {
+			// An operator-rejected advice claim is suppressed for later Dreamer
+			// batches: do not queue a new pending proposal (and therefore do not
+			// apply/re-upsert its blindspot or re-admit its lesson).
+			rejected, rerr := rejectedProposalLikeTx(ctx, tx, taskID, proposalSuppressionKey(kind, payloadMap))
+			if rerr != nil {
+				return rerr
+			}
+			if rejected {
+				continue
+			}
 		}
 		p, created, err := createMemoryProposalQ(ctx, tx, MemoryProposalInput{
 			TaskID: taskID, ExplorationID: expID, BatchID: batchID, ProposalIndex: index, Kind: kind,

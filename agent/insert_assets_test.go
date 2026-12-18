@@ -18,7 +18,7 @@ func testDB(t *testing.T) *db.DB {
 	}
 	d, err := db.Open(dsn)
 	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
+		t.Fatalf("postgres unavailable (%v)", err)
 	}
 	return d
 }

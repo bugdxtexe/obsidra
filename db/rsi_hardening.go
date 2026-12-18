@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -80,9 +81,128 @@ func (d *DB) getColdBindingQ(ctx context.Context, q interface {
 	return b, nil
 }
 
+// loadColdPacketFindingTx locks the finding row and loads the fields that make
+// up the deterministic acceptance packet hash. Every acceptance decision reads
+// these fields under the same row lock before comparing cold-review coverage, so
+// a slower cold reader cannot stamp an older verdict onto a newer packet.
+func loadColdPacketFindingTx(ctx context.Context, tx *sql.Tx, findingID int64) (*DBFinding, error) {
+	f := &DBFinding{ID: findingID}
+	err := tx.QueryRowContext(ctx, `SELECT evidence_version, COALESCE(report_evidence_version,0),
+COALESCE(status,''), COALESCE(severity,''), COALESCE(vulnclass,''), COALESCE(summary,''),
+COALESCE(evidence,''), COALESCE(report,'')
+FROM findings WHERE id=$1 FOR UPDATE`, findingID).Scan(
+		&f.EvidenceVersion, &f.ReportEvidenceVersion, &f.Status, &f.Severity,
+		&f.VulnClass, &f.Summary, &f.Evidence, &f.Report)
+	if err != nil {
+		return nil, err
+	}
+	return f, nil
+}
+
+func coldDetailsVersion(raw any) int64 {
+	switch v := raw.(type) {
+	case float64:
+		return int64(v)
+	case int64:
+		return v
+	case int:
+		return int64(v)
+	default:
+		return 0
+	}
+}
+
+func coldVerdictPasses(role, verdict string) bool {
+	verdict = strings.ToLower(strings.TrimSpace(verdict))
+	switch role {
+	case ColdRoleValidator, ColdRoleComponentOwner:
+		return verdict == "accept"
+	case ColdRoleSecondAccountReplay:
+		switch verdict {
+		case "replay_stable", "replay_ok", "poc_verified":
+			return true
+		}
+	}
+	return false
+}
+
+// coldReviewsCoverPacketTx requires the newest verdict for each of the three
+// cold roles to be a passing verdict recorded against the exact current
+// evidence_version and acceptance packet hash. Historical/stale rows (including
+// legacy rows with no packet identity) never satisfy a binding.
+func coldReviewsCoverPacketTx(ctx context.Context, tx *sql.Tx, f *DBFinding, currentHash string) error {
+	rows, err := tx.QueryContext(ctx, `SELECT role, verdict, COALESCE(details,'{}'::jsonb)
+FROM finding_cold_reviews WHERE finding_id=$1 ORDER BY id DESC`, f.ID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	type verdictRow struct {
+		verdict string
+		details map[string]any
+	}
+	latest := map[string]verdictRow{}
+	for rows.Next() {
+		var role, verdict string
+		var raw []byte
+		if err := rows.Scan(&role, &verdict, &raw); err != nil {
+			return err
+		}
+		if _, seen := latest[role]; seen {
+			continue
+		}
+		var details map[string]any
+		if len(raw) > 0 {
+			if uerr := json.Unmarshal(raw, &details); uerr != nil {
+				// An unreadable review cannot prove coverage; treat it as stale.
+				details = nil
+			}
+		}
+		latest[role] = verdictRow{verdict: verdict, details: details}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, role := range []string{ColdRoleValidator, ColdRoleComponentOwner, ColdRoleSecondAccountReplay} {
+		row, ok := latest[role]
+		if !ok {
+			return fmt.Errorf("%w: cold review does not cover current packet: missing %s", ErrCriticInvalid, role)
+		}
+		if row.details == nil {
+			return fmt.Errorf("%w: cold review %s has no packet identity; re-review required", ErrCriticInvalid, role)
+		}
+		ev := coldDetailsVersion(row.details["evidence_version"])
+		hash, _ := row.details["acceptance_packet_hash"].(string)
+		if ev != f.EvidenceVersion || hash == "" || hash != currentHash {
+			return fmt.Errorf("%w: cold review %s does not cover current packet (reviewed evidence_version=%d packet=%q, current evidence_version=%d)",
+				ErrCriticInvalid, role, ev, hash, f.EvidenceVersion)
+		}
+		if !coldVerdictPasses(role, row.verdict) {
+			return fmt.Errorf("%w: latest cold review %s verdict %q is not accepting for current packet", ErrCriticInvalid, role, row.verdict)
+		}
+	}
+	return nil
+}
+
+// writeColdAcceptanceBindingTx persists a binding inside the acceptance
+// transaction. f is the finding as it will exist after that transaction's
+// changes (for triage acceptance its status is the new accepted status).
+func writeColdAcceptanceBindingTx(ctx context.Context, tx *sql.Tx, f *DBFinding, hash, actor, reason string) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET cold_accepted_evidence_version=$2, cold_accepted_packet_hash=$3, cold_accepted_at=now() WHERE id=$1`, f.ID, f.EvidenceVersion, hash); err != nil {
+		return err
+	}
+	_, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
+		Actor: actor, Action: "finding.cold_acceptance.bind", ObjectKind: "finding", ObjectID: fmt.Sprintf("%d", f.ID), Reason: strings.TrimSpace(reason),
+		Before: map[string]any{"bound": false}, After: map[string]any{"evidence_version": f.EvidenceVersion, "packet_hash": hash},
+	})
+	return err
+}
+
 // RecordColdAcceptanceBinding binds a finding's current evidence_version and
 // packet hash after a successful cold review (operator/acceptance). Requires a
-// cold review to exist for the finding (fail-closed: no cold review -> refused).
+// passing validator, component-owner and clean-replay verdict for the exact
+// current evidence_version + packet hash; stale/rejecting/legacy rows fail
+// closed.
 func (d *DB) RecordColdAcceptanceBinding(ctx context.Context, findingID int64, actor, reason string) (ColdAcceptanceBinding, error) {
 	if d == nil {
 		return ColdAcceptanceBinding{}, fmt.Errorf("no database")
@@ -91,33 +211,20 @@ func (d *DB) RecordColdAcceptanceBinding(ctx context.Context, findingID int64, a
 		ctx = context.Background()
 	}
 	actor = defaultActor(actor)
-	f, err := d.GetFinding(findingID)
-	if err != nil {
-		return ColdAcceptanceBinding{}, err
-	}
-	if f == nil {
-		return ColdAcceptanceBinding{}, sql.ErrNoRows
-	}
-	var coldN int
-	if err := d.QueryRowContext(ctx, `SELECT COUNT(*) FROM finding_cold_reviews WHERE finding_id=$1`, findingID).Scan(&coldN); err != nil {
-		return ColdAcceptanceBinding{}, err
-	}
-	if coldN == 0 {
-		return ColdAcceptanceBinding{}, fmt.Errorf("%w: no cold review on record; acceptance binding requires cold review", ErrCriticInvalid)
-	}
-	hash := coldPacketHash(f)
 	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return ColdAcceptanceBinding{}, err
 	}
 	defer tx.Rollback() //nolint:errcheck
-	if _, err := tx.ExecContext(ctx, `UPDATE findings SET cold_accepted_evidence_version=$2, cold_accepted_packet_hash=$3, cold_accepted_at=now() WHERE id=$1`, findingID, f.EvidenceVersion, hash); err != nil {
+	f, err := loadColdPacketFindingTx(ctx, tx, findingID)
+	if err != nil {
 		return ColdAcceptanceBinding{}, err
 	}
-	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
-		Actor: actor, Action: "finding.cold_acceptance.bind", ObjectKind: "finding", ObjectID: fmt.Sprintf("%d", findingID), Reason: strings.TrimSpace(reason),
-		Before: map[string]any{"bound": false}, After: map[string]any{"evidence_version": f.EvidenceVersion, "packet_hash": hash},
-	}); err != nil {
+	hash := coldPacketHash(f)
+	if err := coldReviewsCoverPacketTx(ctx, tx, f, hash); err != nil {
+		return ColdAcceptanceBinding{}, err
+	}
+	if err := writeColdAcceptanceBindingTx(ctx, tx, f, hash, actor, reason); err != nil {
 		return ColdAcceptanceBinding{}, err
 	}
 	if err := tx.Commit(); err != nil {

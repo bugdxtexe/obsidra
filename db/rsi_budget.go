@@ -297,6 +297,51 @@ WHERE t.id=$1 AND n.kind='intent' AND n.state NOT IN ('deleted')
 	return used, nil
 }
 
+// reconcileIntentReservationsTx repairs reserved rows left behind by a failed
+// or best-effort terminal settlement. It only touches rows tied to an intent
+// whose state is already terminal (non-done -> released, done -> consumed) and
+// internal intent-creation rows that were never attached to a node and are
+// older than the attach grace window. Callers serialize this under the task's
+// reservation lock or run it before reporting usage.
+func reconcileIntentReservationsTx(ctx context.Context, tx *sql.Tx, taskID int64) error {
+	if _, err := tx.ExecContext(ctx, `UPDATE budget_reservations r
+SET state='released', settled_at=now(), reason='reconciled terminal intent'
+FROM exploration_nodes n
+WHERE r.intent_id=n.id AND r.task_id=$1 AND r.state='reserved'
+  AND n.kind='intent' AND n.state IN ('blocked','exhausted','stopped','deleted')`, taskID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE budget_reservations r
+SET state='consumed', settled_at=now(), reason='reconciled terminal intent'
+FROM exploration_nodes n
+WHERE r.intent_id=n.id AND r.task_id=$1 AND r.state='reserved'
+  AND n.kind='intent' AND n.state='done'`, taskID); err != nil {
+		return err
+	}
+	// AddIntent reserves before inserting and attaching the node. A crash or
+	// failed attach can leave internal reservations unattached; release only
+	// those internal reasons after a generous grace period so a live creation
+	// transaction is never raced.
+	_, err := tx.ExecContext(ctx, `UPDATE budget_reservations
+SET state='released', settled_at=now(), reason='reconciled unattached reservation'
+WHERE task_id=$1 AND state='reserved' AND intent_id IS NULL
+  AND reason IN ('intent creation','experiment cost estimate')
+  AND created_at < now() - interval '10 minutes'`, taskID)
+	return err
+}
+
+func (d *DB) reconcileIntentReservations(ctx context.Context, taskID int64) error {
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if err := reconcileIntentReservationsTx(ctx, tx, taskID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // budgetGoalUsedTx computes goal-scoped intent usage: reservations carrying the
 // goal id plus unbacked existing intents whose payload names that goal.
 func budgetGoalUsedTx(ctx context.Context, q rsiQueryer, taskID, goalID int64) (float64, error) {
@@ -327,6 +372,9 @@ func (d *DB) BudgetUsageForTask(ctx context.Context, taskID int64) (BudgetUsage,
 	}
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := d.reconcileIntentReservations(ctx, taskID); err != nil {
+		return u, err
 	}
 	b, err := d.GetTaskBudget(ctx, taskID)
 	if err != nil {
@@ -485,6 +533,9 @@ func (d *DB) ReserveBudget(ctx context.Context, req BudgetReservationRequest) (B
 		}
 		return BudgetReservation{}, err
 	}
+	if err := reconcileIntentReservationsTx(ctx, tx, req.TaskID); err != nil {
+		return BudgetReservation{}, err
+	}
 	exhausted, err := checkBudgetTx(ctx, tx, req, req.Kind, req.Amount)
 	if err != nil {
 		return BudgetReservation{}, err
@@ -599,17 +650,32 @@ func (d *DB) ReserveForIntent(ctx context.Context, taskID int64, exp *Experiment
 	if taskID <= 0 {
 		return nil, nil
 	}
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	ids, err := reserveForIntentTx(ctx, tx, taskID, exp, goalID, goalMaxIntents)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ids, nil
+}
+
+// reserveForIntentTx is ReserveForIntent's transaction body. Keeping it
+// transaction-aware lets other intent-creation paths (such as manual follow-up
+// intents) reserve under the same per-task advisory lock and commit atomically
+// with their graph writes.
+func reserveForIntentTx(ctx context.Context, tx *sql.Tx, taskID int64, exp *Experiment, goalID int64, goalMaxIntents int) ([]int64, error) {
 	limits := BudgetLimits{}
 	var costEstimate float64
 	if exp != nil {
 		limits = BudgetLimits{MaxIntents: exp.Budget.MaxIntents, MaxCostUSD: exp.Budget.MaxCostUSD, MaxToolCalls: exp.Budget.MaxToolCalls}
 		costEstimate = exp.CostEstimateUSD
 	}
-	tx, err := d.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback() //nolint:errcheck
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1)`, taskID); err != nil {
 		return nil, err
 	}
@@ -618,6 +684,31 @@ func (d *DB) ReserveForIntent(ctx context.Context, taskID int64, exp *Experiment
 	b, err := getTaskBudgetQ(ctx, tx, taskID)
 	if err != nil {
 		return nil, err
+	}
+	if err := reconcileIntentReservationsTx(ctx, tx, taskID); err != nil {
+		return nil, err
+	}
+	// Enforce the explicit-estimate requirement inside the reservation lock:
+	// a concurrent SetTaskBudget that tightens max_cost_usd after AddIntent's
+	// pre-check must still be observed and refused here.
+	if ((b != nil && b.MaxCostUSD > 0) || limits.MaxCostUSD > 0) && costEstimate <= 0 {
+		return nil, fmt.Errorf("%w: cost_estimate_usd is required when a cost cap is configured", ErrExperimentInvalid)
+	}
+	// Experiment max_intents bounds the number of intents sharing the
+	// experiment question_key inside this task (serialized by the task lock
+	// above, so concurrent AddIntent calls cannot exceed it). Without a
+	// question_key it retains the single-intent cap checked by checkBudgetTx.
+	if exp != nil && exp.Budget.MaxIntents > 0 && strings.TrimSpace(exp.QuestionKey) != "" {
+		var used int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM exploration_nodes n
+JOIN tasks t ON t.exploration_id=n.exploration_id
+WHERE t.id=$1 AND n.kind='intent' AND n.state <> 'deleted'
+  AND (n.payload->'experiment'->>'question_key')=$2`, taskID, strings.TrimSpace(exp.QuestionKey)).Scan(&used); err != nil {
+			return nil, err
+		}
+		if used+1 > exp.Budget.MaxIntents {
+			return nil, &BudgetExhaustedError{TaskID: taskID, Kind: budgetKindIntent, Scope: "intent", Cap: float64(exp.Budget.MaxIntents), Used: float64(used), Requested: 1}
+		}
 	}
 	hasCaps := b != nil || limits.MaxIntents > 0 || limits.MaxCostUSD > 0 || limits.MaxToolCalls > 0 || (goalMaxIntents > 0 && goalID > 0)
 	if !hasCaps && costEstimate <= 0 {
@@ -661,9 +752,6 @@ func (d *DB) ReserveForIntent(ctx context.Context, taskID int64, exp *Experiment
 			return nil, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
 	return ids, nil
 }
 
@@ -682,11 +770,28 @@ func (d *DB) SettleIntentBudget(ctx context.Context, intentID int64, actualCostU
 	if d == nil || intentID <= 0 {
 		return nil
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	state := "consumed"
 	if released {
 		state = "released"
 	}
-	rows, err := d.QueryContext(ctx, `SELECT id, kind, amount FROM budget_reservations WHERE intent_id=$1 AND state='reserved'`, intentID)
+	if actualCostUSD != nil && !released {
+		a := *actualCostUSD
+		if a < 0 || math.IsNaN(a) || math.IsInf(a, 0) {
+			return fmt.Errorf("%w: actual amount must be finite and >= 0", ErrBudgetInvalid)
+		}
+	}
+	// Settle every reserved row for the intent in one transaction so a partial
+	// failure cannot leave the intent reservation consumed while cost rows stay
+	// reserved (or vice versa).
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	rows, err := tx.QueryContext(ctx, `SELECT id, kind, amount FROM budget_reservations WHERE intent_id=$1 AND state='reserved' ORDER BY id`, intentID)
 	if err != nil {
 		return err
 	}
@@ -709,15 +814,16 @@ func (d *DB) SettleIntentBudget(ctx context.Context, intentID int64, actualCostU
 		return err
 	}
 	for _, it := range items {
-		var actual *float64
+		amount := it.amount
 		if it.kind == budgetKindCostUSD && actualCostUSD != nil && !released {
-			actual = actualCostUSD
+			amount = *actualCostUSD
 		}
-		if _, err := d.SettleBudgetReservation(ctx, it.id, state, actual, "intent settled"); err != nil && !errors.Is(err, ErrBudgetInvalid) {
+		if _, err := tx.ExecContext(ctx, `UPDATE budget_reservations SET state=$2, amount=$3, reason=$4, settled_at=now() WHERE id=$1 AND state='reserved'`,
+			it.id, state, amount, "intent settled"); err != nil {
 			return err
 		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // BudgetReservationSummary aggregates reservation ledger amounts by kind/state

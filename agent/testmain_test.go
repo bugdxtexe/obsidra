@@ -2,6 +2,7 @@ package agent
 
 import (
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -33,12 +34,26 @@ func runAgentTests(m *testing.M) int {
 		return m.Run()
 	}
 	conn, err := sql.Open("pgx", dsn)
-	if err != nil || conn.Ping() != nil {
-		return m.Run()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "agent tests: postgres is not reachable (%s); failing the suite\n", dsn)
+		return 1
 	}
 	defer conn.Close()
+	if conn.Ping() != nil {
+		// A fresh DSN names a database nothing has created yet: db.Open creates
+		// it. If the database is still unreachable, fail loudly instead of
+		// silently skipping every DB-backed test.
+		if created, cerr := db.Open(dsn); cerr == nil {
+			_ = created.Close()
+		}
+		if conn.Ping() != nil {
+			fmt.Fprintf(os.Stderr, "agent tests: postgres is not reachable (%s); failing the suite\n", dsn)
+			return 1
+		}
+	}
 	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
-		return m.Run()
+		fmt.Fprintf(os.Stderr, "agent tests: acquire advisory lock: %v; failing the suite\n", err)
+		return 1
 	}
 	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
 	return m.Run()

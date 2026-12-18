@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 )
 
 // Settings is a tiny key-value store for global app config the UI toggles at
@@ -38,6 +39,46 @@ func (d *DB) SetSetting(key, value string) error {
 INSERT INTO settings(key, value) VALUES ($1, $2)
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, key, value)
 	return err
+}
+
+// SetSettingsAtomic upserts every key/value pair in one transaction. Either
+// all writes commit or none do. Password rotation uses this so a failure while
+// writing the session epoch rolls back the new password hash too; separate
+// SetSetting calls left the new password live while old sessions stayed valid.
+func (d *DB) SetSettingsAtomic(values map[string]string) error {
+	if len(values) == 0 {
+		return nil
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return fmt.Errorf("begin settings transaction: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	keys := make([]string, 0, len(values))
+	for key := range values {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		value := values[key]
+		if isSecretSettingKey(key) {
+			var encErr error
+			value, encErr = d.encryptStored(value)
+			if encErr != nil {
+				return fmt.Errorf("encrypt setting %s: %w", key, encErr)
+			}
+		}
+		if _, err := tx.Exec(`
+INSERT INTO settings(key, value) VALUES ($1, $2)
+ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`, key, value); err != nil {
+			return fmt.Errorf("write setting %s: %w", key, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit settings transaction: %w", err)
+	}
+	return nil
 }
 
 // InsertSettingIfAbsent writes only when the key does not exist yet; otherwise it keeps the

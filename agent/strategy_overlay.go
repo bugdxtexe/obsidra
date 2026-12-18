@@ -50,6 +50,43 @@ func RenderStrategyOverlayBlocks(overlays []StrategyOverlay) string {
 	return b.String()
 }
 
+// StrategySkillOverlayDigest renders the bounded, code-owned provenance block
+// inserted in the routed skill digest slot for an active skill overlay. It
+// carries the overlay target, immutable strategy version id and artifact
+// SHA-256, plus the same operator-promotion preamble as prompt-style overlays,
+// and keeps the whole block within limit runes (workerSkillDigestChars in
+// production). Empty/whitespace overlay text returns "" so routing falls back
+// to the on-disk skill digest.
+func StrategySkillOverlayDigest(ov StrategyOverlay, limit int) string {
+	text := strings.TrimSpace(ov.Text)
+	if text == "" {
+		return ""
+	}
+	if limit <= 0 {
+		limit = workerSkillDigestChars
+	}
+	target := strings.TrimSpace(ov.Target)
+	if target == "" {
+		target = "skill"
+	}
+	header := "\n\n=== ACTIVE STRATEGY OVERLAY (" + target + ", version " + strconv.FormatInt(ov.VersionID, 10) + ", sha256 " + ov.ArtifactSHA256 + ") ===\n" +
+		"This overlay was promoted by an operator from verified benchmark evidence. Follow it where it applies; evidence, scope, authorization and tool rules still take precedence.\n\n"
+	footer := "\n=== END ACTIVE STRATEGY OVERLAY ==="
+	budget := limit - utf8.RuneCountInString(header) - utf8.RuneCountInString(footer)
+	if budget <= 0 {
+		// A caller limit too small to carry provenance still stays bounded.
+		return string([]rune(text)[:limit])
+	}
+	if utf8.RuneCountInString(text) > budget {
+		text = string([]rune(text)[:budget])
+	}
+	out := header + text + footer
+	if utf8.RuneCountInString(out) > limit {
+		out = string([]rune(out)[:limit])
+	}
+	return out
+}
+
 // strategySkillDigestForRouting returns the overlay text for a routed skill
 // when one exists; otherwise the on-disk digest. Visibility is enforced before
 // this function is called, so an invisible skill can never be overlaid.

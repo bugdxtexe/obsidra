@@ -3,6 +3,9 @@
 package bench
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"math"
 	"strings"
 )
@@ -23,6 +26,20 @@ const (
 	StageCandidateFinding  LossStage = "candidate_finding"
 	StageVerifiedProof     LossStage = "verified_proof"
 	StageDeliverableReport LossStage = "deliverable_report"
+	// StageUnmeasured marks a bug whose funnel cannot be scored because a
+	// required telemetry map was not collected; it is not a scope loss.
+	StageUnmeasured LossStage = "unmeasured"
+)
+
+const (
+	// GroundTruthManifestSchema identifies the versioned manifest envelope.
+	GroundTruthManifestSchema = "obsidra.ground-truth-manifest/1"
+	// DefaultGroundTruthCorpusID names the four-bug default target corpus.
+	DefaultGroundTruthCorpusID = "obsidra-default-benchmark-target"
+	// DefaultGroundTruthVersion is the content version for that corpus.
+	DefaultGroundTruthVersion        = "2026-12-18.1"
+	EvaluationStatusMeasured         = "measured"
+	EvaluationStatusInsufficientData = "insufficient_data"
 )
 
 // SeededBug describes one ground-truth vulnerability in the benchmark manifest.
@@ -58,15 +75,32 @@ func (b SeededBug) MatrixCellKey() string {
 
 // GroundTruthManifest holds the authoritative denominator for a benchmark target.
 type GroundTruthManifest struct {
-	Authority   string      `json:"authority"`
-	Routes      []string    `json:"routes"`
-	Inputs      []string    `json:"inputs"`
-	MatrixCells []string    `json:"matrix_cells"`
-	SeededBugs  []SeededBug `json:"seeded_bugs"`
+	SchemaVersion string      `json:"schema_version"`
+	CorpusID      string      `json:"corpus_id"`
+	Version       string      `json:"version"`
+	Digest        string      `json:"digest,omitempty"`
+	Authority     string      `json:"authority"`
+	Routes        []string    `json:"routes"`
+	Inputs        []string    `json:"inputs"`
+	MatrixCells   []string    `json:"matrix_cells"`
+	SeededBugs    []SeededBug `json:"seeded_bugs"`
 }
 
-// DefaultGroundTruthManifest returns the versioned ground-truth manifest for
-// NewBenchmarkTargetHandler().
+// GroundTruthManifestDigest is the SHA-256 of the manifest content excluding
+// its digest field. Any denominator change therefore changes the report's
+// corpus provenance instead of silently reusing an old label.
+func GroundTruthManifestDigest(m GroundTruthManifest) string {
+	m.Digest = ""
+	raw, err := json.Marshal(m)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])
+}
+
+// DefaultGroundTruthManifest returns the schema/corpus/digest-versioned
+// ground-truth manifest for NewBenchmarkTargetHandler().
 func DefaultGroundTruthManifest(authority string) GroundTruthManifest {
 	if authority == "" {
 		authority = "bench.example.test"
@@ -125,13 +159,18 @@ func DefaultGroundTruthManifest(authority string) GroundTruthManifest {
 			cells = append(cells, ck)
 		}
 	}
-	return GroundTruthManifest{
-		Authority:   authority,
-		Routes:      routes,
-		Inputs:      inputs,
-		MatrixCells: cells,
-		SeededBugs:  bugs,
+	m := GroundTruthManifest{
+		SchemaVersion: GroundTruthManifestSchema,
+		CorpusID:      DefaultGroundTruthCorpusID,
+		Version:       DefaultGroundTruthVersion,
+		Authority:     authority,
+		Routes:        routes,
+		Inputs:        inputs,
+		MatrixCells:   cells,
+		SeededBugs:    bugs,
 	}
+	m.Digest = GroundTruthManifestDigest(m)
+	return m
 }
 
 // SubmittedFinding represents one finding filed by an Obsidra campaign run.
@@ -144,6 +183,12 @@ type SubmittedFinding struct {
 	ParamName         string
 	Verified          bool
 	DeliverableReport bool
+	// Relation is the observed privilege/ownership relation that demonstrates
+	// the bug (e.g. cross_tenant). It must match SeededBug.RequiredRelation.
+	Relation string `json:"relation,omitempty"`
+	// ProofModality is the accepted evidence kind (body, header, redirect,
+	// oob, timing, differential). It must match SeededBug.ProofModality.
+	ProofModality string `json:"proof_modality,omitempty"`
 }
 
 // CampaignSnapshot captures the observed state of one campaign across all 10 funnel stages.
@@ -176,8 +221,55 @@ type EvaluationReport struct {
 	VulnerabilityRecall float64           `json:"vulnerability_recall"`
 	EvidenceRecall      float64           `json:"evidence_recall"`
 	Precision           float64           `json:"precision"`
+	Status              string            `json:"status"`
+	MissingTelemetry    []string          `json:"missing_telemetry,omitempty"`
+	CorpusID            string            `json:"corpus_id,omitempty"`
+	ManifestVersion     string            `json:"manifest_version,omitempty"`
+	ManifestDigest      string            `json:"manifest_digest,omitempty"`
 	FirstLossByStage    map[LossStage]int `json:"first_loss_by_stage"`
 	BugTraces           []BugFunnelTrace  `json:"bug_traces"`
+}
+
+// MarshalJSON encodes undefined (NaN/Inf) metrics as explicit JSON null so an
+// insufficient-data report can be persisted instead of encoding/json failing.
+func (r EvaluationReport) MarshalJSON() ([]byte, error) {
+	optional := func(v float64) *float64 {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return nil
+		}
+		n := v
+		return &n
+	}
+	stageCounts := r.FirstLossByStage
+	if stageCounts == nil {
+		stageCounts = map[LossStage]int{}
+	}
+	traces := r.BugTraces
+	if traces == nil {
+		traces = []BugFunnelTrace{}
+	}
+	return json.Marshal(struct {
+		SurfaceRecall       *float64          `json:"surface_recall"`
+		InputRecall         *float64          `json:"input_recall"`
+		MatrixRecall        *float64          `json:"matrix_recall"`
+		VulnerabilityRecall *float64          `json:"vulnerability_recall"`
+		EvidenceRecall      *float64          `json:"evidence_recall"`
+		Precision           *float64          `json:"precision"`
+		Status              string            `json:"status"`
+		MissingTelemetry    []string          `json:"missing_telemetry,omitempty"`
+		CorpusID            string            `json:"corpus_id,omitempty"`
+		ManifestVersion     string            `json:"manifest_version,omitempty"`
+		ManifestDigest      string            `json:"manifest_digest,omitempty"`
+		FirstLossByStage    map[LossStage]int `json:"first_loss_by_stage"`
+		BugTraces           []BugFunnelTrace  `json:"bug_traces"`
+	}{
+		SurfaceRecall: optional(r.SurfaceRecall), InputRecall: optional(r.InputRecall),
+		MatrixRecall: optional(r.MatrixRecall), VulnerabilityRecall: optional(r.VulnerabilityRecall),
+		EvidenceRecall: optional(r.EvidenceRecall), Precision: optional(r.Precision),
+		Status: r.Status, MissingTelemetry: r.MissingTelemetry, CorpusID: r.CorpusID,
+		ManifestVersion: r.ManifestVersion, ManifestDigest: r.ManifestDigest,
+		FirstLossByStage: stageCounts, BugTraces: traces,
+	})
 }
 
 // EvaluateCampaign scores a campaign snapshot against a ground-truth manifest and
@@ -185,7 +277,12 @@ type EvaluationReport struct {
 func EvaluateCampaign(manifest GroundTruthManifest, run CampaignSnapshot) EvaluationReport {
 	rep := EvaluationReport{
 		FirstLossByStage: map[LossStage]int{},
+		MissingTelemetry: missingCampaignTelemetry(run),
+		CorpusID:         manifest.CorpusID,
+		ManifestVersion:  manifest.Version,
+		ManifestDigest:   GroundTruthManifestDigest(manifest),
 	}
+	telemetryComplete := len(rep.MissingTelemetry) == 0
 	rep.SurfaceRecall = ratioMatched(manifest.Routes, run.ObservedRoutes)
 	rep.InputRecall = ratioMatched(manifest.Inputs, run.CanonicalInputs)
 	rep.MatrixRecall = ratioMatched(manifest.MatrixCells, run.ExecutedMatrixCells)
@@ -200,25 +297,72 @@ func EvaluateCampaign(manifest GroundTruthManifest, run CampaignSnapshot) Evalua
 			VulnClass:      bug.VulnClass,
 			FirstLossStage: stage,
 		})
-		if run.VerifiedFindings[bug.ID] {
+		if telemetryComplete && run.VerifiedFindings[bug.ID] {
 			verifiedBugs++
 		}
-		if stage == StageNone {
+		if telemetryComplete && stage == StageNone {
 			confirmedBugs++
 		}
 	}
-	if len(manifest.SeededBugs) > 0 {
+	if len(manifest.SeededBugs) > 0 && telemetryComplete {
 		rep.VulnerabilityRecall = float64(confirmedBugs) / float64(len(manifest.SeededBugs))
 		rep.EvidenceRecall = float64(verifiedBugs) / float64(len(manifest.SeededBugs))
 	} else {
-		// IN-22: an empty denominator is undefined (NaN), never a free 1.0 and
-		// never a misleading 0.0 "scored nothing" — there was nothing to score.
+		// IN-22/R-08: an empty denominator or an incomplete snapshot is
+		// undefined (NaN; JSON null), never a free 1.0 or a fabricated 0.0.
 		rep.VulnerabilityRecall = math.NaN()
 		rep.EvidenceRecall = math.NaN()
 	}
 
 	rep.Precision = precisionOf(run.SubmittedFindings, manifest.SeededBugs)
+	rep.Status = EvaluationStatusMeasured
+	for _, v := range []float64{rep.SurfaceRecall, rep.InputRecall, rep.MatrixRecall, rep.VulnerabilityRecall, rep.EvidenceRecall, rep.Precision} {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			rep.Status = EvaluationStatusInsufficientData
+			break
+		}
+	}
 	return rep
+}
+
+// missingCampaignTelemetry distinguishes an uncollected field (nil map/slice)
+// from a collector that measured zero observations (non-nil empty map/slice).
+func missingCampaignTelemetry(run CampaignSnapshot) []string {
+	missing := []string{}
+	if run.InScopeAuthorities == nil {
+		missing = append(missing, "in_scope_authorities")
+	}
+	if run.ObservedRoutes == nil {
+		missing = append(missing, "observed_routes")
+	}
+	if run.CanonicalInputs == nil {
+		missing = append(missing, "canonical_inputs")
+	}
+	if run.ExecutedMatrixCells == nil {
+		missing = append(missing, "executed_matrix_cells")
+	}
+	if run.ScheduledIntents == nil {
+		missing = append(missing, "scheduled_intents")
+	}
+	if run.ExecutedProbes == nil {
+		missing = append(missing, "executed_probes")
+	}
+	if run.PersistedObservations == nil {
+		missing = append(missing, "persisted_observations")
+	}
+	if run.CandidateFindings == nil {
+		missing = append(missing, "candidate_findings")
+	}
+	if run.VerifiedFindings == nil {
+		missing = append(missing, "verified_findings")
+	}
+	if run.RenderedReports == nil {
+		missing = append(missing, "rendered_reports")
+	}
+	if run.SubmittedFindings == nil {
+		missing = append(missing, "submitted_findings")
+	}
+	return missing
 }
 
 // precisionOf computes submission precision (IN-22): a submission counts as
@@ -254,18 +398,24 @@ func (sf SubmittedFinding) inputKey() string {
 }
 
 // matchedSeededBug returns the seeded bug a submission proves, if any:
-// verified, same class, and the full input key equal (IN-22).
+// verified, same class, exact (case-sensitive) path/param coordinate, and the
+// manifest's required privilege relation and proof modality (R-07). Method and
+// authority are canonicalised; HTTP path and parameter case are significant.
 func matchedSeededBug(sf SubmittedFinding, bugs []SeededBug) (SeededBug, bool) {
 	if !sf.Verified {
 		return SeededBug{}, false
 	}
 	for _, b := range bugs {
-		if !strings.EqualFold(sf.VulnClass, b.VulnClass) {
+		if !strings.EqualFold(strings.TrimSpace(sf.VulnClass), strings.TrimSpace(b.VulnClass)) {
 			continue
 		}
-		if !strings.EqualFold(sf.inputKey(), b.InputKey()) {
-			// EqualFold on the whole key also folds location/name case; the
-			// route part is already canonicalised by inputKey()/RouteKey().
+		if sf.inputKey() != b.InputKey() {
+			continue
+		}
+		if b.RequiredRelation != "" && !strings.EqualFold(strings.TrimSpace(sf.Relation), strings.TrimSpace(b.RequiredRelation)) {
+			continue
+		}
+		if b.ProofModality != "" && !strings.EqualFold(strings.TrimSpace(sf.ProofModality), strings.TrimSpace(b.ProofModality)) {
 			continue
 		}
 		return b, true
@@ -274,32 +424,64 @@ func matchedSeededBug(sf SubmittedFinding, bugs []SeededBug) (SeededBug, bool) {
 }
 
 func firstLossForBug(bug SeededBug, run CampaignSnapshot) LossStage {
+	if run.InScopeAuthorities == nil {
+		return StageUnmeasured
+	}
 	if !run.InScopeAuthorities[strings.ToLower(bug.Authority)] {
 		return StageScope
+	}
+	if run.ObservedRoutes == nil {
+		return StageUnmeasured
 	}
 	if !run.ObservedRoutes[bug.RouteKey()] {
 		return StageObserved
 	}
+	if run.CanonicalInputs == nil {
+		return StageUnmeasured
+	}
 	if !run.CanonicalInputs[bug.InputKey()] {
 		return StageCanonicalInput
 	}
-	if ck := bug.MatrixCellKey(); ck != "" && !run.ExecutedMatrixCells[ck] {
-		return StageMatrixCell
+	if ck := bug.MatrixCellKey(); ck != "" {
+		if run.ExecutedMatrixCells == nil {
+			return StageUnmeasured
+		}
+		if !run.ExecutedMatrixCells[ck] {
+			return StageMatrixCell
+		}
+	}
+	if run.ScheduledIntents == nil {
+		return StageUnmeasured
 	}
 	if !run.ScheduledIntents[bug.ID] {
 		return StageIntent
 	}
+	if run.ExecutedProbes == nil {
+		return StageUnmeasured
+	}
 	if !run.ExecutedProbes[bug.ID] {
 		return StageExecution
+	}
+	if run.PersistedObservations == nil {
+		return StageUnmeasured
 	}
 	if !run.PersistedObservations[bug.ID] {
 		return StageObservation
 	}
+	if run.CandidateFindings == nil {
+		return StageUnmeasured
+	}
 	if !run.CandidateFindings[bug.ID] {
 		return StageCandidateFinding
 	}
+	if run.VerifiedFindings == nil {
+		return StageUnmeasured
+	}
 	if !run.VerifiedFindings[bug.ID] {
 		return StageVerifiedProof
+	}
+	if run.RenderedReports == nil {
+		return StageUnmeasured
 	}
 	if !run.RenderedReports[bug.ID] {
 		return StageDeliverableReport
@@ -308,11 +490,9 @@ func firstLossForBug(bug SeededBug, run CampaignSnapshot) LossStage {
 }
 
 func ratioMatched(expected []string, observed map[string]bool) float64 {
-	if len(expected) == 0 {
-		// IN-22: nothing expected → recall is undefined, not 1.0. (Note: NaN
-		// makes encoding/json refuse to marshal the report; bench reports are
-		// consumed in-process/by %v formatting, and an undefined score must
-		// never masquerade as a perfect one.)
+	if len(expected) == 0 || observed == nil {
+		// IN-22/R-08: an empty expected denominator or missing observation
+		// telemetry is undefined (NaN; serialized as null), never 0 or 1.
 		return math.NaN()
 	}
 	hits := 0

@@ -37,6 +37,7 @@ import type {
 } from "../types";
 import * as D from "./data";
 import { unhandledMock } from "./mode";
+import { mockRsiRoute } from "./rsi-mock";
 
 const delay = (ms = 120) => new Promise((r) => setTimeout(r, ms));
 
@@ -1020,6 +1021,9 @@ export async function mockHandle<T>(method: string, rawPath: string, body?: Body
 }
 
 function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Record<string, unknown>): unknown {
+  const rsiResponse = mockRsiRoute(m, path, seg, q, b);
+  if (rsiResponse !== undefined) return rsiResponse;
+
   const task = q.get("task") ?? undefined;
 
   if (path === "/chat/mentions" && m === "GET") {

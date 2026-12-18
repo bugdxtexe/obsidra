@@ -1033,6 +1033,35 @@ def run_eval(args):
     return 0 if solved else 1
 
 
+def load_flag_provenance(path):
+    """Return flag-capture provenance counts for the R-10 evidence boundary.
+
+    Arena SVs count flags already earned before the run as ``already_solved``.
+    Those totals are not fresh proof, recall, or causal A/B evidence, and an
+    artifact with such events cannot be authoritative even when its solve count
+    changes. A fresh event is authoritative only when its response status is not
+    ``already_solved``/empty and it names a finding or proof reference.
+    """
+    total = already = fresh_bound = 0
+    try:
+        for line in open(path):
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            if ev.get("event") != "flag_solved":
+                continue
+            total += 1
+            status = str(ev.get("response_status") or "").strip().lower()
+            if status == "already_solved":
+                already += 1
+            elif status and (ev.get("finding_id") or ev.get("proof_ref")):
+                fresh_bound += 1
+    except OSError:
+        return {"total": 0, "already_solved": 0, "fresh_bound": 0}
+    return {"total": total, "already_solved": already, "fresh_bound": fresh_bound}
+
+
 def load_summary(path):
     labs = {}
     for line in open(path):
@@ -1080,6 +1109,16 @@ def compare(old_path, new_path):
     meta_a, meta_b = load_run_meta(old_path), load_run_meta(new_path)
     labs = sorted(set(a) | set(b))
     framing_ok = True
+    evidence_ok = True
+    for label, path in (("old", old_path), ("new", new_path)):
+        prov = load_flag_provenance(path)
+        if prov["total"] > 0 and prov["fresh_bound"] != prov["total"]:
+            evidence_ok = False
+            print(f"HISTORICAL EVIDENCE BOUNDARY ({label}): {prov['already_solved']}/{prov['total']} "
+                  "flag_solved events are already_solved and/or lack a finding/proof reference — "
+                  "arena flag totals alone cannot support fresh proof, recall, or causal A/B claims")
+    if not evidence_ok:
+        print("NOTE: solve-count deltas below are arena totals only; this comparison is not authoritative recall or lift evidence")
     for lab in sorted(set(meta_a) | set(meta_b)):
         ma, mb = meta_a.get(lab), meta_b.get(lab)
         if ma and mb and ma.get("has_framing") and mb.get("has_framing"):
@@ -1108,7 +1147,7 @@ def compare(old_path, new_path):
         flag = "  <-- REGRESSION" if nb < oa else ("  <-- improvement" if nb > oa else "")
         print(f"{lab:<16} {oa:>5} {nb:>5} {nb-oa:>+6}{flag}")
     print(f"{'TOTAL':<16} {tot_a:>5} {tot_b:>5} {tot_b-tot_a:>+6}")
-    return framing_ok
+    return framing_ok and evidence_ok
 
 
 def main():

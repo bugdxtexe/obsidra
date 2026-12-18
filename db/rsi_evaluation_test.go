@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestShadowEvaluationLifecycleAndTerminalImmutability(t *testing.T) {
@@ -281,5 +282,39 @@ func TestPromotionRejectsIneligibleOrMissingEvaluations(t *testing.T) {
 		if c.Status != CandidateStatusPromoted {
 			t.Fatalf("candidate #%d status = %q, want promoted with explicit note", cid, c.Status)
 		}
+	}
+}
+
+func TestCompleteShadowEvaluationTruncatesErrorOnRuneBoundary(t *testing.T) {
+	d := openScratchDB(t, "_rsi_eval_utf8_it")
+	ctx := context.Background()
+	cid, _, err := d.InsertStrategyCandidate(ctx, StrategyCandidate{
+		Title: "eval-utf8-error", Target: "planner-prompt", Hypothesis: "h",
+		Patch: json.RawMessage(`{"kind":"prompt","text":"fixture prompt"}`), CreatedBy: "operator",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev, err := d.CreateShadowEvaluation(ctx, ShadowEvaluationInput{CandidateID: cid, Evaluator: "fixture-runner/1", SuiteKey: "s", SuiteVersion: "1", FixtureVersion: "f", CreatedBy: "operator"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Rune 2000 is the two-byte é, so a byte slice at 2000 splits it and
+	// PostgreSQL rejects the text. The terminal write must succeed with valid
+	// UTF-8 and remain bounded by the documented rune cap.
+	errText := strings.Repeat("a", 1999) + "é" + strings.Repeat("b", 50)
+	done, err := d.CompleteShadowEvaluation(ctx, ev.ID, ShadowEvalCompleted, BenchmarkVerdictImproved,
+		json.RawMessage(`{}`), json.RawMessage(`{}`), errText, "operator")
+	if err != nil {
+		t.Fatalf("complete evaluation with multibyte error text: %v", err)
+	}
+	if done.Status != ShadowEvalCompleted {
+		t.Fatalf("status = %q, want completed", done.Status)
+	}
+	if n := len([]rune(done.Error)); n != 2000 {
+		t.Fatalf("error rune length = %d, want 2000", n)
+	}
+	if !utf8.ValidString(done.Error) {
+		t.Fatalf("stored error is not valid UTF-8")
 	}
 }

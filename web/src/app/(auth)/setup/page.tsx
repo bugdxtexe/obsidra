@@ -19,6 +19,7 @@ export default function SetupPage() {
   const router = useRouter();
   const [password, setPassword] = useState("");
   const [confirm, setConfirm] = useState("");
+  const [setupToken, setSetupToken] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [checking, setChecking] = useState(true);
@@ -53,7 +54,7 @@ export default function SetupPage() {
     setLoading(true);
     setError("");
     try {
-      const { token } = await api.initPassword(password);
+      const { token } = await api.initPassword(password, setupToken);
       auth.setToken(token);
       router.replace("/function/tasks");
     } catch (err) {
@@ -142,6 +143,24 @@ export default function SetupPage() {
                   autoComplete="new-password"
                   className="h-11 bg-card/60 focus-visible:border-signal focus-visible:ring-signal/40"
                 />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="setup-token" className="text-[13px]">
+                  Setup token <span className="text-muted-foreground">(required behind a proxy)</span>
+                </Label>
+                <Input
+                  id="setup-token"
+                  type="password"
+                  value={setupToken}
+                  onChange={(e) => setSetupToken(e.target.value)}
+                  placeholder="Paste the token printed on the server console"
+                  autoComplete="off"
+                  className="h-11 bg-card/60 focus-visible:border-signal focus-visible:ring-signal/40"
+                />
+                <p className="text-muted-foreground text-xs leading-relaxed">
+                  Leave blank for direct loopback setup. Behind a reverse proxy or Docker, paste the one-time token
+                  printed on the server console (stderr).
+                </p>
               </div>
               {error && (
                 <p

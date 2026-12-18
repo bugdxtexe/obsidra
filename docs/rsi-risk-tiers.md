@@ -35,7 +35,7 @@ Capability snapshots include an additive `findings_by_risk_tier` map (window fin
 
 ## Triage-tool classification
 
-`set_finding_triage` accepts an optional `risk_tier` (`R0`–`R4`). The tier is validated before any write (invalid tiers are refused with no triage change) and applied with the verdict as an audited `SetFindingRiskTier` call; it remains advisory metadata and never affects scope/egress/proof gates. Coverage/prioritization read-surface projections remain the only T098 follow-ups.
+`set_finding_triage` accepts an optional `risk_tier` (`R0`–`R4`). The tier is validated before any write (invalid tiers are refused with no triage change) and applied atomically with the verdict in the same transaction as the audited `findings.risk_tier.set` row: a tier persistence or audit failure rolls the triage status/event back too, so the tool never reports a saved verdict without the requested tier. Repeating the finding's current tier inside a triage verdict is a no-op (no duplicate risk-tier event/audit). It remains advisory metadata and never affects scope/egress/proof gates. Coverage/prioritization read-surface projections remain the only T098 follow-ups.
 
 ## Coverage and dashboard projections (T098 closure)
 

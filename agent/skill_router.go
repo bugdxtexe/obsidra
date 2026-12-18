@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -15,6 +17,7 @@ var (
 	skillRootMu      sync.RWMutex
 	skillRoot        string
 	skillCatalogRoot string
+	skillCatalogSig  string
 	skillCatalogIdx  []skillCatalogMeta
 )
 
@@ -30,6 +33,7 @@ func SetSkillRoot(dir string) {
 	skillRootMu.Lock()
 	skillRoot = strings.TrimSpace(dir)
 	skillCatalogRoot = ""
+	skillCatalogSig = ""
 	skillCatalogIdx = nil
 	skillRootMu.Unlock()
 }
@@ -60,16 +64,52 @@ func readSkillMDConfined(root, slug string) ([]byte, bool) {
 	return data, true
 }
 
+// skillCatalogSignature fingerprints the catalog entries that can change the
+// index: every skill directory name plus SKILL.md size/mtime and the directory
+// mtime. Add, delete, rename or edit of a SKILL.md changes the signature, so the
+// cache below refreshes in-process without waiting for a restart (F-L10).
+func skillCatalogSignature(root string) string {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return ""
+	}
+	var sb strings.Builder
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		slug := ent.Name()
+		sb.WriteString(slug)
+		sb.WriteByte(':')
+		if info, serr := os.Stat(filepath.Join(root, slug, "SKILL.md")); serr == nil {
+			sb.WriteString(strconv.FormatInt(info.ModTime().UnixNano(), 10))
+			sb.WriteByte(':')
+			sb.WriteString(strconv.FormatInt(info.Size(), 10))
+		} else {
+			sb.WriteString("missing")
+		}
+		if dinfo, derr := ent.Info(); derr == nil {
+			sb.WriteByte(':')
+			sb.WriteString(strconv.FormatInt(dinfo.ModTime().UnixNano(), 10))
+		}
+		sb.WriteByte(';')
+	}
+	return sb.String()
+}
+
 // loadSkillCatalogIndex caches frontmatter metadata across every <root>/*/SKILL.md
 // so SelectSkillsForIntent can dynamically match all 400+ shipped skills for any
-// novel or unlisted vulnerability class, not just the static seed table.
+// novel or unlisted vulnerability class, not just the static seed table. The
+// cache is keyed by the catalog signature above, so skill add/delete/edit is
+// observed on the next routing call (F-L10).
 func loadSkillCatalogIndex(root string) []skillCatalogMeta {
 	root = strings.TrimSpace(root)
 	if root == "" {
 		return nil
 	}
+	sig := skillCatalogSignature(root)
 	skillRootMu.RLock()
-	if skillCatalogRoot == root && len(skillCatalogIdx) > 0 {
+	if skillCatalogRoot == root && skillCatalogSig == sig && sig != "" && len(skillCatalogIdx) > 0 {
 		out := skillCatalogIdx
 		skillRootMu.RUnlock()
 		return out
@@ -107,6 +147,7 @@ func loadSkillCatalogIndex(root string) []skillCatalogMeta {
 	}
 	skillRootMu.Lock()
 	skillCatalogRoot = root
+	skillCatalogSig = sig
 	skillCatalogIdx = idx
 	skillRootMu.Unlock()
 	return idx
@@ -465,7 +506,7 @@ func RecommendUntestedClassesForSurfaceDispatched(routes []db.CanonicalRoute, in
 	for _, r := range routes {
 		seg := segmentTokens(r.PathTemplate)
 		host := segmentTokens(r.Authority)
-		m := strings.ToUpper(r.Method)
+		m := db.CanonicalMethodLabel(r.Method)
 		ct := segmentTokens(r.ContentType)
 		mutating := m == "POST" || m == "PUT" || m == "PATCH"
 

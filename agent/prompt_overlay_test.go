@@ -44,7 +44,9 @@ func TestStrategyOverlayCapturedOnAgentBundles(t *testing.T) {
 	wk := NewWorker(nil, "m", "", nil, 0, 0)
 	pl.SetStrategyOverlays([]StrategyOverlay{{Target: "planner-prompt", VersionID: 11, ArtifactSHA256: "aaa", Text: "planner text"}})
 	wk.SetStrategyOverlays([]StrategyOverlay{{Target: "worker-prompt", VersionID: 12, ArtifactSHA256: "bbb", Text: "worker text"}})
-	wk.SetStrategySkillOverlays(map[string]string{"idor-check": "overlay skill body"})
+	wk.SetStrategySkillOverlays(map[string]StrategyOverlay{
+		"idor-check": {Target: "skill:idor-check", VersionID: 21, ArtifactSHA256: "ccc", Text: "overlay skill body"},
+	})
 
 	pp := pl.StrategyOverlayProvenance()
 	if len(pp) != 1 || pp[0].Target != "planner-prompt" || pp[0].VersionID != 11 || pp[0].ArtifactSHA256 != "aaa" {
@@ -55,7 +57,7 @@ func TestStrategyOverlayCapturedOnAgentBundles(t *testing.T) {
 		t.Fatalf("worker provenance = %+v", wp)
 	}
 	sp := wk.StrategySkillOverlayProvenance()
-	if len(sp) != 1 || sp[0].Target != "skill:idor-check" {
+	if len(sp) != 1 || sp[0].Target != "skill:idor-check" || sp[0].VersionID != 21 || sp[0].ArtifactSHA256 != "ccc" || sp[0].Text != "overlay skill body" {
 		t.Fatalf("skill provenance = %+v", sp)
 	}
 	// Mutating the input slices/maps after capture must not change captured bundles.

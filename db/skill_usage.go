@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"strings"
 	"time"
@@ -28,12 +29,24 @@ type SkillUsage struct {
 // InsertSkillUsage appends one ledger row. Best-effort: callers log and continue on
 // error (a lost metering row must never break a skill invocation).
 func (d *DB) InsertSkillUsage(u *SkillUsage) error {
-	_, err := d.Exec(`
+	var usageID int64
+	err := d.QueryRow(`
 INSERT INTO skill_usage(skill, agent_key, task_id, exploration_id, intent_id, session_id, args_len, found)
-VALUES ($1, NULLIF($2,''), $3, $4, $5, NULLIF($6,''), $7, $8)`,
+VALUES ($1, NULLIF($2,''), $3, $4, $5, NULLIF($6,''), $7, $8) RETURNING id`,
 		u.Skill, u.AgentKey, nullIfZero(u.TaskID), nullIfZero(u.ExplorationID),
-		nullIfZero(u.IntentID), u.SessionID, u.ArgsLen, u.Found)
-	return err
+		nullIfZero(u.IntentID), u.SessionID, u.ArgsLen, u.Found).Scan(&usageID)
+	if err != nil {
+		return err
+	}
+	// F-L05: a successful metered Skill call closes the routing feedback loop:
+	// link it to the newest same-task/same-agent routing decision that selected
+	// this skill (best-effort; metering must never break a skill invocation).
+	if u.Found && u.TaskID > 0 && strings.TrimSpace(u.AgentKey) != "" && strings.TrimSpace(u.Skill) != "" {
+		if _, lerr := d.LinkSkillUsageToLatestDecision(context.Background(), usageID); lerr != nil {
+			logDiscarded("skill usage decision link", lerr)
+		}
+	}
+	return nil
 }
 
 func nullIfZero(v int64) any {

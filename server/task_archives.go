@@ -115,6 +115,61 @@ func (s *Server) runOneTaskArchiveJob() error {
 	return nil
 }
 
+// completeTaskArchivePrepared runs PostgreSQL compaction and archive traffic
+// staging in the deadlock-safe order. The traffic write lock is acquired before
+// the database transaction; the locked staging call therefore never waits for
+// wmu while holding task/asset table locks. The returned stage owns wmu until
+// Commit (after PostgreSQL commits) or Rollback. On error this helper rolls back
+// any stage it created and releases wmu if no stage took ownership.
+func (s *Server) completeTaskArchivePrepared(
+	job *pgdb.TaskArchive,
+	snapshot *pgdb.TaskArchiveSnapshot,
+	archivePath, checksum string,
+	originalSize, compressedSize int64,
+) (*traffic.HostDeleteStage, error) {
+	var trafficStage *traffic.HostDeleteStage
+	trafficLockHeld := false
+	if s.m.traffic != nil {
+		s.m.traffic.LockHostDeletion()
+		trafficLockHeld = true
+	}
+	releaseTrafficLock := func() {
+		if trafficLockHeld {
+			s.m.traffic.UnlockHostDeletion()
+			trafficLockHeld = false
+		}
+	}
+	var prepare func(pgdb.TaskArchivePreparation) error
+	if s.m.traffic != nil {
+		prepare = func(preparation pgdb.TaskArchivePreparation) error {
+			if len(preparation.TrafficHosts) == 0 {
+				return nil
+			}
+			staged, stageErr := s.m.traffic.StageDeleteHostsExactForArchiveLocked(preparation.TrafficHosts, job.ID, job.TaskID)
+			// A successful stage owns wmu until Commit/Rollback; a failed
+			// locked stage has already rolled back and released it.
+			trafficLockHeld = false
+			if stageErr != nil {
+				return stageErr
+			}
+			trafficStage = staged
+			return nil
+		}
+	}
+	err := s.m.pg.CompleteTaskArchivePrepared(
+		job.ID, snapshot, archivePath, checksum, originalSize, compressedSize, prepare,
+	)
+	if err != nil {
+		releaseTrafficLock()
+		if trafficStage != nil {
+			err = errors.Join(err, trafficStage.Rollback())
+		}
+		return nil, err
+	}
+	releaseTrafficLock() // no traffic hosts were staged; the lock is still ours
+	return trafficStage, nil
+}
+
 func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 	taskID := strconv.FormatInt(job.TaskID, 10)
 	if !s.beginTaskDelete(taskID) {
@@ -204,12 +259,6 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 			_ = os.Remove(archivePath)
 		}
 	}()
-	var trafficStage *traffic.HostDeleteStage
-	defer func() {
-		if !committed && trafficStage != nil {
-			runErr = errors.Join(runErr, trafficStage.Rollback())
-		}
-	}()
 	archiveURI := ""
 	if s.archiveStore != nil {
 		uri := s.archiveStore.URI(job.TaskID, job.ID, checksum)
@@ -220,20 +269,8 @@ func (s *Server) archiveTask(job *pgdb.TaskArchive) (runErr error) {
 		}
 	}
 	_ = s.m.pg.UpdateTaskArchiveProgress(job.ID, "compact_database", 78)
-	if err := s.m.pg.CompleteTaskArchivePrepared(
-		job.ID, snapshot, archivePath, checksum, originalSize, compressedSize,
-		func(preparation pgdb.TaskArchivePreparation) error {
-			if s.m.traffic == nil || len(preparation.TrafficHosts) == 0 {
-				return nil
-			}
-			staged, stageErr := s.m.traffic.StageDeleteHostsExactForArchive(preparation.TrafficHosts, job.ID, job.TaskID)
-			if stageErr != nil {
-				return stageErr
-			}
-			trafficStage = staged
-			return nil
-		},
-	); err != nil {
+	trafficStage, err := s.completeTaskArchivePrepared(job, snapshot, archivePath, checksum, originalSize, compressedSize)
+	if err != nil {
 		return err
 	}
 	if archiveURI != "" {

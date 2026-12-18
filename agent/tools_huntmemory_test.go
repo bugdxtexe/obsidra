@@ -36,7 +36,7 @@ func newMemoryTestStore(t *testing.T) (*db.DB, *db.ExplorationStore) {
 	}
 	d, err := db.Open(dsn)
 	if err != nil {
-		t.Skipf("postgres unavailable: %v", err)
+		t.Fatalf("postgres unavailable: %v", err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
 	expID, err := d.CreateExploration("hunt memory tool", "recall")

@@ -1,0 +1,46 @@
+# syntax=docker/dockerfile:1
+#
+# Reproducible local benchmark stack image. Unlike the production Dockerfile
+# (which copies a prebuilt dist/<arch>/obsidra), this image builds both Go
+# binaries and the static web UI from the checked-out tree. It is intended for
+# the loopback-only compose stack in docker-compose.bench.yml.
+#
+#   obsidra      console/API/capture proxy
+#   benchtarget  intentionally vulnerable benchmark fixture (loopback by default)
+#
+# Base images are pinned by digest, matching the production image policy.
+
+# Static web export (the Go binary embeds server/webui/dist with -tags embedui).
+FROM node@sha256:bb1bfa8eeb0ecbb463fc52f1b689d147b73f53cc57ab6cf0d22eb27504e27070 AS webbuild
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --ignore-scripts
+COPY web/ ./
+RUN npm run build:static
+
+# Go binaries (pure-Go SQLite; no runtime compiler).
+FROM golang@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS gobuild
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY third_party/obsidra-sdk/go.mod third_party/obsidra-sdk/go.sum ./third_party/obsidra-sdk/
+RUN go mod download
+COPY . .
+COPY --from=webbuild /src/web/out ./server/webui/dist
+RUN CGO_ENABLED=0 GOOS=linux go build -tags embedui -trimpath -ldflags="-s -w" -o /out/obsidra ./cmd/obsidra \
+ && CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/benchtarget ./cmd/benchtarget
+
+# Minimal runtime with a shell for start.sh and CA roots for HTTPS tools.
+FROM debian@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=gobuild /out/obsidra /out/benchtarget /app/
+COPY start.sh /app/start.sh
+COPY skills/ /app/skills/
+RUN chmod 0755 /app/start.sh /app/obsidra /app/benchtarget && mkdir -p /app/data
+ENV OBSIDRA_SKILL_DIR=/app/skills
+VOLUME ["/app/data"]
+EXPOSE 8787 8788 18080
+ENTRYPOINT ["/app/start.sh"]
+CMD ["-addr", ":8787", "-proxy", ":8788", "-data", "/app/data"]

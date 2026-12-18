@@ -641,9 +641,13 @@ func (s *ExplorationStore) settleExperimentForIntentState(intentID int64, state 
 	// reservations; blocked/exhausted/stopped/deleted release them so the outcome
 	// reports actual_cost_usd from consumed cost reservations (or estimate only for
 	// a successful run with no consumed row).
-	_ = s.db.SettleIntentBudget(context.Background(), intentID, nil, state != "done")
+	if berr := s.db.SettleIntentBudget(context.Background(), intentID, nil, state != "done"); berr != nil {
+		logDiscarded("settle intent budget for terminal state", berr)
+	}
 	actual := map[string]any{"state": state}
-	_, _ = s.db.SettleExperimentOutcome(context.Background(), intentID, actual, nil)
+	if _, oerr := s.db.SettleExperimentOutcome(context.Background(), intentID, actual, nil); oerr != nil {
+		logDiscarded("settle experiment outcome for terminal state", oerr)
+	}
 }
 
 // ExperimentIntentView is one experiment-capable intent with metadata, EV/VOI

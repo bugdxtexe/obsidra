@@ -4,10 +4,20 @@ import * as React from "react";
 
 import { PageHeader } from "@/components/page-header";
 import EvolutionCapabilityTrend from "@/components/rsi/evolution-capability-trend";
+import {
+  kpiState,
+  mapLegislationProposal,
+  mapMemoryProposal,
+  mapMetricDefinition,
+  mapRollback,
+  mapSkillEffectiveness,
+  mapStrategyTarget,
+  mapTargetLearning,
+  proposalActionDoneMessage,
+  runOperatorAction,
+} from "@/components/rsi/evolution-center-model";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
-
-type MetricState = "ok" | "partial" | "insufficient" | "empty" | "error" | "legacy";
 
 interface KpiView {
   metric_key: string;
@@ -15,7 +25,6 @@ interface KpiView {
   status?: string;
   value?: number | null;
   reason?: string;
-  state?: MetricState;
 }
 
 interface DashboardView {
@@ -45,32 +54,6 @@ interface PanelData {
   legislation: Record<string, unknown>[];
   learnings: Record<string, unknown>[];
   metricDefs: Record<string, unknown>[];
-}
-
-function kpiKind(kpi: KpiView | null | undefined): MetricState {
-  if (!kpi) return "legacy";
-  if (kpi.status === "insufficient_data") return "insufficient";
-  if (kpi.value === null || kpi.value === undefined) return "empty";
-  if (kpi.status === "partial") return "partial";
-  if (Number.isNaN(Number(kpi.value))) return "error";
-  return "ok";
-}
-
-function kpiLabel(kind: MetricState): string {
-  switch (kind) {
-    case "ok":
-      return "OK";
-    case "partial":
-      return "Partial";
-    case "insufficient":
-      return "Insufficient data";
-    case "empty":
-      return "No value";
-    case "error":
-      return "Invalid value";
-    default:
-      return "Legacy / missing";
-  }
 }
 
 function text(value: unknown, fallback = ""): string {
@@ -225,14 +208,15 @@ export default function EvolutionCenterPage() {
 
   const paused = data?.automation?.paused === true;
 
-  const run = async (fn: () => Promise<unknown>, okMessage: string) => {
+  const run = async (fn: () => Promise<unknown>, okMessage: string): Promise<boolean> => {
     setBusy(true);
     try {
-      await fn();
-      setMessage(okMessage);
-      await load();
-    } catch (e) {
-      setMessage(e instanceof Error ? e.message : "Action failed");
+      return await runOperatorAction({
+        action: fn,
+        okMessage,
+        onMessage: setMessage,
+        reload: load,
+      });
     } finally {
       setBusy(false);
     }
@@ -249,11 +233,11 @@ export default function EvolutionCenterPage() {
   const resolveAlert = (id: number) =>
     run(() => api.rsiOps.resolveAlert(id, "resolved from console"), `Alert ${id} resolved`);
 
-  const loadProposals = async () => {
+  const loadProposals = async (announce = true) => {
     try {
       const res = await api.rsiOps.memoryProposals("pending");
       setProposals(res.proposals || []);
-      setMessage(`Loaded ${res.proposals?.length || 0} pending memory proposal(s)`);
+      if (announce) setMessage(`Loaded ${res.proposals?.length || 0} pending memory proposal(s)`);
     } catch (e) {
       setMessage(e instanceof Error ? e.message : "Load memory proposals failed");
     }
@@ -311,10 +295,13 @@ export default function EvolutionCenterPage() {
     void run(() => api.rsiOps.rollbackTarget(target, rollbackReason), `Rollback requested for ${target}`);
   };
 
-  const actOnProposal = (id: number, action: "approve" | "reject" | "withdraw") =>
-    run(() => api.rsiOps.memoryProposalAction(id, action, proposalReason), `Proposal ${id} ${action}d`).then(() =>
-      loadProposals(),
+  const actOnProposal = async (id: number, action: "approve" | "reject" | "withdraw") => {
+    const ok = await run(
+      () => api.rsiOps.memoryProposalAction(id, action, proposalReason),
+      proposalActionDoneMessage(id, action),
     );
+    if (ok) await loadProposals(false);
+  };
 
   const createSchedule = () => {
     const name = schedName.trim();
@@ -484,16 +471,12 @@ export default function EvolutionCenterPage() {
             <h2 className="mb-2 text-sm font-semibold">KPIs</h2>
             <div className="grid gap-3 md:grid-cols-3 lg:grid-cols-5">
               {(data.kpis || []).map((kpi) => {
-                const kind = kpiKind(kpi);
+                const state = kpiState(kpi);
                 return (
                   <div key={kpi.metric_key} className="rounded border p-3">
                     <div className="text-muted-foreground text-xs">{kpi.display_name || kpi.metric_key}</div>
-                    <div className="mt-1 text-lg font-semibold">
-                      {(kind === "ok" || kind === "partial") && kpi.value !== null && kpi.value !== undefined
-                        ? String(kpi.value)
-                        : "—"}
-                    </div>
-                    <div className="text-xs">{kpiLabel(kind)}</div>
+                    <div className="mt-1 text-lg font-semibold">{state.display ?? "—"}</div>
+                    <div className="text-xs">{state.label}</div>
                     {kpi.reason && <div className="text-muted-foreground mt-1 text-xs">{kpi.reason}</div>}
                   </div>
                 );
@@ -675,12 +658,16 @@ export default function EvolutionCenterPage() {
                     Load pending
                   </Button>
                 </div>
-                {proposals.map((pr) => {
-                  const id = integer(pr.id);
+                {proposals.map((pr, i) => {
+                  const proposal = mapMemoryProposal(pr);
+                  const id = integer(proposal.id);
                   return (
-                    <div key={id} className="flex items-center justify-between border-b py-1 text-xs last:border-b-0">
+                    <div
+                      key={id || i}
+                      className="flex items-center justify-between border-b py-1 text-xs last:border-b-0"
+                    >
                       <span>
-                        #{id} · {text(pr.kind)} · {text(pr.summary || pr.claim_text || pr.target)}
+                        #{id} · {proposal.kind} · {proposal.summary || "—"}
                       </span>
                       <span className="flex gap-1">
                         <Button
@@ -1075,24 +1062,29 @@ export default function EvolutionCenterPage() {
             </div>
             <div className="rounded border p-3">
               <h2 className="mb-2 text-sm font-semibold">Strategy targets ({panels.targets.length})</h2>
-              {panels.targets.slice(0, 10).map((t, i) => (
-                <div key={String(t.target ?? i)} className="border-b py-1 text-xs last:border-b-0">
-                  {text(t.target, "—")} · active {text(t.active_version, "builtin")} · previous{" "}
-                  {text(t.previous_version, "builtin")}
-                </div>
-              ))}
+              {panels.targets.slice(0, 10).map((row, i) => {
+                const target = mapStrategyTarget(row);
+                return (
+                  <div key={String(row.target ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                    {target.target} · active {target.activeVersion} · previous {target.previousVersion}
+                  </div>
+                );
+              })}
               {panels.targets.length === 0 && (
                 <div className="text-muted-foreground text-xs">No targets (empty or unavailable).</div>
               )}
             </div>
             <div className="rounded border p-3">
               <h2 className="mb-2 text-sm font-semibold">Rollbacks ({panels.rollbacks.length})</h2>
-              {panels.rollbacks.slice(0, 10).map((r, i) => (
-                <div key={String(r.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
-                  #{integer(r.id)} · {text(r.target, "—")} · {text(r.status, "—")} · {text(r.trigger, "manual")} ·{" "}
-                  {text(r.reason)}
-                </div>
-              ))}
+              {panels.rollbacks.slice(0, 10).map((row, i) => {
+                const rollback = mapRollback(row);
+                return (
+                  <div key={String(row.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                    #{integer(rollback.id)} · {rollback.target} · {rollback.outcome} · {rollback.trigger} ·{" "}
+                    {rollback.reason}
+                  </div>
+                );
+              })}
               {panels.rollbacks.length === 0 && (
                 <div className="text-muted-foreground text-xs">No rollbacks (empty or unavailable).</div>
               )}
@@ -1122,13 +1114,16 @@ export default function EvolutionCenterPage() {
             </div>
             <div className="rounded border p-3">
               <h2 className="mb-2 text-sm font-semibold">Skill effectiveness ({panels.skills.length})</h2>
-              {panels.skills.slice(0, 10).map((sk, i) => (
-                <div key={String(sk.skill ?? sk.slug ?? i)} className="border-b py-1 text-xs last:border-b-0">
-                  {text(sk.skill || sk.name || sk.slug || sk.agent_key, "—")} ·{" "}
-                  {text(sk.selected ?? sk.runs ?? sk.calls ?? sk.decisions, "")}
-                  {sk.effectiveness !== undefined ? ` · effect ${text(sk.effectiveness)}` : ""}
-                </div>
-              ))}
+              {panels.skills.slice(0, 10).map((row, i) => {
+                const skill = mapSkillEffectiveness(row);
+                return (
+                  <div key={String(row.skill ?? row.slug ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                    {skill.label}
+                    {skill.selected !== "" ? ` · ${skill.selected}` : ""}
+                    {skill.score !== "" ? ` · score ${skill.score}` : ""}
+                  </div>
+                );
+              })}
               {panels.skills.length === 0 && (
                 <div className="text-muted-foreground text-xs">No skill data (empty or unavailable).</div>
               )}
@@ -1146,37 +1141,49 @@ export default function EvolutionCenterPage() {
             </div>
             <div className="rounded border p-3">
               <h2 className="mb-2 text-sm font-semibold">Legislation proposals ({panels.legislation.length})</h2>
-              {panels.legislation.slice(0, 10).map((p, i) => (
-                <div key={String(p.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
-                  #{integer(p.id)} · {text(p.title, "untitled")} · {text(p.status, "pending")} ·{" "}
-                  {text(p.source_url || p.source, "")}
-                </div>
-              ))}
+              {panels.legislation.slice(0, 10).map((row, i) => {
+                const proposal = mapLegislationProposal(row);
+                return (
+                  <div key={String(row.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                    #{integer(proposal.id)} · {proposal.title} · {proposal.status}
+                    {proposal.kind ? ` · ${proposal.kind}` : ""}
+                    {proposal.description ? ` · ${proposal.description}` : ""}
+                    {proposal.basis ? ` · basis ${proposal.basis}` : ""}
+                  </div>
+                );
+              })}
               {panels.legislation.length === 0 && (
                 <div className="text-muted-foreground text-xs">No legislation proposals (empty or unavailable).</div>
               )}
             </div>
             <div className="rounded border p-3 md:col-span-2">
               <h2 className="mb-2 text-sm font-semibold">Target learnings ({panels.learnings.length})</h2>
-              {panels.learnings.slice(0, 10).map((l, i) => (
-                <div key={String(l.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
-                  #{integer(l.id)} · {text(l.scope_kind || l.scope, "scope")} · {text(l.title || l.summary, "")} ·{" "}
-                  {text(l.status, "active")}
-                </div>
-              ))}
+              {panels.learnings.slice(0, 10).map((row, i) => {
+                const learning = mapTargetLearning(row);
+                return (
+                  <div key={String(row.id ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                    #{integer(learning.id)} · {learning.scope}
+                    {learning.host ? ` · ${learning.host}` : ""}
+                    {learning.kind ? ` · ${learning.kind}` : ""}
+                    {learning.line ? ` · ${learning.line}` : ""} · {learning.status}
+                  </div>
+                );
+              })}
               {panels.learnings.length === 0 && (
                 <div className="text-muted-foreground text-xs">No target learnings (empty or unavailable).</div>
               )}
             </div>
             <div className="rounded border p-3 md:col-span-2">
               <h2 className="mb-2 text-sm font-semibold">Metric definitions ({panels.metricDefs.length})</h2>
-              {panels.metricDefs.map((m, i) => (
-                <div key={String(m.metric_key ?? i)} className="border-b py-1 text-xs last:border-b-0">
-                  {text(m.display_name || m.metric_key, "—")} ({text(m.metric_key, "—")}) ·{" "}
-                  {text(m.definition || m.description, "")} · {text(m.numerator, "")}
-                  {m.denominator ? ` / ${text(m.denominator)}` : ""} · {text(m.window, "")}
-                </div>
-              ))}
+              {panels.metricDefs.map((row, i) => {
+                const metric = mapMetricDefinition(row);
+                return (
+                  <div key={String(row.metric_key ?? i)} className="border-b py-1 text-xs last:border-b-0">
+                    {metric.label} ({metric.metricKey}) · {metric.definition} · {metric.numerator}
+                    {metric.denominator ? ` / ${metric.denominator}` : ""} · {metric.windowRule}
+                  </div>
+                );
+              })}
               {panels.metricDefs.length === 0 && (
                 <div className="text-muted-foreground text-xs">No metric definitions (empty or unavailable).</div>
               )}

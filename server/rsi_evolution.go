@@ -378,6 +378,8 @@ func (s *Server) rsiCandidateBenchmark(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, err.Error())
 		case errors.Is(err, db.ErrInvalidStrategyCandidate):
 			writeErr(w, http.StatusBadRequest, err.Error())
+		case errors.Is(err, db.ErrBenchmarkRunImmutable), errors.Is(err, db.ErrBenchmarkRunReferenced):
+			writeErr(w, http.StatusConflict, err.Error())
 		default:
 			log.Printf("[rsi] record benchmark for candidate #%d failed: %v", id, err)
 			writeErr(w, http.StatusInternalServerError, "record benchmark references failed")

@@ -470,7 +470,8 @@ WHERE id=$1 AND status=$5`, id, to, decidedBy, note, from)
 // a candidate. It is allowed while the candidate is proposed, benchmarked or in
 // shadow; promoted/rejected/rolled-back rows are immutable. refs must be a
 // non-empty JSON array (bench run ids, evaluator report paths, or structured
-// references), and notes are optional.
+// references), and notes are optional. A shadow candidate may not add a
+// reference to a withdrawn benchmark run.
 func (d *DB) SetStrategyCandidateBenchmark(ctx context.Context, id int64, refs json.RawMessage, notes string) error {
 	return d.setStrategyCandidateBenchmark(ctx, id, refs, notes, "")
 }
@@ -518,6 +519,11 @@ func (d *DB) setStrategyCandidateBenchmark(ctx context.Context, id int64, refs j
 	case CandidateStatusProposed, CandidateStatusBenchmarked, CandidateStatusShadow:
 	default:
 		return fmt.Errorf("%w: benchmark references cannot be changed in status %q", ErrInvalidStrategyCandidate, status)
+	}
+	if status == CandidateStatusShadow {
+		if err := lockShadowCandidateBenchmarkRefsQ(ctx, tx, normRefs); err != nil {
+			return err
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE rsi_strategy_candidates SET benchmark_refs=$2, benchmark_notes=$3 WHERE id=$1`,
 		id, string(normRefs), notes); err != nil {

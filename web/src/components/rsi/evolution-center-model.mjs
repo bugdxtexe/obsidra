@@ -63,6 +63,151 @@ export function formatNumber(value, digits = 3) {
   return n.toFixed(digits).replace(/\.?0+$/, "");
 }
 
+function textValue(value, fallback = "") {
+  if (typeof value === "string") return value;
+  if (value === null || value === undefined) return fallback;
+  return String(value);
+}
+
+function firstText(...values) {
+  for (const value of values) {
+    if (typeof value === "string" && value.trim() !== "") return value;
+  }
+  return "";
+}
+
+function versionLabel(value) {
+  return value === null || value === undefined ? "builtin" : String(value);
+}
+
+function proposalPayload(raw) {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) return raw;
+  if (typeof raw === "string" && raw.trim()) {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+    } catch {
+      // Malformed payloads fall back to the top-level summary fields.
+    }
+  }
+  return {};
+}
+
+// AUD-WEB-02: read the server DTO fields rather than legacy names that are
+// absent from the JSON (active_version_id, outcome, line, description, etc.).
+export function mapStrategyTarget(row = {}) {
+  return {
+    target: firstText(row.target) || "—",
+    activeVersion: versionLabel(row.active_version_id),
+    previousVersion: versionLabel(row.previous_version_id),
+  };
+}
+
+export function mapRollback(row = {}) {
+  return {
+    id: row.id ?? "",
+    target: firstText(row.target) || "—",
+    outcome: firstText(row.outcome) || "—",
+    trigger: firstText(row.trigger) || "manual",
+    reason: firstText(row.reason),
+  };
+}
+
+export function mapTargetLearning(row = {}) {
+  return {
+    id: row.id ?? "",
+    scope: firstText(row.scope_kind, row.scope) || "scope",
+    host: firstText(row.host),
+    kind: firstText(row.kind),
+    line: firstText(row.line, row.title, row.summary),
+    status: firstText(row.status) || "active",
+  };
+}
+
+export function mapLegislationProposal(row = {}) {
+  let basis = "";
+  if (row.basis && typeof row.basis === "object") {
+    try {
+      basis = JSON.stringify(row.basis);
+    } catch {
+      basis = "";
+    }
+  } else if (typeof row.basis === "string") {
+    basis = row.basis;
+  }
+  return {
+    id: row.id ?? "",
+    title: firstText(row.title) || "untitled",
+    kind: firstText(row.kind),
+    description: firstText(row.description, row.source_url, row.source),
+    basis,
+    status: firstText(row.status) || "pending",
+  };
+}
+
+export function mapMetricDefinition(row = {}) {
+  const metricKey = firstText(row.metric_key) || "—";
+  return {
+    metricKey,
+    label: firstText(row.display_name, row.metric_key) || "—",
+    definition: firstText(row.definition, row.description),
+    numerator: firstText(row.numerator),
+    denominator: firstText(row.denominator),
+    windowRule: firstText(row.window_rule, row.window),
+  };
+}
+
+export function mapSkillEffectiveness(row = {}) {
+  const key = firstText(row.skill, row.name, row.slug, row.agent_key) || "—";
+  const chosen = row.selected ?? row.runs ?? row.calls ?? row.decisions;
+  const score = row.score ?? row.effectiveness;
+  return {
+    key,
+    label: key,
+    selected: chosen === null || chosen === undefined ? "" : textValue(chosen),
+    score: score === null || score === undefined ? "" : textValue(score),
+  };
+}
+
+export function mapMemoryProposal(row = {}) {
+  const payload = proposalPayload(row.payload);
+  return {
+    id: row.id ?? "",
+    kind: firstText(row.kind) || "proposal",
+    summary: firstText(
+      payload.summary,
+      payload.text,
+      payload.claim,
+      payload.target,
+      payload.relation,
+      payload.detail,
+      row.summary,
+      row.claim_text,
+      row.target,
+      row.title,
+    ),
+  };
+}
+
+export function proposalActionDoneMessage(id, action) {
+  const past = { approve: "approved", reject: "rejected", withdraw: "withdrawn" }[action] || `${action}ed`;
+  return `Proposal ${id} ${past}`;
+}
+
+// AUD-WEB-04: run an operator action and only call reload after the action
+// resolved; a rejection keeps its error message and never triggers a reload.
+export async function runOperatorAction({ action, okMessage, onMessage, reload = null }) {
+  try {
+    await action();
+    onMessage(okMessage);
+  } catch (error) {
+    onMessage(error instanceof Error ? error.message : "Action failed");
+    return false;
+  }
+  if (reload) await reload();
+  return true;
+}
+
 export function mapDashboard(raw, error = null) {
   if (error || !raw || typeof raw !== "object") {
     return {

@@ -118,7 +118,7 @@ func (t *ToolSet) createHypothesis(ctx context.Context, status string, a hypothe
 		return actool.Errorf("failed to record hypothesis: " + err.Error()), nil
 	}
 	if status == "closed" {
-		closed, cerr := t.ts.DB().CloseHypothesis(ctx, id, db.CloseStateForCause(a.TerminalCause), a.CloseReason, a.TerminalCause)
+		closed, cerr := t.ts.DB().CloseHypothesisForTask(ctx, t.taskID, id, db.CloseStateForCause(a.TerminalCause), a.CloseReason, a.TerminalCause)
 		if cerr != nil {
 			return actool.Errorf(cerr.Error()), nil
 		}
@@ -128,7 +128,7 @@ func (t *ToolSet) createHypothesis(ctx context.Context, status string, a hypothe
 }
 
 func (t *ToolSet) updateHypothesis(ctx context.Context, id int64, status string, a hypothesisArgs) (actool.Result, error) {
-	existing, err := t.ts.DB().GetHypothesis(ctx, id)
+	existing, err := t.ts.DB().GetHypothesisForTask(ctx, t.taskID, id)
 	if err != nil {
 		return actool.Errorf(fmt.Sprintf("hypothesis #%d not found", id)), nil
 	}
@@ -140,13 +140,13 @@ func (t *ToolSet) updateHypothesis(ctx context.Context, id int64, status string,
 		if gerr := t.exhaustionGate(a.CloseReason + " " + a.Hypothesis + " " + existing.ClaimSummary); gerr != nil {
 			return actool.Errorf(gerr.Error()), nil
 		}
-		h, err := t.ts.DB().CloseHypothesis(ctx, id, db.CloseStateForCause(a.TerminalCause), a.CloseReason, a.TerminalCause)
+		h, err := t.ts.DB().CloseHypothesisForTask(ctx, t.taskID, id, db.CloseStateForCause(a.TerminalCause), a.CloseReason, a.TerminalCause)
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
 		return jsonResult(map[string]any{"id": h.ID, "status": "closed", "state": h.State, "close_reason": h.CloseReason})
 	default: // open == (re)open
-		h, err := t.ts.DB().ReopenHypothesis(ctx, id, a.NewEvidence, a.ReopenReason)
+		h, err := t.ts.DB().ReopenHypothesisForTask(ctx, t.taskID, id, a.NewEvidence, a.ReopenReason)
 		if err != nil {
 			return actool.Errorf(err.Error()), nil
 		}
@@ -206,7 +206,10 @@ func (t *ToolSet) closedHypothesisReopenTarget(hypID, routeID, inputID int64, vu
 		return nil, nil
 	}
 	closed, err := t.ts.DB().ClosedHypothesesForTask(context.Background(), t.taskID)
-	if err != nil || len(closed) == 0 {
+	if err != nil {
+		return nil, fmt.Errorf("closed-hypothesis guard unavailable: could not read closed hypotheses for task %d: %w", t.taskID, err)
+	}
+	if len(closed) == 0 {
 		return nil, nil
 	}
 	matched := matchClosedHypothesis(closed, hypID, routeID, inputID, vulnClass)

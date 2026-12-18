@@ -572,6 +572,16 @@ func insertDreamerAdviceLessons(ctx context.Context, tx *sql.Tx, taskID, batchID
 		if action == "" {
 			continue
 		}
+		// Operator rejection is durable: a rejected advice claim is never
+		// re-admitted as lesson evidence by a later Dreamer batch. The proposal
+		// storage path also skips creating the matching new proposal.
+		rejected, rjerr := rejectedProposalLikeTx(ctx, tx, taskID, proposalSuppressionKey(MemoryProposalKindBlindspot, map[string]any{"text": proposal.Text}))
+		if rjerr != nil {
+			return rjerr
+		}
+		if rejected {
+			continue
+		}
 		// Respect operator review/retirement: a lesson already retired is not
 		// re-admitted by a later Dreamer advice proposal, and a blindspot the
 		// operator dismissed/resolved for this proposal is not pushed back into

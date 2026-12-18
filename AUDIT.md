@@ -6,6 +6,45 @@ No code was modified by this audit. Finding IDs are stable within each lane
 (`SV` server, `AG` agent, `DB` data, `TR` traffic/JS, `GD` guardrails, `FE` frontend,
 `IN` infra, `XC` cross-cutting) so they can be used as backlog keys.
 
+## Current remediation status (2026-12-18)
+
+The pass-by-pass notes below are historical: they describe the tree at each pass and are
+not a current guarantee. The following source-verified facts supersede the stale claims
+identified by the 2026-12-18 RSI lanes:
+
+- **Schema version:** `db/migrate.go` declares **schema v73** (not v50); the architecture
+  diagram was updated accordingly.
+- **Lazy JS/source-map fetch:** a cycle collects at most **16 candidate URLs** and stops
+  after **15 successful fetches**, and `CheckRedirect` re-checks task host authorization on
+  every hop (HTTP/HTTPS only, no embedded credentials, no HTTPS→HTTP downgrade).
+- **TR-10 / invented verbs:** `jsroute` still never invents GET, and the canonical
+  layer now preserves an unevidenced method as empty/`UNKNOWN` through
+  `SyncReconObservationsToCanonical` and `IngestCanonicalEndpointWithAuthResult` too.
+- **TR-4 promotion gate:** JS/map promotion (`map_surface` specs and JS bundle
+  observation promotion) now routes through `ingest.Insert` with `NoAutoScope` and the
+  task block/allow rules; the older "deferred pending batched gate" note is historical.
+- **Worker JS dossier push:** `loadWorkerJSDossier` reads the persisted nested shapes
+  (`metadata.classification.kind`, `metadata.deep_re.summary`) and excludes vendor/WAF
+  bundles; deep-RE dossiers include coverage/attempt metadata and partial dossiers are
+  retried rather than cached as complete.
+- **Web/CI lane (AUD-WEB-01..05, AUD-SSE-01/PLAT-06, AUD-CI-01/PLAT-09, AUD-CI-02,
+  AUD-TEST-01, AUD-BENCH-01, AUD-DOC-01, PLAT-07 UI):** Evolution Center calls the registered
+  `GET /api/rsi/capability?limit=10` route and imports the tested pure model (partial+null →
+  **Partial**; server-DTO panel bindings; payload-aware memory proposals; success-only reload
+  preserving errors). `NEXT_PUBLIC_MOCK=1` renders `/system/evolution` from synthetic `rsiOps`
+  mocks covered by the 39-row contract test. Browser SSE is cookie-authenticated (credentialed
+  `EventSource`, no JWT/ticket query credentials, no cached single-use ticket) with exact-origin
+  credentialed CORS via `OBSIDRA_CORS_ORIGINS`; CSRF and JSON Content-Type checks live separately
+  in `server/csrf.go`. The CI `pg` job runs `go test ./... -count=1 -p 1` against Postgres (all
+  48 test-bearing packages), the web job runs node tests + `npm run check` + static export, and
+  `release.yml` reuses `ci.yml` so every publishing job is transitively gated. The sentinel sweep
+  drives `Server.Handler()` with a signed JWT (401/200 assertions) and corrects three wrong
+  paths; fixture thresholds preserve explicit zeroes while omitted keys default and ambiguous
+  non-positive `min_lift`/`min_samples` fail closed. The setup UI sends the optional
+  `X-Obsidra-Setup-Token` header. Local verification: 338/338 web node tests, biome check and
+  static build exit 0, focused Go suites green; GitHub Actions runtime and browser CORS E2E were
+  not executed here.
+
 **Baseline health (verified, not assumed):** `go build ./...` clean (~33s); `go vet` clean on
 agent/traffic/jsanalysis/db/server/browser/egress/skillcheck (incl. `-tags embedui`);
 PG-free test subsets all pass (jsanalysis, jsroute, scannerparse, ingest, netguard,
@@ -25,8 +64,8 @@ needs a db multi-key tx helper; implemented 503-on-epoch-failure + fail-closed e
 GD-1, GD-2, GD-3, GD-7, GD-10 (generic fetch proxies GD-9 still open), GD-18 (doc), AG-1, AG-2,
 AG-3, AG-4 (proof-role URL preference deferred — needs traffic_refs→URL seam; last-URL heuristic +
 method + templating + `force_new` shipped), AG-7, AG-13, AG-14, TR-11, TR-12, TR-6, TR-5,
-TR-14, TR-4 (scope semantics unified; promotion-through-`ingest.Insert` deferred — needs batched
-gate API), DB-1, DB-9, DB-4 (mobile keys + `task_credentials` + `mail_profile_secret.*` + sealed
+TR-14, TR-4 (scope semantics unified; promotion-through-`ingest.Insert` was deferred at pass 1 —
+now wired for JS/map promotion, see Current remediation status), DB-1, DB-9, DB-4 (mobile keys + `task_credentials` + `mail_profile_secret.*` + sealed
 `InsertSettingIfAbsent`; MCP `env` sealing deferred — format migration), DB-3 (owned-CAS variants +
 heartbeat-aware reset; engine settlement wired to owned CAS; remaining server/agent callers TODO),
 DB-17 (value scan + `SetStatusOwned`; server caller threading TODO), IN-1, IN-2, IN-6, IN-10
@@ -72,7 +111,7 @@ DB-21 (escalation transition guard), DB-22 (stale-only recon supersede), DB-23 (
 openJSON), DB-4 MCP env per-value sealing, TR-1 (passthrough TTL+health), TR-2 (CONNECT-handshake
 health, fail-closed configured upstream; manager fail-open opt-in removed), TR-3 (lease-loss cancel +
 fenced commit/finish), TR-7 (spill truncation markers + FTS outbox), TR-8 (cross-instance flock),
-TR-9 (JS export LIMIT/watermarks + negative caches), TR-10 (no invented GET in jsroute), TR-13
+TR-9 (JS export LIMIT/watermarks + negative caches), TR-10 (no invented GET in jsroute; extended to the canonical layer, see Current remediation status), TR-13
 (shared per-task host-policy registry), TR-15 (line-index + tier-prioritized caps), TR-16 (oldest-first
 paging cursor, param-evidenced 400s, spilled-body mining), TR-17, TR-18 (FTS pending-truth wait +
 dead-letter), TR-19, TR-20, TR-21, TR-22, TR-23, TR-24, GD-4 (symlink-safe Grep+pathguard),
@@ -83,8 +122,9 @@ GD-14 (fail-loud sandbox, real Windows pathWithin), GD-15 (read-side open-then-v
 (redact-by-default, body/URL redaction, opaque blur), GD-17 (no direct retry), GD-20 (no link
 guessing, OTP proximity), GD-21 (Reveal audit hook, lease-safe Save, TLS hygiene), GD-22 (fd-hash
 OpenBody, SSE-required download), GD-23, GD-24, GD-25, GD-26 (Tools=nil + redactor wired server-side),
-GD-27, FE-1/FE-2 (HttpOnly cookie sessions, memory-only client token, single-use SSE tickets,
-stream-only query credentials, /api/auth/me probe), FE-3 (structured pending_id preferred client-side;
+GD-27, FE-1/FE-2 (HttpOnly cookie sessions, memory-only client token, cookie-authenticated
+browser SSE via exact-origin credentialed CORS, stream-only query/ticket credentials for
+non-browser clients, /api/auth/me probe), FE-3 (structured pending_id preferred client-side;
 backend already emits it), FE-6 (shared poller; sessions/dashboard/tasks migrated), FE-7 (SSE DB
 catch-up, logs db-cursor), FE-8 (request-token guards), FE-10 (strict mock + contract test),
 FE-11, FE-13, FE-14, IN-3 (egressgw auth required + fail-closed + TLS upstreams), IN-5 (bench compose
@@ -96,8 +136,9 @@ IN-29 (truncation surfacing + aggregate budget), IN-30 (per-lease approval strip
 socket-proxy service in compose; digest pin + live smoke deferred), IN-23/24 (versions pinned,
 signed-by NodeSource, read -s/printf-%q/loopback PG/backup-before-update; pip hash closure + tarball
 checksums deferred), XC-8, XC-10 (Server.New returns error), XC-11 (webui fallback handler, no panic),
-XC-15 (dup logo removed; GLB kept — referenced), CI workflow (.github/workflows/ci.yml: vet + PG-free
-suites + node tests + secret-shape guard).
+XC-15 (dup logo removed; GLB kept — referenced), CI workflow (.github/workflows/ci.yml: vet +
+`go test ./...` against Postgres + Windows traffic tests + web node tests/biome check/static
+export + secret-shape guard; `release.yml` reuses `ci.yml` as a gate).
 **Pre-existing failures root-caused and fixed this pass:** goal seeding (paused-ctx bail + burned
 claim + global seed lock held across LLM decompose → per-exploration lock; polls widened to 30s for
 real-provider latency), insight suite panic (nil deref in test → guards; store() discarding

@@ -3,6 +3,9 @@ name: ci
 on:
   push:
   pull_request:
+  # release.yml calls this workflow as a reusable workflow, so every tag is
+  # gated on exactly the same checks as pushes and pull requests.
+  workflow_call:
 
 permissions:
   contents: read
@@ -28,18 +31,21 @@ jobs:
       - name: go test (no-DSN packages)
         run: >-
           go test -count=1
+          ./bench/
           ./jsanalysis/ ./jsroute/ ./scannerparse/ ./ingest/ ./netguard/
           ./honeydetect/ ./pathguard/ ./requestpolicy/ ./archivestore/
           ./llmpool/ ./llmrec/ ./mcphttp/
           ./guard/ ./intercept/ ./agent/ ./traffic/ ./config/ ./retro/
 
-  # Postgres-backed packages (db/server/agent/guard/intercept) against a
-  # real Postgres 16 service matching the docker-compose major. db, server
-  # and agent TestMain each take pg_advisory_lock(7337741002) for the whole
-  # suite on the shared DB, so the suites serialize against each other;
-  # guard uses the shared DSN with per-test unique task ids, and intercept
-  # uses a dedicated <db>_intercept_it scratch database. One invocation in
-  # this package order is how local runs worked.
+  # Every test-bearing package runs against a real Postgres 16 service matching
+  # the docker-compose major. This replaces the previous hand-maintained
+  # db/server/agent/guard/intercept subset (which omitted benchmark/browser/
+  # evidence/recon/jsanalysis/ingest DB tests and pre-bench safeguards).
+  # -p 1 serializes package test binaries: db, server and agent TestMain take
+  # the shared pg_advisory_lock(7337741002), while other packages use the same
+  # database with per-test fixtures and must not race each other across
+  # packages. All 48 test-bearing packages are covered by ./... (the nested
+  # third_party/obsidra-sdk module has its own windows job below).
   pg:
     runs-on: ubuntu-latest
     services:
@@ -69,7 +75,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: go test (Postgres packages)
-        run: go test ./db/ ./server/ ./agent/ ./guard/ ./intercept/ -count=1 -timeout 30m
+        run: go test ./... -count=1 -p 1 -timeout 45m
 
   # TR-8 residual: the Windows LockFileEx index lock (traffic/index_lock_windows.go)
   # is only cross-compiled/vetted on non-Windows hosts; this job executes it on a
@@ -110,13 +116,16 @@ jobs:
         working-directory: web
       - name: web node tests
         working-directory: web
-        # NOTE (2026-12-11): several web tests were failing mid-pass in the
-        # web lane (poller/request-guard/approval-id/log-lines imported
-        # not-yet-landed src/lib modules, extension-capture imported a
-        # missing web/extension/lib.js, no-raw-passthrough had a failing
-        # assertion). The web lane owns fixing those; this step intentionally
-        # runs the full suite with no exclusions so the gate stays honest.
+        # Full suite with no exclusions so the gate stays honest.
         run: node --test $(find src -name '*.test.mjs' | sort)
+      - name: web lint/format check
+        working-directory: web
+        run: npm run check
+      - name: web static export build
+        working-directory: web
+        env:
+          NEXT_TELEMETRY_DISABLED: "1"
+        run: npm run build:static
 
   guard:
     runs-on: ubuntu-latest

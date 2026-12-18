@@ -34,7 +34,7 @@ func TestPrecisionDedupesByBugID(t *testing.T) {
 	good := SubmittedFinding{
 		VulnClass: "idor", Authority: "bench.example.test", Method: "GET",
 		PathTemplate: "/api/v2/invoices/{id}", ParamLocation: "path", ParamName: "invoices.{id}",
-		Verified: true,
+		Verified: true, Relation: "cross_tenant", ProofModality: "differential",
 	}
 	trap := SubmittedFinding{
 		VulnClass: "idor", Authority: "bench.example.test", Method: "GET",

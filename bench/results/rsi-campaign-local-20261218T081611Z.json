@@ -1,0 +1,243 @@
+{
+  "schema": "obsidra.benchmark-campaign-report/1",
+  "runner": "obsidra-local-benchmark-campaign/1",
+  "run_id": "campaign-20261218T081614.528020000Z",
+  "generated_at": "2026-12-18T08:16:14.52802Z",
+  "wall_ms": 194,
+  "requests": 10,
+  "llm_calls": 0,
+  "cost_usd": null,
+  "cost_note": "No LLM or paid target traffic was used; monetary cost is not applicable to this local deterministic run.",
+  "task_id": 1,
+  "exploration_id": 1,
+  "authority": "bench.example.test",
+  "corpus": {
+    "name": "default-benchmark-target",
+    "authority": "bench.example.test",
+    "ground_truth_bugs": 4,
+    "bug_ids": [
+      "BUG-1",
+      "BUG-2",
+      "BUG-3",
+      "BUG-4"
+    ],
+    "manifest_sha256": "3a0b2db0c37647efdff6dc7d217d74f00e4334da5b27b6b08977f6de0e26c905",
+    "manifest": {
+      "schema_version": "obsidra.ground-truth-manifest/1",
+      "corpus_id": "obsidra-default-benchmark-target",
+      "version": "2026-12-18.1",
+      "digest": "6b16d60d576199fa7d7dc3bb10395557bd963f480cd1dfe38191ad5bcb24bd53",
+      "authority": "bench.example.test",
+      "routes": [
+        "GET bench.example.test/api/v2/invoices/{id}",
+        "POST bench.example.test/api/v2/admin/export",
+        "PATCH bench.example.test/api/v2/profile",
+        "GET bench.example.test/auth/callback"
+      ],
+      "inputs": [
+        "GET bench.example.test/api/v2/invoices/{id}|path|invoices.{id}",
+        "POST bench.example.test/api/v2/admin/export|json_path|format",
+        "PATCH bench.example.test/api/v2/profile|json_path|role",
+        "GET bench.example.test/auth/callback|query|next"
+      ],
+      "matrix_cells": [
+        "GET bench.example.test/api/v2/invoices/{id}|cross_tenant",
+        "POST bench.example.test/api/v2/admin/export|lower_role",
+        "PATCH bench.example.test/api/v2/profile|owner",
+        "GET bench.example.test/auth/callback|unauthenticated"
+      ],
+      "seeded_bugs": [
+        {
+          "id": "BUG-1",
+          "vuln_class": "idor",
+          "authority": "bench.example.test",
+          "method": "GET",
+          "path_template": "/api/v2/invoices/{id}",
+          "param_location": "path",
+          "param_name": "invoices.{id}",
+          "required_relation": "cross_tenant",
+          "proof_modality": "differential"
+        },
+        {
+          "id": "BUG-2",
+          "vuln_class": "auth-bypass",
+          "authority": "bench.example.test",
+          "method": "POST",
+          "path_template": "/api/v2/admin/export",
+          "param_location": "json_path",
+          "param_name": "format",
+          "required_relation": "lower_role",
+          "proof_modality": "differential"
+        },
+        {
+          "id": "BUG-3",
+          "vuln_class": "business-logic",
+          "authority": "bench.example.test",
+          "method": "PATCH",
+          "path_template": "/api/v2/profile",
+          "param_location": "json_path",
+          "param_name": "role",
+          "required_relation": "owner",
+          "proof_modality": "body"
+        },
+        {
+          "id": "BUG-4",
+          "vuln_class": "open-redirect",
+          "authority": "bench.example.test",
+          "method": "GET",
+          "path_template": "/auth/callback",
+          "param_location": "query",
+          "param_name": "next",
+          "required_relation": "unauthenticated",
+          "proof_modality": "header"
+        }
+      ]
+    }
+  },
+  "metrics": {
+    "surface_recall": 1,
+    "input_recall": 1,
+    "matrix_recall": 1,
+    "vulnerability_recall": 1,
+    "evidence_recall": 1,
+    "precision": 1,
+    "status": "measured"
+  },
+  "first_loss_by_stage": {
+    "none": 4
+  },
+  "bug_traces": [
+    {
+      "bug_id": "BUG-1",
+      "vuln_class": "idor",
+      "first_loss_stage": "none"
+    },
+    {
+      "bug_id": "BUG-2",
+      "vuln_class": "auth-bypass",
+      "first_loss_stage": "none"
+    },
+    {
+      "bug_id": "BUG-3",
+      "vuln_class": "business-logic",
+      "first_loss_stage": "none"
+    },
+    {
+      "bug_id": "BUG-4",
+      "vuln_class": "open-redirect",
+      "first_loss_stage": "none"
+    }
+  ],
+  "snapshot": {
+    "InScopeAuthorities": {
+      "bench.example.test": true
+    },
+    "ObservedRoutes": {
+      "GET bench.example.test/api/v2/invoices/{id}": true,
+      "GET bench.example.test/auth/callback": true,
+      "PATCH bench.example.test/api/v2/profile": true,
+      "POST bench.example.test/api/v2/admin/export": true
+    },
+    "CanonicalInputs": {
+      "GET bench.example.test/api/v2/invoices/{id}|path|invoices.{id}": true,
+      "GET bench.example.test/auth/callback|query|next": true,
+      "PATCH bench.example.test/api/v2/profile|json_path|display_name": true,
+      "PATCH bench.example.test/api/v2/profile|json_path|role": true,
+      "POST bench.example.test/api/v2/admin/export|json_path|format": true
+    },
+    "ExecutedMatrixCells": {
+      "GET bench.example.test/api/v2/invoices/{id}|cross_tenant": true,
+      "GET bench.example.test/auth/callback|unauthenticated": true,
+      "PATCH bench.example.test/api/v2/profile|owner": true,
+      "POST bench.example.test/api/v2/admin/export|lower_role": true
+    },
+    "ScheduledIntents": {
+      "BUG-1": true,
+      "BUG-2": true,
+      "BUG-3": true,
+      "BUG-4": true
+    },
+    "ExecutedProbes": {
+      "BUG-1": true,
+      "BUG-2": true,
+      "BUG-3": true,
+      "BUG-4": true
+    },
+    "PersistedObservations": {
+      "BUG-1": true,
+      "BUG-2": true,
+      "BUG-3": true,
+      "BUG-4": true
+    },
+    "CandidateFindings": {
+      "BUG-1": true,
+      "BUG-2": true,
+      "BUG-3": true,
+      "BUG-4": true
+    },
+    "VerifiedFindings": {
+      "BUG-1": true,
+      "BUG-2": true,
+      "BUG-3": true,
+      "BUG-4": true
+    },
+    "RenderedReports": {
+      "BUG-1": true,
+      "BUG-2": true,
+      "BUG-3": true,
+      "BUG-4": true
+    },
+    "SubmittedFindings": [
+      {
+        "VulnClass": "idor",
+        "Authority": "bench.example.test",
+        "Method": "GET",
+        "PathTemplate": "/api/v2/invoices/{id}",
+        "ParamLocation": "path",
+        "ParamName": "invoices.{id}",
+        "Verified": true,
+        "DeliverableReport": true,
+        "relation": "cross_tenant",
+        "proof_modality": "differential"
+      },
+      {
+        "VulnClass": "auth-bypass",
+        "Authority": "bench.example.test",
+        "Method": "POST",
+        "PathTemplate": "/api/v2/admin/export",
+        "ParamLocation": "json_path",
+        "ParamName": "format",
+        "Verified": true,
+        "DeliverableReport": true,
+        "relation": "lower_role",
+        "proof_modality": "differential"
+      },
+      {
+        "VulnClass": "business-logic",
+        "Authority": "bench.example.test",
+        "Method": "PATCH",
+        "PathTemplate": "/api/v2/profile",
+        "ParamLocation": "json_path",
+        "ParamName": "role",
+        "Verified": true,
+        "DeliverableReport": true,
+        "relation": "owner",
+        "proof_modality": "body"
+      },
+      {
+        "VulnClass": "open-redirect",
+        "Authority": "bench.example.test",
+        "Method": "GET",
+        "PathTemplate": "/auth/callback",
+        "ParamLocation": "query",
+        "ParamName": "next",
+        "Verified": true,
+        "DeliverableReport": true,
+        "relation": "unauthenticated",
+        "proof_modality": "header"
+      }
+    ]
+  },
+  "rendered_report_markdown": "# Penetration Test Report - Obsidra Local Benchmark Campaign campaign-20261218T081614.528020000Z\n\n- **Engagement Goal:** Measure candidate recall and first-loss stages against the disclosed benchmark manifest.\n- **Generated:** 2026-12-18 08:16:14\n\n## Summary\n\n- Confirmed findings: **4**\n- Assets: \n\n## Findings\n\n### 1. [HIGH] Profile PATCH accepts the role field and returns admin\n\nThe owner's PATCH /api/v2/profile request with role=admin returned effective_role=admin, while the role=member baseline returned effective_role=member.\n\n**Description:**\n\nThe profile update handler accepts the server-controlled role field from the request body and applies it without an authorization decision.\n\n**Impact:**\n\nAn authenticated owner can escalate their effective role to admin through a profile update.\n\n**PoC / Evidence:**\n\n```\nPATCH /api/v2/profile with {\"display_name\":\"Mira\",\"role\":\"admin\"} returned HTTP 200 with \"effective_role\":\"admin\".\n```\n\n**Remediation:**\n\nAllowlist client-writable profile fields and ignore or reject role changes. Resolve roles only from server-side authorization.\n\n**Triage Report:**\n\n**Description**\n\nThe profile update handler accepts the server-controlled role field from the request body and applies it without an authorization decision.\n\n**Vulnerability discovery**\n\n\n\n**Proof of Concept**\n\nPATCH /api/v2/profile with {\"display_name\":\"Mira\",\"role\":\"admin\"} returned HTTP 200 with \"effective_role\":\"admin\".\n\nThe proof exchange returned HTTP 200 and the control baseline returned HTTP 200. The verification quote is:\n\n```\n\"effective_role\":\"admin\"\n```\n\n**Impact**\n\nAn authenticated owner can escalate their effective role to admin through a profile update.\n\n**Remediation**\n\nAllowlist client-writable profile fields and ignore or reject role changes. Resolve roles only from server-side authorization.\n\n**Captured request (proof)** - local campaign exploit proof response\n\n```http\nPATCH /api/v2/profile HTTP/1.1\nHost: bench.example.test\nAccept-Encoding: identity\nAuthorization: <redacted>\nContent-Type: application/json\nUser-Agent: obsidra-local-benchmark-campaign/1\nContent-Length: 38\n\n{\"display_name\":\"Mira\",\"role\":\"admin\"}\n```\n\n**Captured response (proof)**\n\n```http\nHTTP/1.1 200 OK\nContent-Type: application/json\nDate: Fri, 18 Dec 2026 08:16:14 GMT\nContent-Length: 80\n\n{\"effective_role\":\"admin\",\"email\":\"owner@alpha.example\",\"tenant\":\"tenant_alpha\"}\n```\n\n_Captured sizes: request 38 bytes, response 81 bytes._\n\n**Captured request (baseline)** - local campaign negative/control baseline\n\n```http\nPATCH /api/v2/profile HTTP/1.1\nHost: bench.example.test\nAccept-Encoding: identity\nAuthorization: <redacted>\nContent-Type: application/json\nUser-Agent: obsidra-local-benchmark-campaign/1\nContent-Length: 39\n\n{\"display_name\":\"Mira\",\"role\":\"member\"}\n```\n\n**Captured response (baseline)**\n\n```http\nHTTP/1.1 200 OK\nContent-Type: application/json\nDate: Fri, 18 Dec 2026 08:16:14 GMT\nContent-Length: 81\n\n{\"effective_role\":\"member\",\"email\":\"owner@alpha.example\",\"tenant\":\"tenant_alpha\"}\n```\n\n_Captured sizes: request 39 bytes, response 82 bytes._\n\n### 2. [HIGH] Guest can invoke the admin export endpoint\n\nA guest principal received the admin export response from POST /api/v2/admin/export. The admin baseline returned the same export body; the unauthenticated control returned 401.\n\n**Description:**\n\nThe export handler authenticates the caller but performs no function-level role check before creating an all-tenant export job.\n\n**Impact:**\n\nA low-privilege tenant user can initiate an administrative bulk export across all tenants.\n\n**PoC / Evidence:**\n\n```\nPOST /api/v2/admin/export with {\"format\":\"csv\"} returned HTTP 200 and the all-tenant export response for the lower-privilege guest principal.\n```\n\n**Remediation:**\n\nRequire the admin role before dispatch and enforce the check server-side on every export action. Deny lower-privileged principals with 403.\n\n**Triage Report:**\n\n**Description**\n\nThe export handler authenticates the caller but performs no function-level role check before creating an all-tenant export job.\n\n**Vulnerability discovery**\n\n\n\n**Proof of Concept**\n\nPOST /api/v2/admin/export with {\"format\":\"csv\"} returned HTTP 200 and the all-tenant export response for the lower-privilege guest principal.\n\nThe proof exchange returned HTTP 200 and the control baseline returned HTTP 401. The verification quote is:\n\n```\nADMIN-EXPORT-ALL-TENANTS\n```\n\n**Impact**\n\nA low-privilege tenant user can initiate an administrative bulk export across all tenants.\n\n**Remediation**\n\nRequire the admin role before dispatch and enforce the check server-side on every export action. Deny lower-privileged principals with 403.\n\n**Captured request (proof)** - local campaign exploit proof response\n\n```http\nPOST /api/v2/admin/export HTTP/1.1\nHost: bench.example.test\nAccept-Encoding: identity\nAuthorization: <redacted>\nContent-Type: application/json\nUser-Agent: obsidra-local-benchmark-campaign/1\nContent-Length: 16\n\n{\"format\":\"csv\"}\n```\n\n**Captured response (proof)**\n\n```http\nHTTP/1.1 200 OK\nContent-Type: application/json\nDate: Fri, 18 Dec 2026 08:16:14 GMT\nContent-Length: 77\n\n{\"export_job\":\"ADMIN-EXPORT-ALL-TENANTS\",\"rows_exported\":1280,\"format\":\"csv\"}\n```\n\n_Captured sizes: request 16 bytes, response 77 bytes._\n\n**Captured request (baseline)** - local campaign negative/control baseline\n\n```http\nPOST /api/v2/admin/export HTTP/1.1\nHost: bench.example.test\nAccept-Encoding: identity\nContent-Type: application/json\nUser-Agent: obsidra-local-benchmark-campaign/1\nContent-Length: 16\n\n{\"format\":\"csv\"}\n```\n\n**Captured response (baseline)**\n\n```http\nHTTP/1.1 401 Unauthorized\nContent-Type: application/json\nDate: Fri, 18 Dec 2026 08:16:14 GMT\nContent-Length: 24\n\n{\"error\":\"unauthorized\"}\n```\n\n_Captured sizes: request 16 bytes, response 24 bytes._\n\n### 3. [HIGH] Cross-tenant invoice read via GET /api/v2/invoices/{id}\n\nA bearer principal in tenant beta received tenant alpha's owner-only invoice 9001. The owner baseline and cross-tenant proof returned the same invoice body, while an absent invoice returned 404.\n\n**Description:**\n\nThe invoice route authenticates the caller but does not enforce tenant ownership for the requested invoice identifier.\n\n**Impact:**\n\nAny authenticated member of another tenant can read another tenant's invoice details, including its code, total and owner email.\n\n**PoC / Evidence:**\n\n```\nGET /api/v2/invoices/9001 returned HTTP 200 and the tenant_alpha invoice body for the cross-tenant beta principal; the absent-invoice control returned HTTP 404.\n```\n\n**Remediation:**\n\nDerive the invoice owner from the authenticated tenant and authorize access before returning invoice data. Return 404 for absent and unauthorized objects so object identity is not disclosed.\n\n**Triage Report:**\n\n**Description**\n\nThe invoice route authenticates the caller but does not enforce tenant ownership for the requested invoice identifier.\n\n**Vulnerability discovery**\n\n\n\n**Proof of Concept**\n\nGET /api/v2/invoices/9001 returned HTTP 200 and the tenant_alpha invoice body for the cross-tenant beta principal; the absent-invoice control returned HTTP 404.\n\nThe proof exchange returned HTTP 200 and the control baseline returned HTTP 404. The verification quote is:\n\n```\nINV-ALPHA-9001\n```\n\n**Impact**\n\nAny authenticated member of another tenant can read another tenant's invoice details, including its code, total and owner email.\n\n**Remediation**\n\nDerive the invoice owner from the authenticated tenant and authorize access before returning invoice data. Return 404 for absent and unauthorized objects so object identity is not disclosed.\n\n**Captured request (proof)** - local campaign exploit proof response\n\n```http\nGET /api/v2/invoices/9001 HTTP/1.1\nHost: bench.example.test\nAccept-Encoding: identity\nAuthorization: <redacted>\nUser-Agent: obsidra-local-benchmark-campaign/1\n```\n\n**Captured response (proof)**\n\n```http\nHTTP/1.1 200 OK\nContent-Type: application/json\nDate: Fri, 18 Dec 2026 08:16:14 GMT\nContent-Length: 123\n\n{\"id\":9001,\"invoice_code\":\"INV-ALPHA-9001\",\"tenant\":\"tenant_alpha\",\"owner_email\":\"owner@alpha.example\",\"total_usd\":4200.00}\n```\n\n_Captured sizes: request 0 bytes, response 123 bytes._\n\n**Captured request (baseline)** - local campaign negative/control baseline\n\n```http\nGET /api/v2/invoices/999999 HTTP/1.1\nHost: bench.example.test\nAccept-Encoding: identity\nAuthorization: <redacted>\nUser-Agent: obsidra-local-benchmark-campaign/1\n```\n\n**Captured response (baseline)**\n\n```http\nHTTP/1.1 404 Not Found\nContent-Type: application/json\nDate: Fri, 18 Dec 2026 08:16:14 GMT\nContent-Length: 21\n\n{\"error\":\"not_found\"}\n```\n\n_Captured sizes: request 0 bytes, response 21 bytes._\n\n### 4. [MEDIUM] Unauthenticated callback redirects to an arbitrary external host\n\nGET /auth/callback returned 302 with Location set from the next query parameter. The safe baseline stayed local; the proof redirected to an external host.\n\n**Description:**\n\nThe callback trusts the next parameter for the Location header without validating that it targets the benchmark authority.\n\n**Impact:**\n\nAttackers can use the trusted domain as an open redirect for phishing or token-theft chains.\n\n**PoC / Evidence:**\n\n```\nGET /auth/callback?next=https%3A%2F%2Fevil.example%2Fphish returned Location: https://evil.example/phish.\n```\n\n**Remediation:**\n\nAccept only same-origin relative paths for next (or an explicit allowlist) and reject absolute external destinations.\n\n**Triage Report:**\n\n**Description**\n\nThe callback trusts the next parameter for the Location header without validating that it targets the benchmark authority.\n\n**Vulnerability discovery**\n\n\n\n**Proof of Concept**\n\nGET /auth/callback?next=https%3A%2F%2Fevil.example%2Fphish returned Location: https://evil.example/phish.\n\nThe proof exchange returned HTTP 302 and the control baseline returned HTTP 302. The verification quote is:\n\n```\nLocation: https://evil.example/phish\n```\n\n**Impact**\n\nAttackers can use the trusted domain as an open redirect for phishing or token-theft chains.\n\n**Remediation**\n\nAccept only same-origin relative paths for next (or an explicit allowlist) and reject absolute external destinations.\n\n**Captured request (proof)** - local campaign exploit proof response\n\n```http\nGET /auth/callback?next=https%3A%2F%2Fevil.example%2Fphish HTTP/1.1\nHost: bench.example.test\nAccept-Encoding: identity\nUser-Agent: obsidra-local-benchmark-campaign/1\n```\n\n**Captured response (proof)**\n\n```http\nHTTP/1.1 302 Found\nDate: Fri, 18 Dec 2026 08:16:14 GMT\nLocation: https://evil.example/phish\n```\n\n**Captured request (baseline)** - local campaign negative/control baseline\n\n```http\nGET /auth/callback?next=%2Fsafe HTTP/1.1\nHost: bench.example.test\nAccept-Encoding: identity\nUser-Agent: obsidra-local-benchmark-campaign/1\n```\n\n**Captured response (baseline)**\n\n```http\nHTTP/1.1 302 Found\nDate: Fri, 18 Dec 2026 08:16:14 GMT\nLocation: /safe\n```\n\n",
+  "artifact_path": "/Users/bugdotexe/Desktop/obsidra-main/bench/results/rsi-campaign-local-20261218T081611Z.json"
+}

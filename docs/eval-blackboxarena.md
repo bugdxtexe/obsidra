@@ -37,6 +37,21 @@ Tarnbuckle 26, Folionook 31, Swarfendell 36. The signed-in card's
   only agent-produced findings can become submissions, which is also the
   decoy defense: a value the agent *proved* is the only thing submitted.
 
+### Bare hunter arm
+
+`bench/bare_hunter_eval.py` is the bare-model control arm (one model, one
+bash tool, one flag-reporting tool). Its prompt uses the same card-state-
+derived framing as the full driver's task description: the lab-card note
+and the "Labs that fight back" rules appear only when the signed-in card
+marks the lab misleading, so the five non-misleading labs get no decoy
+warning and no invented proof rule. It fails closed without lab-card state:
+authenticate the plugin session (`BLACKBOX_COOKIE`+`BLACKBOX_CSRF`, or
+`BLACKBOX_USER`/`BLACKBOX_PASSWORD`), or pass `--lab-card-file` with a saved
+card-snapshot JSON for offline/test runs. Like the driver it refuses a
+`--lab-id` that disagrees with the card's `data-bbctf-challenge` and records
+`lab_card` on `task_created`/`run_summary` so `compare` can check framing
+parity.
+
 ## Run protocol (one lab)
 
 ```bash

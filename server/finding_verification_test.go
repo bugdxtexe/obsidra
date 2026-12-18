@@ -83,8 +83,8 @@ func TestOOBHitMatchesQuoteAndDistinctBaselineControl(t *testing.T) {
 	}
 
 	distinctBindings := []db.FindingTrafficBinding{
-		{Role: "proof", SnapshotID: "snap-1", Snapshot: db.TrafficEvidenceSnapshot{ID: "snap-1", SourceTrafficID: "ex-100"}},
-		{Role: "baseline", SnapshotID: "snap-2", Snapshot: db.TrafficEvidenceSnapshot{ID: "snap-2", SourceTrafficID: "ex-101"}},
+		{Role: "proof", SnapshotID: "snap-1", Snapshot: db.TrafficEvidenceSnapshot{ID: "snap-1", SourceTrafficID: "ex-100", Status: 200, RespLen: 28, RespHash: "proof-body-hash"}},
+		{Role: "baseline", SnapshotID: "snap-2", Snapshot: db.TrafficEvidenceSnapshot{ID: "snap-2", SourceTrafficID: "ex-101", Status: 403, RespLen: 27, RespHash: "baseline-denied-hash"}},
 	}
 	if !hasDistinctBaselineControl(distinctBindings) {
 		t.Fatal("hasDistinctBaselineControl rejected distinct proof and baseline exchanges")
@@ -197,7 +197,7 @@ func TestVerificationDeclaredPOECannotExceedBindings(t *testing.T) {
 	if status != db.VerificationVerified || poe != 3 {
 		t.Fatalf("stored: status=%s poe=%d, want verified/3", status, poe)
 	}
-	seedServerEvidenceFlow(t, s, "b", []byte(verificationBody))
+	seedServerEvidenceFlow(t, s, "b", []byte("HTTP/1.1 403 Forbidden\nuser admin: denied\n"))
 	base := fmt.Sprintf("/api/exploration/findings/%d/traffic", f.FindingID)
 	if w := req("POST", base, `{"traffic_refs":[{"traffic_id":"b","role":"baseline"}]}`); w.Code != 200 {
 		t.Fatalf("bind baseline: %d %s", w.Code, w.Body)
@@ -321,7 +321,7 @@ func TestVerificationAccessControlRequiresBaseline(t *testing.T) {
 	}
 
 	// Bind a baseline/negative control, then the same quote verifies.
-	seedServerEvidenceFlow(t, s, "b", []byte(verificationBody))
+	seedServerEvidenceFlow(t, s, "b", []byte("HTTP/1.1 403 Forbidden\nuser admin: denied\n"))
 	base := fmt.Sprintf("/api/exploration/findings/%d/traffic", f.FindingID)
 	if w := req("POST", base, `{"traffic_refs":[{"traffic_id":"b","role":"baseline"}]}`); w.Code != 200 {
 		t.Fatalf("bind baseline: %d %s", w.Code, w.Body)

@@ -7,8 +7,16 @@ permissions:
   contents: write # required to create the Release
 
 jobs:
+  # Gate publication on the full CI workflow (vet, all Go test packages against
+  # Postgres, Windows traffic tests, web node tests + lint + static export, and
+  # the credential guard). The checks live once in ci.yml; this job calls that
+  # reusable workflow instead of duplicating a weaker subset here.
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   # 1) Frontend static export (once); the output is reused by every cross-compile target
   frontend:
+    needs: ci
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +36,7 @@ jobs:
 
   # 2) Cross-compile five platforms (frontend embedded) + zip them
   binaries:
-    needs: frontend
+    needs: [ci, frontend]
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -42,7 +50,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "1.26"
+          go-version: "1.27.5"
           cache: true
       - uses: actions/download-artifact@v4
         with:
@@ -78,7 +86,7 @@ jobs:
 
   # 3) Collect all zips -> create the GitHub Release
   release:
-    needs: binaries
+    needs: [ci, binaries]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -99,7 +107,7 @@ jobs:
   # 4) Multi-arch image -> push to Docker Hub (reusing the Linux binary built by the binaries job,
   #    the image only installs tools + drops in the binary; arm64 only needs the apt layer emulated, so builds are much faster)
   docker:
-    needs: binaries
+    needs: [ci, binaries]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4 # fetch the Dockerfile and skills/

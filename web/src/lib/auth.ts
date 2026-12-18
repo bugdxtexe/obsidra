@@ -36,6 +36,20 @@ export const auth = {
     memoryToken = null;
   },
 
+  // Server-side logout: expire the HttpOnly session cookie before landing on
+  // /login. Clearing only memory would let the login page's /api/auth/me probe
+  // succeed from the still-valid seven-day cookie and redirect straight back
+  // into the app. The local token is cleared even if the request fails.
+  async logout(): Promise<void> {
+    try {
+      await fetch("/api/auth/logout", { method: "POST", credentials: "same-origin" });
+    } catch {
+      // Best effort: still clear local state and return to the login page.
+    } finally {
+      memoryToken = null;
+    }
+  },
+
   // True when the HttpOnly session cookie still validates (post-reload).
   async probeSession(): Promise<boolean> {
     if (memoryToken) return true;

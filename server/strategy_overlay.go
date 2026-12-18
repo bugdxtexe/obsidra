@@ -20,11 +20,11 @@ import (
 type resolvedStrategyOverlays struct {
 	Planner       []agent.StrategyOverlay
 	Worker        []agent.StrategyOverlay
-	SkillOverlays map[string]string
+	SkillOverlays map[string]agent.StrategyOverlay
 }
 
 func (s *Server) resolveStrategyOverlays(ctx context.Context) (resolvedStrategyOverlays, error) {
-	out := resolvedStrategyOverlays{SkillOverlays: map[string]string{}}
+	out := resolvedStrategyOverlays{SkillOverlays: map[string]agent.StrategyOverlay{}}
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return out, nil
 	}
@@ -46,7 +46,7 @@ func (s *Server) resolveStrategyOverlays(ctx context.Context) (resolvedStrategyO
 		case v.Target == "worker-prompt":
 			out.Worker = append(out.Worker, ov)
 		case strings.HasPrefix(v.Target, "skill:"):
-			out.SkillOverlays[strings.TrimPrefix(v.Target, "skill:")] = text
+			out.SkillOverlays[strings.TrimPrefix(v.Target, "skill:")] = ov
 		case strings.HasPrefix(v.Target, "tool-guidance:"):
 			out.Planner = append(out.Planner, ov)
 			out.Worker = append(out.Worker, ov)

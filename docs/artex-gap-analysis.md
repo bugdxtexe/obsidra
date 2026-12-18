@@ -15,7 +15,7 @@ Method: file-level tree diff + mechanism-level code reads on both sides. Verdict
 - **Capability loop**: equal core semantics; Obsidra adds planner wake + reopen-on-new-capability + auto-mint + Primitive×Consumer synthesis.
 - **Fingerprint**: Obsidra adds method axis + cross-key compatibility bridging over ARTEX's single hash.
 - **Cost accounting**: Obsidra-only pricing stack (rate table, cache-aware costing, reprice backfill) and pool preference steering/vision; ARTEX has no pricing at all. ARTEX-only: `context_telemetry.go`.
-- **Bench**: Obsidra First-Loss Funnel + working loopback bench compose; ARTEX's `docker-compose.bench.yml` references a missing `Dockerfile.bench` and uses `network_mode: host`.
+- **Bench**: Obsidra First-Loss Funnel + loopback bench compose built from repository sources (`Dockerfile.bench`, `cmd/benchtarget`, `docker-compose.bench.yml`, with a private PostgreSQL service and a runnable seeded-vulnerability target); ARTEX's `docker-compose.bench.yml` references a missing `Dockerfile.bench` and uses `network_mode: host`.
 - **Install/update**: Obsidra refuses update without `pg_dump` backup and verifies installer checksum; ARTEX `update.sh` has no backup/rollback.
 - **Docker socket**: Obsidra digest-pinned filtered socket-proxy (EXEC/volumes/networks off) vs ARTEX raw socket in a hardened runner (full API behind bearer token).
 - **Honeypot detection**: Obsidra-only scorer (`honeydetect/`); ARTEX explicitly refuses automatic detection in docs.

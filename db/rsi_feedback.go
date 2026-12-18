@@ -154,6 +154,7 @@ ON CONFLICT (lesson_id,task_id,mode) DO UPDATE SET
   injected=rsi_lesson_usage.injected OR EXCLUDED.injected,
   used=rsi_lesson_usage.used OR EXCLUDED.used,
   outcome=CASE WHEN EXCLUDED.outcome <> '' THEN EXCLUDED.outcome ELSE rsi_lesson_usage.outcome END,
+  outcome_provisional=CASE WHEN EXCLUDED.outcome <> '' THEN false ELSE rsi_lesson_usage.outcome_provisional END,
   outcome_ref_kind=CASE WHEN EXCLUDED.outcome <> '' THEN EXCLUDED.outcome_ref_kind ELSE rsi_lesson_usage.outcome_ref_kind END,
   outcome_ref_id=CASE WHEN EXCLUDED.outcome <> '' THEN EXCLUDED.outcome_ref_id ELSE rsi_lesson_usage.outcome_ref_id END,
   updated_at=now()`,
@@ -226,20 +227,21 @@ func (d *DB) evaluateLessonFeedback(ctx context.Context, lessonID int64, actor s
 	defer tx.Rollback() //nolint:errcheck
 	var status string
 	var baseline time.Time
-	err = tx.QueryRowContext(ctx, `SELECT status, updated_at FROM rsi_lessons WHERE id=$1 FOR UPDATE`, lessonID).Scan(&status, &baseline)
+	err = tx.QueryRowContext(ctx, `SELECT status, feedback_baseline_at FROM rsi_lessons WHERE id=$1 FOR UPDATE`, lessonID).Scan(&status, &baseline)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Lesson{}, fmt.Errorf("%w: lesson %d", ErrLessonNotFound, lessonID)
 	}
 	if err != nil {
 		return Lesson{}, err
 	}
-	// F1/F3/F4 baseline: only injected outcomes recorded after the lesson's last
-	// review/restore/update count. Shadow rows never retire a lesson, and a
-	// restored lesson starts from a fresh baseline (history retained for audit).
+	// F1/F3/F4 baseline: only injected outcomes recorded after the lesson's
+	// feedback_baseline_at count. That baseline is independent of updated_at
+	// (which extraction upserts and auto-retirement advance for recency); only
+	// an operator restore resets it. Shadow rows never retire a lesson.
 	var adverse, improved int
 	if err := tx.QueryRowContext(ctx, `SELECT
-  COUNT(*) FILTER (WHERE outcome='adverse'),
-  COUNT(*) FILTER (WHERE outcome='improved')
+  COUNT(*) FILTER (WHERE outcome='adverse' AND NOT outcome_provisional),
+  COUNT(*) FILTER (WHERE outcome='improved' AND NOT outcome_provisional)
 FROM rsi_lesson_usage WHERE lesson_id=$1 AND injected AND mode='inject' AND last_seen_at > $2`, lessonID, baseline).Scan(&adverse, &improved); err != nil {
 		return Lesson{}, err
 	}
@@ -303,7 +305,7 @@ func (d *DB) RecordTaskLessonOutcomes(ctx context.Context, taskID int64, outcome
 		return 0, nil
 	}
 	if _, err := d.ExecContext(ctx, `
-UPDATE rsi_lesson_usage SET outcome=$2, outcome_ref_kind=$3, outcome_ref_id=$4, used=true, last_seen_at=now(), updated_at=now()
+UPDATE rsi_lesson_usage SET outcome=$2, outcome_provisional=false, outcome_ref_kind=$3, outcome_ref_id=$4, used=true, last_seen_at=now(), updated_at=now()
 WHERE task_id=$1 AND injected AND ($5 OR outcome='')`, taskID, outcome, refKind, refID, overwrite); err != nil {
 		return 0, err
 	}
@@ -312,7 +314,295 @@ WHERE task_id=$1 AND injected AND ($5 OR outcome='')`, taskID, outcome, refKind,
 			return 0, err
 		}
 	}
+	// F-L05: task-level outcome is also a production signal for skill routing
+	// decisions recorded for this task (later authoritative finding outcomes
+	// replace it through RecordTaskFindingLessonOutcome).
+	if _, serr := d.RecordTaskSkillOutcome(ctx, taskID, outcome, actor); serr != nil {
+		return len(lessonIDs), serr
+	}
 	return len(lessonIDs), nil
+}
+
+// RecordTaskFindingLessonOutcome records an authoritative finding-level
+// disposition event and recomputes the injected lesson outcomes for its task.
+//
+// Precedence is tracked per finding: a later disposition replaces the previous
+// outcome recorded for THAT finding (so confirmed -> false_positive and
+// needs_evidence -> confirmed both correct the lesson signal). Across findings
+// of one task a final adverse outcome dominates final improved outcomes, and a
+// pending neutral state never erases a final outcome. Adverse verdicts that
+// still await review (`provisional`, e.g. inconclusive retest or critic
+// downgrade) replace the prior outcome but are not counted toward ranking or
+// auto-retirement until a final disposition resolves them. The task-level
+// aggregate always replaces the coarse task_terminal fallback.
+//
+// It returns the number of injected lesson usage rows updated and evaluates
+// auto-retirement for each affected lesson after the recomputation commits.
+func (d *DB) RecordTaskFindingLessonOutcome(ctx context.Context, taskID, findingID int64, outcome, refKind string, refID *int64, provisional bool, actor string) (int, error) {
+	if d == nil {
+		return 0, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if taskID <= 0 || findingID <= 0 {
+		return 0, fmt.Errorf("%w: task_id and finding_id must be positive", ErrLessonFeedbackInvalid)
+	}
+	outcome = strings.ToLower(strings.TrimSpace(outcome))
+	switch outcome {
+	case lessonOutcomeImproved, lessonOutcomeNeutral, lessonOutcomeAdverse, lessonOutcomeUnknown:
+	default:
+		return 0, fmt.Errorf("%w: invalid outcome %q", ErrLessonFeedbackInvalid, outcome)
+	}
+	refKind = strings.TrimSpace(refKind)
+	if refKind == "" || strings.ContainsRune(refKind, 0) || utf8.RuneCountInString(refKind) > 80 {
+		return 0, fmt.Errorf("%w: outcome_ref_kind must be non-empty, control-free and <=80 characters", ErrLessonFeedbackInvalid)
+	}
+	actor = defaultActor(actor)
+
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	// Serialize outcome recomputation per task without blocking other tasks or
+	// reusing the task-budget advisory key.
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1))`, fmt.Sprintf("rsi-lesson-outcome:%d", taskID)); err != nil {
+		return 0, err
+	}
+	var actualTask sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT task_id FROM findings WHERE id=$1`, findingID).Scan(&actualTask); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, fmt.Errorf("%w: finding %d", ErrFindingNotFound, findingID)
+		}
+		return 0, err
+	}
+	if !actualTask.Valid || actualTask.Int64 != taskID {
+		return 0, fmt.Errorf("%w: finding %d does not belong to task %d", ErrLessonFeedbackInvalid, findingID, taskID)
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO rsi_task_finding_outcomes(task_id,finding_id,outcome,provisional,ref_kind,ref_id,actor,updated_at)
+VALUES($1,$2,$3,$4,$5,$6,$7,now())
+ON CONFLICT (task_id,finding_id) DO UPDATE SET
+  outcome=EXCLUDED.outcome,
+  provisional=EXCLUDED.provisional,
+  ref_kind=EXCLUDED.ref_kind,
+  ref_id=EXCLUDED.ref_id,
+  actor=EXCLUDED.actor,
+  updated_at=now()`, taskID, findingID, outcome, provisional, refKind, refID, actor); err != nil {
+		return 0, err
+	}
+
+	type outcomeCandidate struct {
+		findingID   int64
+		outcome     string
+		provisional bool
+		refKind     string
+		refID       *int64
+	}
+	var finalAdverse, finalImproved, provisionalAdverse, neutral, firstAny *outcomeCandidate
+	rows, err := tx.QueryContext(ctx, `SELECT finding_id, outcome, provisional, ref_kind, ref_id
+FROM rsi_task_finding_outcomes WHERE task_id=$1 ORDER BY updated_at DESC, finding_id DESC`, taskID)
+	if err != nil {
+		return 0, err
+	}
+	for rows.Next() {
+		var c outcomeCandidate
+		var ref sql.NullInt64
+		if err := rows.Scan(&c.findingID, &c.outcome, &c.provisional, &c.refKind, &ref); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		if ref.Valid {
+			x := ref.Int64
+			c.refID = &x
+		}
+		if firstAny == nil {
+			copy := c
+			firstAny = &copy
+		}
+		switch {
+		case !c.provisional && c.outcome == lessonOutcomeAdverse:
+			if finalAdverse == nil {
+				copy := c
+				finalAdverse = &copy
+			}
+		case !c.provisional && c.outcome == lessonOutcomeImproved:
+			if finalImproved == nil {
+				copy := c
+				finalImproved = &copy
+			}
+		case c.provisional && c.outcome == lessonOutcomeAdverse:
+			if provisionalAdverse == nil {
+				copy := c
+				provisionalAdverse = &copy
+			}
+		case !c.provisional && c.outcome == lessonOutcomeNeutral:
+			if neutral == nil {
+				copy := c
+				neutral = &copy
+			}
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	chosen := firstAny
+	switch {
+	case finalAdverse != nil:
+		chosen = finalAdverse
+	case finalImproved != nil:
+		chosen = finalImproved
+	case provisionalAdverse != nil:
+		chosen = provisionalAdverse
+	case neutral != nil:
+		chosen = neutral
+	}
+
+	lessonRows, err := tx.QueryContext(ctx, `SELECT DISTINCT lesson_id FROM rsi_lesson_usage
+WHERE task_id=$1 AND injected AND mode='inject' ORDER BY lesson_id`, taskID)
+	if err != nil {
+		return 0, err
+	}
+	var lessonIDs []int64
+	for lessonRows.Next() {
+		var id int64
+		if err := lessonRows.Scan(&id); err != nil {
+			lessonRows.Close()
+			return 0, err
+		}
+		lessonIDs = append(lessonIDs, id)
+	}
+	lessonRows.Close()
+	if err := lessonRows.Err(); err != nil {
+		return 0, err
+	}
+	if chosen != nil && len(lessonIDs) > 0 {
+		if _, err := tx.ExecContext(ctx, `
+UPDATE rsi_lesson_usage
+   SET outcome=$2, outcome_provisional=$3, outcome_ref_kind=$4, outcome_ref_id=$5,
+       used=true, last_seen_at=now(), updated_at=now()
+ WHERE task_id=$1 AND injected AND mode='inject'`,
+			taskID, chosen.outcome, chosen.provisional, chosen.refKind, chosen.refID); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	for _, id := range lessonIDs {
+		if _, err := d.evaluateLessonFeedback(ctx, id, actor); err != nil {
+			return len(lessonIDs), err
+		}
+	}
+	// F-L05: propagate the authoritative task/finding aggregate outcome to the
+	// skill routing decisions recorded for this task so bounded skill feedback
+	// adjustments reflect real dispositions (provisional adverse verdicts are
+	// neutral until finalized).
+	if chosen != nil {
+		skillOutcome := chosen.outcome
+		if chosen.provisional {
+			skillOutcome = skillOutcomeNeutral
+		}
+		if _, serr := d.RecordTaskSkillOutcome(ctx, taskID, skillOutcome, actor); serr != nil {
+			return len(lessonIDs), serr
+		}
+	}
+	return len(lessonIDs), nil
+}
+
+// RecordTaskSkillOutcome attaches an authoritative task outcome to every skill
+// routing decision recorded for the task (F-L05). A corrective disposition
+// replaces the previous outcome so feedback adjustments follow the final state;
+// each change is audited through UpdateSkillRoutingDecisionOutcome. Deciding on
+// the same outcome again is a no-op. Returns the number of decisions updated.
+func (d *DB) RecordTaskSkillOutcome(ctx context.Context, taskID int64, outcome, actor string) (int, error) {
+	if d == nil {
+		return 0, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if taskID <= 0 {
+		return 0, fmt.Errorf("%w: task_id must be positive", ErrSkillFeedbackInvalid)
+	}
+	outcome, err := validateSkillOutcome(outcome)
+	if err != nil {
+		return 0, err
+	}
+	if outcome == "" {
+		return 0, fmt.Errorf("%w: outcome is required", ErrSkillFeedbackInvalid)
+	}
+	rows, err := d.QueryContext(ctx, `SELECT id, outcome FROM skill_routing_decisions WHERE task_id=$1 ORDER BY id`, taskID)
+	if err != nil {
+		return 0, err
+	}
+	type decisionOutcome struct {
+		id      int64
+		outcome string
+	}
+	var decs []decisionOutcome
+	for rows.Next() {
+		var dc decisionOutcome
+		if err := rows.Scan(&dc.id, &dc.outcome); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		decs = append(decs, dc)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	updated := 0
+	for _, dc := range decs {
+		if dc.outcome == outcome {
+			continue
+		}
+		if _, uerr := d.UpdateSkillRoutingDecisionOutcome(ctx, dc.id, outcome); uerr != nil {
+			return updated, uerr
+		}
+		updated++
+	}
+	return updated, nil
+}
+
+// LinkSkillUsageToLatestDecision auto-links a freshly metered Skill call
+// (InsertSkillUsage) to the newest routing decision for the same task and agent
+// key that selected that skill (F-L05). Cross-task and cross-agent rows never
+// match; an already-linked row is left untouched. Returns the linked decision id
+// (0 when no matching decision exists).
+func (d *DB) LinkSkillUsageToLatestDecision(ctx context.Context, usageID int64) (int64, error) {
+	if d == nil || usageID <= 0 {
+		return 0, fmt.Errorf("%w: usage_id must be positive", ErrSkillFeedbackInvalid)
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var skill, agent string
+	var taskID, decisionID sql.NullInt64
+	if err := d.QueryRowContext(ctx, `SELECT skill, COALESCE(agent_key,''), task_id, decision_id FROM skill_usage WHERE id=$1`, usageID).Scan(&skill, &agent, &taskID, &decisionID); err != nil {
+		return 0, err
+	}
+	if !taskID.Valid || taskID.Int64 <= 0 || decisionID.Valid || strings.TrimSpace(agent) == "" || strings.TrimSpace(skill) == "" {
+		return 0, nil
+	}
+	var id int64
+	err := d.QueryRowContext(ctx, `SELECT id FROM skill_routing_decisions
+WHERE task_id=$1 AND agent_key=$2
+  AND selected_skills @> jsonb_build_array(jsonb_build_object('skill', $3::text))
+ORDER BY id DESC LIMIT 1`, taskID.Int64, agent, skill).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	if err := d.LinkSkillUsageToDecision(ctx, usageID, id); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 // GetLesson returns one lesson with usage/feedback aggregates.
@@ -335,10 +625,10 @@ SELECT l.id, l.kind, l.cue, l.action, COALESCE(l.category_id,0), COALESCE(l.comp
   (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND (u.injected OR u.mode <> 'inject')),
   (SELECT COALESCE(MAX(u.last_seen_at), l.updated_at) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND (u.injected OR u.mode <> 'inject')),
   (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected),
-  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='adverse' AND u.last_seen_at > l.updated_at),
-  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='improved' AND u.last_seen_at > l.updated_at),
+  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='adverse' AND NOT u.outcome_provisional AND u.last_seen_at > l.feedback_baseline_at),
+  (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome='improved' AND NOT u.outcome_provisional AND u.last_seen_at > l.feedback_baseline_at),
   (SELECT COUNT(*) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.used),
-  COALESCE((SELECT MAX(u.outcome) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome <> '' AND u.last_seen_at > l.updated_at), '')
+  COALESCE((SELECT MAX(u.outcome) FROM rsi_lesson_usage u WHERE u.lesson_id=l.id AND u.injected AND u.mode='inject' AND u.outcome <> '' AND u.last_seen_at > l.feedback_baseline_at), '')
 FROM rsi_lessons l WHERE l.id=$1`, lessonID).Scan(
 		&l.ID, &l.Kind, &l.Cue, &l.Action, &l.CategoryID, &l.CompanyID, &l.Status, &l.Support, &evidenceRaw,
 		&l.UpdatedAt, &l.RetiredReason, &l.RetiredBy, &l.UsedCount, &lastSeen, &l.ExposureCount, &l.AdverseCount, &l.ImprovedCount, &usedFlag, &l.Outcome)
@@ -438,9 +728,10 @@ func (d *DB) RestoreLesson(ctx context.Context, lessonID int64, actor, reason st
 	if liveEvidence == 0 {
 		return Lesson{}, fmt.Errorf("%w: lesson %d has no live evidence and cannot be restored", ErrLessonFeedbackInvalid, lessonID)
 	}
-	// updated_at becomes the feedback baseline: prior adverse/improved history is
-	// retained for audit but no longer pins the restored lesson at score -1 (F1).
-	if _, err := tx.ExecContext(ctx, `UPDATE rsi_lessons SET status='candidate', retired_reason='', retired_by='', updated_at=now() WHERE id=$1`, lessonID); err != nil {
+	// Restore resets the dedicated feedback baseline: prior adverse/improved
+	// history is retained for audit but no longer pins the restored lesson at
+	// score -1 (F1). updated_at still records when the row changed.
+	if _, err := tx.ExecContext(ctx, `UPDATE rsi_lessons SET status='candidate', retired_reason='', retired_by='', feedback_baseline_at=now(), updated_at=now() WHERE id=$1`, lessonID); err != nil {
 		return Lesson{}, err
 	}
 	if _, err := AppendRSIAudit(ctx, tx, RSIAuditEntry{
@@ -530,20 +821,21 @@ func (d *DB) ListLessons(ctx context.Context, f LessonListFilter, limit int, bef
 
 // LessonUsageRow is one raw lesson usage/exposure row.
 type LessonUsageRow struct {
-	LessonID       int64      `json:"lesson_id"`
-	TaskID         int64      `json:"task_id"`
-	Mode           string     `json:"mode"`
-	FirstSeenAt    time.Time  `json:"first_seen_at"`
-	LastSeenAt     time.Time  `json:"last_seen_at"`
-	SelectionRank  int        `json:"selection_rank"`
-	RelevanceScore float64    `json:"relevance_score"`
-	SelectionBasis string     `json:"selection_basis,omitempty"`
-	Injected       bool       `json:"injected"`
-	Used           bool       `json:"used"`
-	Outcome        string     `json:"outcome,omitempty"`
-	OutcomeRefKind string     `json:"outcome_ref_kind,omitempty"`
-	OutcomeRefID   *int64     `json:"outcome_ref_id,omitempty"`
-	UpdatedAt      *time.Time `json:"updated_at,omitempty"`
+	LessonID           int64      `json:"lesson_id"`
+	TaskID             int64      `json:"task_id"`
+	Mode               string     `json:"mode"`
+	FirstSeenAt        time.Time  `json:"first_seen_at"`
+	LastSeenAt         time.Time  `json:"last_seen_at"`
+	SelectionRank      int        `json:"selection_rank"`
+	RelevanceScore     float64    `json:"relevance_score"`
+	SelectionBasis     string     `json:"selection_basis,omitempty"`
+	Injected           bool       `json:"injected"`
+	Used               bool       `json:"used"`
+	Outcome            string     `json:"outcome,omitempty"`
+	OutcomeProvisional bool       `json:"outcome_provisional,omitempty"`
+	OutcomeRefKind     string     `json:"outcome_ref_kind,omitempty"`
+	OutcomeRefID       *int64     `json:"outcome_ref_id,omitempty"`
+	UpdatedAt          *time.Time `json:"updated_at,omitempty"`
 }
 
 // ListLessonUsage returns usage rows for a lesson/task (operator view).
@@ -565,7 +857,7 @@ func (d *DB) ListLessonUsage(ctx context.Context, lessonID, taskID int64, limit 
 		where = append(where, fmt.Sprintf("task_id=$%d", len(args)))
 	}
 	args = append(args, limit)
-	rows, err := d.QueryContext(ctx, fmt.Sprintf(`SELECT lesson_id,task_id,mode,first_seen_at,last_seen_at,selection_rank,relevance_score,selection_basis,injected,used,outcome,outcome_ref_kind,outcome_ref_id,updated_at
+	rows, err := d.QueryContext(ctx, fmt.Sprintf(`SELECT lesson_id,task_id,mode,first_seen_at,last_seen_at,selection_rank,relevance_score,selection_basis,injected,used,outcome,outcome_provisional,outcome_ref_kind,outcome_ref_id,updated_at
 FROM rsi_lesson_usage WHERE %s ORDER BY last_seen_at DESC LIMIT $%d`, strings.Join(where, " AND "), len(args)), args...)
 	if err != nil {
 		return nil, err
@@ -576,7 +868,7 @@ FROM rsi_lesson_usage WHERE %s ORDER BY last_seen_at DESC LIMIT $%d`, strings.Jo
 		var r LessonUsageRow
 		var ref sql.NullInt64
 		var updated sql.NullTime
-		if err := rows.Scan(&r.LessonID, &r.TaskID, &r.Mode, &r.FirstSeenAt, &r.LastSeenAt, &r.SelectionRank, &r.RelevanceScore, &r.SelectionBasis, &r.Injected, &r.Used, &r.Outcome, &r.OutcomeRefKind, &ref, &updated); err != nil {
+		if err := rows.Scan(&r.LessonID, &r.TaskID, &r.Mode, &r.FirstSeenAt, &r.LastSeenAt, &r.SelectionRank, &r.RelevanceScore, &r.SelectionBasis, &r.Injected, &r.Used, &r.Outcome, &r.OutcomeProvisional, &r.OutcomeRefKind, &ref, &updated); err != nil {
 			return nil, err
 		}
 		if ref.Valid {
@@ -1113,15 +1405,20 @@ func (d *DB) SkillFeedbackAdjustmentsChecked(ctx context.Context, agentKey strin
 }
 
 // findingStatusLessonOutcome maps a finding disposition status to a lesson
-// outcome for T082 association. Unknown/unclassified states return "" (no-op).
+// outcome for T082 association. Confirmed/fixed/resolved support the lesson;
+// false_positive/ignored/duplicate/risk_accepted are adjudicated negatives.
+// needs_evidence/needs_review are pending triage states: they are recorded as
+// neutral so they never count as lesson failures or drive auto-retirement, and
+// a later final disposition replaces them. Unknown/unclassified states return
+// "" (no-op).
 func findingStatusLessonOutcome(status string) string {
 	switch strings.ToLower(strings.TrimSpace(status)) {
 	case FindingConfirmed, FindingFixed, FindingResolved:
 		return lessonOutcomeImproved
-	case FindingFalsePositive, FindingIgnored, FindingDuplicate:
+	case FindingFalsePositive, FindingIgnored, FindingDuplicate, FindingRiskAccepted:
 		return lessonOutcomeAdverse
 	case FindingNeedsEvidence, FindingNeedsReview:
-		return lessonOutcomeAdverse
+		return lessonOutcomeNeutral
 	default:
 		return ""
 	}
@@ -1143,8 +1440,9 @@ func retestVerdictLessonOutcome(verdict string) string {
 // associateFindingLessonOutcome best-effort associates a finding/retest outcome
 // with the injected lessons of its task (T082). It runs after the finding write
 // commits (never inside the finding transaction) and failures are logged, never
-// rolled back into the finding decision.
-func (d *DB) associateFindingLessonOutcome(ctx context.Context, findingID int64, outcome, refKind string, refID *int64, actor string) {
+// rolled back into the finding decision. Tests exercise the durable DB row; the
+// outcome precedence lives in RecordTaskFindingLessonOutcome.
+func (d *DB) associateFindingLessonOutcome(ctx context.Context, findingID int64, outcome, refKind string, refID *int64, actor string, provisional bool) {
 	if d == nil || findingID <= 0 || outcome == "" {
 		return
 	}
@@ -1152,5 +1450,5 @@ func (d *DB) associateFindingLessonOutcome(ctx context.Context, findingID int64,
 	if err := d.QueryRowContext(ctx, `SELECT task_id FROM findings WHERE id=$1`, findingID).Scan(&taskID); err != nil || !taskID.Valid || taskID.Int64 <= 0 {
 		return
 	}
-	_, _ = d.RecordTaskLessonOutcomes(ctx, taskID.Int64, outcome, refKind, refID, actor, false)
+	_, _ = d.RecordTaskFindingLessonOutcome(ctx, taskID.Int64, findingID, outcome, refKind, refID, provisional, actor)
 }

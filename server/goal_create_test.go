@@ -10,6 +10,7 @@ import (
 
 	"obsidra/agent"
 	"obsidra/db"
+	"obsidra/goalspec"
 )
 
 type goalCreateFixture struct {
@@ -139,6 +140,9 @@ func TestCreateTaskGoalOnlyStoresStructuredGoal(t *testing.T) {
 	if payload["success_criteria"] == nil || payload["budget_max_intents"] == nil {
 		t.Fatalf("structured fields missing: %v", payload)
 	}
+	if payload["goal_mode"] != "finite" {
+		t.Fatalf("goal_mode = %v, want finite for a concrete deliverable", payload["goal_mode"])
+	}
 	targets, _ := payload["target"].([]any)
 	if len(targets) == 0 || targets[0] != "acme.test/api" {
 		t.Fatalf("target = %v, want acme.test/api", payload["target"])
@@ -171,5 +175,75 @@ func TestCreateTaskTargetOnlyUsesDefaultHuntGoal(t *testing.T) {
 	}
 	if v, ok := payload["budget_max_intents"]; ok && v != nil {
 		t.Fatalf("default open-ended hunt goal must not carry an intent cap, got %v", v)
+	}
+	if payload["goal_mode"] != "open_ended" {
+		t.Fatalf("goal_mode = %v, want open_ended for the default hunt goal", payload["goal_mode"])
+	}
+}
+
+// TestStructuredFallbackGoalSetsGoalMode: the deterministic fallback must stamp
+// an explicit goal_mode instead of leaving it to wording inference. Exhaustive
+// wording is open_ended (and drops the finite intent cap); finite and negated
+// wording stay finite and keep their budget. Capture objectives stay finite.
+func TestGoalStructuredFallbackSetsGoalMode(t *testing.T) {
+	cases := []struct {
+		name       string
+		text       string
+		wantMode   string
+		wantBudget bool
+	}{
+		{"default hunt goal", agent.DefaultHuntGoal, "open_ended", false},
+		{"find all exploitable wording", "Find all exploitable vulnerabilities across acme.test", "open_ended", false},
+		{"as many as possible wording", "Find as many RCE vulnerabilities as possible", "open_ended", false},
+		{"negated as many wording", "Do not hunt for as many issues as possible; verify the IDOR on acme.test", "finite", true},
+		{"finite deliverable", "Prove IDOR on https://acme.test/api/orders by reading another user's order", "finite", true},
+		{"capture objective", "Capture as many flags as possible", "finite", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			payload := structuredFallbackGoal(tc.text, "fallback")
+			if payload["goal_mode"] != tc.wantMode {
+				t.Fatalf("goal_mode = %v, want %q (payload %v)", payload["goal_mode"], tc.wantMode, payload)
+			}
+			_, hasBudget := payload["budget_max_intents"]
+			if hasBudget != tc.wantBudget {
+				t.Fatalf("budget_max_intents present = %v, want %v (payload %v)", hasBudget, tc.wantBudget, payload)
+			}
+		})
+	}
+}
+
+// TestGoalDescriptionDerivedPayloadCarriesMode: description-derived fallback
+// goals must carry an explicit goal_mode too. A finite derived goal keeps its
+// budget cap; an open-ended derivation (exhaustive operator description) drops
+// the finite intent cap and uses the exhaustion success criterion.
+func TestGoalDescriptionDerivedPayloadCarriesMode(t *testing.T) {
+	draft := goalspec.Draft{
+		Text:             "On acme.test, demonstrate and reproduce at least one exploitable vulnerability.",
+		Target:           []string{"acme.test"},
+		SuccessCriteria:  "A verified finding on acme.test reproduced with recorded traffic and demonstrated impact",
+		ProofRequired:    "reproducible PoC with recorded HTTP evidence",
+		BudgetMaxIntents: 12,
+	}
+	finite := descriptionDerivedGoalPayload(draft, agent.GoalModeFinite)
+	if finite["goal_mode"] != "finite" {
+		t.Fatalf("finite description-derived goal_mode = %v, want finite", finite["goal_mode"])
+	}
+	if finite["budget_max_intents"] == nil {
+		t.Fatalf("finite description-derived goal lost its budget cap: %v", finite)
+	}
+	if finite["success_criteria"] != draft.SuccessCriteria {
+		t.Fatalf("finite description-derived success_criteria changed: %v", finite["success_criteria"])
+	}
+
+	open := descriptionDerivedGoalPayload(draft, agent.GoalModeOpenEnded)
+	if open["goal_mode"] != "open_ended" {
+		t.Fatalf("open-ended description-derived goal_mode = %v, want open_ended", open["goal_mode"])
+	}
+	if v, ok := open["budget_max_intents"]; ok && v != nil {
+		t.Fatalf("open-ended description-derived goal must not carry an intent cap, got %v", v)
+	}
+	if open["success_criteria"] != agent.DefaultHuntSuccessCriteria {
+		t.Fatalf("open-ended description-derived goal must use the exhaustion criterion, got %v", open["success_criteria"])
 	}
 }

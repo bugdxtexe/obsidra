@@ -55,15 +55,11 @@ func ValidRiskTier(tier string) bool {
 
 var ErrRiskTierInvalid = errors.New("invalid risk tier")
 
-// SetFindingRiskTier explicitly classifies (or clears, with "") a finding's
-// advisory risk tier, recording findings_events + RSI audit.
-func (d *DB) SetFindingRiskTier(ctx context.Context, findingID int64, tier, reason, actor string) (string, string, error) {
-	if d == nil {
-		return "", "", fmt.Errorf("no database")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+// applyFindingRiskTierTx applies the advisory tier change inside the caller's
+// transaction, locking the finding row and recording findings_events + RSI
+// audit. Repeating the same tier is a no-op (no event/audit). Callers must
+// validate/normalize tier/reason where required by the public API.
+func applyFindingRiskTierTx(ctx context.Context, tx *sql.Tx, findingID int64, tier, reason, actor string) (string, string, error) {
 	tier = strings.ToUpper(strings.TrimSpace(tier))
 	if !ValidRiskTier(tier) {
 		return "", "", fmt.Errorf("%w: tier must be R0..R4 or empty", ErrRiskTierInvalid)
@@ -73,11 +69,6 @@ func (d *DB) SetFindingRiskTier(ctx context.Context, findingID int64, tier, reas
 		return "", "", fmt.Errorf("%w: reason too long", ErrRiskTierInvalid)
 	}
 	actor = defaultActor(actor)
-	tx, err := d.BeginTx(ctx, nil)
-	if err != nil {
-		return "", "", err
-	}
-	defer tx.Rollback() //nolint:errcheck
 	var prev string
 	var taskID sql.NullInt64
 	if err := tx.QueryRowContext(ctx, `SELECT risk_tier, task_id FROM findings WHERE id=$1 FOR UPDATE`, findingID).Scan(&prev, &taskID); err != nil {
@@ -106,10 +97,73 @@ VALUES($1,'risk_tier',$2,'risk_tier',$3,$4)`, findingID, actor, prev, tier); err
 	}); err != nil {
 		return "", "", err
 	}
+	return prev, tier, nil
+}
+
+// triageRiskTierReason builds the audited risk-tier reason for a triage-tool
+// classification, bounded to the public SetFindingRiskTier reason limit so a
+// long triage rationale cannot turn a requested valid tier into a write error.
+func triageRiskTierReason(reason string) string {
+	s := "set_finding_triage: " + reason
+	if utf8.RuneCountInString(s) > 500 {
+		s = string([]rune(s)[:500])
+	}
+	return s
+}
+
+// SetFindingRiskTier explicitly classifies (or clears, with "") a finding's
+// advisory risk tier, recording findings_events + RSI audit.
+func (d *DB) SetFindingRiskTier(ctx context.Context, findingID int64, tier, reason, actor string) (string, string, error) {
+	if d == nil {
+		return "", "", fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	tier = strings.ToUpper(strings.TrimSpace(tier))
+	if !ValidRiskTier(tier) {
+		return "", "", fmt.Errorf("%w: tier must be R0..R4 or empty", ErrRiskTierInvalid)
+	}
+	reason = strings.TrimSpace(reason)
+	if utf8.RuneCountInString(reason) > 500 {
+		return "", "", fmt.Errorf("%w: reason too long", ErrRiskTierInvalid)
+	}
+	actor = defaultActor(actor)
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		return "", "", err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	prev, applied, err := applyFindingRiskTierTx(ctx, tx, findingID, tier, reason, actor)
+	if err != nil {
+		return "", "", err
+	}
 	if err := tx.Commit(); err != nil {
 		return "", "", err
 	}
-	return prev, tier, nil
+	return prev, applied, nil
+}
+
+// SetFindingTriageWithEvidenceAndRiskTier performs the structured triage
+// verdict and the optional advisory risk-tier classification in one
+// transaction: a tier persistence/audit failure rolls the verdict back too,
+// so triage can never commit without the requested tier.
+func (d *DB) SetFindingTriageWithEvidenceAndRiskTier(ctx context.Context, id int64, status, reason string, missing []string, actor string, duplicateOf int64, riskTier string) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return d.setFindingTriageWithEvidence(ctx, id, status, reason, missing, actor, duplicateOf, riskTier, nil)
+}
+
+// SetFindingTriageWithEvidenceForColdAcceptanceAndRiskTier is the cold-
+// acceptance triage path with the optional advisory tier applied atomically in
+// the same transaction as the verdict/binding.
+func (d *DB) SetFindingTriageWithEvidenceForColdAcceptanceAndRiskTier(ctx context.Context, id int64, status, reason string, missing []string, actor string, duplicateOf int64, expectedEvidenceVersion int64, expectedPacketHash, bindingReason, riskTier string) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return d.setFindingTriageWithEvidence(ctx, id, status, reason, missing, actor, duplicateOf, riskTier,
+		&coldAcceptanceExpectation{evidenceVersion: expectedEvidenceVersion, packetHash: expectedPacketHash, reason: bindingReason})
 }
 
 // FindingRiskTier returns a finding's stored tier (empty = unclassified).

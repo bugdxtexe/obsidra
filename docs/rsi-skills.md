@@ -36,7 +36,7 @@ Status: **Slice 5 (US5) implemented** — schema v67 (`skill_routing_decisions`,
 ## Compatibility and scope notes
 
 - Existing `skill_usage` rows remain readable; `decision_id` defaults NULL; `skill_usage` metrics (`SkillCalls`, per-skill call counts, skill-gap backlog, archives) count the same rows as before; new routing-decision `RecordUsage` rows are normal skill usage rows.
-- Worker prompt rendering currently uses the base catalog routing (`routeWorkerSkillsBlockWithOverlays`); the feedback-adjusted selection helper and decision recording are available to routing callers and are covered by `agent/rsi_feedback_test.go`. Wiring the helper into every worker prompt build remains a documented follow-up (see `tasks.md` T084 note).
+- Worker prompt rendering uses the feedback-aware selection helper and records routing decisions (`agent/worker.go`, `agent/skill_feedback.go`), covered by the routing tests. This is not yet a closed learning loop: production code has no writer that assigns decision outcomes or links metered Skill usage, so the outcome-driven adjustments remain empty/inert until that writer is wired.
 
 ## Review hardening (slice-5 fixes)
 

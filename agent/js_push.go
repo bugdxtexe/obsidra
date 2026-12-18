@@ -58,7 +58,11 @@ func RenderWorkerJSDossierBlock(entries []JSDossierEntry) string {
 		}
 		b.WriteString(line)
 	}
-	return b.String()
+	// Bundle URLs, sink labels and model-derived deep_re summaries come from
+	// target-controlled JavaScript. The worker launch block is appended to the
+	// SYSTEM prompt, so it must be fenced/scanned exactly like tool output and
+	// any hostile closing tag escaped.
+	return WrapUntrustedTargetData("js_dossier", b.String())
 }
 
 // loadWorkerJSDossier queries the highest-signal analyzed first-party JS bundles
@@ -84,13 +88,13 @@ SELECT f.id, f.url, r.sinks, r.secret_findings, r.metadata
 FROM js_files f
 JOIN js_analysis_records r ON r.file_id = f.id
 WHERE f.task_id = $1
-  AND coalesce(r.metadata->>'classification', '') NOT IN ('vendor', 'waf_bot')
+  AND coalesce(r.metadata->'classification'->>'kind', '') NOT IN ('vendor', 'waf_bot')
   AND (
-    coalesce(r.metadata->>'deep_re_summary', '') <> ''
+    coalesce(r.metadata->'deep_re'->>'summary', '') <> ''
     OR jsonb_array_length(coalesce(r.sinks, '[]'::jsonb)) > 0
     OR jsonb_array_length(coalesce(r.secret_findings, '[]'::jsonb)) > 0
   )
-ORDER BY (CASE WHEN coalesce(r.metadata->>'deep_re_summary', '') <> '' THEN 0 ELSE 1 END), f.id DESC
+ORDER BY (CASE WHEN coalesce(r.metadata->'deep_re'->>'summary', '') <> '' THEN 0 ELSE 1 END), f.id DESC
 LIMIT 20`, taskID)
 	if err != nil {
 		return ""
@@ -107,7 +111,10 @@ LIMIT 20`, taskID)
 		}
 		var meta map[string]any
 		_ = json.Unmarshal(metaRaw, &meta)
-		deepSummary, _ := meta["deep_re_summary"].(string)
+		deepSummary := ""
+		if deep, ok := meta["deep_re"].(map[string]any); ok {
+			deepSummary, _ = deep["summary"].(string)
+		}
 
 		var rawSinks []map[string]any
 		_ = json.Unmarshal(sinksRaw, &rawSinks)

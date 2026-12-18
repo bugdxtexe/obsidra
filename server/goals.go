@@ -465,11 +465,17 @@ func (s *Server) reviveTask(t *Task) {
 // is the only way a goal gets structure.
 func structuredFallbackGoal(text, source string) map[string]any {
 	text = strings.TrimSpace(text)
+	// Stamp the explicit proof mode so the gate never has to guess from wording:
+	// exhaustive operator text is open_ended (requires exhaustion, no finite
+	// intent cap); finite/concrete goals stay finite, even when the text happens
+	// to contain "as many ... as possible".
+	mode := agent.InferGoalMode(text, "")
 	payload := map[string]any{
 		"text":               text,
 		"success_criteria":   "The goal statement is demonstrably satisfied with reproducible evidence and recorded impact.",
 		"proof_required":     "reproducible PoC/request-response evidence with demonstrated impact",
 		"budget_max_intents": 12,
+		"goal_mode":          mode,
 		"source":             source,
 	}
 	if drafts := goalspec.Derive(text); len(drafts) > 0 {
@@ -481,7 +487,7 @@ func structuredFallbackGoal(text, source string) map[string]any {
 		payload["success_criteria"] = drafts[0].SuccessCriteria
 		payload["proof_required"] = drafts[0].ProofRequired
 	}
-	if strings.EqualFold(strings.TrimSpace(text), agent.DefaultHuntGoal) {
+	if mode == agent.GoalModeOpenEnded {
 		// An open-ended hunt has no finite intent quota: it stays open until
 		// the hunt is exhausted after its frontier drains. Task-level budgets
 		// and timeouts still bound cost, but the goal itself must not turn a
@@ -489,6 +495,25 @@ func structuredFallbackGoal(text, source string) map[string]any {
 		payload["success_criteria"] = agent.DefaultHuntSuccessCriteria
 		delete(payload, "budget_max_intents")
 	}
+	return payload
+}
+
+// descriptionDerivedGoalPayload builds the goal payload for one goal derived
+// deterministically from a task description. goal_mode is explicit so the
+// proof gate never re-infers it from the sanitized draft text alone (the draft
+// says "at least one vulnerability" even when the operator asked for an
+// exhaustive hunt). An open_ended derived goal carries the exhaustion
+// criterion and no finite intent cap.
+func descriptionDerivedGoalPayload(d goalspec.Draft, goalMode string) map[string]any {
+	payload := map[string]any{
+		"text": d.Text, "target": d.Target, "success_criteria": d.SuccessCriteria,
+		"proof_required": d.ProofRequired, "goal_mode": goalMode, "source": "description",
+	}
+	if goalMode == agent.GoalModeOpenEnded {
+		payload["success_criteria"] = agent.DefaultHuntSuccessCriteria
+		return payload
+	}
+	payload["budget_max_intents"] = d.BudgetMaxIntents
 	return payload
 }
 
@@ -637,12 +662,9 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 					emit(db.Activity{Worker: "planner", Kind: "text", Summary: "Goal decomposition unavailable — derived structured goals from the task description."})
 				}
 				origin, _ := t.Store.OriginFactID()
+				derivedMode := agent.InferGoalMode(goalText+"\n"+t.Description, "")
 				for _, d := range drafts {
-					payload := map[string]any{
-						"text": d.Text, "target": d.Target, "success_criteria": d.SuccessCriteria,
-						"proof_required": d.ProofRequired, "budget_max_intents": d.BudgetMaxIntents,
-						"source": "description",
-					}
+					payload := descriptionDerivedGoalPayload(d, derivedMode)
 					id, _ := t.Store.AddNode(db.KindGoal, payload, 0, "open", "system", nil)
 					if origin > 0 && id > 0 {
 						_ = t.Store.Link(origin, db.RelSpawns, id)
@@ -661,7 +683,7 @@ func (s *Server) createGoals(ctx context.Context, t *Task, emit func(db.Activity
 				emit(db.Activity{Worker: "planner", Kind: "text", Summary: "Goal derivation failed — using the default hunt goal; add a goal to refine it."})
 			}
 			origin, _ := t.Store.OriginFactID()
-			id, _ := t.Store.AddNode(db.KindGoal, map[string]any{"text": agent.DefaultHuntGoal, "source": "fallback"}, 0, "open", "system", nil)
+			id, _ := t.Store.AddNode(db.KindGoal, structuredFallbackGoal(agent.DefaultHuntGoal, "fallback"), 0, "open", "system", nil)
 			if origin > 0 && id > 0 {
 				_ = t.Store.Link(origin, db.RelSpawns, id)
 			}

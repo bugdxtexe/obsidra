@@ -60,9 +60,9 @@ func TestBenchmarkVerificationRejectsMismatchAndMalformedRefs(t *testing.T) {
 	ref, sha := rsiWriteTestArtifact(t, root, "reports/other.json", `{"other":true}`)
 	otherRun, err := d.RecordBenchmarkRun(ctx, BenchmarkRunInput{
 		RunKey: "bench:edge-other", Target: "planner-prompt", SubjectKind: BenchmarkSubjectOther,
-		SubjectVersion: "v1", SubjectSHA256: strings.Repeat("c", 64), Evaluator: "fixture-runner/1",
+		SubjectVersion: "v1", SubjectSHA256: strings.Repeat("c", 64), Evaluator: ShadowEvaluatorBenchReportImport,
 		SuiteKey: "rsi-fixture-suite", SuiteVersion: "1", FixtureVersion: "fx",
-		Metrics: json.RawMessage(`{"samples":{"cases":1}}`), ResultSummary: "other run",
+		Metrics: rsiValidBenchmarkMetricsJSON(t, BenchmarkVerdictImproved), ResultSummary: "other run",
 		Verdict: BenchmarkVerdictImproved, Status: BenchmarkStatusCompleted,
 		ArtifactRef: ref, ArtifactSHA256: sha, CreatedBy: "operator",
 	})
@@ -95,9 +95,9 @@ func TestBenchmarkVerificationRejectsMismatchAndMalformedRefs(t *testing.T) {
 	digestC, _ := StrategyArtifactDigest(candC.Patch)
 	runC, err := d.RecordBenchmarkRun(ctx, BenchmarkRunInput{
 		RunKey: "bench:edge-suite", Target: "planner-prompt", SubjectKind: BenchmarkSubjectCandidate, CandidateID: &cidC,
-		SubjectVersion: "v1", SubjectSHA256: digestC, Evaluator: "fixture-runner/1",
+		SubjectVersion: "v1", SubjectSHA256: digestC, Evaluator: ShadowEvaluatorBenchReportImport,
 		SuiteKey: "other-suite", SuiteVersion: "1", FixtureVersion: "fx",
-		Metrics: json.RawMessage(`{"samples":{"cases":1}}`), ResultSummary: "suite mismatch",
+		Metrics: rsiValidBenchmarkMetricsJSON(t, BenchmarkVerdictImproved), ResultSummary: "suite mismatch",
 		Verdict: BenchmarkVerdictImproved, Status: BenchmarkStatusCompleted,
 		ArtifactRef: ref, ArtifactSHA256: sha, CreatedBy: "operator",
 	})
@@ -111,7 +111,7 @@ func TestBenchmarkVerificationRejectsMismatchAndMalformedRefs(t *testing.T) {
 		RunKey: "bench:edge-evaluator", Target: "planner-prompt", SubjectKind: BenchmarkSubjectCandidate, CandidateID: &cidC,
 		SubjectVersion: "v1", SubjectSHA256: digestC, Evaluator: "other-runner/1",
 		SuiteKey: "rsi-fixture-suite", SuiteVersion: "1", FixtureVersion: "fx",
-		Metrics: json.RawMessage(`{"samples":{"cases":1}}`), ResultSummary: "evaluator mismatch",
+		Metrics: rsiValidBenchmarkMetricsJSON(t, BenchmarkVerdictImproved), ResultSummary: "evaluator mismatch",
 		Verdict: BenchmarkVerdictImproved, Status: BenchmarkStatusCompleted,
 		ArtifactRef: ref, ArtifactSHA256: sha, CreatedBy: "operator",
 	})
@@ -245,6 +245,137 @@ func TestBenchmarkWithdrawalTransitionRaceIsSerialized(t *testing.T) {
 		}
 		if !errors.Is(shadowErr, ErrBenchmarkEvidenceRequired) {
 			t.Fatalf("withdraw won but shadow err = %v, want ErrBenchmarkEvidenceRequired", shadowErr)
+		}
+	}
+}
+
+func TestShadowCandidateRefusesWithdrawnBenchmarkRef(t *testing.T) {
+	d := openScratchDB(t, "_rsi_bench_shadow_withdrawn_it")
+	ctx := context.Background()
+	_ = rsiTestArtifactRoot(t)
+	cid := rsiNewPromotableCandidate(t, d, "shadow-withdrawn-ref", "bench:shadow-safe-1")
+	before, err := d.GetStrategyCandidate(ctx, cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Status != CandidateStatusShadow {
+		t.Fatalf("setup status = %q, want shadow", before.Status)
+	}
+
+	run := rsiRecordTestBenchmarkRun(t, d, cid, "bench:shadow-withdrawn-2")
+	if _, err := d.WithdrawBenchmarkRun(ctx, run.RunKey, "operator", "bad fixture"); err != nil {
+		t.Fatalf("withdraw unreferenced run: %v", err)
+	}
+
+	err = d.SetStrategyCandidateBenchmark(ctx, cid, json.RawMessage(`["`+run.RunKey+`"]`), "must be refused")
+	if !errors.Is(err, ErrBenchmarkRunImmutable) {
+		t.Fatalf("saving withdrawn ref on shadow candidate err = %v, want ErrBenchmarkRunImmutable", err)
+	}
+	after, err := d.GetStrategyCandidate(ctx, cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after.BenchmarkRefs) != string(before.BenchmarkRefs) {
+		t.Fatalf("refs changed on refusal: got %s want %s", after.BenchmarkRefs, before.BenchmarkRefs)
+	}
+}
+
+func TestBenchmarkWithdrawalShadowRefSaveRaceIsSerialized(t *testing.T) {
+	d := openScratchDB(t, "_rsi_bench_shadow_save_race_it")
+	ctx := context.Background()
+	_ = rsiTestArtifactRoot(t)
+	cid := rsiNewPromotableCandidate(t, d, "shadow-save-race", "bench:race-safe-ref")
+	before, err := d.GetStrategyCandidate(ctx, cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Status != CandidateStatusShadow {
+		t.Fatalf("setup status = %q, want shadow", before.Status)
+	}
+	run := rsiRecordTestBenchmarkRun(t, d, cid, "bench:race-shadow-save")
+
+	// Hold the audit table lock so both transactions finish their critical
+	// work and block just before audit append/commit. Without the FOR SHARE
+	// run lock in the shadow reference-save path, the save and withdrawal both
+	// commit and leave a shadow candidate referencing a withdrawn run.
+	holder, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer holder.Rollback() //nolint:errcheck
+	if _, err := holder.ExecContext(ctx, `LOCK TABLE rsi_audit_log IN EXCLUSIVE MODE`); err != nil {
+		t.Fatalf("lock audit table: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	var saveErr, withdrawErr error
+	start := make(chan struct{})
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		saveErr = d.SetStrategyCandidateBenchmarkWithActor(ctx, cid,
+			json.RawMessage(`["`+run.RunKey+`"]`), "race shadow ref save", "operator")
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		// Give the save a head start so both reach the critical section; the
+		// audit lock still holds both before commit.
+		time.Sleep(20 * time.Millisecond)
+		_, withdrawErr = d.WithdrawBenchmarkRun(ctx, run.RunKey, "operator", "race withdraw")
+	}()
+	close(start)
+	time.Sleep(250 * time.Millisecond)
+	if err := holder.Rollback(); err != nil {
+		t.Fatalf("release audit lock: %v", err)
+	}
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("race transactions did not finish")
+	}
+
+	if saveErr == nil && withdrawErr == nil {
+		t.Fatalf("both shadow ref save and withdrawal succeeded (TOCTOU): run=%+v", run)
+	}
+	cand, err := d.GetStrategyCandidate(ctx, cid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	afterRun, err := d.GetBenchmarkRun(ctx, run.RunKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterRun.WithdrawnAt != nil && benchmarkRefsContainRunKey(cand.BenchmarkRefs, run.RunKey) {
+		t.Fatalf("shadow candidate references withdrawn run: refs=%s run=%+v", cand.BenchmarkRefs, afterRun)
+	}
+	if saveErr == nil {
+		// Save won: withdrawal must have been refused and the new ref kept.
+		if !errors.Is(withdrawErr, ErrBenchmarkRunReferenced) {
+			t.Fatalf("save won but withdraw err = %v, want ErrBenchmarkRunReferenced", withdrawErr)
+		}
+		if afterRun.WithdrawnAt != nil {
+			t.Fatalf("save succeeded but run is withdrawn: %+v", afterRun)
+		}
+		if cand.Status != CandidateStatusShadow || !benchmarkRefsContainRunKey(cand.BenchmarkRefs, run.RunKey) {
+			t.Fatalf("save state: status=%s refs=%s", cand.Status, cand.BenchmarkRefs)
+		}
+	} else {
+		// Withdrawal won: save must have refused and refs remain unchanged.
+		if withdrawErr != nil {
+			t.Fatalf("both sides failed: saveErr=%v withdrawErr=%v", saveErr, withdrawErr)
+		}
+		if afterRun.WithdrawnAt == nil {
+			t.Fatal("withdraw succeeded but run is not withdrawn")
+		}
+		if !errors.Is(saveErr, ErrBenchmarkRunImmutable) {
+			t.Fatalf("withdraw won but save err = %v, want ErrBenchmarkRunImmutable", saveErr)
+		}
+		if cand.Status != CandidateStatusShadow || string(cand.BenchmarkRefs) != string(before.BenchmarkRefs) {
+			t.Fatalf("withdrawal state: status=%s refs=%s want %s", cand.Status, cand.BenchmarkRefs, before.BenchmarkRefs)
 		}
 	}
 }

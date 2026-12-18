@@ -59,6 +59,9 @@ func (d *DB) CompleteTaskArchivePrepared(
 	if err := coordinateWithSchemaMigration(tx); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`SET LOCAL TIME ZONE 'UTC'`); err != nil {
+		return err
+	}
 	var taskID, expID int64
 	var state string
 	if err := tx.QueryRow(`SELECT archive.task_id,task.exploration_id,archive.state
@@ -79,9 +82,27 @@ WHERE relation.source_task_id=$1 LIMIT 1`, taskID).Scan(&dependent)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	// Prevent task/asset ownership and observation links from changing while exclusivity is rechecked.
-	if _, err := tx.Exec(`LOCK TABLE assets, exploration_anchors, recon_observations IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+	// Block every writer of every row that belongs to the archive package before
+	// comparing it with the snapshot. The first tables match the delete path's
+	// lock order; SHARE ROW EXCLUSIVE conflicts with all DML, so live edits can
+	// neither slip between the digest read and the DELETE nor appear only after
+	// the snapshot was written to the package.
+	if _, err := tx.Exec(archiveSnapshotLockTables); err != nil {
 		return err
+	}
+	if snapshot.ConsistencyDigest == "" {
+		return fmt.Errorf("%w: snapshot has no consistency digest", ErrTaskArchiveSnapshotChanged)
+	}
+	liveDigest, err := archiveLiveConsistencyDigest(tx, taskID, expID, snapshot.StreamedTables)
+	if err != nil {
+		return err
+	}
+	if liveDigest != snapshot.ConsistencyDigest {
+		changed, diagnoseErr := archiveSnapshotMismatches(tx, taskID, expID, snapshot)
+		if diagnoseErr != nil {
+			return errors.Join(fmt.Errorf("%w: archive %d snapshot digest does not match live rows", ErrTaskArchiveSnapshotChanged, archiveID), diagnoseErr)
+		}
+		return fmt.Errorf("%w: archive %d snapshot digest does not match live rows; changed tables: %s", ErrTaskArchiveSnapshotChanged, archiveID, strings.Join(changed, ", "))
 	}
 	if prepare != nil {
 		currentHosts, err := hostsForTaskDeletion(tx, taskID, expID)

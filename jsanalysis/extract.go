@@ -564,23 +564,24 @@ func recoverCallEvidence(body []byte, literal stringLiteral) (string, []map[stri
 	}
 	// Also check method: "POST" appearing immediately BEFORE `url: "/api/..."` in
 	// object-style calls like `axios({ method: "POST", url: "/api/orders" })`.
-	if method == "" {
-		if brace := strings.LastIndexByte(pre, '{'); brace >= 0 {
-			if match := methodOptionPattern.FindStringSubmatch(pre[brace:]); match != nil && validMethods[strings.ToUpper(match[1])] {
-				method = strings.ToUpper(match[1])
-			}
+	// Only a literal that is an object property value may borrow the option from
+	// its enclosing object, and only from an object that is still open at the
+	// literal. This prevents a closed object in an earlier statement from
+	// attributing its verb to a later call.
+	if method == "" && lastNonSpaceByte([]byte(pre)) == ':' {
+		if m := methodOptionFromEnclosingObject([]byte(pre)); m != "" {
+			method = m
 		}
 	}
 	postEnd := literal.end + evidenceWindow
 	if postEnd > len(body) {
 		postEnd = len(body)
 	}
-	post := body[literal.end:postEnd]
 	// Evidence stops at the statement boundary so a following call line is
-	// never mistaken for this call's options.
-	if idx := bytes.IndexByte(post, ';'); idx >= 0 {
-		post = post[:idx]
-	}
+	// never mistaken for this call's options. A newline ends the search only
+	// when the expression is not continued (inside an object/array or after a
+	// continuation punctuation character); multiline calls keep their options.
+	post := callEvidencePost(body, literal.end, postEnd)
 	if match := methodOptionPattern.FindStringSubmatch(string(post)); match != nil && validMethods[strings.ToUpper(match[1])] {
 		method = strings.ToUpper(match[1])
 	}
@@ -589,6 +590,166 @@ func recoverCallEvidence(body []byte, literal stringLiteral) (string, []map[stri
 		params = append(params, parseObjectEntries(match[1])...)
 	}
 	return method, params
+}
+
+// lastNonSpaceByte returns the last non-whitespace byte in b, or 0.
+func lastNonSpaceByte(b []byte) byte {
+	for i := len(b) - 1; i >= 0; i-- {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		}
+		return b[i]
+	}
+	return 0
+}
+
+// objectStillOpen reports whether the '{' at start is still open at the end of
+// s, ignoring braces inside quoted strings.
+func objectStillOpen(s []byte) bool {
+	depth := 0
+	var quote byte
+	escaped := false
+	for _, c := range s {
+		if quote != 0 {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			quote = c
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth <= 0 {
+				return false
+			}
+		}
+	}
+	return depth > 0
+}
+
+// methodOptionFromEnclosingObject finds a method/type option in the nearest
+// object literal that is still open immediately before an object property
+// value literal. Closed objects from earlier statements are skipped.
+func methodOptionFromEnclosingObject(pre []byte) string {
+	idx := len(pre)
+	for idx > 0 {
+		brace := bytes.LastIndexByte(pre[:idx], '{')
+		if brace < 0 {
+			return ""
+		}
+		if objectStillOpen(pre[brace:]) {
+			if match := methodOptionPattern.FindStringSubmatch(string(pre[brace:])); match != nil {
+				if m := strings.ToUpper(match[1]); validMethods[m] {
+					return m
+				}
+			}
+		}
+		idx = brace
+	}
+	return ""
+}
+
+// callEvidencePost returns the post-literal bytes that still belong to the
+// same call expression. It cuts at a top-level ';' and at a newline that acts
+// as an automatic-semicolon-insertion (ASI) statement boundary. Newlines
+// inside an object/array opened after the literal, or following continuation
+// punctuation, do not cut.
+func callEvidencePost(body []byte, start, end int) []byte {
+	if start < 0 {
+		start = 0
+	}
+	if end > len(body) {
+		end = len(body)
+	}
+	if end <= start {
+		return nil
+	}
+	src := body[start:end]
+	out := make([]byte, 0, len(src))
+	depth := 0
+	var quote byte
+	escaped := false
+	prev := byte(0)
+	if start > 0 {
+		prev = body[start-1]
+	}
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if quote != 0 {
+			out = append(out, c)
+			if escaped {
+				escaped = false
+			} else if c == '\\' {
+				escaped = true
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			quote = c
+		case ';':
+			if depth == 0 {
+				return out
+			}
+		case '\n', '\r':
+			if depth == 0 {
+				next := nextNonSpaceByte(src, i+1)
+				if !continuesExpression(prev, next) {
+					return out
+				}
+			}
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+		}
+		out = append(out, c)
+		if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+			prev = c
+		}
+	}
+	return out
+}
+
+func nextNonSpaceByte(b []byte, from int) byte {
+	for i := from; i < len(b); i++ {
+		switch b[i] {
+		case ' ', '\t', '\r', '\n':
+			continue
+		}
+		return b[i]
+	}
+	return 0
+}
+
+// continuesExpression reports whether a newline between prev and next is a
+// continuation of the same JavaScript expression (no ASI semicolon), not a
+// statement boundary.
+func continuesExpression(prev, next byte) bool {
+	if strings.ContainsRune(`,([{.:?=+-*/%!&|^<~`, rune(prev)) {
+		return true
+	}
+	if strings.ContainsRune(`,.:?=+-*/%!&|^<>)~`, rune(next)) {
+		return true
+	}
+	return false
 }
 
 // queryParams recovers parameters carried in the reference's own query

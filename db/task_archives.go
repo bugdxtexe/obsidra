@@ -3,7 +3,9 @@ package db
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -39,13 +41,14 @@ const (
 )
 
 var (
-	ErrTaskArchiveNotFound       = errors.New("task archive not found")
-	ErrTaskArchiveIneligible     = errors.New("task must be paused or terminal before archiving")
-	ErrTaskArchiveQueued         = errors.New("queued task must be paused before archiving")
-	ErrTaskArchiveDependent      = errors.New("task is inherited by a live task")
-	ErrTaskArchiveState          = errors.New("task archive state does not allow this operation")
-	ErrTaskArchiveDeleteBlocked  = errors.New("task archive is required by another archive")
-	ErrTaskArchiveFormatMismatch = errors.New("task archive format is not supported")
+	ErrTaskArchiveNotFound        = errors.New("task archive not found")
+	ErrTaskArchiveIneligible      = errors.New("task must be paused or terminal before archiving")
+	ErrTaskArchiveQueued          = errors.New("queued task must be paused before archiving")
+	ErrTaskArchiveDependent       = errors.New("task is inherited by a live task")
+	ErrTaskArchiveState           = errors.New("task archive state does not allow this operation")
+	ErrTaskArchiveDeleteBlocked   = errors.New("task archive is required by another archive")
+	ErrTaskArchiveFormatMismatch  = errors.New("task archive format is not supported")
+	ErrTaskArchiveSnapshotChanged = errors.New("task-owned data changed after the archive snapshot; retry the archive")
 )
 
 // TaskArchive is the compact PostgreSQL record retained while a task is cold.
@@ -128,6 +131,10 @@ type TaskArchiveSnapshot struct {
 	StreamedTables    map[string]string          `json:"streamed_tables,omitempty"`
 	DataCounts        map[string]int64           `json:"data_counts"`
 	AggregateStats    map[string]any             `json:"aggregate_stats"`
+	// ConsistencyDigest fingerprints every task-owned row captured in Tables.
+	// Completion recomputes it under writer-blocking locks and refuses to
+	// compact rows that changed after the snapshot was taken.
+	ConsistencyDigest string `json:"consistency_digest,omitempty"`
 }
 
 func scanTaskArchive(sc interface{ Scan(...any) error }) (*TaskArchive, error) {
@@ -557,45 +564,17 @@ UNION SELECT value::bigint FROM findings finding
       ) value WHERE finding.task_id=$1 AND value ~ '^[0-9]+$'`
 }
 
-// SnapshotTaskArchive reads one repeatable PostgreSQL snapshot. Task-owned Agent
-// writes are already quiescent at the server barrier; repeatable-read also keeps
-// the asset and accounting views mutually consistent during serialization.
-func (d *DB) SnapshotTaskArchive(taskID int64) (*TaskArchiveSnapshot, error) {
-	return d.snapshotTaskArchive(taskID, nil)
+// archiveSnapshotQuery is the complete task-owned row set that belongs to an
+// archive package. Snapshot encoding and the pre-compaction consistency check
+// share this list so a newly added table cannot be hashed in only one place.
+type archiveSnapshotQuery struct {
+	name  string
+	query string
+	args  []any
 }
 
-// SnapshotTaskArchiveWithLLMRecords streams the heavyweight record history to
-// llmRecords while all other task-owned data is read from the same repeatable
-// PostgreSQL snapshot.
-func (d *DB) SnapshotTaskArchiveWithLLMRecords(taskID int64, llmRecords io.Writer) (*TaskArchiveSnapshot, error) {
-	if llmRecords == nil {
-		return nil, errors.New("nil LLM record archive writer")
-	}
-	return d.snapshotTaskArchive(taskID, llmRecords)
-}
-
-func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchiveSnapshot, error) {
-	tx, err := d.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback() //nolint:errcheck
-	if err := coordinateWithSchemaMigration(tx); err != nil {
-		return nil, err
-	}
-	var expID int64
-	if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&expID); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrTaskArchiveNotFound
-		}
-		return nil, err
-	}
-	tables := make(map[string]json.RawMessage)
-	queries := []struct {
-		name  string
-		query string
-		args  []any
-	}{
+func archiveSnapshotQueries(taskID, expID int64) []archiveSnapshotQuery {
+	return []archiveSnapshotQuery{
 		{"tasks", `SELECT * FROM tasks WHERE id=$1`, []any{taskID}},
 		{"explorations", `SELECT * FROM explorations WHERE id=$1`, []any{expID}},
 		{"exploration_nodes", `SELECT * FROM exploration_nodes WHERE exploration_id=$1 ORDER BY id`, []any{expID}},
@@ -630,17 +609,153 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		{"side_question_requests", `SELECT r.* FROM side_question_requests r JOIN side_question_sessions s ON s.session_key=r.session_key WHERE s.task_id=$1 ORDER BY r.ordinal`, []any{taskID}},
 		{"assets", `SELECT asset.* FROM assets asset WHERE asset.id IN (` + archiveAssetIDsQuery() + `) ORDER BY asset.id`, []any{taskID, expID}},
 	}
+}
+
+// archiveSnapshotLockTables is taken in the same order as DeleteTaskCascade's
+// asset locks. SHARE ROW EXCLUSIVE conflicts with every INSERT/UPDATE/DELETE,
+// so after this statement the live digest cannot drift while compaction runs.
+// A fixed order also lets PostgreSQL detect any lock-order mistake between two
+// coordinated archive/delete operations instead of hiding it behind a Go mutex.
+const archiveSnapshotLockTables = `LOCK TABLE assets, exploration_anchors, recon_observations,
+	tasks, explorations, exploration_nodes, exploration_edges, task_constraints, activity,
+	task_relations, task_asset_links, task_llm_profiles, recon_source_runs, js_files,
+	js_analysis_records, browser_leases, task_scope, findings, finding_receipts, findings_events,
+	finding_cases, finding_case_members, finding_escalations, finding_retests,
+	finding_traffic_bindings, traffic_evidence_snapshots, llm_records, llm_usage, skill_usage,
+	tool_usage, intercept_pending, side_question_sessions, side_question_requests
+IN SHARE ROW EXCLUSIVE MODE`
+
+func archiveDigestEntry(dst io.Writer, name string, count int64, contentHash []byte) {
+	// contentHash is always a fixed-length SHA-256 digest, so the table name
+	// and decimal count cannot collide with another table's framing.
+	fmt.Fprintf(dst, "%s\x00%d\x00", name, count)
+	_, _ = dst.Write(contentHash)
+}
+
+// archiveConsistencyDigestFromParts hashes the exact table payload snapshot
+// will serialize. Streamed tables contribute the hash of their NDJSON bytes;
+// every other table contributes a hash of its row_to_json array bytes.
+func archiveConsistencyDigestFromParts(queries []archiveSnapshotQuery, tables map[string]json.RawMessage, counts map[string]int64, streamedHashes map[string][]byte) string {
+	digest := sha256.New()
+	for _, query := range queries {
+		rowHash := streamedHashes[query.name]
+		if rowHash == nil {
+			sum := sha256.Sum256(tables[query.name])
+			rowHash = sum[:]
+		}
+		archiveDigestEntry(digest, query.name, counts[query.name], rowHash)
+	}
+	return hex.EncodeToString(digest.Sum(nil))
+}
+
+// archiveLiveConsistencyDigest re-reads the same task-owned rows inside the
+// compaction transaction after writer-blocking locks and computes the digest
+// snapshotTaskArchive recorded. Any mismatch is a retryable archive conflict,
+// never permission to delete a newer operator edit.
+func archiveLiveConsistencyDigest(tx *sql.Tx, taskID, expID int64, streamedTables map[string]string) (string, error) {
+	digest := sha256.New()
+	for _, query := range archiveSnapshotQueries(taskID, expID) {
+		if _, streamed := streamedTables[query.name]; streamed {
+			rowHash := sha256.New()
+			count, err := streamArchiveRows(tx, rowHash, query.query, query.args...)
+			if err != nil {
+				return "", fmt.Errorf("digest %s: %w", query.name, err)
+			}
+			archiveDigestEntry(digest, query.name, count, rowHash.Sum(nil))
+			continue
+		}
+		raw, count, err := queryArchiveRows(tx, query.query, query.args...)
+		if err != nil {
+			return "", fmt.Errorf("digest %s: %w", query.name, err)
+		}
+		sum := sha256.Sum256(raw)
+		archiveDigestEntry(digest, query.name, count, sum[:])
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+// archiveSnapshotMismatches names the tables whose live bytes no longer match
+// the manifest. It runs only on the conflict path so a failed archive reports
+// the operator-visible cause instead of two opaque hex digests.
+func archiveSnapshotMismatches(tx *sql.Tx, taskID, expID int64, snapshot *TaskArchiveSnapshot) ([]string, error) {
+	var changed []string
+	for _, query := range archiveSnapshotQueries(taskID, expID) {
+		if _, streamed := snapshot.StreamedTables[query.name]; streamed {
+			var count int64
+			if err := tx.QueryRow(`SELECT count(*) FROM (`+query.query+`) audit_archive_rows`, query.args...).Scan(&count); err != nil {
+				return nil, fmt.Errorf("count %s: %w", query.name, err)
+			}
+			if count != snapshot.DataCounts[query.name] {
+				changed = append(changed, fmt.Sprintf("%s(count %d->%d)", query.name, snapshot.DataCounts[query.name], count))
+			}
+			continue
+		}
+		raw, count, err := queryArchiveRows(tx, query.query, query.args...)
+		if err != nil {
+			return nil, fmt.Errorf("diagnose %s: %w", query.name, err)
+		}
+		if count != snapshot.DataCounts[query.name] || !bytes.Equal(raw, snapshot.Tables[query.name]) {
+			changed = append(changed, fmt.Sprintf("%s(count %d->%d)", query.name, snapshot.DataCounts[query.name], count))
+		}
+	}
+	return changed, nil
+}
+
+// SnapshotTaskArchive reads one repeatable PostgreSQL snapshot. Task-owned Agent
+// writes are already quiescent at the server barrier; repeatable-read also keeps
+// the asset and accounting views mutually consistent during serialization.
+func (d *DB) SnapshotTaskArchive(taskID int64) (*TaskArchiveSnapshot, error) {
+	return d.snapshotTaskArchive(taskID, nil)
+}
+
+// SnapshotTaskArchiveWithLLMRecords streams the heavyweight record history to
+// llmRecords while all other task-owned data is read from the same repeatable
+// PostgreSQL snapshot.
+func (d *DB) SnapshotTaskArchiveWithLLMRecords(taskID int64, llmRecords io.Writer) (*TaskArchiveSnapshot, error) {
+	if llmRecords == nil {
+		return nil, errors.New("nil LLM record archive writer")
+	}
+	return d.snapshotTaskArchive(taskID, llmRecords)
+}
+
+func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchiveSnapshot, error) {
+	tx, err := d.BeginTx(context.Background(), &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if err := coordinateWithSchemaMigration(tx); err != nil {
+		return nil, err
+	}
+	// row_to_json renders timestamps in the session time zone. Pin both the
+	// snapshot and the completion digest to UTC so the two serializations of an
+	// unchanged row can never differ because a pooled connection changed TimeZone.
+	if _, err := tx.Exec(`SET LOCAL TIME ZONE 'UTC'`); err != nil {
+		return nil, err
+	}
+	var expID int64
+	if err := tx.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&expID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrTaskArchiveNotFound
+		}
+		return nil, err
+	}
+	tables := make(map[string]json.RawMessage)
+	queries := archiveSnapshotQueries(taskID, expID)
 	counts := make(map[string]int64, len(queries))
 	streamedTables := map[string]string{}
+	streamedHashes := make(map[string][]byte)
 	for _, query := range queries {
 		if query.name == "llm_records" && llmRecords != nil {
-			count, err := streamArchiveRows(tx, llmRecords, query.query, query.args...)
+			rowHash := sha256.New()
+			count, err := streamArchiveRows(tx, io.MultiWriter(llmRecords, rowHash), query.query, query.args...)
 			if err != nil {
 				return nil, fmt.Errorf("snapshot %s: %w", query.name, err)
 			}
 			tables[query.name] = json.RawMessage("[]")
 			counts[query.name] = count
 			streamedTables[query.name] = TaskArchiveLLMRecordsPath
+			streamedHashes[query.name] = rowHash.Sum(nil)
 			continue
 		}
 		raw, count, err := queryArchiveRows(tx, query.query, query.args...)
@@ -681,6 +796,7 @@ func (d *DB) snapshotTaskArchive(taskID int64, llmRecords io.Writer) (*TaskArchi
 		ExplorationID: expID, SourceTaskIDs: sources, Hosts: hosts, ExclusiveHosts: exclusiveHosts,
 		ExclusiveAssetIDs: exclusiveAssetIDs, Tables: tables, StreamedTables: streamedTables,
 		DataCounts: counts, AggregateStats: stats,
+		ConsistencyDigest: archiveConsistencyDigestFromParts(queries, tables, counts, streamedHashes),
 	}
 	return snapshot, tx.Commit()
 }

@@ -117,19 +117,29 @@ func mergeEndpointParams(endpointKey, corpus string) string {
 // ref resolves to a URL with a usable path, the endpoint axis keys that
 // URL; otherwise the last-URL heuristic stands unchanged.
 func fingerprintComponentsWithRefs(in db.RecordFindingInput, refs []db.TrafficRef, resolve func(id string) (string, bool)) (fpComponents, bool) {
-	c, ok := fingerprintComponents(in)
-	if !ok {
-		return c, false
-	}
+	orig, origOK := fingerprintComponents(in)
 	proofURL := proofTrafficURL(refs, resolve)
 	if proofURL == "" {
-		return c, true
+		return orig, origOK
 	}
 	key := canonicalFindingEndpointKey(proofURL)
 	if key == "" {
-		return c, true
+		return orig, origOK
 	}
 	corpus := strings.Join([]string{in.Name, in.Summary, in.Evidence}, "\n")
+	if origOK {
+		orig.endpoint = mergeEndpointParams(key, corpus)
+		return orig, true
+	}
+	// The prose did not decompose (for example it has no URL or bare path),
+	// but the proof ref itself is authoritative. Let it supply the endpoint and
+	// host asset axis, while keeping any explicitly supplied asset IDs.
+	aug := in
+	aug.Evidence = strings.TrimSpace(in.Evidence + "\n" + proofURL)
+	c, ok := fingerprintComponents(aug)
+	if !ok {
+		return fpComponents{}, false
+	}
 	c.endpoint = mergeEndpointParams(key, corpus)
 	return c, true
 }
@@ -454,7 +464,26 @@ func (t *ToolSet) fingerprintDuplicateWithRefs(in db.RecordFindingInput, refs []
 			continue
 		}
 		cand, status, storedRefs, ok := findingPayloadAndRefs(n.Payload)
-		if !ok || isDismissedFindingStatus(status) {
+		if !ok {
+			continue
+		}
+		// The node payload never carried triage status; the authoritative
+		// status lives on the findings row. Without this lookup a dismissed
+		// false_positive/quarantined/needs_evidence finding kept suppressing
+		// fresh re-filings forever. Browser-imported nodes without a backing
+		// findings row still fall back to a payload status when present.
+		if n.FindingID > 0 {
+			dbStatus, found, serr := t.ts.FindingStatusForNode(n.ID)
+			if serr != nil {
+				// Unknown status is not evidence of a duplicate; fail open for
+				// dedup only (the finding write path still has its own gates).
+				continue
+			}
+			if found {
+				status = dbStatus
+			}
+		}
+		if isDismissedFindingStatus(status) {
 			continue
 		}
 		cand.AssetIDs = n.Anchors

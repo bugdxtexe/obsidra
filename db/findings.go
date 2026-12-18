@@ -532,13 +532,13 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 	}
 	defer tx.Rollback()
 
-	var liveNodeID int64
-	err = tx.QueryRow(`SELECT n.id
+	var liveNodeID, taskID int64
+	err = tx.QueryRow(`SELECT n.id, t.id
 		FROM findings f
 		JOIN tasks t ON t.id=f.task_id
 		JOIN exploration_nodes n ON n.id=f.node_id AND n.exploration_id=t.exploration_id
 		WHERE f.id=$1 AND f.node_id=$2 AND t.exploration_id=$3 AND n.kind='finding'
-		FOR SHARE OF f, t, n`, findingID, findingNodeID, s.expID).Scan(&liveNodeID)
+		FOR SHARE OF f, t, n`, findingID, findingNodeID, s.expID).Scan(&liveNodeID, &taskID)
 	if err == sql.ErrNoRows {
 		return 0, Activity{}, ErrFindingOriginUnavailable
 	}
@@ -567,6 +567,38 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 		return 0, Activity{}, err
 	}
 
+	// Manual deepen intents are still intents: attribute them to the task's
+	// single open goal (matching AddIntent's goal-budget accounting) and reserve
+	// the same intent unit under the task advisory lock. Without this, the
+	// operator endpoint silently bypassed max_intents and goal budgets.
+	var goalID, goalMaxIntents int64
+	if taskID > 0 {
+		var openGoals int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal' AND state='open'`, s.expID).Scan(&openGoals); err != nil {
+			return 0, Activity{}, err
+		}
+		if openGoals == 1 {
+			var goalRaw []byte
+			if err := tx.QueryRow(`SELECT id, payload FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal' AND state='open'`, s.expID).Scan(&goalID, &goalRaw); err != nil {
+				return 0, Activity{}, err
+			}
+			gm := map[string]any{}
+			if json.Unmarshal(goalRaw, &gm) == nil {
+				goalMaxIntents = int64(numberFromPayload(gm, "budget_max_intents"))
+			}
+		}
+		tb, berr := getTaskBudgetQ(context.Background(), tx, taskID)
+		if berr != nil {
+			return 0, Activity{}, berr
+		}
+		if tb != nil && tb.MaxCostUSD > 0 {
+			// A manual follow-up has no experiment cost estimate, so allowing it
+			// under a cost cap would silently bypass max_cost_usd. Fail closed until
+			// the operator removes the cap or uses the budgeted intent path.
+			return 0, Activity{}, fmt.Errorf("%w: task max_cost_usd is configured; manual follow-up has no cost estimate", ErrExperimentInvalid)
+		}
+	}
+
 	payload := map[string]any{
 		"summary":                description,
 		"source_finding_id":      findingID,
@@ -575,14 +607,38 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors
 	}
+	if goalID > 0 {
+		payload["goal_id"] = goalID
+	}
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return 0, Activity{}, err
+	}
+	var reservationIDs []int64
+	if taskID > 0 {
+		reservationIDs, err = reserveForIntentTx(context.Background(), tx, taskID, nil, goalID, int(goalMaxIntents))
+		if err != nil {
+			if be := new(BudgetExhaustedError); errors.As(err, &be) {
+				// Preserve the durable budget-exhausted signal even though this
+				// transaction rolls back without a node.
+				_ = tx.Rollback()
+				_, _ = AppendRSIAudit(context.Background(), s.db, RSIAuditEntry{
+					Actor: defaultActor("human"), Action: "budget.exhausted", ObjectKind: "task", ObjectID: fmt.Sprintf("%d", taskID), Reason: be.Error(),
+					After: map[string]any{"kind": be.Kind, "scope": be.Scope, "cap": be.Cap, "used": be.Used, "requested": be.Requested, "origin": "human"},
+				})
+			}
+			return 0, Activity{}, err
+		}
 	}
 	var intentID int64
 	if err := tx.QueryRow(`INSERT INTO exploration_nodes(exploration_id,kind,payload,priority,state,origin)
 		VALUES ($1,'intent',$2,10,'open','human') RETURNING id`, s.expID, raw).Scan(&intentID); err != nil {
 		return 0, Activity{}, err
+	}
+	if len(reservationIDs) > 0 {
+		if _, err := tx.ExecContext(context.Background(), `UPDATE budget_reservations SET intent_id=$2 WHERE id = ANY($1) AND intent_id IS NULL`, reservationIDs, intentID); err != nil {
+			return 0, Activity{}, err
+		}
 	}
 	if _, err := tx.Exec(`INSERT INTO exploration_anchors(node_id,asset_id)
 		SELECT $1, asset_id FROM exploration_anchors WHERE node_id=$2
@@ -946,7 +1002,7 @@ func (d *DB) SetFindingStatus(id int64, status string) (int64, error) {
 	if taskID.Valid && taskID.Int64 > 0 {
 		if outcome := findingStatusLessonOutcome(status); outcome != "" {
 			ref := id
-			_, _ = d.RecordTaskLessonOutcomes(context.Background(), taskID.Int64, outcome, "finding_status", &ref, "system", false)
+			_, _ = d.RecordTaskFindingLessonOutcome(context.Background(), taskID.Int64, id, outcome, "finding_status", &ref, false, "system")
 		}
 	}
 	return n, nil
@@ -1055,8 +1111,40 @@ func (d *DB) SetFindingTriageWithDuplicate(id int64, status, reason string, dupl
 // records when the verdict was set. The transition validation and duplicate link handling are
 // identical to SetFindingTriageWithDuplicate, which now delegates here.
 func (d *DB) SetFindingTriageWithEvidence(id int64, status, reason string, missing []string, actor string, duplicateOf int64) (int64, error) {
+	return d.setFindingTriageWithEvidence(context.Background(), id, status, reason, missing, actor, duplicateOf, "", nil)
+}
+
+// coldAcceptanceExpectation is the packet the server's cold-review gate
+// validated before asking for triage acceptance. The status transition must be
+// atomic with the cold-acceptance binding, and the binding must still describe
+// that exact packet when the row lock is acquired.
+type coldAcceptanceExpectation struct {
+	evidenceVersion int64
+	packetHash      string
+	reason          string
+}
+
+// SetFindingTriageWithEvidenceForColdAcceptance is the accepted-triage path:
+// under one finding row lock it rechecks the expected evidence version/DB
+// packet hash, requires all three cold roles to have passed for that packet,
+// performs the status transition and writes the acceptance binding in the same
+// transaction. If evidence changes between the slow cold review and acceptance,
+// nothing is committed.
+func (d *DB) SetFindingTriageWithEvidenceForColdAcceptance(ctx context.Context, id int64, status, reason string, missing []string, actor string, duplicateOf int64, expectedEvidenceVersion int64, expectedPacketHash, bindingReason string) (int64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return d.setFindingTriageWithEvidence(ctx, id, status, reason, missing, actor, duplicateOf, "",
+		&coldAcceptanceExpectation{evidenceVersion: expectedEvidenceVersion, packetHash: expectedPacketHash, reason: bindingReason})
+}
+
+func (d *DB) setFindingTriageWithEvidence(ctx context.Context, id int64, status, reason string, missing []string, actor string, duplicateOf int64, riskTier string, coldExpect *coldAcceptanceExpectation) (int64, error) {
 	if !ValidFindingStatus(status) {
 		return 0, fmt.Errorf("invalid finding status %q", status)
+	}
+	riskTier = strings.ToUpper(strings.TrimSpace(riskTier))
+	if riskTier != "" && !ValidRiskTier(riskTier) {
+		return 0, fmt.Errorf("%w: tier must be R0..R4 or empty", ErrRiskTierInvalid)
 	}
 	if status == FindingDuplicate && duplicateOf <= 0 {
 		return 0, errors.New("duplicate requires duplicate_of (canonical finding id)")
@@ -1073,15 +1161,18 @@ func (d *DB) SetFindingTriageWithEvidence(id int64, status, reason string, missi
 	if actor == "" {
 		actor = "triager"
 	}
+	if coldExpect != nil && status != FindingConfirmed {
+		return 0, fmt.Errorf("cold acceptance binding is only valid for a confirmed transition, got %q", status)
+	}
 	// DB-5: gated transition + event in one transaction (see SetFindingStatus).
-	tx, err := d.Begin()
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
 	}
 	defer tx.Rollback() //nolint:errcheck
 	var current, verification, report string
 	var taskID sql.NullInt64
-	err = tx.QueryRow(`SELECT status, COALESCE(verification_status,''), COALESCE(report,''), task_id FROM findings WHERE id=$1 FOR UPDATE`, id).
+	err = tx.QueryRowContext(ctx, `SELECT status, COALESCE(verification_status,''), COALESCE(report,''), task_id FROM findings WHERE id=$1 FOR UPDATE`, id).
 		Scan(&current, &verification, &report, &taskID)
 	if err == sql.ErrNoRows {
 		return 0, nil
@@ -1092,8 +1183,25 @@ func (d *DB) SetFindingTriageWithEvidence(id int64, status, reason string, missi
 	if err := validateFindingTransition(status, verification, report); err != nil {
 		return 0, err
 	}
+	var reviewedFinding *DBFinding
+	if coldExpect != nil {
+		// loadColdPacketFindingTx locks the same row and gives us the complete
+		// current packet after we hold the lock. Comparing the caller-supplied
+		// hash/version closes the window between the cold gate and this commit.
+		f, ferr := loadColdPacketFindingTx(ctx, tx, id)
+		if ferr != nil {
+			return 0, ferr
+		}
+		if f.EvidenceVersion != coldExpect.evidenceVersion || coldPacketHash(f) != coldExpect.packetHash {
+			return 0, fmt.Errorf("%w: evidence/report packet changed during cold review; acceptance must be retried", ErrFindingTransitionConflict)
+		}
+		if cerr := coldReviewsCoverPacketTx(ctx, tx, f, coldPacketHash(f)); cerr != nil {
+			return 0, cerr
+		}
+		reviewedFinding = f
+	}
 	if duplicateOf > 0 {
-		reaches, cerr := duplicateChainReaches(context.Background(), tx, duplicateOf, id)
+		reaches, cerr := duplicateChainReaches(ctx, tx, duplicateOf, id)
 		if cerr != nil {
 			return 0, cerr
 		}
@@ -1101,7 +1209,7 @@ func (d *DB) SetFindingTriageWithEvidence(id int64, status, reason string, missi
 			return 0, ErrDuplicateCycle
 		}
 	}
-	res, err := tx.Exec(`UPDATE findings SET status=$1, acceptance_reason=$2,
+	res, err := tx.ExecContext(ctx, `UPDATE findings SET status=$1, acceptance_reason=$2,
 duplicate_of=NULLIF($3,0), missing_evidence=$5::jsonb, triage_actor=$6, triage_at=now() WHERE id=$4 AND status=$7`,
 		status, reason, duplicateOf, id, missingJSON, actor, current)
 	if err != nil {
@@ -1115,8 +1223,19 @@ duplicate_of=NULLIF($3,0), missing_evidence=$5::jsonb, triage_actor=$6, triage_a
 		return 0, ErrFindingTransitionConflict
 	}
 	// T101: triage status change clears any prior cold-acceptance binding.
-	if _, err := invalidateColdBindingTx(context.Background(), tx, id, "finding triage status changed", actor); err != nil {
+	if _, err := invalidateColdBindingTx(ctx, tx, id, "finding triage status changed", actor); err != nil {
 		return 0, err
+	}
+	if coldExpect != nil && reviewedFinding != nil {
+		// The review proved the pre-acceptance packet (status pending). The
+		// binding itself describes the post-acceptance row, because status is
+		// part of coldPacketHash and a status change invalidates a prior
+		// binding. Write that new binding in this same transaction.
+		reviewedFinding.Status = status
+		afterHash := coldPacketHash(reviewedFinding)
+		if err := writeColdAcceptanceBindingTx(ctx, tx, reviewedFinding, afterHash, actor, coldExpect.reason); err != nil {
+			return 0, err
+		}
 	}
 	ev := FindingEvent{
 		FindingID: id, Kind: "triage", Actor: "triager",
@@ -1126,13 +1245,31 @@ duplicate_of=NULLIF($3,0), missing_evidence=$5::jsonb, triage_actor=$6, triage_a
 		ev.Field = "duplicate_of"
 		ev.NewValue = strconv.FormatInt(duplicateOf, 10)
 	}
-	if err := appendFindingEventTx(context.Background(), tx, ev); err != nil {
+	if err := appendFindingEventTx(ctx, tx, ev); err != nil {
 		return 0, err
 	}
 	// Loop-B lesson extraction shares the triage transaction: the verdict and
 	// any lesson it creates/retracts must land together or roll back together.
-	if err := syncLessonsForFindingTx(context.Background(), tx, id); err != nil {
+	if err := syncLessonsForFindingTx(ctx, tx, id); err != nil {
 		return 0, err
+	}
+	// A duplicate verdict and the material/provenance carried into the
+	// canonical finding are one decision. Merge inside this transaction; a
+	// dropped receipt or failed canonical write must not leave a committed
+	// "duplicate" verdict with no evidence transfer.
+	if duplicateOf > 0 && status == FindingDuplicate {
+		if err := mergeDuplicateIntoCanonicalTx(ctx, tx, id, duplicateOf); err != nil {
+			return 0, err
+		}
+	}
+	// EVAL-09: the optional advisory risk-tier classification shares the
+	// triage verdict transaction. If the tier write/audit fails, the whole
+	// verdict rolls back and the tool reports one failed commit; no triage can
+	// be saved without the tier that was requested with it.
+	if riskTier != "" {
+		if _, _, rerr := applyFindingRiskTierTx(ctx, tx, id, riskTier, triageRiskTierReason(reason), actor); rerr != nil {
+			return 0, rerr
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
@@ -1145,11 +1282,10 @@ duplicate_of=NULLIF($3,0), missing_evidence=$5::jsonb, triage_actor=$6, triage_a
 	if taskID.Valid && taskID.Int64 > 0 {
 		if outcome := findingStatusLessonOutcome(status); outcome != "" {
 			ref := id
-			_, _ = d.RecordTaskLessonOutcomes(context.Background(), taskID.Int64, outcome, "finding_triage", &ref, actor, false)
+			_, _ = d.RecordTaskFindingLessonOutcome(context.Background(), taskID.Int64, id, outcome, "finding_triage", &ref, false, actor)
 		}
 	}
 	if duplicateOf > 0 && status == FindingDuplicate {
-		d.mergeDuplicateIntoCanonical(id, duplicateOf)
 		if err := d.attachDuplicateCase(context.Background(), id, duplicateOf); err != nil {
 			log.Printf("[findings] attach duplicate case finding=%d canonical=%d failed: %v", id, duplicateOf, err)
 		}
@@ -1246,11 +1382,13 @@ func (d *DB) emitFindingTriageStatusNotification(id int64, fromStatus, toStatus 
 	}
 }
 
-// mergeDuplicateIntoCanonical carries the stronger material of a duplicate into the
+// mergeDuplicateIntoCanonicalTx carries the stronger material of a duplicate into the
 // finding that is kept, so consolidating removes the weak report instead of the good
 // one. Only empty canonical fields are filled; severity and verification are raised
-// when the duplicate is stronger.
-func (d *DB) mergeDuplicateIntoCanonical(dupID, canonicalID int64) {
+// when the duplicate is stronger. Receipts and traffic bindings backing a
+// promoted verification status are copied in the same transaction (without
+// which a canonical row could claim verified with no replayable proof).
+func mergeDuplicateIntoCanonicalTx(ctx context.Context, tx *sql.Tx, dupID, canonicalID int64) error {
 	var c, dup struct {
 		desc, impact, remediation, report, summary, evidence string
 		severity, verification, verificationNote             string
@@ -1261,15 +1399,15 @@ func (d *DB) mergeDuplicateIntoCanonical(dupID, canonicalID int64) {
 		severity, verification, verificationNote             string
 		poe                                                  int
 	}) bool {
-		err := d.QueryRow(`SELECT COALESCE(description,''), COALESCE(impact,''), COALESCE(remediation,''),
+		err := tx.QueryRowContext(ctx, `SELECT COALESCE(description,''), COALESCE(impact,''), COALESCE(remediation,''),
 COALESCE(report,''), COALESCE(summary,''), COALESCE(evidence,''), severity,
 COALESCE(verification_status,''), COALESCE(verification_note,''), COALESCE(poe_level,0)
-FROM findings WHERE id=$1`, id).Scan(&v.desc, &v.impact, &v.remediation, &v.report, &v.summary,
+FROM findings WHERE id=$1 FOR UPDATE`, id).Scan(&v.desc, &v.impact, &v.remediation, &v.report, &v.summary,
 			&v.evidence, &v.severity, &v.verification, &v.verificationNote, &v.poe)
 		return err == nil
 	}
 	if !load(dupID, &dup) || !load(canonicalID, &c) {
-		return
+		return nil
 	}
 	rank := func(s string) int {
 		switch s {
@@ -1305,31 +1443,59 @@ FROM findings WHERE id=$1`, id).Scan(&v.desc, &v.impact, &v.remediation, &v.repo
 	} else if dup.poe > c.poe {
 		c.poe = dup.poe
 	}
-	if _, err := d.Exec(`UPDATE findings SET description=$2, impact=$3, remediation=$4, report=$5,
+	if _, err := tx.ExecContext(ctx, `UPDATE findings SET description=$2, impact=$3, remediation=$4, report=$5,
 summary=$6, evidence=$7, severity=$8, verification_status=$9, verification_note=$10, poe_level=$11
 WHERE id=$1`, canonicalID, c.desc, c.impact, c.remediation, c.report, c.summary, c.evidence,
 		c.severity, c.verification, c.verificationNote, c.poe); err != nil {
-		return
+		return err
 	}
-	// T101: merged report/evidence/severity invalidates a prior cold acceptance.
-	_, _ = d.InvalidateColdAcceptance(context.Background(), canonicalID, "duplicate finding merged into canonical", "system")
 	// Preserve proof attribution when consolidating duplicates: copy any bound traffic
 	// snapshots from the duplicate onto the canonical finding so an inherited verified
 	// status never sits on a canonical row with zero proof traffic bindings.
-	if res, err := d.Exec(`
+	res, err := tx.ExecContext(ctx, `
 INSERT INTO finding_traffic_bindings(finding_id, snapshot_id, role, note, position)
 SELECT $2, b.snapshot_id, b.role, b.note,
        COALESCE((SELECT MAX(position)+1 FROM finding_traffic_bindings WHERE finding_id=$2), 0) +
        ROW_NUMBER() OVER (ORDER BY b.position, b.id) - 1
 FROM finding_traffic_bindings b
 WHERE b.finding_id = $1
-ON CONFLICT (finding_id, snapshot_id) DO NOTHING`, dupID, canonicalID); err == nil {
-		if n, rerr := res.RowsAffected(); rerr == nil && n > 0 {
-			if _, err := d.Exec(`UPDATE findings SET evidence_version = evidence_version + 1 WHERE id = $1`, canonicalID); err != nil {
-				logDiscarded(fmt.Sprintf("mergeDuplicateIntoCanonical evidence_version finding_id=%d", canonicalID), err)
-			}
-		}
+ON CONFLICT (finding_id, snapshot_id) DO NOTHING`, dupID, canonicalID)
+	if err != nil {
+		return err
 	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	// Copy receipts before (or as part of) copying verified status. A
+	// receipt-only finding's canonical must be able to replay the proof that
+	// justified its verification status. Skip an identical receipt already on
+	// the canonical, making the merge idempotent without inventing a unique
+	// fingerprint the receipt table does not define.
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO finding_receipts(finding_id, artifact_url, artifact_sha256, command, expected,
+	output_digest, output_excerpt, control_ok, created_by, created_at)
+SELECT $2, r.artifact_url, r.artifact_sha256, r.command, r.expected,
+	r.output_digest, r.output_excerpt, r.control_ok, r.created_by, r.created_at
+FROM finding_receipts r
+WHERE r.finding_id=$1
+  AND NOT EXISTS (
+    SELECT 1 FROM finding_receipts c
+    WHERE c.finding_id=$2 AND c.artifact_sha256=r.artifact_sha256
+      AND c.command=r.command AND c.output_digest=r.output_digest
+  )
+ORDER BY r.id`, dupID, canonicalID); err != nil {
+		return err
+	}
+	// T101: merged report/evidence/severity invalidates a prior cold acceptance.
+	// A copied traffic binding also bumps evidence_version through the standard
+	// invalidation/regrade path; without one, invalidate directly so a report or
+	// status change cannot leave a stale "valid" cold binding.
+	if n > 0 {
+		return bumpEvidenceVersionTx(tx, canonicalID)
+	}
+	_, err = invalidateColdBindingTx(ctx, tx, canonicalID, "duplicate finding merged into canonical", "system")
+	return err
 }
 
 // SetFindingReportByNodeID sets the Markdown report on the standalone finding row

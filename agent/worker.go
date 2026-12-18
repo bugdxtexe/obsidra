@@ -93,9 +93,9 @@ type Worker struct {
 	kb                    KBStore // experiential playbook KB (nil = kb tools not offered)
 	learningStore         TargetLearningStore
 	exchangeVerifier      ExchangeVerifier
-	lessonsBlock          string            // code-owned RSI lesson block; empty = off
-	strategyOverlays      []StrategyOverlay // code-owned active strategy overlays captured at bundle build
-	strategySkillOverlays map[string]string // active skill:<name> overlay texts; applied only after visibility gate
+	lessonsBlock          string                     // code-owned RSI lesson block; empty = off
+	strategyOverlays      []StrategyOverlay          // code-owned active strategy overlays captured at bundle build
+	strategySkillOverlays map[string]StrategyOverlay // active skill:<name> overlay provenance+text; applied only after visibility gate
 	// visibleSkillsFn resolves the skill directories this worker may auto-route
 	// from; nil = unrestricted (legacy). Read per run so visibility toggles take
 	// effect without rebuilding cached task agents.
@@ -318,32 +318,65 @@ func (w *Worker) StrategyOverlayProvenance() []StrategyOverlay {
 	return append([]StrategyOverlay(nil), w.strategyOverlays...)
 }
 
-// SetStrategySkillOverlays attaches active skill overlay texts keyed by skill
-// slug. They replace the routed skill digest only after SelectSkillsForIntent
-// and filterVisibleSkills have admitted the skill.
-func (w *Worker) SetStrategySkillOverlays(overlays map[string]string) {
+// SetStrategySkillOverlays attaches active skill overlay provenance (target,
+// version id, artifact SHA-256, text) keyed by skill slug. They replace the
+// routed skill digest only after SelectSkillsForIntent and filterVisibleSkills
+// have admitted the skill.
+func (w *Worker) SetStrategySkillOverlays(overlays map[string]StrategyOverlay) {
 	if len(overlays) == 0 {
 		w.strategySkillOverlays = nil
 		return
 	}
-	cp := make(map[string]string, len(overlays))
+	cp := make(map[string]StrategyOverlay, len(overlays))
 	for k, v := range overlays {
+		if v.Target == "" {
+			v.Target = "skill:" + k
+		}
 		cp[k] = v
 	}
 	w.strategySkillOverlays = cp
 }
 
-// StrategySkillOverlayProvenance returns the active skill overlay names (text
-// omitted) captured by this worker bundle.
+// StrategySkillOverlayProvenance returns the active skill overlays
+// (target, immutable version id, artifact SHA-256 and text) captured by this
+// worker bundle. Text remains omitted from JSON provenance by StrategyOverlay's
+// json:"-" tag; in memory it is available for prompt rendering/audit tests.
 func (w *Worker) StrategySkillOverlayProvenance() []StrategyOverlay {
 	if len(w.strategySkillOverlays) == 0 {
 		return nil
 	}
 	out := make([]StrategyOverlay, 0, len(w.strategySkillOverlays))
-	for name := range w.strategySkillOverlays {
-		out = append(out, StrategyOverlay{Target: "skill:" + name})
+	for name, ov := range w.strategySkillOverlays {
+		if ov.Target == "" {
+			ov.Target = "skill:" + name
+		}
+		out = append(out, ov)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Target < out[j].Target })
+	return out
+}
+
+// strategySkillOverlayDigestTexts returns the overlay text handed to the
+// routed-skill renderer keyed by slug. Selection/visibility still happens in
+// routeWorkerSkillsBlockWithFeedback (unchanged contract); only an already
+// admitted skill slug consults this map. Each value is the bounded code-owned
+// provenance block for the captured skill overlay.
+func (w *Worker) strategySkillOverlayDigestTexts() map[string]string {
+	if len(w.strategySkillOverlays) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(w.strategySkillOverlays))
+	for slug, ov := range w.strategySkillOverlays {
+		if ov.Target == "" {
+			ov.Target = "skill:" + slug
+		}
+		if rendered := StrategySkillOverlayDigest(ov, workerSkillDigestChars); rendered != "" {
+			out[slug] = rendered
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
 	return out
 }
 
@@ -823,7 +856,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// Intent block → auto-routed offensive skill digest → tier contract → intent-anchored asset block → startup instruction.
 	sysBody += renderIntentTask(intent)
-	sysBody += routeWorkerSkillsBlockWithFeedback(ctx, intent, w.currentVisibleSkills(), w.strategySkillOverlays, tsx)
+	sysBody += routeWorkerSkillsBlockWithFeedback(ctx, intent, w.currentVisibleSkills(), w.strategySkillOverlayDigestTexts(), tsx)
 	sysBody += tierGuidanceBlock(tier)
 	if ts != nil {
 		if cpBlock := renderContinuationCheckpointBlockWithHandoff(ts, intent, w.workDir, taskID, runDir); cpBlock != "" {

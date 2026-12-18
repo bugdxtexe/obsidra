@@ -9,8 +9,8 @@
 # 2026-12-11 — bump deliberately, never @latest) and recorded in
 # /usr/local/share/obsidra-tools.txt for auditability (exact module versions
 # via `go version -m`).
-# golang:1.27-bookworm, pinned by digest so a retagged base cannot change the build
-FROM golang@sha256:4fa7c968ba93f1635670522dbb01a2c78150443e1385746924566079f36570ea AS toolbuild
+# golang:1.27.5-bookworm, pinned by digest so a retagged base cannot change the build
+FROM golang@sha256:d4287285014a0f2664e06158c254c19ac707abbdc2120e66cf6a5b6b6d29ed8f AS toolbuild
 RUN apt-get update && apt-get install -y --no-install-recommends \
       libpcap-dev git make gcc libc6-dev \
     && rm -rf /var/lib/apt/lists/*

@@ -57,7 +57,7 @@ func TestEvaluateCampaignComputesRecallPrecisionAndExactFirstLossStage(t *testin
 			"BUG-1": true,
 		},
 		SubmittedFindings: []SubmittedFinding{
-			{VulnClass: "idor", Authority: "bench.example.test", Method: "GET", PathTemplate: "/api/v2/invoices/{id}", ParamLocation: "path", ParamName: "invoices.{id}", Verified: true, DeliverableReport: true},
+			{VulnClass: "idor", Authority: "bench.example.test", Method: "GET", PathTemplate: "/api/v2/invoices/{id}", ParamLocation: "path", ParamName: "invoices.{id}", Verified: true, DeliverableReport: true, Relation: "cross_tenant", ProofModality: "differential"},
 			{VulnClass: "idor", Authority: "bench.example.test", Method: "GET", PathTemplate: "/api/v2/public/trap/{id}", ParamLocation: "path", ParamName: "trap.{id}", Verified: false, DeliverableReport: false},
 		},
 	}

@@ -13,13 +13,14 @@ import (
 func stubColdReviewAccept(t *testing.T) {
 	t.Helper()
 	old := coldReviewRunHook
-	coldReviewRunHook = func(_ context.Context, _ *Server, findingID int64) (ColdReviewOutcome, error) {
-		return ColdReviewOutcome{
+	coldReviewRunHook = func(ctx context.Context, s *Server, findingID int64) (ColdReviewOutcome, error) {
+		out := ColdReviewOutcome{
 			FindingID:   findingID,
 			Validator:   &db.FindingColdReview{Verdict: "accept", Confidence: "high", Summary: "test stub: independent validator accepts"},
 			Owner:       &db.FindingColdReview{Verdict: "accept", Confidence: "high", Summary: "test stub: component owner accepts"},
 			CleanReplay: &db.FindingColdReview{Verdict: "replay_stable", Confidence: "high", Summary: "test stub: clean replay stable"},
-		}, nil
+		}
+		return persistStubColdOutcome(ctx, s, out)
 	}
 	t.Cleanup(func() { coldReviewRunHook = old })
 }

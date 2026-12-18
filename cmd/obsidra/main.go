@@ -65,6 +65,10 @@ func run() int {
 		// Import a program's declared scope into one task's scope, then exit.
 		importProgramScope = flag.String("import-program-scope", "", "import declared program assets (\"taskID:programID\"), then exit")
 		seedScopeGoals     = flag.Int64("seed-scope-goals", 0, "seed structured goals from the task's imported program scope, then exit")
+		// Deterministic local benchmark campaign: mount the benchmark target on
+		// loopback, exercise Obsidra's recorded pipeline, then persist the recall
+		// snapshot/report JSON and exit. No LLM or live target is used.
+		benchmarkCampaign = flag.String("benchmark-campaign", "", "run one deterministic local benchmark campaign and write its JSON report to this path, then exit")
 	)
 	flag.Parse()
 
@@ -142,6 +146,25 @@ func run() int {
 			log.Fatalf("import program %d scope into task %d: %v", programID, taskID, err)
 		}
 		log.Printf("import program scope task=%d program=%d: %d scope row(s) added", taskID, programID, n)
+		return 0
+	}
+	if raw := strings.TrimSpace(*benchmarkCampaign); raw != "" {
+		out, err := filepath.Abs(raw)
+		if err != nil {
+			log.Fatalf("benchmark-campaign output path %q: %v", raw, err)
+		}
+		res, err := server.RunLocalBenchmarkCampaign(sigCtx, mgr.PG(), server.LocalBenchmarkCampaignOptions{
+			ArtifactPath: out,
+			DataDir:      *dataDir,
+		})
+		if err != nil {
+			log.Fatalf("benchmark campaign: %v", err)
+		}
+		log.Printf("[benchmark-campaign] task=%d exploration=%d requests=%d wall_ms=%d vulnerability_recall=%.6f evidence_recall=%.6f precision=%.6f artifact=%s",
+			res.TaskID, res.ExplorationID, res.Requests, res.WallMS,
+			res.Evaluation.VulnerabilityRecall, res.Evaluation.EvidenceRecall, res.Evaluation.Precision, res.ArtifactPath)
+		fmt.Printf("benchmark campaign: task=%d bugs=%d vulnerability_recall=%.6f evidence_recall=%.6f precision=%.6f artifact=%s\n",
+			res.TaskID, res.Corpus.GroundTruthBugs, res.Evaluation.VulnerabilityRecall, res.Evaluation.EvidenceRecall, res.Evaluation.Precision, res.ArtifactPath)
 		return 0
 	}
 

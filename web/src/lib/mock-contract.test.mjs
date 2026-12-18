@@ -65,6 +65,7 @@ const CONTRACT = [
   ["health", "GET", "/health"],
   ["authStatus", "GET", "/auth/status"],
   ["login", "POST", "/auth/login", '{"username":"demo","password":"demo"}'],
+  ["initPassword", "POST", "/auth/init", '{"password":"demo password"}'],
   ["tasks", "GET", "/tasks"],
   ["task", "GET", "/tasks/t-vpn-edge"],
   ["taskCategories", "GET", "/task-categories"],
@@ -101,10 +102,91 @@ const CONTRACT = [
   ["taskIntentAssets", "GET", "/tasks/t-vpn-edge/intent-assets"],
 ];
 
+// AUD-WEB-05: Evolution Center / operating-cadence API routes. Each entry is
+// one concrete call of the corresponding api.rsiOps method.
+const RSI_CONTRACT = [
+  ["rsiDashboard", "GET", "/rsi/dashboard", null],
+  ["rsiSchedules", "GET", "/rsi/schedules", null],
+  ["rsiCreateSchedule", "POST", "/rsi/schedules", '{"name":"demo","cadence":"daily"}'],
+  ["rsiUpdateSchedule", "PUT", "/rsi/schedules/1", '{"name":"demo updated","enabled":true}'],
+  ["rsiRunSchedule", "POST", "/rsi/schedules/1/run", "{}"],
+  ["rsiDeleteSchedule", "DELETE", "/rsi/schedules/1", null],
+  ["rsiAlertRules", "GET", "/rsi/alert-rules", null],
+  ["rsiCreateAlertRule", "POST", "/rsi/alert-rules", '{"name":"demo","kind":"rollback"}'],
+  ["rsiUpdateAlertRule", "PUT", "/rsi/alert-rules/1", '{"name":"demo updated","enabled":true}'],
+  ["rsiDeleteAlertRule", "DELETE", "/rsi/alert-rules/1", null],
+  ["rsiAlerts", "GET", "/rsi/alerts?status=firing", null],
+  ["rsiRetryAlert", "POST", "/rsi/alerts/1/retry", "{}"],
+  ["rsiResolveAlert", "POST", "/rsi/alerts/1/resolve", '{"reason":"demo"}'],
+  ["rsiMetricDefinitions", "GET", "/rsi/metrics/definitions", null],
+  ["rsiAudit", "GET", "/rsi/audit?limit=10", null],
+  ["rsiAutomation", "GET", "/rsi/automation", null],
+  ["rsiSetPaused", "POST", "/rsi/automation/pause", '{"paused":true,"reason":"demo"}'],
+  ["rsiManualSnapshot", "POST", "/rsi/capability/snapshot", '{"days":1,"generated_by":"demo"}'],
+  ["rsiSetCriticMode", "PUT", "/rsi/critic/mode", '{"mode":"shadow","reason":"demo"}'],
+  ["rsiClassifyRisk", "POST", "/rsi/findings/1/risk-tier", '{"risk_tier":"R2","reason":"demo"}'],
+  ["rsiChallengeFinding", "POST", "/rsi/findings/1/challenge", '{"reason":"demo","evidence":"demo"}'],
+  ["rsiRecordCounterevidence", "POST", "/rsi/findings/1/counterevidence", '{"reason":"demo","evidence":"demo"}'],
+  ["rsiRollbackTarget", "POST", "/rsi/targets/tool-guidance/rollback", '{"reason":"demo"}'],
+  ["rsiPromoteCandidate", "POST", "/rsi/candidates/1/transition", '{"to":"promoted","note":"demo"}'],
+  ["rsiMemoryProposals", "GET", "/rsi/memory/proposals?status=pending", null],
+  ["rsiMemoryProposalAction", "POST", "/rsi/memory/proposals/1/approve", '{"reason":"demo"}'],
+  ["rsiCandidates", "GET", "/rsi/candidates", null],
+  ["rsiEvaluations", "GET", "/rsi/evaluations?limit=10", null],
+  ["rsiTargets", "GET", "/rsi/targets", null],
+  ["rsiRollbacks", "GET", "/rsi/rollbacks?limit=10", null],
+  ["rsiBlindspots", "GET", "/rsi/blindspots?limit=10", null],
+  ["rsiLessons", "GET", "/rsi/lessons?limit=10", null],
+  ["rsiSkillEffectiveness", "GET", "/rsi/skills/effectiveness?limit=10", null],
+  ["rsiRiskTiers", "GET", "/rsi/risk-tiers", null],
+  ["rsiCapabilitySnapshots", "GET", "/rsi/capability?limit=10", null],
+  ["rsiKbEntries", "GET", "/rsi/kb?limit=10", null],
+  ["rsiLegislation", "GET", "/rsi/legislation?limit=10", null],
+  ["rsiLearnings", "GET", "/rsi/learnings?limit=10", null],
+  ["rsiCandidateEvidence", "GET", "/rsi/candidates/1/evidence", null],
+];
+
+test("Evolution Center mock routes render complete panels and keep rejection errors", async () => {
+  await withLenient(undefined, async () => {
+    const dashboard = await mockHandle("GET", "/rsi/dashboard", null);
+    assert.ok(Array.isArray(dashboard.kpis) && dashboard.kpis.length > 0);
+    assert.ok(
+      dashboard.kpis.some(
+        (kpi) => kpi.metric_key === "cost_per_verified_finding" && kpi.status === "partial" && kpi.value === null,
+      ),
+      "demo dashboard should exercise the partial/null KPI state",
+    );
+    assert.ok(Array.isArray(dashboard.snapshots) && dashboard.snapshots.length > 0);
+
+    const capability = await mockHandle("GET", "/rsi/capability?limit=10", null);
+    assert.ok(capability.snapshots.length > 0);
+    assert.ok(capability.snapshots[0].metrics.findings_by_risk_tier !== undefined);
+
+    const targets = await mockHandle("GET", "/rsi/targets", null);
+    assert.ok(targets.targets.some((target) => target.active_version_id !== null));
+    const learnings = await mockHandle("GET", "/rsi/learnings?limit=10", null);
+    assert.ok(learnings.learnings.some((learning) => typeof learning.line === "string" && learning.line.length > 0));
+    const legislation = await mockHandle("GET", "/rsi/legislation?limit=10", null);
+    assert.ok(legislation.proposals.some((proposal) => typeof proposal.description === "string"));
+    const skills = await mockHandle("GET", "/rsi/skills/effectiveness?limit=10", null);
+    assert.ok(skills.skills.some((skill) => typeof skill.score === "number"));
+    const metrics = await mockHandle("GET", "/rsi/metrics/definitions", null);
+    assert.ok(metrics.metric_definitions.some((metric) => metric.window_rule));
+
+    const proposals = await mockHandle("GET", "/rsi/memory/proposals?status=pending", null);
+    assert.ok(proposals.proposals.some((proposal) => JSON.parse(proposal.payload).summary));
+    const rejectable = proposals.proposals.at(-1);
+    await assert.rejects(
+      () => mockHandle("POST", `/rsi/memory/proposals/${rejectable.id}/reject`, '{"reason":"   "}'),
+      /reason is required to reject a proposal/,
+    );
+  });
+});
+
 test("every curated api route has an explicit mock handler (no silent fallback)", async () => {
   const missing = [];
   await withLenient(undefined, async () => {
-    for (const [apiName, method, path, body] of CONTRACT) {
+    for (const [apiName, method, path, body] of [...CONTRACT, ...RSI_CONTRACT]) {
       try {
         await mockHandle(method, path, body ?? null);
       } catch (error) {

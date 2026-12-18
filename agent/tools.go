@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -120,6 +121,12 @@ type ToolSet struct {
 	huntMemory HuntMemoryStore
 	// kb is the experiential playbook KB; nil = kb tools are not offered.
 	kb KBStore
+	// legislationPreviewed records proposal ids whose complete draft (detail,
+	// commands, tags, basis) was shown to this run via legislation_preview, with
+	// the digest of that draft. legislation_apply refuses blind/stale drafts and
+	// is only offered to the owner-facing agent role (F-L06).
+	legislationPreviewMu sync.Mutex
+	legislationPreviewed map[int64]string
 	// visibleSkillsFn resolves the skill directories this bundle may auto-route
 	// (nil = unrestricted catalog for legacy callers). Used by feedback-aware
 	// skill selection; visibility is a hard pre-filter.
@@ -585,7 +592,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		var p map[string]any
 		_ = json.Unmarshal(g.Payload, &p)
 		g := map[string]any{"id": g.ID, "state": g.State, "text": p["text"]}
-		for _, k := range []string{"target", "success_criteria", "proof_required", "budget_max_intents", "coverage_min_pct"} {
+		for _, k := range []string{"target", "success_criteria", "proof_required", "budget_max_intents", "coverage_min_pct", "goal_mode"} {
 			if v, ok := p[k]; ok {
 				g[k] = v
 			}
@@ -1678,11 +1685,24 @@ func inheritedIntentSummaryState(state string) bool {
 }
 
 // compactNode distills any exploration node to id + summary + state, dropping the
-// big detail/evidence (fetch that on demand via node_detail).
+// big detail/evidence (fetch that on demand via node_detail). Fact nodes keep
+// their semantic trust metadata additively (confidence, provenance, source and
+// conflict/supersession/retraction markers): node state "confirmed" is lifecycle
+// bookkeeping, not evidence that a claim was verified (F-L07).
 func compactNode(n *db.Node) map[string]any {
 	var p map[string]any
 	_ = json.Unmarshal(n.Payload, &p)
 	m := map[string]any{"id": n.ID, "state": n.State, "summary": p["summary"]}
+	if n.Kind == db.KindFact {
+		for _, k := range []string{"confidence", "provenance", "source", "provenance_note", "superseded_by", "supersedes", "contradicted_by", "conflicts_with"} {
+			if v, ok := p[k]; ok && v != nil && v != "" {
+				m[k] = v
+			}
+		}
+		if r, ok := p["retracted"].(bool); ok && r {
+			m["retracted"] = true
+		}
+	}
 	if n.Inherited {
 		inheritedMap(m, n.SourceTaskID)
 	}
@@ -1757,7 +1777,7 @@ func (t *ToolSet) listFindings() actool.CoreTool {
 const factsPageSize = 20
 
 func (t *ToolSet) listFacts() actool.CoreTool {
-	return t.readExpTool("list_facts", "Page through the [exploration facts/conclusions] of this task and its directly linked tasks, newest first (compact: id+summary+state; long summaries are truncated, use node_detail(id) for the full text). All parameters are optional: limit (default 20, max 100), before (cursor; pass the next_before from the previous page to get an older page; omitted/0 = the newest page), q (filter by summary keyword). Returns {facts, total, has_more, next_before}: total is the filtered count, and when has_more=true keep paging with next_before. Linked-task entries carry source_task_id/inherited=true and are read-only. See list_findings for vulnerabilities.",
+	return t.readExpTool("list_facts", "Page through the [exploration facts/conclusions] of this task and its directly linked tasks, newest first (compact: id+summary+state plus confidence, provenance, source and conflict/supersession/retraction markers when present; state is lifecycle bookkeeping, so check confidence/provenance before trusting a claim — inferred+unverified facts are not verified. Long summaries are truncated, use node_detail(id) for the full text). All parameters are optional: limit (default 20, max 100), before (cursor; pass the next_before from the previous page to get an older page; omitted/0 = the newest page), q (filter by summary keyword). Returns {facts, total, has_more, next_before}: total is the filtered count, and when has_more=true keep paging with next_before. Linked-task entries carry source_task_id/inherited=true and are read-only. See list_findings for vulnerabilities.",
 		obj(map[string]any{
 			"limit":              intp("Number of entries to return, default 20, max 100"),
 			"before":             intp("Paging cursor: return only older facts whose id is below this value; omitted or 0 = the newest page"),
@@ -2115,7 +2135,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	// the caller sees the error and the duplicate-intent guard makes a
 	// retry safe, while the hypothesis simply stays closed for upsert.)
 	if reopenTarget != nil && t.ts.DB() != nil {
-		if _, rerr := t.ts.DB().ReopenHypothesis(context.Background(), reopenTarget.ID, it.NewEvidence, it.ReopenReason); rerr != nil {
+		if _, rerr := t.ts.DB().ReopenHypothesisForTask(context.Background(), t.taskID, reopenTarget.ID, it.NewEvidence, it.ReopenReason); rerr != nil {
 			return id, fmt.Errorf("intent created but reopening hypothesis #%d failed: %w", reopenTarget.ID, rerr)
 		}
 	}
@@ -2133,7 +2153,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"likelihood":                 map[string]any{"type": "number", "description": "Optional 0..1: your own estimate that this direction yields a valid report (raise it for an authenticated surface or a hunch backed by a fact; keep it honest)."},
 			"cost_units":                 map[string]any{"type": "number", "description": "Optional relative effort: 1 = one probe round, 2 = a multi-step chain, 0.5 = a single cheap request. Higher cost lowers the score."},
 			"grounded":                   map[string]any{"type": "boolean", "description": "Set true when the direction is anchored on a confirmed fact/finding (not a guess from the goal): grounded directions get a modest likelihood boost."},
-			"experiment":                 map[string]any{"type": "object", "description": "REQUIRED on the planner path: structured experiment metadata. {expected_outcome, value_estimate_usd (>=0), uncertainty_rationale, falsifiers:[non-empty...], competing_hypothesis_ids:[...], uncertainty (0..1, optional), cost_estimate_usd (>=0, optional), budget:{max_intents?,max_cost_usd?,max_tool_calls?}, question_key?}. Missing fields are refused before any write; legacy non-planner calls without it are accepted and flagged legacy_unstructured (EV-only, VOI=0).", "properties": map[string]any{"expected_outcome": str("what observable outcome the experiment expects"), "value_estimate_usd": map[string]any{"type": "number"}, "uncertainty_rationale": str("why the value/outcome is uncertain"), "falsifiers": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "competing_hypothesis_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "uncertainty": map[string]any{"type": "number"}, "cost_estimate_usd": map[string]any{"type": "number"}, "budget": map[string]any{"type": "object"}, "question_key": str("optional grouping key for competing hypotheses")}},
+			"experiment":                 map[string]any{"type": "object", "description": "REQUIRED on the planner path: structured experiment metadata. {expected_outcome, value_estimate_usd (>=0), uncertainty_rationale, falsifiers:[non-empty...], competing_hypothesis_ids:[...], uncertainty (0..1, optional), cost_estimate_usd (>=0, optional), budget:{max_intents?,max_cost_usd?} (max_intents caps non-deleted intents sharing the experiment question_key within this task; max_cost_usd bounds this intent's cost estimate when a task/experiment cost cap is configured; max_tool_calls is not enforced and positive values are refused — omit it or set 0), question_key?}. Missing fields are refused before any write; legacy non-planner calls without it are accepted and flagged legacy_unstructured (EV-only, VOI=0).", "properties": map[string]any{"expected_outcome": str("what observable outcome the experiment expects"), "value_estimate_usd": map[string]any{"type": "number"}, "uncertainty_rationale": str("why the value/outcome is uncertain"), "falsifiers": map[string]any{"type": "array", "items": map[string]any{"type": "string"}}, "competing_hypothesis_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"}}, "uncertainty": map[string]any{"type": "number"}, "cost_estimate_usd": map[string]any{"type": "number"}, "budget": map[string]any{"type": "object"}, "question_key": str("optional grouping key for competing hypotheses")}},
 			"goal_id":                    map[string]any{"type": "integer", "description": "Optional goal node id whose budget_max_intents acts as a tighter intent cap."},
 			"summary":                    str("[single] One sentence describing this exploration direction: what to do + why. Make the direction clear; it does not depend on asset ids. 3-layer contract: the summary is a single-line gist of at most 280 runes — anything longer goes in detail."),
 			"detail":                     str("Optional full detail for this direction (longer rationale, exact coordinates, replay notes). Stored on the intent payload and fetched via node_detail; never rendered in overviews. The summary must stay within its 280-rune single-line gist."),
@@ -2441,7 +2461,7 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			// the frontier drains and in-scope coverage is complete. Checking it
 			// here (not only at task completion) also protects a multi-goal task
 			// from marking the hunt goal met while related work is still running.
-			if issue := openHuntProofIssue(reqs.Text, reqs.SuccessCriteria, cov, t.coverageDisabled, a.Exhausted, activeIntents); issue != "" {
+			if issue := openHuntProofIssueForMode(reqs.Text, reqs.SuccessCriteria, reqs.GoalMode, cov, t.coverageDisabled, a.Exhausted, activeIntents); issue != "" {
 				return actool.Errorf("goal not proven: " + issue), nil
 			}
 			// An achievement/capture goal (no vulnclass) is closed by a captured fact, so
@@ -3098,6 +3118,12 @@ func foldHintGist(text, detail string) (gist, detailOut string) {
 type goalItem struct {
 	Text      string `json:"text"`
 	VulnClass string `json:"vulnclass"`
+	// GoalMode is the explicit proof mode: "open_ended" (the goal requires
+	// exhausting all hunting directions and in-scope coverage; one finding never
+	// proves it, and no finite intent cap applies) or "finite" (a concrete
+	// deliverable proven by its own evidence, even if the text says "as many ...
+	// as possible"). Empty keeps legacy wording inference.
+	GoalMode string `json:"goal_mode,omitempty"`
 	// CoverageMinPct is the share of in-scope assets that must be tested before this goal
 	// can be proven. Zero means the goal has no quota, which is the historical behaviour.
 	CoverageMinPct float64 `json:"coverage_min_pct"`
@@ -3124,6 +3150,9 @@ func validateGoalItem(it goalItem) error {
 	if it.BudgetMaxIntents < 0 {
 		return fmt.Errorf("budget_max_intents cannot be negative")
 	}
+	if raw := strings.TrimSpace(it.GoalMode); raw != "" && NormalizeGoalMode(raw) == "" {
+		return fmt.Errorf("goal_mode must be %q (exhaustive hunt: needs exhaustion and no intent cap) or %q (concrete deliverable: proven by its own evidence), got %q", GoalModeOpenEnded, GoalModeFinite, raw)
+	}
 	if len(it.Target) > 4 {
 		return fmt.Errorf("a goal is a product area, not a host list: %d targets given; split into area goals (one product family per goal, at most 3 targets, vulnerability classes belong to checks/intents)", len(it.Target))
 	}
@@ -3149,7 +3178,13 @@ func (t *ToolSet) addOneGoal(it goalItem) (int64, error) {
 	if pr := strings.TrimSpace(it.ProofRequired); pr != "" {
 		payload["proof_required"] = pr
 	}
-	if it.BudgetMaxIntents > 0 {
+	// goal_mode is persisted in canonical form; open_ended hunts never carry a
+	// finite intent cap (the cap would close the hunt before exhaustion).
+	goalMode := NormalizeGoalMode(it.GoalMode)
+	if goalMode != "" {
+		payload["goal_mode"] = goalMode
+	}
+	if it.BudgetMaxIntents > 0 && goalMode != GoalModeOpenEnded {
 		payload["budget_max_intents"] = it.BudgetMaxIntents
 	}
 	if vc := strings.TrimSpace(it.VulnClass); vc != "" {
@@ -3183,15 +3218,17 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 	return writeTool("set_goals",
 		"Add an exploration goal (goal) to [this task]. A goal = a final deliverable/verifiable result, not an attack step or reconnaissance action.\n"+
 			"★Prefer batches: put several goals in the goals array and submit them at once; the returned ids have the same length and order (failed items have id=0, details in errors). For a single one, omit goals and give the top-level text directly.\n"+
-			"vulnclass is optional: the corresponding vulnerability class (e.g. SQLi/IDOR); leave it empty for business-logic goals. Whether a goal is achieved is judged and marked met by the system; this tool only adds them.",
+			"vulnclass is optional: the corresponding vulnerability class (e.g. SQLi/IDOR); leave it empty for business-logic goals. Whether a goal is achieved is judged and marked met by the system; this tool only adds them.\n"+
+			"goal_mode is explicit and overrides wording: set \"open_ended\" when the operator asks for an exhaustive/open-ended hunt (e.g. 'find as many ... as possible', 'find all exploitable vulnerabilities', the default hunt); such a goal requires exhaustion (frontier drained + in-scope coverage complete) and is never proven by one finding, and it carries no budget_max_intents cap. Use \"finite\" for a concrete deliverable or capture, which closes on its own proof even if its text says 'as many ... as possible'.",
 		obj(map[string]any{
-			"goals":              map[string]any{"type": "array", "description": "[Prefer this] Array of goals to add, processed in order. Each element: text (required, one independently verifiable final goal) + vulnclass (optional). The returned ids have the same length and order as this array.", "items": map[string]any{"type": "object"}},
+			"goals":              map[string]any{"type": "array", "description": "[Prefer this] Array of goals to add, processed in order. Each element: text (required, one independently verifiable final goal) + success_criteria (required) + goal_mode (open_ended|finite) + vulnclass (optional). The returned ids have the same length and order as this array.", "items": map[string]any{"type": "object"}},
 			"text":               str("[single] one independently verifiable final goal"),
 			"vulnclass":          str("[single] the corresponding vulnerability class (when clear), e.g. SQLi/IDOR; business-logic goals may leave it empty"),
+			"goal_mode":          map[string]any{"type": "string", "enum": []string{GoalModeOpenEnded, GoalModeFinite}, "description": "Explicit proof mode: open_ended = exhaustive hunt (requires exhaustion, no single-finding proof, no budget cap); finite = concrete deliverable proven by its own evidence. Overrides wording; omit only for legacy goals."},
 			"target":             map[string]any{"type": "array", "items": str("declared in-scope host or host/path tree"), "description": "Assets this goal is about (optional but strongly recommended)."},
 			"success_criteria":   str("REQUIRED: the observable condition that proves the goal (e.g. 'a verified finding on host X with a reproducible PoC and cross-account impact'). A goal without a criterion will not be accepted."),
 			"proof_required":     str("Optional evidence bar, e.g. 'two-account cross-tenant repro' or 'unauth read of another user's data'."),
-			"budget_max_intents": intp("Optional cap on intents spent trying to prove this goal (default: unset)."),
+			"budget_max_intents": intp("Optional cap on intents spent trying to prove this goal (default: unset). Ignored for open_ended goals: an open-ended hunt has no finite intent cap."),
 			"coverage_min_pct":   num("Optional: the share (0-100) of in-scope assets that must be tested before this goal can be proven. Set it when the goal is about coverage of a scope, for example a full hunt on one program. Omit it for goals about a single target."),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {

@@ -117,6 +117,8 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			}
 			var status string
 			var readinessWarnings []string
+			var coldExpectedVersion int64
+			var coldExpectedHash string
 			switch a.Status {
 			case "accepted":
 				if err := validateAcceptPreconditions(a.PrerequisiteLedger, a.BusinessIntent); err != nil {
@@ -157,6 +159,30 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 				if veto := s.coldReviewAcceptVeto(ctx, f); veto != "" {
 					return actool.Errorf(veto), nil
 				}
+				// Re-read the current packet and re-check the cold cache after
+				// the slow COLD calls. If evidence/report changed meanwhile,
+				// this review no longer covers it: refuse and let the caller
+				// retry against the new packet. The DB transition below repeats
+				// this check under a row lock and writes the binding atomically.
+				cur, gerr := s.m.pg.GetFinding(f.ID)
+				if gerr != nil || cur == nil {
+					return actool.Errorf(fmt.Sprintf("cold review state could not be re-read before acceptance: %v", gerr)), nil
+				}
+				freshOut, cached, rerr := s.coldReviewForVersion(ctx, cur)
+				if rerr != nil {
+					return actool.Errorf(fmt.Sprintf("cold review state could not be re-read before acceptance: %v", rerr)), nil
+				}
+				if !cached {
+					return actool.Errorf("cold review veto: evidence/report changed during cold review; acceptance must be retried against the current packet"), nil
+				}
+				if veto := coldReviewVetoMessage(freshOut, cur); veto != "" {
+					return actool.Errorf(veto), nil
+				}
+				hash, version, herr := s.m.pg.ColdAcceptancePacketHash(ctx, cur.ID)
+				if herr != nil || hash == "" {
+					return actool.Errorf(fmt.Sprintf("cold acceptance packet hash unavailable: %v", herr)), nil
+				}
+				coldExpectedVersion, coldExpectedHash = version, hash
 				status = db.FindingConfirmed
 			case "quarantined":
 				status = db.FindingQuarantined
@@ -203,15 +229,29 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			default:
 				return actool.Errorf("unknown status: " + a.Status), nil
 			}
-			if _, err := s.m.pg.SetFindingTriageWithEvidence(f.ID, status, reason, a.MissingEvidence, "triager", a.DuplicateOf); err != nil {
-				return actool.Errorf(err.Error()), nil
-			}
-			// T098: optional advisory risk-tier classification applied with the
-			// verdict (audited, advisory-only; never affects scope/egress gates).
-			if riskTier != "" {
-				if _, _, rerr := s.m.pg.SetFindingRiskTier(ctx, f.ID, riskTier, "set_finding_triage: "+reason, "triager"); rerr != nil {
-					return actool.Errorf("triage saved but risk_tier classification failed: " + rerr.Error()), nil
+			// EVAL-09: the optional advisory risk-tier classification (T098) shares
+			// the triage verdict transaction, so a tier write/audit failure rolls
+			// back the verdict instead of reporting "triage saved" without the
+			// requested tier. Advisory-only: it never affects scope/egress gates.
+			var triageErr error
+			if a.Status == "accepted" {
+				if riskTier != "" {
+					_, triageErr = s.m.pg.SetFindingTriageWithEvidenceForColdAcceptanceAndRiskTier(ctx, f.ID, status, reason, a.MissingEvidence,
+						"triager", a.DuplicateOf, coldExpectedVersion, coldExpectedHash, "finding accepted with cold review", riskTier)
+				} else {
+					_, triageErr = s.m.pg.SetFindingTriageWithEvidenceForColdAcceptance(ctx, f.ID, status, reason, a.MissingEvidence,
+						"triager", a.DuplicateOf, coldExpectedVersion, coldExpectedHash, "finding accepted with cold review")
 				}
+			} else {
+				if riskTier != "" {
+					_, triageErr = s.m.pg.SetFindingTriageWithEvidenceAndRiskTier(ctx, f.ID, status, reason, a.MissingEvidence,
+						"triager", a.DuplicateOf, riskTier)
+				} else {
+					_, triageErr = s.m.pg.SetFindingTriageWithEvidence(f.ID, status, reason, a.MissingEvidence, "triager", a.DuplicateOf)
+				}
+			}
+			if triageErr != nil {
+				return actool.Errorf(triageErr.Error()), nil
 			}
 			if a.Status == "needs_evidence" {
 				s.notifyTaskNeedsEvidence(ctx, f, reason, a.MissingEvidence)
@@ -408,16 +448,12 @@ func (s *Server) notifyTaskFindingAccepted(ctx context.Context, f *db.DBFinding,
 	// T082: acceptance is an improved outcome for lessons injected on this task.
 	if f.TaskID != nil && *f.TaskID > 0 {
 		ref := f.ID
-		_, _ = s.m.pg.RecordTaskLessonOutcomes(ctx, *f.TaskID, db.LessonOutcomeImproved, "finding_accepted", &ref, "triager", false)
+		_, _ = s.m.pg.RecordTaskFindingLessonOutcome(ctx, *f.TaskID, f.ID, db.LessonOutcomeImproved, "finding_accepted", &ref, false, "triager")
 	}
-	// Cold-review evidence binding: bind acceptance to the current evidence
-	// version + packet hash when cold review exists; accepted findings without a
-	// cold review remain legacy_unbound (flagged, never silently valid).
-	if colds, cerr := s.m.pg.ListFindingColdReviews(ctx, f.ID); cerr == nil && len(colds) > 0 {
-		if _, berr := s.m.pg.RecordColdAcceptanceBinding(ctx, f.ID, "triager", "finding accepted with cold review"); berr != nil {
-			log.Printf("[triage] cold acceptance binding for finding #%d failed: %v", f.ID, berr)
-		}
-	}
+	// The accepted-triage path writes the cold-acceptance binding atomically
+	// with the status transition (SetFindingTriageWithEvidenceForColdAcceptance).
+	// Binding here as a best-effort afterthought could stamp a stale packet and
+	// is deliberately not done.
 	taskID := *f.TaskID
 	var expID int64
 	if err := s.m.pg.QueryRowContext(ctx, `SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil || expID <= 0 {

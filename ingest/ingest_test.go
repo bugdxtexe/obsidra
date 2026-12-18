@@ -18,20 +18,35 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	os.Exit(runIngestTests(m))
+}
+
+func runIngestTests(m *testing.M) int {
 	dsn, _, err := db.DSN()
 	if err != nil {
-		os.Exit(m.Run())
+		return m.Run()
 	}
 	conn, err := sql.Open("pgx", dsn)
-	if err != nil || conn.Ping() != nil {
-		os.Exit(m.Run())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "ingest tests: postgres is not reachable (%s); failing the suite\n", dsn)
+		return 1
 	}
 	defer conn.Close()
+	if conn.Ping() != nil {
+		if created, cerr := db.Open(dsn); cerr == nil {
+			_ = created.Close()
+		}
+		if conn.Ping() != nil {
+			fmt.Fprintf(os.Stderr, "ingest tests: postgres is not reachable (%s); failing the suite\n", dsn)
+			return 1
+		}
+	}
 	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
-		os.Exit(m.Run())
+		fmt.Fprintf(os.Stderr, "ingest tests: acquire advisory lock: %v; failing the suite\n", err)
+		return 1
 	}
 	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
-	os.Exit(m.Run())
+	return m.Run()
 }
 
 func openTestDB(t *testing.T) *db.DB {
@@ -42,7 +57,7 @@ func openTestDB(t *testing.T) *db.DB {
 	}
 	d, err := db.Open(dsn)
 	if err != nil {
-		t.Skipf("postgres unavailable (%v)", err)
+		t.Fatalf("postgres unavailable (%v)", err)
 	}
 	t.Cleanup(func() { _ = d.Close() })
 	return d

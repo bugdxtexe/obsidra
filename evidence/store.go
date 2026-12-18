@@ -2,6 +2,7 @@
 package evidence
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -228,6 +229,116 @@ func (s *Store) Bind(ctx context.Context, findingID int64, refs []db.TrafficRef)
 		return err
 	})
 	return
+}
+
+// CapturedBinding is one already-observed HTTP exchange whose request/response
+// bytes are supplied directly by an in-process capture path (the local
+// benchmark campaign runner) instead of the recording proxy's SQLite store.
+// SourceID is durable provenance for that capture; it must be unique per
+// exchange so the verifier can still tell a baseline from its proof.
+type CapturedBinding struct {
+	SourceID     string
+	CapturedAt   time.Time
+	URL          string
+	Method       string
+	Status       int
+	ContentType  string
+	ReqHead      string
+	RespHead     string
+	RequestBody  []byte
+	ResponseBody []byte
+	Role         string
+	Note         string
+}
+
+// BindCaptured preserves exactly the bytes an in-process HTTP client observed
+// and binds them to a finding through the same snapshot/evidence transaction
+// as traffic-proxy bindings. It adds no verification privilege: findings are
+// still assessed by the server's quote/differential verifier from these bound
+// bytes. Each side is content-addressed and checksum-verified by OpenBody.
+func (s *Store) BindCaptured(ctx context.Context, findingID int64, captures []CapturedBinding) (out *db.FindingTraffic, err error) {
+	if s == nil || s.DB == nil {
+		return nil, errors.New("evidence store is not initialized")
+	}
+	if findingID <= 0 {
+		return nil, errors.New("finding id must be positive")
+	}
+	if len(captures) == 0 {
+		return nil, errors.New("at least one captured exchange is required")
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	prepared := make([]db.PreparedTrafficEvidence, 0, len(captures))
+	seenSources := make(map[string]bool, len(captures))
+	for i, c := range captures {
+		source := strings.TrimSpace(c.SourceID)
+		if source == "" || len(source) > 512 || strings.ContainsAny(source, " \t\r\n\x00") {
+			return nil, fmt.Errorf("capture %d: source id must be a non-empty single-line identifier", i)
+		}
+		if seenSources[source] {
+			return nil, fmt.Errorf("capture %d: duplicate source id %q", i, source)
+		}
+		seenSources[source] = true
+		if !db.ValidTrafficRole(c.Role) {
+			return nil, fmt.Errorf("capture %d: invalid evidence role %q", i, c.Role)
+		}
+		if strings.TrimSpace(c.Method) == "" || strings.TrimSpace(c.URL) == "" {
+			return nil, fmt.Errorf("capture %d: method and URL are required", i)
+		}
+		if c.Status < 0 || c.Status > 599 {
+			return nil, fmt.Errorf("capture %d: invalid response status %d", i, c.Status)
+		}
+		if !strings.HasPrefix(c.ReqHead, strings.ToUpper(c.Method)+" ") || !strings.Contains(c.ReqHead, "\r\n\r\n") {
+			return nil, fmt.Errorf("capture %d: request head must start with the method line and end its head with a blank line", i)
+		}
+		if !strings.HasPrefix(c.RespHead, "HTTP/") || !strings.Contains(c.RespHead, "\r\n\r\n") {
+			return nil, fmt.Errorf("capture %d: response head must start with a status line and end its head with a blank line", i)
+		}
+		reqHash, err := s.writeBody(bytes.NewReader(c.RequestBody), int64(len(c.RequestBody)), "")
+		if err != nil {
+			return nil, fmt.Errorf("capture %d: preserve request body: %w", i, err)
+		}
+		respHash, err := s.writeBody(bytes.NewReader(c.ResponseBody), int64(len(c.ResponseBody)), "")
+		if err != nil {
+			return nil, fmt.Errorf("capture %d: preserve response body: %w", i, err)
+		}
+		capturedAt := c.CapturedAt
+		if capturedAt.IsZero() {
+			capturedAt = time.Now().UTC()
+		}
+		v := db.TrafficEvidenceSnapshot{
+			SourceTrafficID: source,
+			CapturedAt:      capturedAt.Unix(),
+			URL:             c.URL,
+			Method:          strings.ToUpper(c.Method),
+			Status:          c.Status,
+			ContentType:     c.ContentType,
+			ReqHead:         c.ReqHead,
+			RespHead:        c.RespHead,
+			ReqHash:         reqHash,
+			RespHash:        respHash,
+			ReqLen:          int64(len(c.RequestBody)),
+			RespLen:         int64(len(c.ResponseBody)),
+		}
+		v = v.Normalize()
+		v.ID = db.TrafficSnapshotID(v)
+		prepared = append(prepared, db.PreparedTrafficEvidence{
+			Ref:      db.TrafficRef{TrafficID: source, Role: c.Role, Note: c.Note},
+			Snapshot: v,
+		})
+	}
+	err = s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		if err := db.LockFindingEvidenceTx(tx, findingID, nil); err != nil {
+			return err
+		}
+		if err := db.AddFindingTrafficTx(tx, findingID, prepared); err != nil {
+			return err
+		}
+		out, err = db.FindingTrafficTx(tx, findingID)
+		return err
+	})
+	return out, err
 }
 
 func (s *Store) WithBinding(ctx context.Context, findingID, bindingID int64, fn func(db.FindingTrafficBinding) error) error {

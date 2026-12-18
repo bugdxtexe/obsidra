@@ -154,6 +154,15 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 409, "finding origin task or node is no longer available")
 		return
 	}
+	if errors.Is(err, db.ErrExperimentInvalid) {
+		writeErr(w, http.StatusConflict, err.Error())
+		return
+	}
+	var budgetErr *db.BudgetExhaustedError
+	if errors.As(err, &budgetErr) {
+		writeErr(w, http.StatusConflict, budgetErr.Error())
+		return
+	}
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return

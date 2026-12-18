@@ -10,6 +10,7 @@ import (
 
 	actool "obsidra-sdk/tool"
 	"obsidra/db"
+	"obsidra/ingest"
 	"obsidra/jsroute"
 )
 
@@ -255,10 +256,9 @@ func (t *ToolSet) mapSurface() actool.CoreTool {
 							// Unevidenced method: never invent GET (AG-15).
 							// Register canonical-only with the method left
 							// empty and skip the endpoint-asset write (which
-							// requires a method); the summary says so. Note
-							// the db canonical layer currently defaults an
-							// empty method to GET internally — that seam is
-							// db-owned (see report), agent-side we pass empty.
+							// requires a method); the summary says so. The
+							// canonical layer preserves the empty method and
+							// labels it UNKNOWN for planning (AF-03/AF-15).
 							if t.ts != nil && t.ts.DB() != nil {
 								_, reason, cerr := t.ts.DB().IngestCanonicalEndpointWithAuthResult(ctx, t.taskID, nil, rawURL, "", "js_bundle", sp.Params, "unknown")
 								drops.note(reason, cerr)
@@ -266,13 +266,39 @@ func (t *ToolSet) mapSurface() actool.CoreTool {
 							summary.Skipped = append(summary.Skipped, rawURL+" (method unevidenced; canonical-only, no endpoint asset)")
 							continue
 						}
-						aid, uerr := t.as.UpsertEndpoint(db.UpsertEndpointReq{
-							URL: rawURL, Method: method, Params: sp.Params, TaskID: t.taskID,
-						})
-						if uerr != nil {
-							ierr = uerr
+						// Promote through the shared asset gate (global ∪ task block
+						// rules and task allowlist, fail-closed on rule load), exactly
+						// like insert_assets. NoAutoScope keeps observed JS routes from
+						// widening the task scope; a rejected item must not create an
+						// endpoint asset or a canonical route.
+						outcome, insertErr := ingest.Insert(ingest.Request{
+							Store:       t.as,
+							TaskID:      t.taskID,
+							OwnerNode:   t.ownerNode,
+							Worker:      "agent",
+							NoAutoScope: true,
+							Anchor: func(assetID int64) error {
+								t.anchorOwner(assetID)
+								return nil
+							},
+						}, []ingest.Item{{Type: "endpoint", URL: rawURL, Method: method, Params: sp.Params}})
+						if insertErr != nil {
+							ierr = insertErr
 							break
 						}
+						if msg, rejected := outcome.Errors["0"]; rejected {
+							if strings.Contains(msg, "insertion is forbidden") {
+								summary.Skipped = append(summary.Skipped, rawURL+" ("+msg+")")
+								continue
+							}
+							ierr = fmt.Errorf("ingest endpoint %s: %s", rawURL, msg)
+							break
+						}
+						if len(outcome.Results) != 1 || outcome.Results[0].ID <= 0 {
+							ierr = fmt.Errorf("ingest endpoint %s: no asset id returned", rawURL)
+							break
+						}
+						aid := outcome.Results[0].ID
 						if t.ts != nil && t.ts.DB() != nil {
 							_, reason, cerr := t.ts.DB().IngestCanonicalEndpointWithAuthResult(ctx, t.taskID, &aid, rawURL, method, "js_bundle", sp.Params, "unknown")
 							drops.note(reason, cerr)
@@ -280,7 +306,9 @@ func (t *ToolSet) mapSurface() actool.CoreTool {
 						n++
 					}
 				} else {
-					n, ierr = t.as.IngestRouteAssets(t.taskID, g.Host, g.Routes)
+					// mineSurface always fills Specs alongside Routes; never fall
+					// back to the old ungated GET promotion if that invariant breaks.
+					ierr = fmt.Errorf("surface group %s has no method-bearing route specs", g.Host)
 				}
 				if ierr != nil {
 					return actool.Errorf(fmt.Sprintf("ingest routes from %s: %v", g.Host, ierr)), nil

@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -11,6 +12,23 @@ import (
 	"strings"
 	"time"
 )
+
+// CanonicalMethodUnknown is the display label for a canonical route whose HTTP
+// verb has never been evidenced. The stored method stays empty (see
+// CanonicalMethodLabel) so an unevidenced observation is distinct from a
+// proven GET route in the canonical key.
+const CanonicalMethodUnknown = "UNKNOWN"
+
+// CanonicalMethodLabel returns the display/planning label for a canonical
+// route method. Empty values and legacy blanks never become GET: they are
+// labelled UNKNOWN so the planner cannot mistake an unproven verb for GET.
+func CanonicalMethodLabel(method string) string {
+	m := strings.ToUpper(strings.TrimSpace(method))
+	if m == "" {
+		return CanonicalMethodUnknown
+	}
+	return m
+}
 
 // CanonicalRoute is one authoritative (task, authority, method, path_template) row.
 type CanonicalRoute struct {
@@ -473,6 +491,50 @@ const (
 	IngestDropScopeLookupFail IngestDropReason = "scope_lookup_failed" // scope store errored (fail-closed skip)
 )
 
+// promoteUnknownCanonicalRoute turns an empty-method route for the same
+// (task, authority, path_template) into a now-proven verb in place. The
+// NOT EXISTS guard leaves an already-known concrete row authoritative, so the
+// unique canonical key can never be violated; callers fall back to the normal
+// upsert when no row is promoted.
+func (d *DB) promoteUnknownCanonicalRoute(ctx context.Context, taskID int64, assetID *int64, authority, pathTpl, method, authScheme, srcJSON string) (int64, error) {
+	var routeID int64
+	err := d.QueryRowContext(ctx, `
+UPDATE canonical_routes
+SET method = $4,
+    asset_id = COALESCE($2, asset_id),
+    auth_scheme = CASE
+        WHEN $6 IN ('unknown', '') THEN canonical_routes.auth_scheme
+        WHEN canonical_routes.auth_scheme IN ('unknown', '') THEN $6
+        WHEN canonical_routes.auth_scheme = $6 THEN canonical_routes.auth_scheme
+        WHEN canonical_routes.auth_scheme = 'none' THEN $6
+        WHEN $6 = 'none' THEN canonical_routes.auth_scheme
+        ELSE 'multi'
+    END,
+    provenance_sources = CASE
+        WHEN jsonb_array_length($7::jsonb) = 0 THEN canonical_routes.provenance_sources
+        WHEN canonical_routes.provenance_sources @> $7::jsonb THEN canonical_routes.provenance_sources
+        ELSE canonical_routes.provenance_sources || $7::jsonb
+    END,
+    seen_count = canonical_routes.seen_count + 1,
+    last_seen_at = now()
+WHERE task_id = $1
+  AND authority = $3
+  AND path_template = $5
+  AND method = ''
+  AND NOT EXISTS (
+      SELECT 1 FROM canonical_routes known
+      WHERE known.task_id = $1
+        AND known.authority = $3
+        AND known.path_template = $5
+        AND known.method = $4
+  )
+RETURNING id`, taskID, assetID, authority, method, pathTpl, authScheme, srcJSON).Scan(&routeID)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return routeID, err
+}
+
 // IngestCanonicalEndpointWithAuth upserts one canonical_routes row with its
 // observed auth_scheme (never downgrading a concrete auth scheme to unknown/none,
 // and promoting distinct concrete schemes to multi) and all derived canonical_inputs.
@@ -514,9 +576,9 @@ func (d *DB) IngestCanonicalEndpointWithAuthResult(ctx context.Context, taskID i
 		}
 	}
 	method = strings.ToUpper(strings.TrimSpace(method))
-	if method == "" {
-		method = "GET"
-	}
+	// AF-03/AF-15: no implicit GET. An observation whose verb was never
+	// evidenced stays method-less in canonical_routes; consumers label it
+	// UNKNOWN through CanonicalMethodLabel.
 	authScheme = normalizeCanonicalAuthScheme(authScheme)
 	source = strings.TrimSpace(source)
 	srcList := []string{}
@@ -525,7 +587,20 @@ func (d *DB) IngestCanonicalEndpointWithAuthResult(ctx context.Context, taskID i
 	}
 	srcJSON, _ := json.Marshal(srcList)
 	var routeID int64
-	err := d.QueryRowContext(ctx, `
+	if method != "" {
+		// If this path was first stored without an evidenced verb, traffic or
+		// another proven observation can promote that same row in place. The
+		// route keeps its id, inputs and earlier provenance instead of leaving
+		// a duplicate unevidenced row beside the known route.
+		promotedID, perr := d.promoteUnknownCanonicalRoute(ctx, taskID, assetID, authority, pathTpl, method, authScheme, string(srcJSON))
+		if perr != nil {
+			return 0, IngestDropNone, perr
+		}
+		routeID = promotedID
+	}
+	var err error
+	if routeID == 0 {
+		err = d.QueryRowContext(ctx, `
 INSERT INTO canonical_routes(task_id, asset_id, authority, method, path_template, auth_scheme, provenance_sources)
 VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)
 ON CONFLICT (task_id, authority, method, path_template) DO UPDATE
@@ -546,6 +621,7 @@ SET asset_id = COALESCE(EXCLUDED.asset_id, canonical_routes.asset_id),
     seen_count = canonical_routes.seen_count + 1,
     last_seen_at = now()
 RETURNING id`, taskID, assetID, authority, method, pathTpl, authScheme, string(srcJSON)).Scan(&routeID)
+	}
 	if err != nil {
 		return 0, IngestDropNone, err
 	}
@@ -696,6 +772,20 @@ func CloseStateForCause(cause string) string {
 // hypothesis's class so the canonical backlog stops offering the dead direction:
 // the first line of defense is that no variant intent is ever dispatched.
 func (d *DB) CloseHypothesis(ctx context.Context, id int64, state, closeReason, terminalCause string) (Hypothesis, error) {
+	return d.closeHypothesis(ctx, 0, id, state, closeReason, terminalCause)
+}
+
+// CloseHypothesisForTask is CloseHypothesis scoped to one task. The UPDATE
+// predicate includes task_id, so a sequential id belonging to another task can
+// neither be closed nor have its canonical coordinates marked tested.
+func (d *DB) CloseHypothesisForTask(ctx context.Context, taskID, id int64, state, closeReason, terminalCause string) (Hypothesis, error) {
+	if taskID <= 0 {
+		return Hypothesis{}, fmt.Errorf("closing a hypothesis requires a positive task id")
+	}
+	return d.closeHypothesis(ctx, taskID, id, state, closeReason, terminalCause)
+}
+
+func (d *DB) closeHypothesis(ctx context.Context, taskID, id int64, state, closeReason, terminalCause string) (Hypothesis, error) {
 	if d == nil {
 		return Hypothesis{}, fmt.Errorf("no database")
 	}
@@ -719,16 +809,30 @@ func (d *DB) CloseHypothesis(ctx context.Context, id int64, state, closeReason, 
 			return Hypothesis{}, fmt.Errorf("close state %q does not match terminal cause %q (expected %q)", state, terminalCause, want)
 		}
 	}
-	res, err := d.ExecContext(ctx, `
+	query := `
 UPDATE hypotheses SET state=$2, close_reason=$3, terminal_cause=$4
-WHERE id=$1 AND state NOT IN ('refuted','blocked','confirmed')`, id, state, utf8Clean(closeReason), utf8Clean(terminalCause))
+WHERE id=$1 AND state NOT IN ('refuted','blocked','confirmed')`
+	args := []any{id, state, utf8Clean(closeReason), utf8Clean(terminalCause)}
+	if taskID > 0 {
+		query += ` AND task_id=$5`
+		args = append(args, taskID)
+	}
+	res, err := d.ExecContext(ctx, query, args...)
 	if err != nil {
 		return Hypothesis{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		if taskID > 0 {
+			return Hypothesis{}, fmt.Errorf("hypothesis #%d not found in task %d or already closed", id, taskID)
+		}
 		return Hypothesis{}, fmt.Errorf("hypothesis #%d not found or already closed", id)
 	}
-	h, err := d.GetHypothesis(ctx, id)
+	var h Hypothesis
+	if taskID > 0 {
+		h, err = d.GetHypothesisForTask(ctx, taskID, id)
+	} else {
+		h, err = d.GetHypothesis(ctx, id)
+	}
 	if err != nil {
 		return Hypothesis{}, err
 	}
@@ -742,6 +846,19 @@ WHERE id=$1 AND state NOT IN ('refuted','blocked','confirmed')`, id, state, utf8
 // evidence and the reason the old close no longer holds are required, so a reopened
 // direction carries its own justification for the audit trail.
 func (d *DB) ReopenHypothesis(ctx context.Context, id int64, newEvidence, reopenReason string) (Hypothesis, error) {
+	return d.reopenHypothesis(ctx, 0, id, newEvidence, reopenReason)
+}
+
+// ReopenHypothesisForTask scopes the reopen mutation to taskID; a hypothesis
+// owned by another task is untouched and reported as not found.
+func (d *DB) ReopenHypothesisForTask(ctx context.Context, taskID, id int64, newEvidence, reopenReason string) (Hypothesis, error) {
+	if taskID <= 0 {
+		return Hypothesis{}, fmt.Errorf("reopening a hypothesis requires a positive task id")
+	}
+	return d.reopenHypothesis(ctx, taskID, id, newEvidence, reopenReason)
+}
+
+func (d *DB) reopenHypothesis(ctx context.Context, taskID, id int64, newEvidence, reopenReason string) (Hypothesis, error) {
 	if d == nil {
 		return Hypothesis{}, fmt.Errorf("no database")
 	}
@@ -750,14 +867,26 @@ func (d *DB) ReopenHypothesis(ctx context.Context, id int64, newEvidence, reopen
 	if newEvidence == "" || reopenReason == "" {
 		return Hypothesis{}, fmt.Errorf("reopening a closed hypothesis requires both new_evidence and reopen_reason")
 	}
-	res, err := d.ExecContext(ctx, `
+	query := `
 UPDATE hypotheses SET state='proposed', terminal_cause='', new_evidence=$2, reopen_reason=$3
-WHERE id=$1 AND state IN ('refuted','blocked')`, id, utf8Clean(newEvidence), utf8Clean(reopenReason))
+WHERE id=$1 AND state IN ('refuted','blocked')`
+	args := []any{id, utf8Clean(newEvidence), utf8Clean(reopenReason)}
+	if taskID > 0 {
+		query += ` AND task_id=$4`
+		args = append(args, taskID)
+	}
+	res, err := d.ExecContext(ctx, query, args...)
 	if err != nil {
 		return Hypothesis{}, err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		if taskID > 0 {
+			return Hypothesis{}, fmt.Errorf("hypothesis #%d not found in task %d or not closed", id, taskID)
+		}
 		return Hypothesis{}, fmt.Errorf("hypothesis #%d not found or not closed", id)
+	}
+	if taskID > 0 {
+		return d.GetHypothesisForTask(ctx, taskID, id)
 	}
 	return d.GetHypothesis(ctx, id)
 }
@@ -767,13 +896,31 @@ WHERE id=$1 AND state IN ('refuted','blocked')`, id, utf8Clean(newEvidence), utf
 // database/sql, and no read path needs it here (the choice ListTaskCanonicalSurface
 // already makes).
 func (d *DB) GetHypothesis(ctx context.Context, id int64) (Hypothesis, error) {
+	return d.getHypothesis(ctx, 0, id)
+}
+
+// GetHypothesisForTask returns one hypothesis only when it belongs to taskID.
+func (d *DB) GetHypothesisForTask(ctx context.Context, taskID, id int64) (Hypothesis, error) {
+	if taskID <= 0 {
+		return Hypothesis{}, fmt.Errorf("hypothesis lookup requires a positive task id")
+	}
+	return d.getHypothesis(ctx, taskID, id)
+}
+
+func (d *DB) getHypothesis(ctx context.Context, taskID, id int64) (Hypothesis, error) {
 	var h Hypothesis
-	err := d.QueryRowContext(ctx, `
+	query := `
 SELECT id, task_id, exploration_id, parent_intent_id, claimed_intent_id, route_id, input_id, matrix_cell_id,
        vuln_class, precondition_exchange_id, claim_summary, confidence, state, terminal_cause,
        COALESCE(falsifier,''), COALESCE(question_key,''), COALESCE(predicted_outcome,''),
        close_reason, new_evidence, reopen_reason
-FROM hypotheses WHERE id=$1`, id).Scan(
+FROM hypotheses WHERE id=$1`
+	args := []any{id}
+	if taskID > 0 {
+		query += ` AND task_id=$2`
+		args = append(args, taskID)
+	}
+	err := d.QueryRowContext(ctx, query, args...).Scan(
 		&h.ID, &h.TaskID, &h.ExplorationID, &h.ParentIntentID, &h.ClaimedIntentID,
 		&h.RouteID, &h.InputID, &h.MatrixCellID, &h.VulnClass, &h.PreconditionExchangeID,
 		&h.ClaimSummary, &h.Confidence, &h.State, &h.TerminalCause,
@@ -984,8 +1131,9 @@ func (d *DB) SyncReconObservationsToCanonical(ctx context.Context, taskID int64)
 	rows, err := d.QueryContext(ctx, `
 WITH ranked AS (
     SELECT canonical,
-           COALESCE(NULLIF(method,''), 'GET') AS method,
+           method,
            promoted_asset_id,
+           attributes,
            ROW_NUMBER() OVER (
                PARTITION BY COALESCE(lower(substring(canonical from '^https?://([^/?#]+)')), '')
                ORDER BY (position('?' in canonical) > 0) DESC,
@@ -999,7 +1147,7 @@ WITH ranked AS (
       AND canonical !~* '\.(css|png|jpg|jpeg|gif|svg|ico|webp|avif|woff2?|ttf|eot|otf|mp4|mp3|pdf|map|js|mjs)(\?|#|$)'
       AND canonical !~* '/(_incapsula_resource|cdn-cgi/)'
 )
-SELECT canonical, method, promoted_asset_id
+SELECT canonical, method, promoted_asset_id, COALESCE(attributes, '{}'::jsonb)::text
 FROM ranked
 WHERE rn <= 40
 ORDER BY rn ASC, canonical ASC
@@ -1012,11 +1160,12 @@ LIMIT 2000`, taskID)
 		canonical string
 		method    string
 		assetID   *int64
+		attrs     string
 	}
 	var items []item
 	for rows.Next() {
 		var it item
-		if err := rows.Scan(&it.canonical, &it.method, &it.assetID); err != nil {
+		if err := rows.Scan(&it.canonical, &it.method, &it.assetID, &it.attrs); err != nil {
 			return 0, err
 		}
 		items = append(items, it)
@@ -1027,10 +1176,43 @@ LIMIT 2000`, taskID)
 	synced := 0
 	for _, it := range items {
 		var queryParams []map[string]any
+		seenParam := map[string]bool{}
+		addParam := func(location, name string) {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				return
+			}
+			location = normalizeCanonicalLocation(strings.TrimSpace(location))
+			key := location + "|" + name
+			if seenParam[key] {
+				return
+			}
+			seenParam[key] = true
+			queryParams = append(queryParams, map[string]any{"name": name, "location": location})
+		}
 		if u, err := url.Parse(it.canonical); err == nil {
 			for k := range u.Query() {
-				if k = strings.TrimSpace(k); k != "" {
-					queryParams = append(queryParams, map[string]any{"name": k, "location": "query"})
+				addParam("query", k)
+			}
+		}
+		// AF-04: JS analysis records persist the full observed parameter set
+		// (including json_path/form/graphql_arg/header/cookie) in
+		// recon_observations.attributes["params"]. Sync must carry them into
+		// canonical_inputs instead of rebuilding only URL query keys.
+		var attrs map[string]any
+		if json.Unmarshal([]byte(it.attrs), &attrs) == nil {
+			if rawParams, ok := attrs["params"].([]any); ok {
+				for _, entry := range rawParams {
+					param, ok := entry.(map[string]any)
+					if !ok {
+						continue
+					}
+					name, _ := param["name"].(string)
+					location, _ := param["location"].(string)
+					if name == "" {
+						continue
+					}
+					addParam(location, name)
 				}
 			}
 		}

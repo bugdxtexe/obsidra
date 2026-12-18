@@ -167,9 +167,9 @@ func TestRSIBenchmarkHandlersWithDB(t *testing.T) {
 	mkBody := func(key, verdict, status, ref, sha string) string {
 		b, _ := json.Marshal(map[string]any{
 			"run_key": key, "target": "planner-prompt", "subject_kind": "candidate", "candidate_id": cid,
-			"subject_version": "v1", "subject_sha256": digest, "evaluator": "fixture-runner/1",
+			"subject_version": "v1", "subject_sha256": digest, "evaluator": db.ShadowEvaluatorBenchReportImport,
 			"suite_key": "rsi-fixture-suite", "suite_version": "2026-12-16.1", "fixture_version": "fixture-2026-12-16.1",
-			"baseline_version": "builtin", "metrics": map[string]any{"vulnerability_recall": 0.75, "samples": map[string]any{"cases": 6}},
+			"baseline_version": "builtin", "metrics": recallBenchmarkMetricsValid(),
 			"result_summary": "fixture summary", "verdict": verdict, "status": status,
 			"artifact_ref": ref, "artifact_sha256": sha,
 		})

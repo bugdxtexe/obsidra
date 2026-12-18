@@ -130,3 +130,71 @@ func TestAlertRulesValidationDedupeCooldownAndRetry(t *testing.T) {
 		t.Fatalf("alert event audits = %+v", evAudits)
 	}
 }
+
+// H5 regression: an event pending at the 10-attempt cap used to be listed by
+// the delivery worker forever because MarkAlertDelivery refused to finalize it
+// once attempts reached 10. It must finalize once with attempts clamped at 10,
+// and a pending row that cannot be finalized (attempts above the cap) must not
+// be returned by ListPendingAlertEvents.
+func TestAlertDeliveryFinalizesPendingAtAttemptCap(t *testing.T) {
+	d := openScratchDB(t, "_rsi_alerts_it")
+	ctx := context.Background()
+	rule, err := d.CreateRSIAlertRule(ctx, RSIAlertRuleInput{Name: "rollback cap alert", Kind: "rollback", Severity: "warning", CooldownSeconds: 60, Enabled: true}, "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteRSIAlertRule(context.Background(), rule.ID, "operator") })
+	ev, _, err := d.FireAlertEvent(ctx, rule.ID, "rollback:cap:1", map[string]any{"reason": "at the cap"}, time.Now().UTC(), "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ExecContext(ctx, `UPDATE rsi_alert_events SET delivery_attempts=10 WHERE id=$1`, ev.ID); err != nil {
+		t.Fatal(err)
+	}
+	listed := func(id int64) bool {
+		events, err := d.ListPendingAlertEvents(ctx, 100)
+		if err != nil {
+			t.Fatalf("list pending: %v", err)
+		}
+		for _, e := range events {
+			if e.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	if !listed(ev.ID) {
+		t.Fatal("pending event at the attempt cap is not listed; it could never be finalized")
+	}
+	final, err := d.MarkAlertDelivery(ctx, ev.ID, "sent", "")
+	if err != nil {
+		t.Fatalf("finalize pending event at attempt cap: %v", err)
+	}
+	if final.NotificationStatus != "sent" || final.DeliveryAttempts != 10 {
+		t.Fatalf("finalized at-cap event = %+v", final)
+	}
+	if listed(ev.ID) {
+		t.Fatal("finalized at-cap event is still listed as pending")
+	}
+	if _, err := d.MarkAlertDelivery(ctx, ev.ID, "failed", "duplicate mark"); !errors.Is(err, ErrAlertInvalid) {
+		t.Fatalf("second mark at attempt cap err = %v, want ErrAlertInvalid", err)
+	}
+	// A pending row above the cap cannot be finalized by MarkAlertDelivery and
+	// must therefore never be picked by the delivery worker.
+	over, _, err := d.FireAlertEvent(ctx, rule.ID, "rollback:cap:2", map[string]any{"reason": "over cap"}, time.Now().UTC(), "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ExecContext(ctx, `UPDATE rsi_alert_events SET delivery_attempts=11 WHERE id=$1`, over.ID); err != nil {
+		t.Fatal(err)
+	}
+	if listed(over.ID) {
+		t.Fatal("ListPendingAlertEvents listed a pending row above the attempt cap that cannot be finalized")
+	}
+	if _, err := d.MarkAlertDelivery(ctx, over.ID, "sent", ""); !errors.Is(err, ErrAlertInvalid) {
+		t.Fatalf("mark pending event above cap err = %v, want ErrAlertInvalid", err)
+	}
+	if got, err := d.GetAlertEvent(ctx, over.ID); err != nil || got.NotificationStatus != "pending" || got.DeliveryAttempts != 11 {
+		t.Fatalf("over-cap pending row changed = %+v err=%v", got, err)
+	}
+}

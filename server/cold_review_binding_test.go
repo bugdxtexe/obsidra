@@ -37,9 +37,7 @@ func TestColdReviewAcceptanceBindingAndInvalidation(t *testing.T) {
 		t.Fatalf("unbound binding = %+v err=%v", b, err)
 	}
 	// A cold review enables binding to the current evidence version + packet hash.
-	if _, err := pg.ExecContext(ctx, `INSERT INTO finding_cold_reviews(finding_id,role,verdict,summary) VALUES($1,'cold_triager','accepted','cold read passed')`, fid); err != nil {
-		t.Fatal(err)
-	}
+	seedServerColdReviews(t, pg, fid)
 	bound, err := pg.RecordColdAcceptanceBinding(ctx, fid, "operator", "accepted after cold read")
 	if err != nil || !bound.Valid || bound.Legacy || bound.EvidenceVersion != 0 || bound.PacketHash == "" || bound.AcceptedAt == nil {
 		t.Fatalf("bound binding = %+v err=%v", bound, err)

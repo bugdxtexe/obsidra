@@ -13,8 +13,8 @@ import (
 func TestRSIOpsUpgradeCompatV69(t *testing.T) {
 	d := openScratchDB(t, "_rsi_ops_upgrade_it")
 	ctx := context.Background()
-	if schemaVersion < 69 {
-		t.Fatalf("schemaVersion = %d, want >= 69", schemaVersion)
+	if schemaVersion < 70 {
+		t.Fatalf("schemaVersion = %d, want >= 70", schemaVersion)
 	}
 	now := time.Now().UTC()
 	// Existing/manual snapshot read+list shape valid with empty new metadata.

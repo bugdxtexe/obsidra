@@ -202,6 +202,57 @@ func (d *DB) ListLegislationProposals(ctx context.Context, status string, limit 
 	return out, rows.Err()
 }
 
+// ListLegislationProposalsPage is the operator pagination form: newest first,
+// keyset cursor beforeID (return rows with id < beforeID), and hasMore reported
+// from a limit+1 SQL fetch. The cursor is applied in SQL so an older page is
+// never emptied by a post-LIMIT filter (F-L11).
+func (d *DB) ListLegislationProposalsPage(ctx context.Context, status string, limit int, beforeID int64) ([]LegislationProposal, bool, error) {
+	if d == nil {
+		return nil, false, fmt.Errorf("no database")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	status = strings.TrimSpace(status)
+	switch status {
+	case "", legislationStatusPending, legislationStatusApplied, legislationStatusDismissed, legislationStatusExpired, legislationStatusRolledBack:
+	default:
+		return nil, false, fmt.Errorf("legislation: unknown status %q", status)
+	}
+	if _, err := d.ExpireLegislationProposals(ctx); err != nil {
+		return nil, false, err
+	}
+	if limit <= 0 {
+		limit = legislationListDefault
+	}
+	if limit > legislationListMax {
+		limit = legislationListMax
+	}
+	args := []any{status, beforeID, limit + 1}
+	rows, err := d.QueryContext(ctx, `SELECT `+legislationCols+` FROM legislation_proposals
+		WHERE ($1 = '' OR status = $1) AND ($2 = 0 OR id < $2) ORDER BY id DESC LIMIT $3`, args...)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	out := []LegislationProposal{}
+	for rows.Next() {
+		p, err := scanLegislationProposal(rows)
+		if err != nil {
+			return nil, false, err
+		}
+		out = append(out, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	hasMore := len(out) > limit
+	if hasMore {
+		out = out[:limit]
+	}
+	return out, hasMore, nil
+}
+
 // GetLegislationProposal returns one proposal, or (nil, nil) when absent.
 func (d *DB) GetLegislationProposal(ctx context.Context, id int64) (*LegislationProposal, error) {
 	if _, err := d.ExpireLegislationProposals(ctx); err != nil {

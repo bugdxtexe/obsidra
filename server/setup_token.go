@@ -17,7 +17,8 @@ import (
 // password yet), so an instance exposed before setup would let anyone claim the
 // admin account. A token minted at startup is required from any non-direct-local
 // caller; a local operator talking to the loopback address directly skips it.
-// The web setup page relies on that direct-loopback path (it sends no token).
+// The web setup page sends the optional setup token when the operator pastes
+// one (proxy/Docker) and relies on the direct-loopback path otherwise.
 
 const setupTokenHeader = "X-Obsidra-Setup-Token"
 

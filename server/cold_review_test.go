@@ -2,10 +2,12 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"iter"
 	"strings"
 	"testing"
+	"time"
 
 	"obsidra-sdk/llm"
 
@@ -343,9 +345,9 @@ func TestTriageAcceptColdReviewVetoAndAllow(t *testing.T) {
 	coldReviewRunHook = func(ctx context.Context, s *Server, findingID int64) (ColdReviewOutcome, error) {
 		calls++
 		if calls == 1 {
-			return vetoOut, nil
+			return persistStubColdOutcome(ctx, s, vetoOut)
 		}
-		return acceptOut, nil
+		return persistStubColdOutcome(ctx, s, acceptOut)
 	}
 	acceptArgs := map[string]any{
 		"finding_id": f.FindingID, "status": "accepted", "reason": "verified cross-tenant read",
@@ -364,6 +366,12 @@ func TestTriageAcceptColdReviewVetoAndAllow(t *testing.T) {
 	}
 	if status == db.FindingConfirmed {
 		t.Fatalf("vetoed finding was confirmed")
+	}
+	// The cached rejecting verdict belongs to the current packet. Change the
+	// packet (as a worker strengthening evidence would) so the retry is a fresh
+	// review; otherwise the cache must reuse the veto and never call the hook.
+	if _, err := s.m.pg.Exec(`UPDATE findings SET evidence_version=evidence_version+1 WHERE id=$1`, f.FindingID); err != nil {
+		t.Fatal(err)
 	}
 	workflowCall(t, ctx, s.toolSetFindingTriage(), acceptArgs, false)
 	if err := s.m.pg.QueryRow(`SELECT status FROM findings WHERE id=$1`, f.FindingID).Scan(&status); err != nil {
@@ -653,5 +661,175 @@ func TestColdReviewUnavailableRefusesAcceptance(t *testing.T) {
 	veto = s.coldReviewAcceptVeto(context.Background(), f)
 	if !strings.Contains(veto, "missing component owner") {
 		t.Fatalf("partial outcome must refuse acceptance, got veto=%q", veto)
+	}
+}
+
+// Acceptance passes only on an explicit allowlist of clean-replay verdicts.
+// Anything else (notably "inconclusive", which the deterministic control
+// returns for proof traffic without a distinct baseline or replay receipt)
+// must veto even when validator and component owner both accept.
+func TestColdReviewVetoMessageReplayAllowlist(t *testing.T) {
+	base := ColdReviewOutcome{
+		Validator: &db.FindingColdReview{Verdict: "accept", Confidence: "high", Summary: "independent validator accepts"},
+		Owner:     &db.FindingColdReview{Verdict: "accept", Confidence: "high", Summary: "component owner accepts"},
+	}
+	for _, verdict := range []string{"replay_stable", "replay_ok", "poc_verified"} {
+		out := base
+		out.CleanReplay = &db.FindingColdReview{Verdict: verdict, Confidence: "high", Summary: "host replay passed"}
+		if msg := coldReviewVetoMessage(out, &db.DBFinding{ID: 1}); msg != "" {
+			t.Errorf("allowlisted replay verdict %q vetoed acceptance: %q", verdict, msg)
+		}
+	}
+	for _, verdict := range []string{"inconclusive", "not_reproduced", "replay_failed", "accept", "", "some_future_verdict"} {
+		out := base
+		out.CleanReplay = &db.FindingColdReview{Verdict: verdict, Confidence: "high", Summary: "replay details"}
+		msg := coldReviewVetoMessage(out, &db.DBFinding{ID: 1})
+		if msg == "" {
+			t.Errorf("accept+accept+%q allowed; non-allowlisted replay verdicts must veto", verdict)
+			continue
+		}
+		if !strings.Contains(msg, "cold review veto") || !strings.Contains(msg, fmt.Sprintf("clean replay verdict=%q", verdict)) {
+			t.Errorf("veto for replay verdict %q missing replay reason: %q", verdict, msg)
+		}
+	}
+}
+
+// The cached review path computes ColdVerified from the same allowlist as the
+// veto; legacy or unexpected replay verdicts must never count as verified.
+func TestColdReviewCachedColdVerifiedReplayAllowlist(t *testing.T) {
+	s, d, f, fid := coldReviewFixture(t)
+	ctx := context.Background()
+	vp, op, sp := s.buildColdReviewPackets(ctx, f)
+	packetHash := s.coldContextHashFrom(ctx, f, vp, op, sp)
+	for _, r := range []db.FindingColdReview{
+		{FindingID: fid, Role: db.ColdRoleValidator, Verdict: "accept", Confidence: "high", Summary: "accept", Details: map[string]any{"writer": "work#7", "reviewer": "cold_validator:m", "evidence_version": f.EvidenceVersion, "packet_hash": packetHash}},
+		{FindingID: fid, Role: db.ColdRoleComponentOwner, Verdict: "accept", Confidence: "high", Summary: "accept", Details: map[string]any{"writer": "work#7", "reviewer": "cold_component_owner:m", "evidence_version": f.EvidenceVersion, "packet_hash": packetHash}},
+		{FindingID: fid, Role: db.ColdRoleSecondAccountReplay, Verdict: "inconclusive", Confidence: "high", Summary: "proof only", Details: map[string]any{"writer": "work#7", "reviewer": "second_account_replay:host", "evidence_version": f.EvidenceVersion, "packet_hash": packetHash}},
+	} {
+		if _, err := d.RecordFindingColdReview(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		verdict string
+		want    bool
+	}{
+		{"replay_stable", true},
+		{"replay_ok", true},
+		{"poc_verified", true},
+		{"inconclusive", false},
+		{"not_reproduced", false},
+		{"replay_failed", false},
+		{"accept", false},
+	} {
+		if _, err := d.Exec(`UPDATE finding_cold_reviews SET verdict=$2 WHERE finding_id=$1 AND role=$3`, fid, tc.verdict, db.ColdRoleSecondAccountReplay); err != nil {
+			t.Fatal(err)
+		}
+		out, cached, err := s.coldReviewForVersion(ctx, f)
+		if err != nil || !cached {
+			t.Fatalf("coldReviewForVersion(replay=%q): cached=%v err=%v", tc.verdict, cached, err)
+		}
+		if out.ColdVerified != tc.want {
+			t.Errorf("ColdVerified(replay=%q) = %v, want %v", tc.verdict, out.ColdVerified, tc.want)
+		}
+		veto := coldReviewVetoMessage(out, f)
+		if tc.want {
+			if veto != "" {
+				t.Errorf("veto(replay=%q) = %q, want allow", tc.verdict, veto)
+			}
+			continue
+		}
+		if !strings.Contains(veto, fmt.Sprintf("clean replay verdict=%q", tc.verdict)) {
+			t.Errorf("veto(replay=%q) = %q, want replay veto reason", tc.verdict, veto)
+		}
+	}
+}
+
+func bindProofOnlyTraffic(t *testing.T, d *db.DB, findingID int64) {
+	t.Helper()
+	snap := db.TrafficEvidenceSnapshot{
+		SourceTrafficID: "cold-review-proof-only",
+		CapturedAt:      time.Now().Unix(),
+		URL:             "https://target.example/api/invoices/42",
+		Method:          "GET",
+		Status:          200,
+		ContentType:     "application/json",
+		ReqHead:         "GET /api/invoices/42 HTTP/1.1\nHost: target.example",
+		RespHead:        "HTTP/1.1 200 OK\nContent-Type: application/json",
+		ReqHash:         strings.Repeat("1", 64),
+		RespHash:        strings.Repeat("2", 64),
+	}
+	snap = snap.Normalize()
+	snap.ID = db.TrafficSnapshotID(snap)
+	err := d.WithEvidenceTx(context.Background(), func(tx *sql.Tx) error {
+		return db.AddFindingTrafficTx(tx, findingID, []db.PreparedTrafficEvidence{{
+			Ref:      db.TrafficRef{TrafficID: "cold-review-proof-only", Role: "proof", Note: "proof without a distinct baseline"},
+			Snapshot: snap,
+		}})
+	})
+	if err != nil {
+		t.Fatalf("bind proof-only traffic: %v", err)
+	}
+}
+
+// End-to-end regression: proof traffic without a distinct baseline or receipt
+// produces the deterministic clean-replay verdict "inconclusive". Validator
+// and owner accepting must not turn that into cold_verified, and both the
+// fresh and cached veto paths must refuse acceptance.
+func TestColdReviewProofOnlyInconclusiveReplayVetoesAcceptance(t *testing.T) {
+	s, d, _, fid := coldReviewFixture(t)
+	ctx := context.Background()
+	bindProofOnlyTraffic(t, d, fid)
+	f, err := d.GetFinding(fid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prov := &coldRoleProvider{
+		validatorReply: `{"verdict":"accept","confidence":"high","summary":"validator accepts","issues":[]}`,
+		ownerReply:     `{"verdict":"accept","confidence":"high","summary":"owner accepts","objections":[]}`,
+	}
+	out, err := s.runColdReviewWithProvider(ctx, fid, prov, "model-x")
+	if err != nil {
+		t.Fatalf("runColdReviewWithProvider: %v", err)
+	}
+	if out.CleanReplay == nil || out.CleanReplay.Verdict != "inconclusive" {
+		t.Fatalf("premise: proof-only traffic should yield inconclusive clean replay, got %+v", out.CleanReplay)
+	}
+	if out.ColdVerified {
+		t.Fatalf("accept+accept+inconclusive must not be cold_verified: %+v", out)
+	}
+	veto := coldReviewVetoMessage(out, f)
+	if !strings.Contains(veto, `clean replay verdict="inconclusive"`) {
+		t.Fatalf("accept+accept+inconclusive not vetoed with replay reason: %q", veto)
+	}
+
+	// Cached rows for the current packet must apply the same allowlist without
+	// rerunning the review.
+	f2, err := d.GetFinding(fid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldHook := coldReviewRunHook
+	t.Cleanup(func() { coldReviewRunHook = oldHook })
+	calls := 0
+	coldReviewRunHook = func(context.Context, *Server, int64) (ColdReviewOutcome, error) {
+		calls++
+		return ColdReviewOutcome{
+			FindingID:   fid,
+			Validator:   &db.FindingColdReview{Verdict: "accept", Summary: "fresh validator accepts"},
+			Owner:       &db.FindingColdReview{Verdict: "accept", Summary: "fresh owner accepts"},
+			CleanReplay: &db.FindingColdReview{Verdict: "replay_stable", Summary: "fresh replay stable"},
+		}, nil
+	}
+	cachedVeto := s.coldReviewAcceptVeto(ctx, f2)
+	if calls != 0 {
+		t.Fatalf("cached inconclusive review reran the review hook %d time(s)", calls)
+	}
+	if !strings.Contains(cachedVeto, `clean replay verdict="inconclusive"`) {
+		t.Fatalf("cached accept+accept+inconclusive not vetoed: %q", cachedVeto)
+	}
+	out2, cached, err := s.coldReviewForVersion(ctx, f2)
+	if err != nil || !cached || out2.ColdVerified {
+		t.Fatalf("cached outcome = %+v cached=%v err=%v; want cached, not cold_verified", out2, cached, err)
 	}
 }

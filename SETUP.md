@@ -47,6 +47,10 @@ visible via `docker compose logs obsidra`) in the
 `X-Obsidra-Setup-Token` header — an exposed-but-uninitialized instance must not
 be claimable by whoever reaches it first.
 
+When the console is behind a reverse proxy or Docker, paste the token printed on
+the server console into the **Setup token** field on the first-run setup page.
+The field is optional for direct loopback setup (`http://localhost:8787`).
+
 ## Run it
 
 `DOCKER_HOST` in this shell points at Docker Desktop's socket, which is not running;

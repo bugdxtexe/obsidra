@@ -23,7 +23,6 @@ const rsiOpsBodyMaxBytes = 32 << 10
 
 func parseRSIWindow(r *http.Request) (from, to time.Time, err error) {
 	to = time.Now().UTC()
-	from = to.Add(-24 * time.Hour)
 	q := r.URL.Query()
 	if raw := strings.TrimSpace(q.Get("to")); raw != "" {
 		t, perr := time.Parse(time.RFC3339, raw)
@@ -32,6 +31,9 @@ func parseRSIWindow(r *http.Request) (from, to time.Time, err error) {
 		}
 		to = t
 	}
+	// Default the window relative to the resolved `to` (not wall-clock now), so
+	// a to-only historical/future export gets the intended 24h window ending at to.
+	from = to.Add(-24 * time.Hour)
 	if raw := strings.TrimSpace(q.Get("from")); raw != "" {
 		t, perr := time.Parse(time.RFC3339, raw)
 		if perr != nil {

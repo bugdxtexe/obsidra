@@ -78,6 +78,25 @@ func (d *DB) RecordFindingColdReview(ctx context.Context, r FindingColdReview) (
 	if strings.TrimSpace(r.Confidence) == "" {
 		r.Confidence = "medium"
 	}
+	// Bind every cold-reader verdict to the exact evidence version and DB
+	// acceptance packet it reviewed. The server's cache hash covers additional
+	// context, but acceptance binding needs a deterministic hash that the DB can
+	// recompute while holding the finding row lock. Legacy rows without these
+	// fields cannot prove which packet they reviewed and are therefore not
+	// accepted for a binding.
+	f, ferr := d.GetFinding(r.FindingID)
+	if ferr != nil {
+		return FindingColdReview{}, ferr
+	}
+	if f == nil {
+		return FindingColdReview{}, errors.New("cold_review: finding not found")
+	}
+	det := make(map[string]any, len(r.Details)+2)
+	for k, v := range r.Details {
+		det[k] = v
+	}
+	det["evidence_version"] = f.EvidenceVersion
+	det["acceptance_packet_hash"] = coldPacketHash(f)
 	// If actor attribution is supplied, the reviewer must differ from the
 	// finding's writer. Server callers always pass this through RunColdReview;
 	// the DB guard keeps direct inserts from collapsing the roles.
@@ -88,7 +107,7 @@ func (d *DB) RecordFindingColdReview(ctx context.Context, r FindingColdReview) (
 			return FindingColdReview{}, errors.New("cold_review: reviewer must differ from writer")
 		}
 	}
-	detRaw, _ := json.Marshal(r.Details)
+	detRaw, _ := json.Marshal(det)
 	if len(detRaw) == 0 || string(detRaw) == "null" {
 		detRaw = []byte("{}")
 	}

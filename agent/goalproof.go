@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 
 	"obsidra/db"
@@ -75,6 +76,48 @@ type goalProofRequirements struct {
 	VulnClass       string  `json:"vulnclass"`
 	MinSeverity     string  `json:"min_severity"`
 	CoverageMinPct  float64 `json:"coverage_min_pct"`
+	// GoalMode is the explicit proof mode persisted on the goal node:
+	// GoalModeOpenEnded (needs exhaustion) or GoalModeFinite (a matching single
+	// proof closes it). Empty on legacy goals: wording inference then applies.
+	GoalMode string `json:"goal_mode"`
+}
+
+// Explicit goal execution/proof modes stored in goal payloads under "goal_mode".
+// These are distinct from the creation-time GoalMode values in goal_plan.go
+// (provided/default/description/none): goal_mode decides how a goal may be
+// proven, never how its text was chosen.
+const (
+	// GoalModeOpenEnded is an exhaustive hunt: no single finding or fact proves
+	// it; it closes only as exhausted after all directions drain and in-scope
+	// coverage is complete (unless coverage is disabled).
+	GoalModeOpenEnded = "open_ended"
+	// GoalModeFinite is a concrete deliverable: one matching proof closes it,
+	// even when its text contains "as many ... as possible".
+	GoalModeFinite = "finite"
+)
+
+// NormalizeGoalMode canonicalizes an explicit goal_mode value, accepting a few
+// reasonable aliases. It returns "" for an empty or unrecognized value so
+// callers can distinguish "not specified (legacy)" from a validation error.
+func NormalizeGoalMode(raw string) string {
+	switch strings.ToLower(strings.Join(strings.Fields(raw), " ")) {
+	case GoalModeOpenEnded, "open-ended", "open ended", "openended", "exhaustive", "exhaustive hunt", "unbounded":
+		return GoalModeOpenEnded
+	case GoalModeFinite, "bounded", "fixed", "non-exhaustive", "nonexhaustive":
+		return GoalModeFinite
+	}
+	return ""
+}
+
+// InferGoalMode returns the explicit goal_mode a legacy/fallback goal payload
+// should carry based on its operator text: open_ended when the text asks for an
+// exhaustive/open-ended hunt (negation-aware), finite otherwise. A structured
+// goal_mode already on the payload always wins over this inference.
+func InferGoalMode(goalText, successCriteria string) string {
+	if goalIsOpenEndedHunt(goalText, successCriteria) {
+		return GoalModeOpenEnded
+	}
+	return GoalModeFinite
 }
 
 var goalSevRank = map[string]int{
@@ -150,12 +193,62 @@ func goalIsCaptureObjective(goalText, successCriteria string) bool {
 	return false
 }
 
-// goalIsOpenEndedHunt reports whether a goal asks for an open-ended hunt
-// ("find as many ... as possible"), including the default hunt goal. Such a
-// goal is not satisfied by a single finding or fact: it stays open while
-// hunting work remains and may close only as exhausted after the frontier
-// drains and in-scope coverage is complete. Capture objectives are excluded
-// because they are proven by the captured artifact, not by exhaustion.
+// goalOpenEndedPatterns match wording that asks for an exhaustive/open-ended
+// hunt. They are applied per clause, and only when not negated, so legacy goals
+// (payloads without goal_mode) infer correctly without turning prohibitions
+// such as "Do not hunt for as many issues as possible" into an exhaustion gate.
+var goalOpenEndedPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`\bas many\b.*\bas (?:possible|you can)\b`),
+	regexp.MustCompile(`\b(?:find|identify|discover|test|check|audit|scan|enumerate|hunt(?: for)?|look(?: for)?|search(?: for)?)\s+(?:all|every|each)\b`),
+	regexp.MustCompile(`\b(?:all|every)\s+(?:exploitable\w*|vulnerabilit\w*|security\s+(?:issues?|flaws?|bugs?)|issues?|flaws?|bugs?|weakness\w*|findings?|possible\s+(?:vulnerabilit\w*|issues?|bugs?|exploits?)|in-scope\w*|attack\s+surface|scope|endpoints?|surfaces?|targets?|assets?)\b`),
+	regexp.MustCompile(`\b(?:exhaustiv\w*|no\s+stone\s+unturned)\b`),
+	regexp.MustCompile(`\b(?:entire|full|whole)\s+(?:in-scope\s+)?(?:attack\s+surface|scope|surface|target\s+scope)\b`),
+}
+
+// goalInferenceNegationCues are prefix cues that turn an exhaustive phrase in
+// the same clause into a prohibition ("do not hunt for as many ..."). They are
+// checked only before the phrase (inside its clause), and the suffix check only
+// accepts explicit "is not required/needed" constructions, so an unrelated
+// instruction after a positive request ("find as many ..., do not stop early")
+// does not negate it.
+var goalInferenceNegationCues = []string{
+	"not ", "n't", "never", "cannot", "can't", "no longer", "without ",
+	"avoid ", "avoiding ", "rather than ", "instead of ",
+}
+
+var goalInferenceNegatedSuffix = regexp.MustCompile(`\b(?:is|are|would be|should be)?\s*(?:not|isn't|aren't)\s+(?:required|needed|necessary|the goal|the objective|what matters|allowed|permitted|wanted)\b`)
+
+// goalInferenceClauses splits text into sentence/clause fragments so a
+// prohibition in one clause cannot negate an exhaustive request in another.
+func goalInferenceClauses(text string) []string {
+	return strings.FieldsFunc(text, func(r rune) bool {
+		switch r {
+		case '.', ',', ';', '!', '?', '\n':
+			return true
+		}
+		return false
+	})
+}
+
+func goalInferenceNegated(clause string, start, end int) bool {
+	prefix := clause[:start]
+	for _, cue := range goalInferenceNegationCues {
+		if strings.Contains(prefix, cue) {
+			return true
+		}
+	}
+	suffix := clause[end:]
+	return goalInferenceNegatedSuffix.MatchString(suffix)
+}
+
+// goalIsOpenEndedHunt reports whether a goal asks for an open-ended hunt,
+// including the default hunt goal. Such a goal is not satisfied by a single
+// finding or fact: it stays open while hunting work remains and may close only
+// as exhausted after the frontier drains and in-scope coverage is complete.
+// Capture objectives are excluded because they are proven by the captured
+// artifact, not by exhaustion. This wording inference is the LEGACY path for
+// goal payloads with no explicit goal_mode; new/structured goals should carry
+// goal_mode and are decided by goalOpenEndedForMode instead.
 func goalIsOpenEndedHunt(goalText, successCriteria string) bool {
 	text := strings.ToLower(strings.Join(strings.Fields(goalText), " "))
 	text = strings.TrimRight(text, ".!; ")
@@ -164,19 +257,54 @@ func goalIsOpenEndedHunt(goalText, successCriteria string) bool {
 	if text == defaultGoal {
 		return true
 	}
-	if strings.Contains(text, "as many") && strings.Contains(text, "as possible") {
-		return !goalIsCaptureObjective(goalText, successCriteria)
+	// Capture objectives are proven by the captured artifact, not by exhaustion.
+	if goalIsCaptureObjective(goalText, successCriteria) {
+		return false
+	}
+	for _, clause := range goalInferenceClauses(text) {
+		for _, re := range goalOpenEndedPatterns {
+			for _, loc := range re.FindAllStringIndex(clause, -1) {
+				if !goalInferenceNegated(clause, loc[0], loc[1]) {
+					return true
+				}
+			}
+		}
 	}
 	return false
 }
 
-// openHuntProofIssue refuses to mark an open-ended hunt goal met before the
-// hunt has actually been exhausted: no single finding or fact proves "as many
-// as possible" while directions remain open/running, and exhaustion cannot be
-// credible while in-scope coverage is incomplete (unless coverage is disabled
-// for the task).
-func openHuntProofIssue(goalText, successCriteria string, coverage *db.Coverage, coverageDisabled, exhausted bool, activeIntents int) string {
-	if !goalIsOpenEndedHunt(goalText, successCriteria) {
+// goalOpenEndedForMode decides whether the proof gate must treat a goal as an
+// open-ended hunt. An explicit, recognized goal_mode overrides wording (and the
+// capture-objective exception) entirely; legacy payloads with no goal_mode fall
+// back to negation-aware phrase inference. ok is false when goal_mode carries a
+// non-empty unrecognized value: an unknown explicit mode fails closed instead
+// of silently degrading to inference.
+func goalOpenEndedForMode(goalText, successCriteria, goalMode string) (openEnded bool, ok bool) {
+	raw := strings.TrimSpace(goalMode)
+	if raw == "" {
+		return goalIsOpenEndedHunt(goalText, successCriteria), true
+	}
+	switch NormalizeGoalMode(raw) {
+	case GoalModeOpenEnded:
+		return true, true
+	case GoalModeFinite:
+		return false, true
+	}
+	return false, false
+}
+
+// openHuntProofIssueForMode is the goal_mode-aware proof gate. An explicit
+// open_ended goal requires exhausted=true plus drained intents and complete
+// in-scope coverage (unless coverage is disabled for the task), even when its
+// text lacks open-ended phrases; an explicit finite goal is never treated as
+// open-ended, even when its text says "as many ... as possible". Legacy goals
+// without goal_mode fall back to negation-aware wording inference.
+func openHuntProofIssueForMode(goalText, successCriteria, goalMode string, coverage *db.Coverage, coverageDisabled, exhausted bool, activeIntents int) string {
+	openEnded, ok := goalOpenEndedForMode(goalText, successCriteria, goalMode)
+	if !ok {
+		return fmt.Sprintf("goal has unrecognized goal_mode %q; use %q or %q (or omit it for legacy wording inference), so the goal cannot be proven until its mode is fixed", strings.TrimSpace(goalMode), GoalModeOpenEnded, GoalModeFinite)
+	}
+	if !openEnded {
 		return ""
 	}
 	goal := strings.TrimSpace(goalText)
@@ -190,6 +318,14 @@ func openHuntProofIssue(goalText, successCriteria string, coverage *db.Coverage,
 		return fmt.Sprintf("cannot close the open-ended hunt goal %q as exhausted while coverage is incomplete (%d of %d in-scope assets untested); test the remaining surface first (list_untested_assets), or close surfaces that cannot be tested with set_surface_verdict(...)", goal, coverage.Denominator-coverage.Tested, coverage.Denominator)
 	}
 	return ""
+}
+
+// openHuntProofIssue is the legacy two-argument wrapper (no structured
+// goal_mode) kept for existing callers and tests: it infers open-endedness
+// from wording. New callers should use openHuntProofIssueForMode so an explicit
+// goal_mode overrides wording.
+func openHuntProofIssue(goalText, successCriteria string, coverage *db.Coverage, coverageDisabled, exhausted bool, activeIntents int) string {
+	return openHuntProofIssueForMode(goalText, successCriteria, "", coverage, coverageDisabled, exhausted, activeIntents)
 }
 
 // checkFindingMeetsGoalBar verifies that a finding used to prove a goal meets the

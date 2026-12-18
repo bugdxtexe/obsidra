@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -73,10 +74,30 @@ func (s *Server) runRSIAlertDeliveryTick(ctx context.Context) []db.RSIAlertEvent
 		if ctx.Err() != nil {
 			break
 		}
-		refreshed := s.deliverAlertEvent(ctx, pg, ev)
+		// Claim the event with a DB advisory lock before touching any channel.
+		// A concurrent process's tick sees the same pending row; its claim
+		// attempt returns nil and it skips this event this tick, so overlapping
+		// workers cannot both deliver it. The claim is re-checked against the
+		// durable pending/attempt state after locking.
+		claim, cerr := pg.ClaimPendingAlertEvent(ctx, ev.ID)
+		if cerr != nil {
+			log.Printf("[rsi] alert %d delivery claim failed: %v", ev.ID, cerr)
+			continue
+		}
+		if claim == nil {
+			continue
+		}
+		refreshed := s.deliverClaimedAlertEvent(ctx, pg, claim)
 		out = append(out, refreshed)
 	}
 	return out
+}
+
+// deliverClaimedAlertEvent delivers one claimed event and always releases the
+// DB claim, even when delivery fails or the context is cancelled.
+func (s *Server) deliverClaimedAlertEvent(ctx context.Context, pg *db.DB, claim *db.AlertDeliveryClaim) (refreshed db.RSIAlertEvent) {
+	defer claim.Release(ctx)
+	return s.deliverAlertEvent(ctx, pg, claim.Event)
 }
 
 func (s *Server) deliverAlertEvent(ctx context.Context, pg *db.DB, ev db.RSIAlertEvent) db.RSIAlertEvent {
@@ -95,6 +116,18 @@ func (s *Server) deliverAlertEvent(ctx context.Context, pg *db.DB, ev db.RSIAler
 	if len(rule.ChannelIDs) == 0 {
 		return finish("skipped", "no notification channels configured on rule")
 	}
+	// Multi-channel retries must not re-notify channels that already accepted
+	// this event. Load durable per-channel outcomes before sending; if the state
+	// is unreadable, fail closed without sending to avoid duplicates.
+	deliveries, derr := pg.ListAlertEventDeliveries(ctx, ev.ID)
+	if derr != nil {
+		log.Printf("[rsi] alert %d load channel delivery state failed: %v", ev.ID, derr)
+		return finish("failed", "per-channel delivery state unavailable; refusing to resend")
+	}
+	states := make(map[int64]db.RSIAlertEventDelivery, len(deliveries))
+	for _, d := range deliveries {
+		states[d.ChannelID] = d
+	}
 	summary := alertEventSummary(rule.Name, ev)
 	msg := notify.Message{Items: []notify.Item{{
 		Name:     rule.Name,
@@ -104,40 +137,71 @@ func (s *Server) deliverAlertEvent(ctx context.Context, pg *db.DB, ev db.RSIAler
 	}}}
 	var failures []string
 	sent := 0
+	seenChannels := make(map[int64]bool, len(rule.ChannelIDs))
 	for _, cid := range rule.ChannelIDs {
+		if seenChannels[cid] {
+			continue
+		}
+		seenChannels[cid] = true
+		// A channel that already accepted this event is counted as sent and is
+		// never contacted again for the same event.
+		if st, ok := states[cid]; ok && st.Status == "sent" {
+			sent++
+			continue
+		}
+		channelErr := ""
+		persist := true
 		ch, cerr := pg.NotificationChannelByID(ctx, cid)
-		if cerr != nil {
-			failures = append(failures, fmt.Sprintf("channel %d unavailable", cid))
-			continue
-		}
-		if !ch.IsEnabled() {
-			failures = append(failures, fmt.Sprintf("channel %d (%s) disabled", cid, ch.Name))
-			continue
-		}
-		impl, ok := notify.Get(ch.Kind)
-		if !ok {
-			failures = append(failures, fmt.Sprintf("channel %d kind %q not registered", cid, ch.Kind))
-			continue
-		}
-		cfg := map[string]any{}
-		if len(ch.Config) > 0 {
-			if uerr := json.Unmarshal(ch.Config, &cfg); uerr != nil {
-				failures = append(failures, fmt.Sprintf("channel %d config invalid", cid))
-				continue
+		switch {
+		case errors.Is(cerr, db.ErrNotificationChannelNotFound):
+			// The channel row is gone (its delivery state cascaded away), so
+			// there is no state row to persist for this failure.
+			persist = false
+			channelErr = "unavailable"
+		case cerr != nil:
+			channelErr = fmt.Sprintf("unavailable: %v", cerr)
+		case !ch.IsEnabled():
+			channelErr = fmt.Sprintf("disabled (%s)", ch.Name)
+		default:
+			impl, ok := notify.Get(ch.Kind)
+			if !ok {
+				channelErr = fmt.Sprintf("kind %q not registered", ch.Kind)
+			} else {
+				cfg := map[string]any{}
+				if len(ch.Config) > 0 {
+					if uerr := json.Unmarshal(ch.Config, &cfg); uerr != nil {
+						channelErr = "config invalid"
+					}
+				}
+				if channelErr == "" {
+					sendCtx, cancel := context.WithTimeout(ctx, alertDeliveryTimeout)
+					delivered, serr := impl.Send(sendCtx, cfg, msg)
+					cancel()
+					if serr != nil {
+						channelErr = serr.Error()
+					} else if delivered <= 0 {
+						channelErr = "accepted no items"
+					}
+				}
 			}
 		}
-		sendCtx, cancel := context.WithTimeout(ctx, alertDeliveryTimeout)
-		delivered, serr := impl.Send(sendCtx, cfg, msg)
-		cancel()
-		if serr != nil {
-			failures = append(failures, fmt.Sprintf("channel %d: %v", cid, serr))
+		if channelErr == "" {
+			if _, rerr := pg.RecordAlertChannelDelivery(ctx, ev.ID, cid, "sent", ""); rerr != nil {
+				log.Printf("[rsi] alert %d channel %d record sent failed: %v", ev.ID, cid, rerr)
+				failures = append(failures, fmt.Sprintf("channel %d: delivery sent but state not recorded: %v", cid, rerr))
+				continue
+			}
+			states[cid] = db.RSIAlertEventDelivery{EventID: ev.ID, ChannelID: cid, Status: "sent"}
+			sent++
 			continue
 		}
-		if delivered <= 0 {
-			failures = append(failures, fmt.Sprintf("channel %d accepted no items", cid))
-			continue
+		failures = append(failures, fmt.Sprintf("channel %d: %s", cid, channelErr))
+		if persist {
+			if _, rerr := pg.RecordAlertChannelDelivery(ctx, ev.ID, cid, "failed", channelErr); rerr != nil {
+				log.Printf("[rsi] alert %d channel %d record failed state failed: %v", ev.ID, cid, rerr)
+				failures = append(failures, fmt.Sprintf("channel %d delivery state not recorded: %v", cid, rerr))
+			}
 		}
-		sent++
 	}
 	if len(failures) > 0 {
 		return finish("failed", strings.Join(failures, "; "))

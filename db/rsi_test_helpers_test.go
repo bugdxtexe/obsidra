@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"obsidra/bench"
 )
 
 // Helpers shared by RSI benchmark/evaluation tests. They create synthetic
@@ -36,29 +38,76 @@ func rsiWriteTestArtifact(t *testing.T, root, name, content string) (ref, digest
 }
 
 // rsiRecordTestEvaluation records a completed synthetic shadow evaluation for a
-// candidate. Verdict controls promotion eligibility (improved/equivalent are
+// candidate using the registered subject-bound evaluator id. These DB tests
+// exercise verdict eligibility, not report import validation (covered in the
+// server suite). Verdict controls eligibility (improved/equivalent are
 // eligible; regressed/blocked are not).
+
+// rsiValidBenchmarkMetricsJSON builds a canonical, internally consistent
+// metrics envelope for a verdict. R-09/EVAL-03 require benchmark and evaluation
+// fixtures to carry baseline evidence, exact sample/failure counts and a
+// threshold-consistent verdict instead of arbitrary score blobs.
+func rsiValidBenchmarkMetricsJSON(t *testing.T, verdict string) json.RawMessage {
+	t.Helper()
+	flat := map[string]any{
+		"samples":     map[string]any{"cases": 6, "positive": 3, "negative": 3, "control": 2, "baseline": 6, "candidate": 6, "verified_findings": 2},
+		"failures":    map[string]any{"baseline": 0, "candidate": 0},
+		"regressions": []any{},
+	}
+	switch verdict {
+	case BenchmarkVerdictImproved:
+		flat["baseline_vulnerability_recall"], flat["baseline_evidence_recall"], flat["baseline_precision"], flat["baseline_acceptance_rate"], flat["baseline_false_positive_rate"] = 0.5, 0.5, 0.9, 0.833333, 0.1
+		flat["vulnerability_recall"], flat["evidence_recall"], flat["precision"], flat["acceptance_rate"], flat["false_positive_rate"] = 0.8, 0.8, 0.95, 1.0, 0.0
+		flat["failures"] = map[string]any{"baseline": 1, "candidate": 0}
+		flat["samples"] = map[string]any{"cases": 6, "positive": 3, "negative": 3, "control": 2, "baseline": 6, "candidate": 6, "verified_findings": 3}
+	case BenchmarkVerdictRegressed:
+		flat["baseline_vulnerability_recall"], flat["baseline_evidence_recall"], flat["baseline_precision"], flat["baseline_acceptance_rate"], flat["baseline_false_positive_rate"] = 0.9, 0.9, 0.95, 1.0, 0.0
+		flat["vulnerability_recall"], flat["evidence_recall"], flat["precision"], flat["acceptance_rate"], flat["false_positive_rate"] = 0.5, 0.5, 0.9, 0.5, 0.2
+		flat["failures"] = map[string]any{"baseline": 0, "candidate": 3}
+		flat["samples"] = map[string]any{"cases": 6, "positive": 3, "negative": 3, "control": 2, "baseline": 6, "candidate": 6, "verified_findings": 1}
+	case BenchmarkVerdictEquivalent:
+		flat["baseline_vulnerability_recall"], flat["baseline_evidence_recall"], flat["baseline_precision"], flat["baseline_acceptance_rate"], flat["baseline_false_positive_rate"] = 0.6, 0.6, 0.9, 1.0, 0.0
+		flat["vulnerability_recall"], flat["evidence_recall"], flat["precision"], flat["acceptance_rate"], flat["false_positive_rate"] = 0.6, 0.6, 0.9, 1.0, 0.0
+	case BenchmarkVerdictInconclusive:
+		flat["baseline_vulnerability_recall"], flat["baseline_evidence_recall"], flat["baseline_precision"], flat["baseline_acceptance_rate"], flat["baseline_false_positive_rate"] = 1, 1, 1, 1, 0
+		flat["vulnerability_recall"], flat["evidence_recall"], flat["precision"], flat["acceptance_rate"], flat["false_positive_rate"] = 1, 1, 1, 1, 0
+		flat["samples"] = map[string]any{"cases": 2, "positive": 1, "negative": 1, "control": 0, "baseline": 2, "candidate": 2, "verified_findings": 1}
+	case BenchmarkVerdictBlocked:
+		flat["baseline_vulnerability_recall"], flat["baseline_evidence_recall"], flat["baseline_precision"], flat["baseline_acceptance_rate"], flat["baseline_false_positive_rate"] = 0.5, 0.5, 0.9, 0.833333, 0.1
+		flat["vulnerability_recall"], flat["evidence_recall"], flat["precision"], flat["acceptance_rate"], flat["false_positive_rate"] = 0.8, 0.8, 0.95, 1.0, 0.0
+		flat["failures"] = map[string]any{"baseline": 1, "candidate": 0}
+	default:
+		t.Fatalf("no metrics fixture for verdict %q", verdict)
+	}
+	raw, err := json.Marshal(flat)
+	if err != nil {
+		t.Fatal(err)
+	}
+	norm, err := bench.ValidateBenchmarkMetrics(verdict, raw, nil)
+	if err != nil {
+		t.Fatalf("metrics fixture for %s is invalid: %v", verdict, err)
+	}
+	out, err := json.Marshal(norm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
+}
+
 func rsiRecordTestEvaluation(t *testing.T, d *DB, candidateID int64, verdict string) ShadowEvaluation {
 	t.Helper()
 	ctx := context.Background()
 	ev, err := d.CreateShadowEvaluation(ctx, ShadowEvaluationInput{
-		CandidateID: candidateID, Evaluator: "fixture-runner/1",
+		CandidateID: candidateID, Evaluator: ShadowEvaluatorBenchReportImport,
 		SuiteKey: "rsi-fixture-suite", SuiteVersion: "2026-12-16.1", FixtureVersion: "fixture-2026-12-16.1",
 		BaselineVersion: "builtin", CreatedBy: "operator",
 	})
 	if err != nil {
 		t.Fatalf("create shadow evaluation: %v", err)
 	}
-	metrics, _ := json.Marshal(map[string]any{
-		"baseline":    map[string]any{"acceptance_rate": 0.6, "vulnerability_recall": 0.4},
-		"candidate":   map[string]any{"acceptance_rate": 0.8, "vulnerability_recall": 0.7},
-		"delta":       map[string]any{"acceptance_rate": 0.2, "vulnerability_recall": 0.3},
-		"samples":     map[string]any{"cases": 6, "positive": 3, "negative": 1, "control": 2, "baseline": 6, "candidate": 6},
-		"failures":    map[string]any{"baseline": 2, "candidate": 1},
-		"regressions": []any{},
-	})
+	metrics := rsiValidBenchmarkMetricsJSON(t, verdict)
 	done, err := d.CompleteShadowEvaluation(ctx, ev.ID, ShadowEvalCompleted, verdict, metrics,
-		json.RawMessage(`{"evaluator_version":"fixture-runner/1","environment":{"provider":"fixture-fake","model":"fixture-model-1"}}`), "", "operator")
+		json.RawMessage(`{"evaluator_version":"bench-report-import/1"}`), "", "operator")
 	if err != nil {
 		t.Fatalf("complete shadow evaluation: %v", err)
 	}
@@ -90,12 +139,12 @@ func rsiRecordTestBenchmarkRun(t *testing.T, d *DB, candidateID int64, runKey st
 		CandidateID:     &candidateID,
 		SubjectVersion:  "candidate-" + runKey,
 		SubjectSHA256:   digest,
-		Evaluator:       "fixture-runner/1",
+		Evaluator:       ShadowEvaluatorBenchReportImport,
 		SuiteKey:        "rsi-fixture-suite",
 		SuiteVersion:    "2026-12-16.1",
 		FixtureVersion:  "fixture-2026-12-16.1",
 		BaselineVersion: "builtin",
-		Metrics:         json.RawMessage(`{"vulnerability_recall":0.75,"evidence_recall":0.7,"precision":0.9,"acceptance_rate":0.8,"false_positive_rate":0.1,"samples":{"cases":6,"positive":3,"negative":1,"control":2},"failures":1,"regressions":[]}`),
+		Metrics:         rsiValidBenchmarkMetricsJSON(t, BenchmarkVerdictImproved),
 		ResultSummary:   "synthetic fixture run: candidate improves evidence recall",
 		Verdict:         BenchmarkVerdictImproved,
 		Status:          BenchmarkStatusCompleted,

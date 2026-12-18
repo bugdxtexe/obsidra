@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"obsidra/db"
@@ -55,6 +56,10 @@ func (s *Server) maybeAutoRollback(ctx context.Context, target string, ev db.Sha
 	}
 	pg := s.rsiDB()
 	if ev.Status != db.ShadowEvalCompleted {
+		return
+	}
+	if !db.ShadowEvaluationRegisteredEvidence(ev) {
+		log.Printf("[rsi] auto-rollback skipped: evaluation #%d uses evaluator %q, which is not registered candidate-bound strategy evidence; synthetic fixture runs cannot roll back an active version", ev.ID, strings.TrimSpace(ev.Evaluator))
 		return
 	}
 	tgt, err := pg.GetStrategyTarget(ctx, target)
@@ -129,7 +134,8 @@ func (s *Server) maybeAutoRollback(ctx context.Context, target string, ev db.Sha
 		}
 	}
 	for _, r := range m.Regressions {
-		if sev := r.Severity; sev == "blocking" || sev == "regression" || sev == "critical" || sev == "error" {
+		sev := strings.ToLower(strings.TrimSpace(r.Severity))
+		if sev == "blocking" || sev == "regression" || sev == "critical" || sev == "error" {
 			breach = true
 		}
 	}

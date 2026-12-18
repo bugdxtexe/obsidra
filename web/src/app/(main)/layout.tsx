@@ -6,7 +6,6 @@ import * as React from "react";
 import { AppSidebar } from "@/app/(main)/_components/sidebar/app-sidebar";
 import { SpaceBackground } from "@/components/fx/space-background";
 import { SidebarInset, SidebarProvider } from "@/components/ui/sidebar";
-import { primeSseTicket } from "@/lib/api";
 import { auth } from "@/lib/auth";
 import { getClientCookie } from "@/lib/cookie.client";
 import {
@@ -50,7 +49,6 @@ export default function Layout({ children }: Readonly<{ children: ReactNode }>) 
     let cancelled = false;
     const ready = () => {
       if (cancelled) return;
-      primeSseTicket();
       setPrefs({
         defaultOpen: getClientCookie("sidebar_state") !== "false",
         variant: readPref<SidebarVariant>(

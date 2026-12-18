@@ -2520,7 +2520,11 @@ CREATE TABLE IF NOT EXISTS rsi_lessons (
     status      TEXT NOT NULL DEFAULT 'candidate'
                 CHECK (status IN ('candidate','adopted','retired')),
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
-    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- Feedback baseline is separate from updated_at: extraction upserts and
+    -- retirement advance updated_at for recency, but only an operator restore
+    -- resets which outcomes count toward auto-retirement and effectiveness.
+    feedback_baseline_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS idx_rsi_lessons_scope ON rsi_lessons(company_id, category_id, status);
 CREATE INDEX IF NOT EXISTS idx_rsi_lessons_kind  ON rsi_lessons(kind, updated_at DESC);
@@ -3704,7 +3708,7 @@ CREATE TABLE IF NOT EXISTS rsi_blindspots (
     task_id         BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
     exploration_id  BIGINT REFERENCES explorations(id) ON DELETE SET NULL,
     company_id      BIGINT REFERENCES companies(id) ON DELETE SET NULL,
-    source          TEXT NOT NULL CHECK (source IN ('dreamer','reviewer','planner','conflict','edge','operator')),
+    source          TEXT NOT NULL CHECK (source IN ('dreamer','reviewer','planner','worker','conflict','edge','operator')),
     category        TEXT NOT NULL CHECK (category IN ('gap','unknown','contradiction','missing_evidence','other')),
     summary         TEXT NOT NULL,
     detail          TEXT NOT NULL DEFAULT '',
@@ -3719,6 +3723,11 @@ CREATE TABLE IF NOT EXISTS rsi_blindspots (
     created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+-- v73 (F-L13): workers report blindspots with truthful provenance; the original
+-- CHECK had no worker bucket so record_blindspot rewrote worker -> planner.
+-- Re-create the constraint idempotently on existing v72 databases so they gain it.
+ALTER TABLE rsi_blindspots DROP CONSTRAINT IF EXISTS rsi_blindspots_source_check;
+ALTER TABLE rsi_blindspots ADD CONSTRAINT rsi_blindspots_source_check CHECK (source IN ('dreamer','reviewer','planner','worker','conflict','edge','operator'));
 CREATE INDEX IF NOT EXISTS idx_rsi_blindspots_status ON rsi_blindspots(status, last_seen_at DESC);
 CREATE INDEX IF NOT EXISTS idx_rsi_blindspots_task ON rsi_blindspots(task_id);
 DROP TRIGGER IF EXISTS trg_rsi_blindspots_upd ON rsi_blindspots;
@@ -3891,6 +3900,13 @@ CREATE TRIGGER trg_rsi_lesson_usage_upd BEFORE UPDATE ON rsi_lesson_usage
 
 ALTER TABLE rsi_lessons ADD COLUMN IF NOT EXISTS retired_reason TEXT NOT NULL DEFAULT '';
 ALTER TABLE rsi_lessons ADD COLUMN IF NOT EXISTS retired_by TEXT NOT NULL DEFAULT '';
+-- F-L01/F-L08: existing rows keep their previous baseline (updated_at). The
+-- nullable add + backfill + SET NOT NULL also handles databases upgraded from
+-- schema 70 and fresh installs (where CREATE TABLE already has the column).
+ALTER TABLE rsi_lessons ADD COLUMN IF NOT EXISTS feedback_baseline_at TIMESTAMPTZ;
+UPDATE rsi_lessons SET feedback_baseline_at=updated_at WHERE feedback_baseline_at IS NULL;
+ALTER TABLE rsi_lessons ALTER COLUMN feedback_baseline_at SET DEFAULT now();
+ALTER TABLE rsi_lessons ALTER COLUMN feedback_baseline_at SET NOT NULL;
 
 CREATE TABLE IF NOT EXISTS skill_routing_decisions (
     id                  BIGSERIAL PRIMARY KEY,
@@ -3964,7 +3980,7 @@ CREATE INDEX IF NOT EXISTS idx_finding_critic_reviews_finding ON finding_critic_
 CREATE INDEX IF NOT EXISTS idx_finding_critic_reviews_task ON finding_critic_reviews(task_id, created_at DESC);
 DROP INDEX IF EXISTS uq_finding_critic_reviews_trigger;
 CREATE UNIQUE INDEX uq_finding_critic_reviews_trigger
-    ON finding_critic_reviews(finding_id, trigger, evidence_version)
+    ON finding_critic_reviews(finding_id, trigger, evidence_version, mode)
     WHERE verdict <> 'blocked' AND trigger <> 'operator';
 
 -- =====================================================================
@@ -4040,6 +4056,23 @@ CREATE INDEX IF NOT EXISTS idx_rsi_alert_events_status ON rsi_alert_events(statu
 DROP TRIGGER IF EXISTS trg_rsi_alert_events_upd ON rsi_alert_events;
 CREATE TRIGGER trg_rsi_alert_events_upd BEFORE UPDATE ON rsi_alert_events FOR EACH ROW EXECUTE FUNCTION set_updated_at();
 
+-- Per-channel RSI alert delivery state (schema v70). A notification channel
+-- that already accepted an event is never sent the same event again when the
+-- multi-channel fan-out retries the still-failed channels. The row is durable
+-- so a process restart or operator retry preserves which channels succeeded.
+-- Refiring an existing event resets these rows as a fresh delivery cycle.
+CREATE TABLE IF NOT EXISTS rsi_alert_event_deliveries (
+    event_id     BIGINT NOT NULL REFERENCES rsi_alert_events(id) ON DELETE CASCADE,
+    channel_id   BIGINT NOT NULL REFERENCES notification_channels(id) ON DELETE CASCADE,
+    status       TEXT NOT NULL CHECK (status IN ('sent','failed','skipped')),
+    attempts     INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+    last_error   TEXT NOT NULL DEFAULT '',
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (event_id, channel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_alert_event_deliveries_channel
+    ON rsi_alert_event_deliveries(channel_id);
+
 CREATE TABLE IF NOT EXISTS rsi_metric_definitions (
     metric_key   TEXT PRIMARY KEY CHECK (metric_key <> ''),
     display_name TEXT NOT NULL CHECK (display_name <> ''),
@@ -4051,3 +4084,32 @@ CREATE TABLE IF NOT EXISTS rsi_metric_definitions (
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- =====================================================================
+-- Lesson outcome precedence (schema v72; F-L02/OPS-04).
+--
+-- A task may own several findings. rsi_task_finding_outcomes holds the latest
+-- authoritative outcome recorded for each finding of a task, so a correction
+-- to one finding replaces only that finding's state. The task-level
+-- rsi_lesson_usage row is then recomputed from every finding: any final
+-- adverse disposition dominates improved, provisional adverse outcomes
+-- (inconclusive retest / critic downgrade pending review) are recorded but
+-- never counted toward retirement or ranking, and pending triage states are
+-- neutral rather than failures. A finding disposition always supersedes the
+-- coarse task_terminal fallback.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS rsi_task_finding_outcomes (
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    finding_id  BIGINT NOT NULL REFERENCES findings(id) ON DELETE CASCADE,
+    outcome     TEXT NOT NULL CHECK (outcome IN ('improved','neutral','adverse','unknown')),
+    provisional BOOLEAN NOT NULL DEFAULT false,
+    ref_kind    TEXT NOT NULL CHECK (ref_kind <> ''),
+    ref_id      BIGINT,
+    actor       TEXT NOT NULL DEFAULT '',
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (task_id, finding_id)
+);
+CREATE INDEX IF NOT EXISTS idx_rsi_task_finding_outcomes_finding
+    ON rsi_task_finding_outcomes(finding_id);
+
+ALTER TABLE rsi_lesson_usage ADD COLUMN IF NOT EXISTS outcome_provisional BOOLEAN NOT NULL DEFAULT false;

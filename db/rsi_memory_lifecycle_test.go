@@ -2,7 +2,10 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -185,6 +188,228 @@ func TestLegislationDismissExpiryAndRollback(t *testing.T) {
 	auditRows, _, err := d.ListRSIAudit(ctx, RSIAuditFilter{ObjectKind: "legislation_proposal"})
 	if err != nil || len(auditRows) < 5 {
 		t.Fatalf("legislation audit rows = %d err=%v", len(auditRows), err)
+	}
+}
+
+// A proposal that becomes due after the lazy expiry sweep inspected the table
+// (its expiry is committed while apply waits on the proposal row lock) must
+// still be rejected: apply locks and rechecks pending/expiry inside its own
+// transaction before inserting any KB entry.
+func TestLegislationApplyRechecksExpiryUnderLock(t *testing.T) {
+	d := openScratchDB(t, "_rsi_leg_apply_lock_it")
+	ctx := context.Background()
+	title := fmt.Sprintf("expires under lock %d", time.Now().UnixNano())
+	id, inserted, err := d.InsertLegislationProposal(ctx, LegislationProposal{
+		Title: title, Description: "expiry race draft", Detail: "must not become active kb",
+		Commands: []string{"echo ok"}, Tags: []string{"idor"},
+	})
+	if err != nil || !inserted {
+		t.Fatalf("insert proposal: id=%d inserted=%v err=%v", id, inserted, err)
+	}
+
+	// Hold the row lock and make the proposal due in an uncommitted tx. The
+	// lazy sweep (and an apply that does not recheck expiry under the lock)
+	// sees the old committed state, where expires_at is still NULL.
+	tx, err := d.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.ExecContext(ctx, `UPDATE legislation_proposals SET expires_at = clock_timestamp() - interval '1 minute' WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+
+	type applyResult struct {
+		p   LegislationProposal
+		err error
+	}
+	done := make(chan applyResult, 1)
+	go func() {
+		p, aerr := d.ApplyLegislationProposal(ctx, id, "operator", nil)
+		done <- applyResult{p, aerr}
+	}()
+
+	// Wait until apply is queued behind the proposal row lock.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		var waiting int
+		if err := d.QueryRowContext(ctx, `SELECT count(*) FROM pg_locks WHERE NOT granted`).Scan(&waiting); err != nil {
+			_ = tx.Rollback()
+			t.Fatalf("inspect pg_locks: %v", err)
+		}
+		if waiting > 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			_ = tx.Rollback()
+			res := <-done
+			t.Fatalf("apply did not block on proposal row lock: result=%+v err=%v", res.p, res.err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit expiry tx: %v", err)
+	}
+	res := <-done
+	if res.err == nil {
+		t.Fatalf("apply accepted a proposal that expired under the row lock: %+v", res.p)
+	}
+	if !errors.Is(res.err, ErrLegislationLifecycle) {
+		t.Fatalf("expired apply error = %v, want ErrLegislationLifecycle", res.err)
+	}
+	if !strings.Contains(res.err.Error(), "expired") {
+		t.Fatalf("expired apply error = %v, want expired reason", res.err)
+	}
+	var kbCount int
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM kb_entries WHERE title=$1`, title).Scan(&kbCount); err != nil {
+		t.Fatal(err)
+	}
+	if kbCount != 0 {
+		t.Fatalf("expired proposal created %d orphan KB entry/entries", kbCount)
+	}
+	got, err := d.GetLegislationProposal(ctx, id)
+	if err != nil || got == nil {
+		t.Fatalf("get proposal after expired apply: %+v err=%v", got, err)
+	}
+	if got.Status != legislationStatusExpired || got.AppliedKBID != 0 {
+		t.Fatalf("proposal after expired apply = %+v, want expired with applied_kb_id 0", got)
+	}
+	audits, _, err := d.ListRSIAudit(ctx, RSIAuditFilter{Action: "legislation.apply", ObjectID: fmt.Sprint(id)})
+	if err != nil || len(audits) != 0 {
+		t.Fatalf("expired proposal wrote legislation.apply audit: %+v err=%v", audits, err)
+	}
+}
+
+func TestLegislationApplyOptionsAttributionAndAudit(t *testing.T) {
+	d := openScratchDB(t, "_rsi_leg_apply_opts_it")
+	ctx := context.Background()
+	title := fmt.Sprintf("atomic apply attribution %d", time.Now().UnixNano())
+	id, inserted, err := d.InsertLegislationProposal(ctx, LegislationProposal{
+		Title: title, Description: "atomic apply description", Detail: "atomic apply detail",
+		Commands: []string{"echo atomic"}, Tags: []string{"legislation", "idor"},
+	})
+	if err != nil || !inserted {
+		t.Fatalf("insert proposal: id=%d inserted=%v err=%v", id, inserted, err)
+	}
+	applied, err := d.ApplyLegislationProposal(ctx, id, "work#42", nil, LegislationApplyOptions{TaskID: 4242, Source: "legislation:kb"})
+	if err != nil {
+		t.Fatalf("atomic apply: %v", err)
+	}
+	if applied.Status != legislationStatusApplied || applied.AppliedKBID == 0 || applied.AppliedBy != "work#42" || applied.AppliedAt == nil {
+		t.Fatalf("applied proposal = %+v, want applied with kb id/actor/timestamp", applied)
+	}
+	kb, err := d.GetKBEntry(ctx, applied.AppliedKBID)
+	if err != nil || kb == nil {
+		t.Fatalf("get applied kb: %+v err=%v", kb, err)
+	}
+	if kb.Title != title || kb.Description != "atomic apply description" || kb.Detail != "atomic apply detail" ||
+		kb.Source != "legislation:kb" || kb.TaskID != 4242 || kb.Status != "active" {
+		t.Fatalf("kb attribution = %+v, want source=legislation:kb task_id=4242 active", kb)
+	}
+	if len(kb.Commands) != 1 || kb.Commands[0] != "echo atomic" || len(kb.Tags) != 2 || kb.Tags[0] != "legislation" || kb.Tags[1] != "idor" {
+		t.Fatalf("kb payload = commands=%v tags=%v", kb.Commands, kb.Tags)
+	}
+	audits, _, err := d.ListRSIAudit(ctx, RSIAuditFilter{Action: "legislation.apply", ObjectKind: "legislation_proposal", ObjectID: fmt.Sprint(id)})
+	if err != nil || len(audits) != 1 {
+		t.Fatalf("legislation.apply audits = %+v err=%v", audits, err)
+	}
+	if audits[0].Actor != "work#42" {
+		t.Fatalf("legislation.apply audit actor = %q, want work#42", audits[0].Actor)
+	}
+	var after map[string]any
+	if err := json.Unmarshal(audits[0].After, &after); err != nil {
+		t.Fatalf("decode apply audit after: %v (%s)", err, audits[0].After)
+	}
+	if after["status"] != legislationStatusApplied || after["applied_kb_id"] != float64(applied.AppliedKBID) ||
+		after["task_id"] != float64(4242) || after["source"] != "legislation:kb" {
+		t.Fatalf("legislation.apply audit after = %v, want status/applied_kb_id/task_id/source", after)
+	}
+	// Rollback reaches the KB entry through the stamped applied_kb_id.
+	rolled, err := d.RollbackLegislationProposal(ctx, id, "operator", "atomic apply rollback check")
+	if err != nil || rolled.Status != legislationStatusRolledBack {
+		t.Fatalf("rollback applied proposal = %+v err=%v", rolled, err)
+	}
+	kb, _ = d.GetKBEntry(ctx, applied.AppliedKBID)
+	if kb == nil || kb.Status != "retired" {
+		t.Fatalf("rolled-back kb = %+v, want retired", kb)
+	}
+}
+
+func TestLegislationApplyRefusesDismissedAndExpiredLeavesNoKB(t *testing.T) {
+	d := openScratchDB(t, "_rsi_leg_apply_refuse_it")
+	ctx := context.Background()
+	mk := func(label string) (int64, string) {
+		title := fmt.Sprintf("%s %d", label, time.Now().UnixNano())
+		id, inserted, err := d.InsertLegislationProposal(ctx, LegislationProposal{
+			Title: title, Description: label + " description", Detail: label + " detail",
+			Commands: []string{"echo no"}, Tags: []string{"idor"},
+		})
+		if err != nil || !inserted {
+			t.Fatalf("insert %q: id=%d inserted=%v err=%v", label, id, inserted, err)
+		}
+		return id, title
+	}
+	kbCount := func(title string) int {
+		t.Helper()
+		var n int
+		if err := d.QueryRowContext(ctx, `SELECT count(*) FROM kb_entries WHERE title=$1`, title).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	applyAudits := func(id int64) []RSIAuditRow {
+		t.Helper()
+		rows, _, err := d.ListRSIAudit(ctx, RSIAuditFilter{Action: "legislation.apply", ObjectID: fmt.Sprint(id)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rows
+	}
+
+	// Dismissed proposal (the state a concurrent lookup-then-apply loses to).
+	dismissID, dismissTitle := mk("Dismissed Before Apply")
+	if _, err := d.DismissLegislationProposal(ctx, dismissID, "operator", "duplicate draft"); err != nil {
+		t.Fatal(err)
+	}
+	applied, err := d.ApplyLegislationProposal(ctx, dismissID, "worker#1", nil, LegislationApplyOptions{TaskID: 7, Source: "legislation:kb"})
+	if err == nil || !errors.Is(err, ErrLegislationLifecycle) || !strings.Contains(err.Error(), "dismissed") {
+		t.Fatalf("apply dismissed = %+v err=%v, want ErrLegislationLifecycle dismissed", applied, err)
+	}
+	if n := kbCount(dismissTitle); n != 0 {
+		t.Fatalf("dismissed proposal created %d KB entry/entries", n)
+	}
+	if got, _ := d.GetLegislationProposal(ctx, dismissID); got == nil || got.Status != legislationStatusDismissed || got.AppliedKBID != 0 {
+		t.Fatalf("dismissed proposal after apply = %+v, want dismissed with no applied_kb_id", got)
+	}
+	if audits := applyAudits(dismissID); len(audits) != 0 {
+		t.Fatalf("dismissed proposal wrote apply audit: %+v", audits)
+	}
+
+	// Pending proposal whose expires_at has already passed but which the lazy
+	// sweep has not yet transitioned.
+	expiredID, expiredTitle := mk("Expired Before Apply")
+	if _, err := d.ExecContext(ctx, `UPDATE legislation_proposals SET expires_at = now() - interval '1 minute' WHERE id=$1`, expiredID); err != nil {
+		t.Fatal(err)
+	}
+	applied, err = d.ApplyLegislationProposal(ctx, expiredID, "worker#1", nil, LegislationApplyOptions{TaskID: 7, Source: "legislation:kb"})
+	if err == nil || !errors.Is(err, ErrLegislationLifecycle) || !strings.Contains(err.Error(), "expired") {
+		t.Fatalf("apply expired = %+v err=%v, want ErrLegislationLifecycle expired", applied, err)
+	}
+	if n := kbCount(expiredTitle); n != 0 {
+		t.Fatalf("expired proposal created %d KB entry/entries", n)
+	}
+	if got, _ := d.GetLegislationProposal(ctx, expiredID); got == nil || got.Status != legislationStatusExpired || got.AppliedKBID != 0 {
+		t.Fatalf("expired proposal after apply = %+v, want expired with no applied_kb_id", got)
+	}
+	if audits := applyAudits(expiredID); len(audits) != 0 {
+		t.Fatalf("expired proposal wrote apply audit: %+v", audits)
+	}
+	expireAudits, _, err := d.ListRSIAudit(ctx, RSIAuditFilter{Action: "legislation.expire", ObjectID: fmt.Sprint(expiredID)})
+	if err != nil || len(expireAudits) != 1 {
+		t.Fatalf("expired-in-apply audits = %+v err=%v, want one legislation.expire audit", expireAudits, err)
+	}
+	if _, err := d.ApplyLegislationProposal(ctx, 999999999, "worker#1", nil); err == nil || !strings.Contains(err.Error(), "not found") {
+		t.Fatalf("missing apply err = %v, want not found", err)
 	}
 }
 

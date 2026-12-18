@@ -41,6 +41,14 @@ func newReconArchiveServerFixture(t *testing.T, label string) reconArchiveServer
 		t.Fatal(err)
 	}
 	taskID := mustTaskID(t, task.ID)
+	// Pause before New starts restoreTaskRuntimes. Otherwise that startup path
+	// can still launch goal seeding for this brand-new task after the fixture
+	// replaces s.ctx with the live test context; those exploration_nodes/edges/
+	// activity writes would race the snapshot and correctly trip PLAT-03's new
+	// stale-snapshot conflict. Archive is only legal for a quiescent task.
+	if err := m.pg.SetPaused(taskID, true); err != nil {
+		t.Fatal(err)
+	}
 	host := fmt.Sprintf("archive-%s-%d.example.test", label, taskID)
 	assetID, err := m.Assets().UpsertRootDomain(pgdb.UpsertRootDomainReq{Domain: host, TaskID: taskID})
 	if err != nil {
@@ -74,9 +82,6 @@ func newReconArchiveServerFixture(t *testing.T, label string) reconArchiveServer
 	// The background workers are stopped, but the direct archive call still needs
 	// a live context for evidence and stage operations.
 	s.ctx = t.Context()
-	if err := m.pg.SetPaused(taskID, true); err != nil {
-		t.Fatal(err)
-	}
 	archive, err := m.pg.QueueTaskArchive(taskID)
 	if err != nil {
 		t.Fatal(err)

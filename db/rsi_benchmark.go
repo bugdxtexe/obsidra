@@ -10,8 +10,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"obsidra/bench"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -61,7 +63,8 @@ var (
 	// ErrBenchmarkRunReferenced marks an attempt to withdraw/mutate a run that
 	// backs shadow/promoted/rolled-back evidence.
 	ErrBenchmarkRunReferenced = errors.New("benchmark run is referenced by candidate evidence")
-	// ErrBenchmarkRunImmutable marks content mutation or repeat withdrawal.
+	// ErrBenchmarkRunImmutable marks content mutation, repeat withdrawal, or a
+	// shadow-candidate reference to an already withdrawn run.
 	ErrBenchmarkRunImmutable = errors.New("benchmark run is immutable")
 )
 
@@ -275,6 +278,74 @@ func getBenchmarkRunForShareQ(ctx context.Context, q rsiQueryer, runKey string) 
 	return run, err
 }
 
+// shadowCandidateBenchmarkRunKeys extracts valid, deduplicated run_key values
+// referenced by raw, sorted for deterministic locking. It mirrors the
+// string/object run_key matching used by benchmarkRefsReferencedQ and the
+// benchmark immutability trigger.
+func shadowCandidateBenchmarkRunKeys(raw json.RawMessage) []string {
+	var arr []json.RawMessage
+	if err := json.Unmarshal(raw, &arr); err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(arr))
+	keys := make([]string, 0, len(arr))
+	for _, el := range arr {
+		el = bytes.TrimSpace(el)
+		if len(el) == 0 {
+			continue
+		}
+		var key string
+		switch el[0] {
+		case '"':
+			if json.Unmarshal(el, &key) != nil {
+				continue
+			}
+		case '{':
+			var obj struct {
+				RunKey string `json:"run_key"`
+			}
+			if json.Unmarshal(el, &obj) != nil {
+				continue
+			}
+			key = obj.RunKey
+		default:
+			continue
+		}
+		key = strings.TrimSpace(key)
+		if !ValidBenchmarkRunKey(key) {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// lockShadowCandidateBenchmarkRefsQ locks existing runs referenced by a shadow
+// candidate's pending benchmark_refs FOR SHARE in deterministic order. Holding
+// these locks until commit serializes the reference save with
+// WithdrawBenchmarkRun (which locks the run FOR UPDATE), so a shadow candidate
+// cannot save a reference to a run that is withdrawn concurrently.
+func lockShadowCandidateBenchmarkRefsQ(ctx context.Context, q rsiQueryer, raw json.RawMessage) error {
+	for _, runKey := range shadowCandidateBenchmarkRunKeys(raw) {
+		run, err := getBenchmarkRunForShareQ(ctx, q, runKey)
+		if errors.Is(err, ErrBenchmarkRunNotFound) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if run.WithdrawnAt != nil {
+			return fmt.Errorf("%w: run %q is withdrawn and cannot be referenced by a shadow candidate", ErrBenchmarkRunImmutable, runKey)
+		}
+	}
+	return nil
+}
+
 func getStrategyCandidateQ(ctx context.Context, q rsiQueryer, id int64) (StrategyCandidate, error) {
 	row := q.QueryRowContext(ctx, `SELECT id,title,target,hypothesis,patch,status,benchmark_refs,benchmark_notes,created_by,decided_by,decision_note,created_at,updated_at
 FROM rsi_strategy_candidates WHERE id=$1`, id)
@@ -380,7 +451,19 @@ func validateBenchmarkRunInputQ(ctx context.Context, q rsiQueryer, in *Benchmark
 	if in.Status == BenchmarkStatusCompleted && len(metricObj) == 0 {
 		return fmt.Errorf("completed benchmark runs require non-empty metrics")
 	}
-	in.Metrics = json.RawMessage(metrics)
+	if in.Status == BenchmarkStatusCompleted {
+		normalized, verr := bench.ValidateBenchmarkMetrics(in.Verdict, metrics, nil)
+		if verr != nil {
+			return fmt.Errorf("metrics: %v", verr)
+		}
+		rawNormalized, merr := json.Marshal(normalized)
+		if merr != nil {
+			return fmt.Errorf("metrics could not be normalized: %v", merr)
+		}
+		in.Metrics = json.RawMessage(rawNormalized)
+	} else {
+		in.Metrics = json.RawMessage(metrics)
+	}
 
 	if !validSHA256Hex(in.ArtifactSHA256) {
 		return fmt.Errorf("artifact_sha256 must be a 64-character lowercase hex digest")
@@ -913,6 +996,22 @@ func verifyCandidateBenchmarkRefsQ(ctx context.Context, q rsiQueryer, c Strategy
 		}
 		if expect.evaluator != "" && run.Evaluator != expect.evaluator {
 			fail("mismatch", fmt.Sprintf("mismatch: benchmark evaluator %q does not match candidate expectation %q", run.Evaluator, expect.evaluator))
+			continue
+		}
+		// R-09: verified benchmark evidence must come from a registered
+		// candidate-bound evaluator and carry metrics whose verdict and counts
+		// validate against the shared canonical contract. Identity strings and
+		// hashes alone are not metric truth.
+		if _, verr := bench.ValidateBenchmarkMetrics(run.Verdict, run.Metrics, nil); verr != nil {
+			fail("invalid_metrics", fmt.Sprintf("metrics failed validation: %v", verr))
+			continue
+		}
+		if !ShadowEvaluationRegisteredEvidence(ShadowEvaluation{Evaluator: run.Evaluator}) {
+			evaluator := strings.TrimSpace(run.Evaluator)
+			if evaluator == "" {
+				evaluator = "(missing evaluator)"
+			}
+			fail("unregistered_evaluator", fmt.Sprintf("evaluator %q is not registered candidate-bound strategy evidence", evaluator))
 			continue
 		}
 		metricsDigest, err := CanonicalJSONDigest(run.Metrics)

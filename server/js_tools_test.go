@@ -424,14 +424,13 @@ element.innerHTML = config.routes;
 		t.Fatalf("task asset provenance = (%q, %q, %+v), want the current intent", source, summary, provenanceNode)
 	}
 
-	// --- Run 2: repeated traffic run is idempotent.
+	// --- Run 2: repeated traffic run resumes after the shared (ts,id) export
+	// cursor, so the already-examined bundle is not re-exported or re-analyzed.
+	// The pipeline remains idempotent: identities, observation counts and
+	// lineage anchors are unchanged.
 	second, _ := callJSPipeline(t, tool, ctx, `{"source":"traffic"}`)
-	if second.Exported != 1 || second.Analyzed != 1 || second.Failed != 0 || len(second.Files) != 1 {
-		t.Fatalf("second run summary = %+v", second)
-	}
-	if second.Files[0].ID != file.ID || second.Files[0].RecordID != file.RecordID || len(second.Files[0].Promoted) != 1 ||
-		second.Files[0].Promoted[0] != assetID {
-		t.Fatalf("second run created new identities: %+v", second.Files[0])
+	if second.Exported != 0 || second.Analyzed != 0 || second.Failed != 0 || len(second.Files) != 0 {
+		t.Fatalf("second traffic run summary = %+v, want the cursor to resume with nothing left to export (exported=0 analyzed=0 files=0)", second)
 	}
 	if got := len(fixture.jsFileRows(t)); got != 1 {
 		t.Fatalf("repeated run left %d js_files rows, want 1", got)

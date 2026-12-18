@@ -2,6 +2,8 @@ package db
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -9,7 +11,10 @@ import (
 func TestEvaluateAlertRulesFromDurableSourcesAndPause(t *testing.T) {
 	d := openScratchDB(t, "_rsi_alert_eval_it")
 	ctx := context.Background()
-	now := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	// One consistent clock for fixture sources and evaluation: derive every
+	// timestamp from the same current-time anchor so the test does not depend on
+	// the wall-clock time of day relative to the 60-minute evaluation lookback.
+	now := time.Now().UTC()
 	rule := func(name, kind string) int64 {
 		r, err := d.CreateRSIAlertRule(ctx, RSIAlertRuleInput{Name: name, Kind: kind, Severity: "warning", CooldownSeconds: 60, Enabled: true}, "operator")
 		if err != nil {
@@ -80,9 +85,9 @@ VALUES($1,'tool-guidance:alert','rsi-fixture-suite','1.0','fx-1.0','test','compl
 	if _, err := d.ExecContext(ctx, `UPDATE tasks SET status='failed' WHERE id=$1`, fTask.ID); err != nil {
 		t.Fatal(err)
 	}
-	// Run within the window relative to sources (use real now for created_at rows;
-	// audit rows use DB now()). Evaluate at time.Now().
-	evalAt := time.Now().UTC().Add(2 * time.Second)
+	// Evaluate shortly after the same clock anchor. Task/audit rows stamped by
+	// the database use the real current time, which is within the same window.
+	evalAt := now.Add(2 * time.Second)
 	fired, err := d.EvaluateAlertRules(ctx, evalAt, "scheduler")
 	if err != nil {
 		t.Fatalf("evaluate alerts: %v", err)
@@ -153,5 +158,132 @@ VALUES($1,'tool-guidance:alert','rsi-fixture-suite','1.0','fx-1.0','test','compl
 	firedAfter, err := d.EvaluateAlertRules(ctx, evalAt.Add(5*time.Minute), "scheduler")
 	if err != nil || len(firedAfter) != 1 || firedAfter[0].RuleID != schedRule {
 		t.Fatalf("evaluation after resume fired = %+v err=%v", firedAfter, err)
+	}
+}
+
+// A task_failed alert must be about when the task failed, not when it was
+// created: a long-running task that fails now must fire even if created hours
+// ago. The source watermark must also follow completion order, not task-id
+// order, so an older task failing after a newer one is not skipped.
+func TestTaskFailedAlertsUseCompletionTime(t *testing.T) {
+	d := openScratchDB(t, "_rsi_task_failed_window_it")
+	ctx := context.Background()
+	rule, err := d.CreateRSIAlertRule(ctx, RSIAlertRuleInput{
+		Name: "task failed completion window", Kind: "task_failed", Severity: "warning", CooldownSeconds: 0, Enabled: true,
+	}, "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteRSIAlertRule(context.Background(), rule.ID, "cleanup") })
+	now := time.Now().UTC()
+	longTask, err := d.CreateTask("long-running task that fails now", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Created two hours ago, failed now; the alert window is 60 minutes.
+	if _, err := d.ExecContext(ctx, `UPDATE tasks SET created_at=$2, status='failed', completed_at=$3, updated_at=$3 WHERE id=$1`,
+		longTask.ID, now.Add(-2*time.Hour), now); err != nil {
+		t.Fatal(err)
+	}
+	fired, err := d.EvaluateAlertRules(ctx, now.Add(2*time.Second), "review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, ev := range fired {
+		if ev.RuleID == rule.ID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("task_failed did not fire for a task whose completion/failure time is now; fired=%+v", fired)
+	}
+
+	// Out-of-order completion: task B (higher id) fails first, then task A
+	// (lower id) fails later. Task A must still alert.
+	rule2, err := d.CreateRSIAlertRule(ctx, RSIAlertRuleInput{
+		Name: "task failed out of order", Kind: "task_failed", Severity: "warning", CooldownSeconds: 0, Enabled: true,
+	}, "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteRSIAlertRule(context.Background(), rule2.ID, "cleanup") })
+	a, err := d.CreateTask("older task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := d.CreateTask("newer task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t1 := now.Add(3 * time.Second)
+	t2 := t1.Add(time.Second)
+	if _, err := d.ExecContext(ctx, `UPDATE tasks SET created_at=$2, status='failed', completed_at=$3, updated_at=$3 WHERE id=$1`, b.ID, now, t1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.EvaluateAlertRules(ctx, t1.Add(time.Second), "review"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ExecContext(ctx, `UPDATE tasks SET created_at=$2, status='failed', completed_at=$3, updated_at=$3 WHERE id=$1`, a.ID, now, t2); err != nil {
+		t.Fatal(err)
+	}
+	fired2, err := d.EvaluateAlertRules(ctx, t2.Add(time.Second), "review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundA := false
+	for _, ev := range fired2 {
+		if ev.RuleID == rule2.ID && strings.Contains(string(ev.Context), fmt.Sprintf(`"task_id": %d`, a.ID)) {
+			foundA = true
+		}
+	}
+	if !foundA {
+		t.Fatalf("task_failed skipped older-id task that failed after a newer-id task; fired=%+v", fired2)
+	}
+}
+
+// A source that arrives during cooldown must not be lost: the lookback for the
+// next permitted evaluation has to reach back to the previous firing, not only
+// to now-window_minutes. Otherwise any cooldown longer than the window (or a
+// delayed tick/restart) drops the alert permanently.
+func TestAlertCooldownDoesNotDropSourcesThatAgeOutOfWindow(t *testing.T) {
+	d := openScratchDB(t, "_rsi_alert_cooldown_loss_it")
+	ctx := context.Background()
+	rule, err := d.CreateRSIAlertRule(ctx, RSIAlertRuleInput{
+		Name: "cooldown longer than window", Kind: "rollback", Severity: "warning",
+		CooldownSeconds: 3600, Config: map[string]any{"window_minutes": 5}, Enabled: true,
+	}, "operator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteRSIAlertRule(context.Background(), rule.ID, "cleanup") })
+	// Use real append-only audit timestamps: base is one second in the past so
+	// the first evaluation is recorded at base while source 2 is appended just
+	// afterwards at wall-clock now.
+	base := time.Now().UTC().Add(-time.Second).Truncate(time.Second)
+	if _, err := AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: "operator", Action: "strategy.rollback", ObjectKind: "strategy_target", ObjectID: "101", Reason: "first rollback"}); err != nil {
+		t.Fatal(err)
+	}
+	fired1, err := d.EvaluateAlertRules(ctx, base, "review")
+	if err != nil || len(fired1) != 1 {
+		t.Fatalf("first evaluation fired=%+v err=%v", fired1, err)
+	}
+	// Source 2 arrives during the 1h cooldown, then the 5m lookback would
+	// exclude it once cooldown ends.
+	if _, err := AppendRSIAudit(ctx, d, RSIAuditEntry{Actor: "operator", Action: "strategy.rollback", ObjectKind: "strategy_target", ObjectID: "102", Reason: "rollback during cooldown"}); err != nil {
+		t.Fatal(err)
+	}
+	if fired2, err := d.EvaluateAlertRules(ctx, base.Add(20*time.Minute), "review"); err != nil || len(fired2) != 0 {
+		t.Fatalf("eval during cooldown should be suppressed: fired=%+v err=%v", fired2, err)
+	}
+	fired3, err := d.EvaluateAlertRules(ctx, base.Add(2*time.Hour), "review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(fired3) != 1 {
+		t.Fatalf("source that arrived during cooldown was dropped; fired=%+v", fired3)
+	}
+	if !strings.Contains(string(fired3[0].Context), `"reason": "rollback during cooldown"`) {
+		t.Fatalf("unexpected post-cooldown event context: %s", fired3[0].Context)
 	}
 }

@@ -374,7 +374,7 @@ func buildCanonicalSurfaceBacklog(routes []db.CanonicalRoute, inputs []db.Canoni
 			entry["tested_classes"] = in.TestedClasses
 		}
 		if r, ok := routeByID[in.RouteID]; ok {
-			entry["route"] = r.Method + " " + r.Authority + r.PathTemplate
+			entry["route"] = db.CanonicalMethodLabel(r.Method) + " " + r.Authority + r.PathTemplate
 		}
 		highValueInputs = append(highValueInputs, entry)
 	}

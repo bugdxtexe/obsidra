@@ -33,7 +33,7 @@ func TestBenchmarkRunRecordValidationImmutabilityAndWithdrawal(t *testing.T) {
 		CandidateID: &cid, SubjectVersion: "candidate-v1", SubjectSHA256: digest,
 		Evaluator: "fixture-runner/1", SuiteKey: "rsi-fixture-suite", SuiteVersion: "2026-12-16.1",
 		FixtureVersion: "fixture-2026-12-16.1", BaselineVersion: "builtin",
-		Metrics: json.RawMessage(`{"vulnerability_recall":0.75,"samples":{"cases":6}}`), ResultSummary: "improved",
+		Metrics: rsiValidBenchmarkMetricsJSON(t, BenchmarkVerdictImproved), ResultSummary: "improved",
 		Verdict: BenchmarkVerdictImproved, Status: BenchmarkStatusCompleted,
 		ArtifactRef: ref, ArtifactSHA256: sha, CreatedBy: "operator",
 	}
@@ -139,8 +139,8 @@ func TestBenchmarkRunListPagingAndFilters(t *testing.T) {
 		ref, sha := rsiWriteTestArtifact(t, root, "reports/"+strings.ReplaceAll(key, "/", "_")+".json", `{"k":"`+key+`"}`)
 		run, err := d.RecordBenchmarkRun(ctx, BenchmarkRunInput{
 			RunKey: key, Target: "worker-prompt", SubjectKind: BenchmarkSubjectCandidate, CandidateID: &cid,
-			SubjectVersion: "v1", SubjectSHA256: digest, Evaluator: "fixture-runner/1",
-			SuiteKey: suite, SuiteVersion: "1", FixtureVersion: "fx1", Metrics: json.RawMessage(`{"samples":{"cases":1}}`),
+			SubjectVersion: "v1", SubjectSHA256: digest, Evaluator: ShadowEvaluatorBenchReportImport,
+			SuiteKey: suite, SuiteVersion: "1", FixtureVersion: "fx1", Metrics: rsiValidBenchmarkMetricsJSON(t, BenchmarkVerdictEquivalent),
 			ResultSummary: "ok", Verdict: BenchmarkVerdictEquivalent, Status: BenchmarkStatusCompleted,
 			ArtifactRef: ref, ArtifactSHA256: sha, CreatedBy: "op",
 		})

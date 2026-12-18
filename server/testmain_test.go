@@ -20,7 +20,8 @@ func TestMain(m *testing.M) {
 	}
 	conn, err := sql.Open("pgx", dsn)
 	if err != nil {
-		os.Exit(m.Run())
+		fmt.Fprintf(os.Stderr, "server tests: postgres is not reachable (%s); failing the suite\n", dsn)
+		os.Exit(1)
 	}
 	if conn.Ping() != nil {
 		// A fresh DSN names a database nothing has created yet; db.Open creates it.
@@ -30,13 +31,14 @@ func TestMain(m *testing.M) {
 			_ = created.Close()
 		}
 		if conn.Ping() != nil {
-			fmt.Fprintf(os.Stderr, "server tests: postgres is not reachable (%s); skipping the suite\n", dsn)
-			os.Exit(0)
+			fmt.Fprintf(os.Stderr, "server tests: postgres is not reachable (%s); failing the suite\n", dsn)
+			os.Exit(1)
 		}
 	}
 	defer conn.Close()
 	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
-		os.Exit(m.Run())
+		fmt.Fprintf(os.Stderr, "server tests: acquire advisory lock: %v; failing the suite\n", err)
+		os.Exit(1)
 	}
 	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
 	os.Exit(m.Run())

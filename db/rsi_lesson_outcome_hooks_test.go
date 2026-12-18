@@ -55,9 +55,11 @@ func TestT082FindingStatusAndRetestOutcomesAssociateWithInjectedLessons(t *testi
 	if _, err := d.SetFindingStatus(fid2, FindingConfirmed); err != nil {
 		t.Fatal(err)
 	}
-	// Reset the outcome association from confirmation so the retest outcome is observed cleanly.
-	if _, err := d.ExecContext(ctx, `UPDATE rsi_lesson_usage SET outcome='', outcome_ref_kind='', outcome_ref_id=NULL, used=false WHERE lesson_id=$1 AND task_id=$2`, lid2, task2.ID); err != nil {
-		t.Fatal(err)
+	// F-L02: confirmation already recorded improved; the later inconclusive
+	// retest must replace that first outcome without any test-side clearing.
+	beforeRetest, _ := d.ListLessonUsage(ctx, lid2, task2.ID, 10)
+	if len(beforeRetest) != 1 || beforeRetest[0].Outcome != "improved" || beforeRetest[0].OutcomeRefKind != "finding_status" {
+		t.Fatalf("pre-retest confirmation usage = %+v, want improved/finding_status", beforeRetest)
 	}
 	r, _, _, err := d.CreateFindingRetest(ctx, fid2, "recheck")
 	if err != nil {
@@ -73,7 +75,7 @@ func TestT082FindingStatusAndRetestOutcomesAssociateWithInjectedLessons(t *testi
 		t.Fatal(err)
 	}
 	rows2, _ := d.ListLessonUsage(ctx, lid2, task2.ID, 10)
-	if len(rows2) != 1 || rows2[0].Outcome != "adverse" || rows2[0].OutcomeRefKind != "finding_retest" || rows2[0].OutcomeRefID == nil || *rows2[0].OutcomeRefID != r.ID {
+	if len(rows2) != 1 || rows2[0].Outcome != "adverse" || rows2[0].OutcomeRefKind != "finding_retest" || rows2[0].OutcomeRefID == nil || *rows2[0].OutcomeRefID != r.ID || !rows2[0].OutcomeProvisional {
 		t.Fatalf("retest hook usage = %+v", rows2)
 	}
 	// Triage verdict hook: structured triage false-positive associates adverse.

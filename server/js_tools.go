@@ -26,6 +26,7 @@ import (
 	pgdb "obsidra/db"
 	"obsidra/ingest"
 	"obsidra/jsanalysis"
+	"obsidra/traffic"
 )
 
 // The built-in js_pipeline host tool: one synchronous owner for the whole
@@ -52,39 +53,81 @@ const (
 	// jsPipelineRunMaxFiles bounds one source=run selection.
 	jsPipelineRunMaxFiles = 200
 	jsPipelineMaxLimit    = 1000
+	// Failed/degraded analysis records are retried by the automatic loop, but
+	// bounded so a permanently malformed bundle cannot burn budget forever.
+	jsPipelineAutoRetryMaxAttempts = 3
+	jsPipelineAutoRetryPerCycle    = 5
 )
 
 // jsProtectedSHAName is the only file name shape the protected task root
 // holds: the body's own SHA-256 plus the .js suffix.
 var jsProtectedSHAName = regexp.MustCompile(`^[0-9a-f]{64}\.js$`)
 
-// TR-9: per-task export watermarks + lazy-fetch negative cache, process-local
-// (the discovery loop is a single goroutine; the pipeline tool may race it,
-// hence the mutexes).
+// TR-9: per-task incremental export cursors + lazy-fetch negative cache,
+// process-local (the discovery loop is a single goroutine; the pipeline tool
+// may race it, hence the mutexes). A cursor is the last (ts,id) exchange
+// examined for one export kind. Raw JS and inline-script exports advance
+// independently and only after a successful page: a failed export keeps its
+// cursor so the next cycle retries the same span instead of skipping it.
+type jsExportCursorState struct {
+	raw    traffic.JavaScriptCursor
+	inline traffic.JavaScriptCursor
+}
+
+const (
+	jsExportCursorRaw    = "raw"
+	jsExportCursorInline = "inline"
+)
+
 var (
-	jsExportWatermarkMu sync.Mutex
-	jsExportWatermarks  = map[int64]int64{}
-	jsLazyMissMu        sync.Mutex
-	jsLazyMisses        = map[string]time.Time{}
+	jsExportCursorMu sync.Mutex
+	jsExportCursors  = map[int64]jsExportCursorState{}
+	jsLazyMissMu     sync.Mutex
+	jsLazyMisses     = map[string]time.Time{}
 )
 
 const jsLazyMissTTL = 30 * time.Minute
 
-func jsWatermarkFor(taskID int64) int64 {
-	jsExportWatermarkMu.Lock()
-	defer jsExportWatermarkMu.Unlock()
-	return jsExportWatermarks[taskID]
+func jsExportCursorsFor(taskID int64) (raw, inline traffic.JavaScriptCursor) {
+	jsExportCursorMu.Lock()
+	defer jsExportCursorMu.Unlock()
+	state := jsExportCursors[taskID]
+	return state.raw, state.inline
 }
 
-func jsAdvanceWatermark(taskID, wm int64) {
-	if taskID <= 0 || wm <= 0 {
+func jsCursorComesAfter(next, current traffic.JavaScriptCursor) bool {
+	if next.TS != current.TS {
+		return next.TS > current.TS
+	}
+	return next.ID > current.ID
+}
+
+func jsAdvanceExportCursor(taskID int64, kind string, next traffic.JavaScriptCursor) {
+	if taskID <= 0 || (next.TS == 0 && next.ID == "") {
 		return
 	}
-	jsExportWatermarkMu.Lock()
-	defer jsExportWatermarkMu.Unlock()
-	if wm > jsExportWatermarks[taskID] {
-		jsExportWatermarks[taskID] = wm
+	jsExportCursorMu.Lock()
+	defer jsExportCursorMu.Unlock()
+	state := jsExportCursors[taskID]
+	var current traffic.JavaScriptCursor
+	switch kind {
+	case jsExportCursorRaw:
+		current = state.raw
+	case jsExportCursorInline:
+		current = state.inline
+	default:
+		return
 	}
+	if !jsCursorComesAfter(next, current) {
+		return
+	}
+	switch kind {
+	case jsExportCursorRaw:
+		state.raw = next
+	case jsExportCursorInline:
+		state.inline = next
+	}
+	jsExportCursors[taskID] = state
 }
 
 func jsLazyMissRecent(url string) bool {
@@ -297,7 +340,122 @@ func (s *Server) runJSPipelineFiles(ctx context.Context, runInfo agent.RunInfo, 
 		}
 		run.Totals["promoted"] += len(entry.Promoted)
 		run.Totals["unpromoted"] += len(entry.Unpromoted)
+		// AF-14: manual js_pipeline runs share the automatic lane's
+		// post-analysis integration (mining hints, lazy fetch, integration
+		// marker) instead of leaving those bundles half-integrated.
+		s.integrateJSFileAnalysis(ctx, runInfo.TaskID, runInfo.ExplorationID, file, entry)
 	}
+}
+
+// markJSPipelineIntegrated records that post-analysis integration (mining
+// hints + lazy fetch) completed for one analysis record. The auto-loop SHA
+// dedupe only skips records carrying this marker, so a crash after analysis
+// does not strand the bundle without its hints.
+func (s *Server) markJSPipelineIntegrated(ctx context.Context, taskID, recordID int64) {
+	if s == nil || s.m == nil || s.m.PG() == nil || taskID <= 0 || recordID <= 0 {
+		return
+	}
+	blob, _ := json.Marshal(map[string]any{"completed_at": time.Now().UTC().Format(time.RFC3339)})
+	if _, err := s.m.PG().ExecContext(ctx, `
+UPDATE js_analysis_records
+SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{pipeline_integration}', $1::jsonb, true),
+    updated_at = NOW()
+WHERE id = $2
+  AND file_id IN (SELECT id FROM js_files WHERE task_id = $3)`, string(blob), recordID, taskID); err != nil {
+		log.Printf("[js-pipeline] mark integration complete task %d record %d failed: %v", taskID, recordID, err)
+	}
+}
+
+// integrateJSFileAnalysis is the single post-success hook used by the manual
+// and automatic pipelines: emit deduped mining hints, opportunistically fetch
+// lazy chunks/source maps, then mark the record integrated.
+func (s *Server) integrateJSFileAnalysis(ctx context.Context, taskID, expID int64, file pgdb.JSFile, entry jsPipelineFileOut) {
+	if s == nil || entry.RecordID <= 0 {
+		return
+	}
+	s.emitJSMiningHintsAndFetchLazy(ctx, taskID, expID, file, entry)
+	s.markJSPipelineIntegrated(ctx, taskID, entry.RecordID)
+}
+
+// retryFailedJSAnalyses repairs failed/degraded analysis records and analyzed
+// records whose post-analysis integration never completed. It operates on the
+// task's registered js_files (protected bodies remain present), so a failure
+// stranded after the traffic export cursor moved past the bundle is still
+// retried. Attempts are bounded per js_files row.
+func (s *Server) retryFailedJSAnalyses(ctx context.Context, taskID, expID int64, limit int) (analyzed, promoted int) {
+	if s == nil || s.m == nil || s.m.PG() == nil || s.m.PG().JavaScript() == nil || taskID <= 0 {
+		return 0, 0
+	}
+	if limit <= 0 || limit > jsPipelineAutoRetryPerCycle {
+		limit = jsPipelineAutoRetryPerCycle
+	}
+	rows, err := s.m.PG().QueryContext(ctx, `
+SELECT f.id
+FROM js_files f
+JOIN LATERAL (
+    SELECT id, status, metadata
+    FROM js_analysis_records
+    WHERE file_id = f.id
+    ORDER BY updated_at DESC, id DESC
+    LIMIT 1
+) r ON true
+WHERE f.task_id = $1
+  AND (
+    r.status IN ('failed', 'degraded')
+    OR (r.status = 'analyzed' AND COALESCE(r.metadata->'pipeline_integration'->>'completed_at', '') = '')
+  )
+  AND COALESCE((f.metadata->>'auto_retry_attempts')::int, 0) < $2
+ORDER BY f.id DESC
+LIMIT $3`, taskID, jsPipelineAutoRetryMaxAttempts, limit)
+	if err != nil {
+		log.Printf("[js-pipeline] failed-record retry query task %d failed: %v", taskID, err)
+		return 0, 0
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	if len(ids) == 0 {
+		return 0, 0
+	}
+	registered, ferr := s.m.PG().JavaScript().Files(&taskID)
+	if ferr != nil {
+		return 0, 0
+	}
+	byID := make(map[int64]pgdb.JSFile, len(registered))
+	for _, f := range registered {
+		byID[f.ID] = f
+	}
+	runInfo := agent.RunInfo{TaskID: taskID, ExplorationID: expID}
+	for _, fileID := range ids {
+		if ctx.Err() != nil {
+			break
+		}
+		file, ok := byID[fileID]
+		if !ok {
+			continue
+		}
+		if _, berr := s.m.PG().ExecContext(ctx, `
+UPDATE js_files
+SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{auto_retry_attempts}',
+    to_jsonb(COALESCE((metadata->>'auto_retry_attempts')::int, 0) + 1), true)
+WHERE id = $1 AND task_id = $2`, fileID, taskID); berr != nil {
+			log.Printf("[js-pipeline] retry attempt bookkeeping task %d file %d failed: %v", taskID, fileID, berr)
+		}
+		entry, aerr := s.analyzeJSFile(ctx, taskID, runInfo, file)
+		if aerr != nil {
+			log.Printf("[js-pipeline] retry of file %d failed: %v", fileID, aerr)
+			continue
+		}
+		analyzed++
+		promoted += len(entry.Promoted)
+		s.integrateJSFileAnalysis(ctx, taskID, expID, file, entry)
+	}
+	return analyzed, promoted
 }
 
 // taskAuthorizedJSHostSuffixes collects all authorized host suffixes for a task,
@@ -380,52 +538,43 @@ func (s *Server) autoRunTaskJSPipeline(ctx context.Context, taskID, expID int64,
 		// only). Never fall back to an unscoped export across the shared
 		// traffic DB. Deep RE below only reads files already registered
 		// for this task, so it is safe to keep running.
+		repairAnalyzed, repairPromoted := s.retryFailedJSAnalyses(ctx, taskID, expID, jsPipelineAutoRetryPerCycle)
 		s.autoDeepRETaskJS(ctx, taskID, expID)
-		return 0, 0
+		return repairAnalyzed, repairPromoted
 	}
 	var sinceTS int64
 	if trow, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok && trow != nil && trow.CreatedAt > 0 {
 		sinceTS = trow.CreatedAt
 	}
-	// TR-9 watermark: never re-export from task creation every cycle. The
-	// floor is the per-task watermark from the last auto export (records are
-	// also deduped by SHA in the loop below, but the traffic-side negative
-	// cache only covers rejected candidates, not analyzed duplicates).
-	if wm := jsWatermarkFor(taskID); wm > sinceTS {
-		sinceTS = wm
-	}
-	records, err := s.m.Traffic().ExportJavaScriptScoped(ctx, limit, s.protectedJSDir(taskID), hostSuffixes, sinceTS)
-	if err != nil {
-		records = nil
+	// TR-9: incremental export uses a stable (ts,id) cursor per kind. Raw JS
+	// and inline-script exports advance independently and only on success; a
+	// failed export keeps its old cursor so the next cycle retries the same
+	// span instead of advancing past unseen bundles. The SHA dedupe below
+	// still prevents re-analysis after a process restart resets these
+	// process-local cursors to the task-creation floor.
+	rawCursor, inlineCursor := jsExportCursorsFor(taskID)
+	rawPage, rawErr := s.m.Traffic().ExportJavaScriptScopedPage(ctx, limit, s.protectedJSDir(taskID), hostSuffixes, sinceTS, rawCursor)
+	if rawErr != nil {
+		log.Printf("[js-pipeline] raw JavaScript export failed for task %d: %v", taskID, rawErr)
+		rawPage = traffic.JavaScriptPage{}
+	} else {
+		jsAdvanceExportCursor(taskID, jsExportCursorRaw, rawPage.Cursor)
 	}
 	// Also export inline <script>, __NEXT_DATA__/__NUXT__ state, and <link rel="modulepreload">
-	// blocks from captured in-scope HTML pages.
-	if inlineRecs, ierr := s.m.Traffic().ExportInlineScriptsScoped(ctx, limit, s.protectedJSDir(taskID), hostSuffixes, sinceTS); ierr == nil && len(inlineRecs) > 0 {
-		records = append(records, inlineRecs...)
+	// blocks from captured in-scope HTML pages, using its own cursor.
+	inlinePage, inlineErr := s.m.Traffic().ExportInlineScriptsScopedPage(ctx, limit, s.protectedJSDir(taskID), hostSuffixes, sinceTS, inlineCursor)
+	if inlineErr != nil {
+		log.Printf("[js-pipeline] inline JavaScript export failed for task %d: %v", taskID, inlineErr)
+		inlinePage = traffic.JavaScriptPage{}
+	} else {
+		jsAdvanceExportCursor(taskID, jsExportCursorInline, inlinePage.Cursor)
 	}
-	if len(records) > 0 {
-		// Export is DESC by ts: a full page means older candidates remain,
-		// so the watermark re-enters at the oldest exported ts (inclusive);
-		// a short page means the window drained, so advance past the newest.
-		var minTS, maxTS int64
-		for i, rec := range records {
-			if i == 0 || rec.TS < minTS {
-				minTS = rec.TS
-			}
-			if i == 0 || rec.TS > maxTS {
-				maxTS = rec.TS
-			}
-		}
-		if len(records) >= limit {
-			jsAdvanceWatermark(taskID, minTS)
-		} else {
-			jsAdvanceWatermark(taskID, maxTS+1)
-		}
-	}
+	records := append(append([]traffic.JSRecord{}, rawPage.Records...), inlinePage.Records...)
 	if len(records) == 0 {
 		// Even if no new raw JS arrived, run bounded background deep RE on any pending first-party bundles.
+		repairAnalyzed, repairPromoted := s.retryFailedJSAnalyses(ctx, taskID, expID, jsPipelineAutoRetryPerCycle)
 		s.autoDeepRETaskJS(ctx, taskID, expID)
-		return 0, 0
+		return repairAnalyzed, repairPromoted
 	}
 	store := s.m.PG().JavaScript()
 	runInfo := agent.RunInfo{TaskID: taskID, ExplorationID: expID}
@@ -436,12 +585,16 @@ func (s *Server) autoRunTaskJSPipeline(ctx context.Context, taskID, expID int64,
 		if rec.SHA256 == "" || (hasScope && !s.jsRecordAllowedForTask(taskID, rec.URL)) {
 			continue
 		}
-		// Skip bundles already analyzed for this task (SHA-256 deduplication).
+		// Skip bundles whose analysis completed AND whose post-analysis
+		// integration (hints/lazy fetch) completed. Failed, degraded, or
+		// half-integrated records are retried instead of being skipped forever.
 		var doneCount int
 		if err := s.m.PG().QueryRowContext(ctx, `
 SELECT COUNT(*) FROM js_files f
 JOIN js_analysis_records r ON r.file_id = f.id
-WHERE f.task_id = $1 AND f.sha256 = $2`, taskID, rec.SHA256).Scan(&doneCount); err != nil {
+WHERE f.task_id = $1 AND f.sha256 = $2
+  AND r.status = 'analyzed'
+  AND COALESCE(r.metadata->'pipeline_integration'->>'completed_at', '') <> ''`, taskID, rec.SHA256).Scan(&doneCount); err != nil {
 			log.Printf("[js-pipeline] already-analyzed count task %d failed: %v", taskID, err)
 		}
 		if doneCount > 0 {
@@ -471,9 +624,17 @@ WHERE f.task_id = $1 AND f.sha256 = $2`, taskID, rec.SHA256).Scan(&doneCount); e
 		}
 		analyzed++
 		promoted += len(entry.Promoted)
-		s.emitJSMiningHintsAndFetchLazy(ctx, taskID, expID, file, entry)
+		s.integrateJSFileAnalysis(ctx, taskID, expID, file, entry)
 	}
 	if analyzed > 0 {
+		_, _ = s.m.PG().SyncReconObservationsToCanonical(ctx, taskID)
+	}
+	// Repair records stranded by a transient failure even when the export
+	// cursor will never revisit them.
+	repairAnalyzed, repairPromoted := s.retryFailedJSAnalyses(ctx, taskID, expID, jsPipelineAutoRetryPerCycle)
+	analyzed += repairAnalyzed
+	promoted += repairPromoted
+	if repairAnalyzed > 0 {
 		_, _ = s.m.PG().SyncReconObservationsToCanonical(ctx, taskID)
 	}
 	// Run bounded automatic background deep LLM reverse-engineering on newly
@@ -484,9 +645,10 @@ WHERE f.task_id = $1 AND f.sha256 = $2`, taskID, rec.SHA256).Scan(&doneCount); e
 
 // emitJSMiningHintsAndFetchLazy turns high-signal JS analysis records (secrets,
 // postMessage listeners, GraphQL ops, gRPC services, cloud buckets, exposed .js.map)
-// into deduped planner hints and opportunistically fetches up to 10 uncached in-scope
-// lazy chunks or source maps through the capture proxy so the chunk graph expands
-// automatically on subsequent discovery cycles.
+// into deduped planner hints and opportunistically fetches up to 15 uncached
+// in-scope lazy chunks or source maps (from at most 16 candidates) through the
+// capture proxy so the chunk graph expands automatically on subsequent
+// discovery cycles; redirects are re-authorized per hop.
 func (s *Server) emitJSMiningHintsAndFetchLazy(ctx context.Context, taskID, expID int64, file pgdb.JSFile, entry jsPipelineFileOut) {
 	if s == nil || s.m == nil || s.m.PG() == nil || entry.RecordID <= 0 {
 		return
@@ -666,13 +828,7 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 	if perr != nil {
 		return
 	}
-	client := &http.Client{
-		Timeout: 8 * time.Second,
-		Transport: &http.Transport{
-			Proxy:           http.ProxyURL(proxyURL),
-			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-		},
-	}
+	client := s.jsLazyFetchHTTPClient(taskID, proxyURL)
 	fetched := 0
 	for _, rawURL := range fetchTargets {
 		if fetched >= 15 || ctx.Err() != nil {
@@ -713,6 +869,52 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 		}
 		fetched++
 	}
+}
+
+// jsLazyFetchHTTPClient builds the capture-proxy client for opportunistic JS
+// chunk/source-map fetches. CheckRedirect re-runs task host authorization on
+// every hop, refuses non-HTTP(S) schemes and embedded credentials, and blocks
+// an HTTPS->HTTP downgrade; an authorized cross-host redirect (bundle host ->
+// in-scope CDN) is still followed through the same proxy.
+func (s *Server) jsLazyFetchHTTPClient(taskID int64, proxyURL *url.URL) *http.Client {
+	client := &http.Client{
+		Timeout: 8 * time.Second,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("refusing more than 10 redirects")
+		}
+		if req.URL == nil || req.URL.Hostname() == "" {
+			return fmt.Errorf("refusing redirect without a destination host")
+		}
+		scheme := strings.ToLower(req.URL.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return fmt.Errorf("refusing redirect to unsupported scheme %q", req.URL.Scheme)
+		}
+		if req.URL.User != nil {
+			return fmt.Errorf("refusing redirect with embedded credentials")
+		}
+		if len(via) > 0 && via[len(via)-1].URL != nil &&
+			strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && scheme != "https" {
+			return fmt.Errorf("refusing HTTPS to %s redirect downgrade", scheme)
+		}
+		if s == nil || s.m == nil || s.m.Assets() == nil {
+			return fmt.Errorf("redirect host authorization is unavailable")
+		}
+		allowed, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, req.URL.Hostname())
+		if aerr != nil {
+			return fmt.Errorf("redirect host authorization lookup failed: %w", aerr)
+		}
+		if !allowed {
+			return fmt.Errorf("redirect to unauthorized host %s refused", req.URL.Hostname())
+		}
+		return nil
+	}
+	return client
 }
 
 // toolJSPipeline builds the synchronous pipeline host tool.
@@ -785,12 +987,23 @@ func (s *Server) toolJSPipeline() actool.CoreTool {
 					run.Warnings = append(run.Warnings, "No domain scope rules exist on this task yet, so traffic JS export was skipped to prevent cross-task leakage.")
 					return jsonResult(run)
 				}
-				records, err := tr.ExportJavaScriptScoped(ctx, limit, s.protectedJSDir(runInfo.TaskID), hostSuffixes, sinceTS)
+				// AF-14: manual export shares the automatic lane's per-task
+				// (ts,id) cursors so repeated calls drain older bundles and do
+				// not re-export the same newest window; a failed export does not
+				// advance its cursor.
+				rawCursor, inlineCursor := jsExportCursorsFor(runInfo.TaskID)
+				rawPage, err := tr.ExportJavaScriptScopedPage(ctx, limit, s.protectedJSDir(runInfo.TaskID), hostSuffixes, sinceTS, rawCursor)
 				if err != nil {
 					return actool.Errorf(err.Error()), nil
 				}
-				if inlineRecs, ierr := tr.ExportInlineScriptsScoped(ctx, limit, s.protectedJSDir(runInfo.TaskID), hostSuffixes, sinceTS); ierr == nil && len(inlineRecs) > 0 {
-					records = append(records, inlineRecs...)
+				jsAdvanceExportCursor(runInfo.TaskID, jsExportCursorRaw, rawPage.Cursor)
+				records := append([]traffic.JSRecord{}, rawPage.Records...)
+				inlinePage, ierr := tr.ExportInlineScriptsScopedPage(ctx, limit, s.protectedJSDir(runInfo.TaskID), hostSuffixes, sinceTS, inlineCursor)
+				if ierr != nil {
+					run.Warnings = append(run.Warnings, fmt.Sprintf("Inline JavaScript export failed: %v.", ierr))
+				} else {
+					jsAdvanceExportCursor(runInfo.TaskID, jsExportCursorInline, inlinePage.Cursor)
+					records = append(records, inlinePage.Records...)
 				}
 				if hasScope && runInfo.TaskID > 0 {
 					filtered := records[:0]
@@ -899,6 +1112,11 @@ func (s *Server) toolJSPipeline() actool.CoreTool {
 					return actool.Errorf("none of the requested JavaScript files are registered for this task, so nothing was analyzed"), nil
 				}
 				s.runJSPipelineFiles(ctx, runInfo, selected, &run)
+			}
+			if run.Analyzed > 0 {
+				if _, serr := s.m.PG().SyncReconObservationsToCanonical(ctx, runInfo.TaskID); serr != nil {
+					run.Warnings = append(run.Warnings, fmt.Sprintf("Canonical sync after JavaScript analysis failed: %v.", serr))
+				}
 			}
 			return jsonResult(run)
 		})

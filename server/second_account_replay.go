@@ -6,8 +6,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +22,7 @@ import (
 	"obsidra/db"
 	"obsidra/jsanalysis"
 	"obsidra/netguard"
+	"obsidra/traffic"
 )
 
 // Second-account replay: the host re-sends the recorded proof request with a
@@ -29,39 +32,46 @@ import (
 // A pass requires the expected status AND an explicit expected marker in the
 // replayed response; a status-only match is never enough.
 type SecondAccountReplayRequest struct {
-	FindingID      int64  `json:"finding_id"`
-	ProofTrafficID string `json:"proof_traffic_id,omitempty"`
-	AuthHeader     string `json:"auth_header,omitempty"`
-	AuthValue      string `json:"auth_value"`
-	SecondAccount  string `json:"second_account"`
-	ExpectedStatus int    `json:"expected_status,omitempty"`
-	ExpectedMarker string `json:"expected_marker"`
-	TimeoutSeconds int    `json:"timeout_seconds,omitempty"`
+	FindingID         int64  `json:"finding_id"`
+	ProofTrafficID    string `json:"proof_traffic_id,omitempty"`
+	AuthHeader        string `json:"auth_header,omitempty"`
+	AuthValue         string `json:"auth_value"`
+	SecondPrincipalID int64  `json:"second_principal_id"`
+	SecondAccount     string `json:"second_account"`
+	ExpectedStatus    int    `json:"expected_status"`
+	ExpectedMarker    string `json:"expected_marker"`
+	TimeoutSeconds    int    `json:"timeout_seconds,omitempty"`
 }
 
 type SecondAccountReplayResult struct {
-	FindingID      int64  `json:"finding_id"`
-	Pass           bool   `json:"pass"`
-	ProofTrafficID string `json:"proof_traffic_id"`
-	SecondAccount  string `json:"second_account"`
-	AuthHeader     string `json:"auth_header"`
-	ExpectedStatus int    `json:"expected_status"`
-	ObservedStatus int    `json:"observed_status"`
-	MarkerFound    bool   `json:"marker_found"`
-	ReceiptID      int64  `json:"receipt_id,omitempty"`
-	ColdReviewID   int64  `json:"cold_review_id,omitempty"`
-	Verification   string `json:"verification,omitempty"`
-	Reason         string `json:"reason,omitempty"`
+	FindingID         int64  `json:"finding_id"`
+	Pass              bool   `json:"pass"`
+	ProofTrafficID    string `json:"proof_traffic_id"`
+	SecondPrincipalID int64  `json:"second_principal_id,omitempty"`
+	SecondAccount     string `json:"second_account"`
+	AuthHeader        string `json:"auth_header"`
+	ExpectedStatus    int    `json:"expected_status"`
+	ObservedStatus    int    `json:"observed_status"`
+	MarkerFound       bool   `json:"marker_found"`
+	ReceiptID         int64  `json:"receipt_id,omitempty"`
+	ColdReviewID      int64  `json:"cold_review_id,omitempty"`
+	Verification      string `json:"verification,omitempty"`
+	Reason            string `json:"reason,omitempty"`
 }
 
 var replayAuthHeaders = map[string]bool{
-	"authorization":       true,
-	"cookie":              true,
-	"x-api-key":           true,
-	"x-auth-token":        true,
-	"x-session-token":     true,
-	"proxy-authorization": true,
+	"authorization":   true,
+	"cookie":          true,
+	"x-api-key":       true,
+	"x-auth-token":    true,
+	"x-session-token": true,
 }
+
+// replayMinMarkerRunes raises the evidence floor from three runes ("abc",
+// "200", "ok") to a value that can plausibly be a victim-specific field. The
+// differential check against the bound baseline is the real proof; this only
+// removes the trivial-marker shortcut.
+const replayMinMarkerRunes = 8
 
 func validateSecondAccountReplayInput(req SecondAccountReplayRequest) error {
 	if req.FindingID <= 0 {
@@ -82,17 +92,103 @@ func validateSecondAccountReplayInput(req SecondAccountReplayRequest) error {
 	if label == "" || len(label) > 120 || strings.ContainsAny(label, "\r\n\x00") {
 		return fmt.Errorf("second_account label is required")
 	}
-	marker := strings.TrimSpace(req.ExpectedMarker)
-	if len([]rune(marker)) < 3 || strings.ContainsAny(marker, "\r\n\x00") {
-		return fmt.Errorf("expected_marker is required (>=3 chars, single line): a status-only replay is not evidence")
+	if req.SecondPrincipalID <= 0 {
+		return fmt.Errorf("second_principal_id is required: bind the replay to a host-observed task principal (test_principals); a caller-supplied label alone is not an identity")
 	}
-	if req.ExpectedStatus != 0 && (req.ExpectedStatus < 100 || req.ExpectedStatus > 599) {
-		return fmt.Errorf("invalid expected_status %d", req.ExpectedStatus)
+	marker := strings.TrimSpace(req.ExpectedMarker)
+	if len([]rune(marker)) < replayMinMarkerRunes || len([]rune(marker)) > 512 || strings.ContainsAny(marker, "\r\n\x00") {
+		return fmt.Errorf("expected_marker is required (>=%d chars, single line): a short, trivial or status-only replay is not evidence", replayMinMarkerRunes)
+	}
+	if req.ExpectedStatus < 100 || req.ExpectedStatus > 599 {
+		return fmt.Errorf("expected_status is required (100..599): replay must commit to an explicit expected status")
 	}
 	if req.TimeoutSeconds < 0 || req.TimeoutSeconds > 180 {
 		return fmt.Errorf("timeout_seconds must be 0..180")
 	}
 	return nil
+}
+
+// replayAuthFingerprint derives the same sha256[:12] credential fingerprint
+// that passive traffic capture writes to test_principals.vault_account_id. It
+// feeds a synthetic request through the shared traffic extractor so the replay
+// path and the capture path cannot drift on header/scheme handling.
+func replayAuthFingerprint(authHeader, authValue string) string {
+	h := strings.TrimSpace(authHeader)
+	if h == "" {
+		h = "Authorization"
+	}
+	raw := fmt.Sprintf("GET / HTTP/1.1\nHost: replay.invalid\n%s: %s\n\n", h, authValue)
+	art := traffic.ExtractAuthArtifactFromExchange("replay.invalid", "", "GET", "/", http.StatusOK, raw, nil)
+	if art == nil {
+		return ""
+	}
+	return art.AuthFingerprint
+}
+
+// recordedRequestAuthFingerprint fingerprints the credential already present
+// in the recorded proof request so an own-credential replay under a different
+// label is refused.
+func recordedRequestAuthFingerprint(rawReq string) string {
+	art := traffic.ExtractAuthArtifactFromExchange("recorded.invalid", "", "", "", http.StatusOK, rawReq, nil)
+	if art == nil {
+		return ""
+	}
+	return art.AuthFingerprint
+}
+
+// replayBoundPrincipal is the host-observed identity a second-account replay
+// is bound to: a test_principals row in the same task whose recorded credential
+// fingerprint equals the caller-supplied auth_value's fingerprint.
+type replayBoundPrincipal struct {
+	ID             int64
+	TaskID         int64
+	VaultAccountID string
+	RoleLabel      string
+	TenantLabel    string
+	SessionStatus  string
+}
+
+func (s *Server) loadReplayBoundPrincipal(ctx context.Context, taskID, principalID int64) (*replayBoundPrincipal, error) {
+	p := &replayBoundPrincipal{}
+	err := s.m.pg.QueryRowContext(ctx, `
+SELECT id, task_id, COALESCE(vault_account_id,''), COALESCE(role_label,''), COALESCE(tenant_label,''), COALESCE(session_status,'')
+FROM test_principals WHERE id=$1`, principalID).Scan(&p.ID, &p.TaskID, &p.VaultAccountID, &p.RoleLabel, &p.TenantLabel, &p.SessionStatus)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("second_principal_id %d was not found; the host must observe the second account's credential in task traffic before it can bind the replay to a principal", principalID)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("second principal %d could not be loaded: %w", principalID, err)
+	}
+	if p.TaskID != taskID {
+		return nil, fmt.Errorf("second_principal_id %d belongs to another task", principalID)
+	}
+	if p.SessionStatus != "active" {
+		return nil, fmt.Errorf("second_principal_id %d is not an active host-observed principal (session_status=%q)", principalID, p.SessionStatus)
+	}
+	return p, nil
+}
+
+// replayMarkerInBaseline reports whether the expected marker is already
+// present in any bound baseline response (i.e. it is not a differential).
+func (s *Server) replayMarkerInBaseline(marker string, bindings []db.FindingTrafficBinding) (bool, error) {
+	nm := normalizeEvidenceText(marker)
+	store := s.evidenceStore()
+	for _, b := range bindings {
+		if b.Role != "baseline" {
+			continue
+		}
+		bb, err := readBoundResponse(store, b.Snapshot)
+		if err != nil {
+			return false, fmt.Errorf("bound baseline response %s is unreadable; cannot prove the marker is absent from the own-account baseline: %w", b.Snapshot.SourceTrafficID, err)
+		}
+		if bb.nonText || bb.truncated {
+			return false, fmt.Errorf("bound baseline response %s is binary or exceeds the read cap; cannot prove the marker is absent from the own-account baseline", b.Snapshot.SourceTrafficID)
+		}
+		if strings.Contains(bb.text, nm) || strings.Contains(bb.head, nm) {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 // rewriteRecordedRequest parses one captured raw HTTP request, reads its body,
@@ -133,11 +229,15 @@ func rewriteRecordedRequest(rawReq, authHeader, authValue string) (method, targe
 }
 
 func replayHTTPClient(proxyAddr string, timeout time.Duration) *http.Client {
-	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} // target is an authorized lab/program asset
-	if proxyAddr != "" {
-		if u, err := url.Parse(proxyAddr); err == nil {
-			transport.Proxy = http.ProxyURL(u)
-		}
+	// proxyAddr is intentionally ignored (kept for caller compatibility): a
+	// proxied dial reaches the proxy, so target host validation cannot see the
+	// address actually connected to. Replay dials the target directly through
+	// netguard so the resolved IP is checked again at dial time.
+	_ = proxyAddr
+	transport := &http.Transport{
+		Proxy:           nil,
+		DialContext:     netguard.ValidatingDialContext(nil),
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // target is an authorized lab/program asset
 	}
 	return &http.Client{
 		Transport: transport,
@@ -147,6 +247,11 @@ func replayHTTPClient(proxyAddr string, timeout time.Duration) *http.Client {
 		},
 	}
 }
+
+// secondAccountReplayHTTPClient is the client factory RunSecondAccountReplay
+// uses. It is a package variable so tests can inject a transport that reaches
+// a local fixture without weakening the production validating/direct dialer.
+var secondAccountReplayHTTPClient = replayHTTPClient
 
 func replaySecondAccountRequest(ctx context.Context, client *http.Client, rawReq, authHeader, authValue string) (status int, body []byte, err error) {
 	_, _, out, err := rewriteRecordedRequest(rawReq, authHeader, authValue)
@@ -202,7 +307,8 @@ func (s *Server) RunSecondAccountReplay(ctx context.Context, req SecondAccountRe
 	if err := validateSecondAccountReplayInput(req); err != nil {
 		return SecondAccountReplayResult{}, err
 	}
-	res := SecondAccountReplayResult{FindingID: req.FindingID, SecondAccount: strings.TrimSpace(req.SecondAccount), AuthHeader: strings.TrimSpace(req.AuthHeader)}
+	res := SecondAccountReplayResult{FindingID: req.FindingID, SecondPrincipalID: req.SecondPrincipalID,
+		SecondAccount: strings.TrimSpace(req.SecondAccount), AuthHeader: strings.TrimSpace(req.AuthHeader)}
 	if res.AuthHeader == "" {
 		res.AuthHeader = "Authorization"
 	}
@@ -255,6 +361,38 @@ func (s *Server) RunSecondAccountReplay(ctx context.Context, req SecondAccountRe
 	if err != nil || strings.TrimSpace(rawReq) == "" {
 		return res, fmt.Errorf("recorded proof exchange %s is not available to replay", trafficID)
 	}
+	// EV-09: bind the supplied credential to a host-observed principal. The
+	// label alone is caller text; the test_principals row and its captured
+	// credential fingerprint are host evidence that the second identity exists.
+	secondFP := replayAuthFingerprint(res.AuthHeader, strings.TrimSpace(req.AuthValue))
+	if secondFP == "" {
+		return res, fmt.Errorf("auth_header %q/auth_value cannot be fingerprinted as a traffic-observed credential; only Authorization, Cookie, X-API-Key, X-Auth-Token or X-Session-Token credentials can be bound to a host principal", res.AuthHeader)
+	}
+	principal, err := s.loadReplayBoundPrincipal(ctx, taskID, req.SecondPrincipalID)
+	if err != nil {
+		return res, err
+	}
+	if strings.TrimSpace(principal.VaultAccountID) == "" || principal.VaultAccountID != secondFP {
+		return res, fmt.Errorf("auth_value does not match the host-observed credential fingerprint of second principal %d (role=%q tenant=%q); bind a credential recorded in task traffic", principal.ID, principal.RoleLabel, principal.TenantLabel)
+	}
+	if recordedFP := recordedRequestAuthFingerprint(rawReq); recordedFP != "" && recordedFP == secondFP {
+		return res, fmt.Errorf("second-account credential is the same as the recorded proof request's credential; a label change alone is not a distinct principal")
+	}
+	res.SecondPrincipalID = principal.ID
+	marker := strings.TrimSpace(req.ExpectedMarker)
+	// EV-09: second-account replay is a differential against a bound baseline
+	// negative control, and the expected marker must not already be present in
+	// that own-account baseline.
+	if !hasDistinctBaselineControl(tr.Bindings) {
+		return res, fmt.Errorf("second-account replay requires a bound baseline negative control whose response differs from the proof binding; proof-only replay is not a distinct-account differential")
+	}
+	inBaseline, berr := s.replayMarkerInBaseline(marker, tr.Bindings)
+	if berr != nil {
+		return res, berr
+	}
+	if inBaseline {
+		return res, fmt.Errorf("expected_marker is already present in the bound baseline/own-account response; a marker that is not a differential cannot prove second-account access")
+	}
 	method, target, _, err := rewriteRecordedRequest(rawReq, res.AuthHeader, strings.TrimSpace(req.AuthValue))
 	if err != nil {
 		return res, err
@@ -270,49 +408,50 @@ func (s *Server) RunSecondAccountReplay(ctx context.Context, req SecondAccountRe
 	if serr != nil || !allowed {
 		return res, fmt.Errorf("replay target host is outside the finding's task scope")
 	}
-	expectedStatus := proof.Snapshot.Status
-	if req.ExpectedStatus > 0 {
-		expectedStatus = req.ExpectedStatus
-	}
+	expectedStatus := req.ExpectedStatus
 	res.ExpectedStatus = expectedStatus
 	res.MarkerFound = false
 	timeout := 45 * time.Second
 	if req.TimeoutSeconds > 0 {
 		timeout = time.Duration(req.TimeoutSeconds) * time.Second
 	}
-	client := replayHTTPClient(s.m.ProxyAddr(), timeout)
+	client := secondAccountReplayHTTPClient(s.m.ProxyAddr(), timeout)
 	status, body, rerr := replaySecondAccountRequest(ctx, client, rawReq, res.AuthHeader, strings.TrimSpace(req.AuthValue))
 	if rerr != nil {
 		return res, fmt.Errorf("second-account replay failed: %w", rerr)
 	}
 	res.ObservedStatus = status
-	marker := strings.TrimSpace(req.ExpectedMarker)
-	res.MarkerFound = strings.Contains(string(body), marker)
+	res.MarkerFound = strings.Contains(normalizeEvidenceText(string(body)), normalizeEvidenceText(marker))
 	res.Pass = status == expectedStatus && res.MarkerFound
 	outDigest := sha256.Sum256(body)
 	digest := hex.EncodeToString(outDigest[:])
 	excerpt := replayEvidenceExcerpt(body, strings.TrimSpace(req.AuthValue))
 	reviewer := "second_account_replay:" + res.SecondAccount
 	details := map[string]any{
-		"role_label":        "second_account_replay",
-		"replay_kind":       "second_account",
-		"writer":            writer,
-		"reviewer":          reviewer,
-		"proof_traffic_id":  trafficID,
-		"auth_header":       res.AuthHeader, // header name only; value never stored
-		"second_account":    res.SecondAccount,
-		"expected_status":   expectedStatus,
-		"observed_status":   status,
-		"marker_found":      res.MarkerFound,
-		"output_digest":     digest,
-		"writer_transcript": false,
-		"tools":             0,
+		"role_label":                   "second_account_replay",
+		"replay_kind":                  "second_account",
+		"writer":                       writer,
+		"reviewer":                     reviewer,
+		"proof_traffic_id":             trafficID,
+		"auth_header":                  res.AuthHeader, // header name only; value never stored
+		"second_account":               res.SecondAccount,
+		"second_principal_id":          principal.ID,
+		"second_principal_role":        principal.RoleLabel,
+		"second_principal_tenant":      principal.TenantLabel,
+		"credential_fingerprint_bound": true,
+		"baseline_control":             true,
+		"expected_status":              expectedStatus,
+		"observed_status":              status,
+		"marker_found":                 res.MarkerFound,
+		"output_digest":                digest,
+		"writer_transcript":            false,
+		"tools":                        0,
 	}
 	verdict := "replay_failed"
-	summary := fmt.Sprintf("second-account replay with %s: status %d (expected %d), marker found=%v", res.SecondAccount, status, expectedStatus, res.MarkerFound)
+	summary := fmt.Sprintf("second-account replay with %s (principal #%d %s/%s): status %d (expected %d), marker found=%v", res.SecondAccount, principal.ID, principal.TenantLabel, principal.RoleLabel, status, expectedStatus, res.MarkerFound)
 	if res.Pass {
 		verdict = "replay_ok"
-		summary = fmt.Sprintf("second-account replay with %s passed: status %d and expected marker reproduced", res.SecondAccount, status)
+		summary = fmt.Sprintf("second-account replay with %s (principal #%d %s/%s) passed: status %d and expected marker reproduced; marker absent from bound baseline", res.SecondAccount, principal.ID, principal.TenantLabel, principal.RoleLabel, status)
 		artifactSHA := strings.TrimSpace(proof.Snapshot.RespHash)
 		if artifactSHA == "" {
 			artifactSHA = coldSHA256Hex(proof.Snapshot.URL + "|" + proof.Snapshot.Method)
@@ -322,7 +461,7 @@ func (s *Server) RunSecondAccountReplay(ctx context.Context, req SecondAccountRe
 			FindingID:      req.FindingID,
 			ArtifactURL:    safeURL,
 			ArtifactSHA256: artifactSHA,
-			Command:        fmt.Sprintf("second-account replay: %s %s (%s replaced; account=%s)", method, safeURL, res.AuthHeader, res.SecondAccount),
+			Command:        fmt.Sprintf("second-account replay: %s %s (%s replaced; principal=%d %s/%s)", method, safeURL, res.AuthHeader, principal.ID, principal.TenantLabel, principal.RoleLabel),
 			Expected:       marker,
 			OutputDigest:   digest,
 			OutputExcerpt:  excerpt,
@@ -373,17 +512,18 @@ func (s *Server) RunSecondAccountReplay(ctx context.Context, req SecondAccountRe
 
 func (s *Server) toolRecordSecondAccountReplay() actool.CoreTool {
 	return wrTool("record_second_account_replay",
-		"Host-executed second-account replay for a finding with bound proof traffic: the host re-sends the recorded proof request with a DIFFERENT account's session header and records a finding_receipts row + clean_replay cold review only when the expected status AND an explicit expected_marker appear in the replayed response. The auth value is never stored. Requires separate actor: second_account must differ from the finding writer.",
+		"Host-executed second-account replay for a finding with bound proof traffic: the host re-sends the recorded proof request with a DIFFERENT host-observed principal's session header and records a finding_receipts row + clean_replay cold review only when the replayed response has the explicitly expected status AND the expected victim-specific marker. Requirements: second_principal_id must name an active test_principals row in this task whose captured credential fingerprint matches auth_value (the credential must be recorded in task traffic); its credential must differ from the recorded proof request's credential; the finding must have a bound baseline negative-control binding and the marker must be absent from that baseline response; expected_status must be supplied explicitly; expected_marker must be >=8 chars. The auth value is never stored. second_account is a display label and must differ from the finding writer.",
 		objSchema(map[string]any{
-			"finding_id":       strParam("standalone finding id"),
-			"proof_traffic_id": strParam("optional: bound proof traffic id; defaults to the first proof/verification binding"),
-			"auth_header":      strParam("auth header name to replace: Authorization (default), Cookie, X-API-Key, X-Auth-Token, X-Session-Token"),
-			"auth_value":       strParam("second-account session value; used only for the outbound replay, never stored or logged"),
-			"second_account":   strParam("label of the second account (must differ from the finding writer)"),
-			"expected_status":  map[string]any{"type": "integer", "description": "expected replay status; defaults to the recorded proof status"},
-			"expected_marker":  strParam("exact response text that proves the effect reproduced (>=3 chars)"),
-			"timeout_seconds":  map[string]any{"type": "integer", "description": "replay timeout 1..180s; default 45"},
-		}, "finding_id", "auth_value", "second_account", "expected_marker"),
+			"finding_id":          strParam("standalone finding id"),
+			"proof_traffic_id":    strParam("optional: bound proof traffic id; defaults to the first proof/verification binding"),
+			"auth_header":         strParam("auth header name to replace: Authorization (default), Cookie, X-API-Key, X-Auth-Token, X-Session-Token"),
+			"auth_value":          strParam("second-account session value; used only for the outbound replay, never stored or logged"),
+			"second_principal_id": map[string]any{"type": "integer", "description": "required: active test_principals row id in this task whose captured credential fingerprint matches auth_value"},
+			"second_account":      strParam("display label of the second account (must differ from the finding writer); identity comes from second_principal_id + auth_value fingerprint"),
+			"expected_status":     map[string]any{"type": "integer", "description": "required explicit expected replay status 100..599 (no default from the proof snapshot)"},
+			"expected_marker":     strParam("exact victim-specific response text that proves the effect reproduced (>=8 chars); must be absent from the bound baseline response"),
+			"timeout_seconds":     map[string]any{"type": "integer", "description": "replay timeout 1..180s; default 45"},
+		}, "finding_id", "auth_value", "second_principal_id", "second_account", "expected_status", "expected_marker"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var req SecondAccountReplayRequest
 			if err := json.Unmarshal(in, &req); err != nil {

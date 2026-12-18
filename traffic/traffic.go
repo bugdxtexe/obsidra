@@ -3780,10 +3780,23 @@ func (t *Traffic) StageDeleteHostsExactLocked(hosts []string) (*HostDeleteStage,
 // persistent task archive. Startup recovery uses archiveCommitted to decide
 // whether an interrupted stage must be completed or rolled back.
 func (t *Traffic) StageDeleteHostsExactForArchive(hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
+	t.wmu.Lock()
+	return t.StageDeleteHostsExactForArchiveLocked(hosts, archiveID, taskID)
+}
+
+// StageDeleteHostsExactForArchiveLocked is the archive counterpart of
+// StageDeleteHostsExactLocked. The caller must hold LockHostDeletion BEFORE
+// opening the PostgreSQL transaction that calls this from prepare; it never
+// blocks on wmu, and Commit/Rollback releases the lock. Taking wmu before the
+// transaction avoids the archive-vs-delete cycle where a delete holds wmu and
+// waits for the asset table lock held by the archive transaction. Like the
+// other locked stage entry point, an error releases the caller-held lock.
+func (t *Traffic) StageDeleteHostsExactForArchiveLocked(hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {
 	if archiveID <= 0 || taskID <= 0 {
+		t.wmu.Unlock()
 		return nil, errors.New("archive and task ids must be positive")
 	}
-	return t.stageDeleteHostsExact(hosts, archiveID, taskID)
+	return t.stageDeleteHostsExactLocked(hosts, archiveID, taskID)
 }
 
 func (t *Traffic) stageDeleteHostsExact(hosts []string, archiveID, taskID int64) (*HostDeleteStage, error) {

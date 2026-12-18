@@ -44,9 +44,7 @@ func TestFindingResponsesExposeRiskTierAndColdBinding(t *testing.T) {
 	if _, _, err := pg.SetFindingRiskTier(ctx, fid, "R3", "confirmed cross-tenant", "operator"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := pg.ExecContext(ctx, `INSERT INTO finding_cold_reviews(finding_id,role,verdict,summary) VALUES($1,'cold_triager','accepted','cold read')`, fid); err != nil {
-		t.Fatal(err)
-	}
+	seedServerColdReviews(t, pg, fid)
 	b, err := pg.RecordColdAcceptanceBinding(ctx, fid, "operator", "bind for dto test")
 	if err != nil || !b.Valid {
 		t.Fatalf("bind = %+v err=%v", b, err)

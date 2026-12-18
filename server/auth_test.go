@@ -366,12 +366,9 @@ func TestExtractTokenPrefersExplicitQueryTokenOverStaleCookie(t *testing.T) {
 	}
 }
 
-// fakeSettingStore is the seam for SV-3: the db layer only exposes per-key
-// GetSetting/SetSetting (no multi-key transaction), so password rotation is
-// two writes. rotatePasswordHash must surface an epoch-write failure as an
-// error (handler answers 503) instead of logging it and returning 200 — a
-// 200 there leaves stolen JWTs valid after the password rotation that was
-// supposed to kill them.
+// fakeSettingStore models atomic password rotation. Its SetSettingsAtomic
+// applies all values only after checking the injected failure, so the test
+// verifies that an epoch failure leaves no partial password change behind.
 type fakeSettingStore struct {
 	values         map[string]string
 	failEpochWrite bool
@@ -383,13 +380,25 @@ func (f *fakeSettingStore) GetSetting(key string) (string, bool, error) {
 }
 
 func (f *fakeSettingStore) SetSetting(key, value string) error {
-	if f.failEpochWrite && key == authSessionEpochKey {
-		return errors.New("epoch write failed")
-	}
 	if f.values == nil {
 		f.values = map[string]string{}
 	}
 	f.values[key] = value
+	return nil
+}
+
+func (f *fakeSettingStore) SetSettingsAtomic(values map[string]string) error {
+	if f.failEpochWrite {
+		if _, ok := values[authSessionEpochKey]; ok {
+			return errors.New("epoch write failed")
+		}
+	}
+	if f.values == nil {
+		f.values = map[string]string{}
+	}
+	for key, value := range values {
+		f.values[key] = value
+	}
 	return nil
 }
 
@@ -400,6 +409,9 @@ func TestRotatePasswordHashEpochFailureIsError(t *testing.T) {
 	err := rotatePasswordHash(store, "new-hash", time.Unix(1_700_000_100, 0))
 	if err == nil {
 		t.Fatal("rotatePasswordHash swallowed the epoch-write failure; the handler would answer 200 with old sessions still valid (SV-3), want an error")
+	}
+	if got := store.values[authPassKey]; got != "" {
+		t.Fatalf("failed rotation stored password hash %q, want no partial write", got)
 	}
 }
 

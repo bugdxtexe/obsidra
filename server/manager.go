@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -498,6 +499,24 @@ func NewManager(dir, proxyAddr string) (*Manager, error) {
 		log.Printf("[llmusage] create table: %v", err)
 	}
 	m := &Manager{dir: dir, pg: pg, assets: pg.Assets(), tasks: map[string]*Task{}, jumps: map[int64]*taskJump{}, interceptor: intercept.New(pg)}
+	restoredStages, purgedStages, stageErr := recoverTaskFileDeleteStages(dir, func(taskID string) (bool, error) {
+		n, err := strconv.ParseInt(taskID, 10, 64)
+		if err != nil || n <= 0 {
+			return false, fmt.Errorf("invalid task id %q in task-delete staging journal", taskID)
+		}
+		task, err := pg.GetTask(n)
+		if err != nil {
+			return false, err
+		}
+		return task != nil, nil
+	})
+	if stageErr != nil {
+		_ = pg.Close()
+		return nil, fmt.Errorf("recover task file delete staging: %w", stageErr)
+	}
+	if restoredStages+purgedStages > 0 {
+		log.Printf("[delete-staging] startup recovery: restored=%d purged=%d", restoredStages, purgedStages)
+	}
 	if proxyAddr != "" {
 		tr, err := traffic.Open(filepath.Join(dir, "traffic"), proxyAddr)
 		if err != nil {
@@ -1377,6 +1396,14 @@ func (m *Manager) ReplaceTaskLLMProfiles(id string, profileIDs []int64, activePr
 	if task, ok := m.Task(id); ok {
 		reopened, reopenErr := task.Store.ReopenIntentsByBlockedReason(pgdb.IntentBlockedLLMQuota)
 		if reopenErr != nil {
+			var budgetErr *pgdb.BudgetExhaustedError
+			if errors.As(reopenErr, &budgetErr) {
+				// The profile change is already committed; a budget refusal to
+				// reopen quota-blocked intents is expected and must not turn the
+				// profile update into an error response. The intents stay blocked.
+				log.Printf("[task] #%s: quota-blocked intents not reopened: %v", id, reopenErr)
+				return 0, nil
+			}
 			return reopened, reopenErr
 		}
 		return reopened, nil
@@ -1924,6 +1951,25 @@ type stagedTaskPath struct {
 	staged string
 }
 
+const taskFileDeleteJournalName = "journal.json"
+
+// taskFileDeleteJournal is written and fsynced before the first rename, so a
+// crash at any point can be resolved on startup: if the task row still exists
+// the moves are restored, and if the database delete committed the staging
+// directory is purged. Paths in the journal are relative to dataDir and
+// validated on recovery so a tampered journal cannot move arbitrary files.
+type taskFileDeleteJournal struct {
+	Version       int                      `json:"version"`
+	TaskID        string                   `json:"task_id"`
+	ExplorationID int64                    `json:"exploration_id"`
+	Moves         []taskFileDeletePathMove `json:"moves"`
+}
+
+type taskFileDeletePathMove struct {
+	Source string `json:"source"`
+	Staged string `json:"staged"`
+}
+
 type taskFileDeleteStage struct {
 	stageDir string
 	moves    []stagedTaskPath
@@ -1931,10 +1977,80 @@ type taskFileDeleteStage struct {
 	done     bool
 }
 
+func validTaskStageID(id string) bool {
+	if strings.TrimSpace(id) == "" || id == "." || id == ".." {
+		return false
+	}
+	return !strings.ContainsAny(id, `/\`)
+}
+
+func validTaskStagedBasename(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	return !strings.ContainsAny(name, `/\`) && filepath.Base(name) == name
+}
+
+func taskFileMoveSourceAllowed(source, taskID string, explorationID int64) bool {
+	if source != path.Clean(filepath.ToSlash(source)) || !validTaskStageID(taskID) {
+		return false
+	}
+	switch source {
+	case "tasks/" + taskID, "data/protected/tasks/" + taskID:
+		return true
+	}
+	prefix := "transcripts/exp" + strconv.FormatInt(explorationID, 10) + "-"
+	if !strings.HasPrefix(source, prefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(source, prefix)
+	return rest != "" && !strings.ContainsAny(rest, `/\`) && rest != "." && rest != ".."
+}
+
+func writeTaskFileDeleteJournal(stageDir string, journal taskFileDeleteJournal) error {
+	raw, err := json.Marshal(journal)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(stageDir, taskFileDeleteJournalName+".tmp")
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, filepath.Join(stageDir, taskFileDeleteJournalName)); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	// Best effort: persist the directory entry. Some filesystems reject
+	// fsync on a directory; the journal file itself is already synced.
+	if d, err := os.Open(stageDir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
+
 // stageTaskFiles atomically renames the task workspace and owned transcripts to
 // a same-filesystem staging directory. The trailing dash in the transcript
 // prefix is significant: exploration 12 must not match exploration 123.
 func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDeleteStage, error) {
+	if !validTaskStageID(taskID) {
+		return nil, fmt.Errorf("invalid task id for file staging: %q", taskID)
+	}
 	stage := &taskFileDeleteStage{}
 	var targets []string
 	taskDir := filepath.Join(dataDir, "tasks", taskID)
@@ -1948,7 +2064,7 @@ func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDelet
 	// profiles (cookies, storage state), downloads and screenshots. It is not under
 	// tasks/<id>, so without this a "delete the task and its files" left every
 	// credential-bearing artifact on disk with no task left to explain it.
-	protectedDir := filepath.Join(dataDir, "protected", "tasks", taskID)
+	protectedDir := filepath.Join(dataDir, "data", "protected", "tasks", taskID)
 	if _, err := os.Lstat(protectedDir); err == nil {
 		targets = append(targets, protectedDir)
 	} else if !os.IsNotExist(err) {
@@ -1984,8 +2100,34 @@ func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDelet
 	if err != nil {
 		return nil, err
 	}
-	for _, source := range targets {
-		staged := filepath.Join(stage.stageDir, fmt.Sprintf("%d-%s", len(stage.moves), filepath.Base(source)))
+	journal := taskFileDeleteJournal{
+		Version:       1,
+		TaskID:        taskID,
+		ExplorationID: explorationID,
+		Moves:         make([]taskFileDeletePathMove, 0, len(targets)),
+	}
+	for i, source := range targets {
+		stagedName := fmt.Sprintf("%d-%s", i, filepath.Base(source))
+		rel, relErr := filepath.Rel(dataDir, source)
+		if relErr != nil {
+			_ = os.RemoveAll(stage.stageDir)
+			return nil, fmt.Errorf("make journal path for %s: %w", source, relErr)
+		}
+		rel = filepath.ToSlash(rel)
+		if !taskFileMoveSourceAllowed(rel, taskID, explorationID) {
+			_ = os.RemoveAll(stage.stageDir)
+			return nil, fmt.Errorf("refusing to journal unexpected task file path %q", rel)
+		}
+		stage.moves = append(stage.moves, stagedTaskPath{source: source, staged: filepath.Join(stage.stageDir, stagedName)})
+		journal.Moves = append(journal.Moves, taskFileDeletePathMove{Source: rel, Staged: stagedName})
+	}
+	if err := writeTaskFileDeleteJournal(stage.stageDir, journal); err != nil {
+		_ = os.RemoveAll(stage.stageDir)
+		return nil, fmt.Errorf("write task delete staging journal: %w", err)
+	}
+	for i := range stage.moves {
+		source := stage.moves[i].source
+		staged := stage.moves[i].staged
 		if err := os.Rename(source, staged); err != nil {
 			cause := fmt.Errorf("stage task file %s: %w", source, err)
 			if restoreErr := stage.rollback(); restoreErr != nil {
@@ -1993,7 +2135,6 @@ func stageTaskFiles(dataDir, taskID string, explorationID int64) (*taskFileDelet
 			}
 			return nil, cause
 		}
-		stage.moves = append(stage.moves, stagedTaskPath{source: source, staged: staged})
 	}
 	stage.deleted = true
 	return stage, nil
@@ -2015,6 +2156,13 @@ func (s *taskFileDeleteStage) rollback() error {
 	var errs []error
 	for i := len(s.moves) - 1; i >= 0; i-- {
 		move := s.moves[i]
+		if _, err := os.Lstat(move.staged); err != nil {
+			if os.IsNotExist(err) {
+				continue // the crash/rename failure happened before this move
+			}
+			errs = append(errs, fmt.Errorf("inspect staged %s: %w", move.staged, err))
+			continue
+		}
 		if _, err := os.Lstat(move.source); err == nil {
 			errs = append(errs, fmt.Errorf("restore destination already exists: %s", move.source))
 			continue
@@ -2037,6 +2185,120 @@ func (s *taskFileDeleteStage) rollback() error {
 	}
 	s.done = true
 	return errors.Join(errs...)
+}
+
+// recoverTaskFileDeleteStages reconciles leftover .delete-staging task
+// directories at startup. taskExists reports whether the DB still considers
+// the task live: a live task's files are restored; a deleted task's staging
+// directory (which can contain cookies, browser profiles and captured JS) is
+// purged. A journal that cannot be trusted/validated leaves the staging
+// directory untouched and fails startup rather than guessing.
+func recoverTaskFileDeleteStages(dataDir string, taskExists func(taskID string) (bool, error)) (restored, purged int, err error) {
+	parent := filepath.Join(dataDir, ".delete-staging")
+	entries, readErr := os.ReadDir(parent)
+	if readErr != nil {
+		if os.IsNotExist(readErr) {
+			return 0, 0, nil
+		}
+		return 0, 0, fmt.Errorf("read %s: %w", parent, readErr)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		stageDir := filepath.Join(parent, entry.Name())
+		restoredOne, purgedOne, err := recoverTaskFileDeleteStage(dataDir, stageDir, entry.Name(), taskExists)
+		if err != nil {
+			return restored, purged, err
+		}
+		restored += restoredOne
+		purged += purgedOne
+	}
+	return restored, purged, nil
+}
+
+func recoverTaskFileDeleteStage(dataDir, stageDir, dirName string, taskExists func(taskID string) (bool, error)) (restored, purged int, err error) {
+	journalPath := filepath.Join(stageDir, taskFileDeleteJournalName)
+	raw, readErr := os.ReadFile(journalPath)
+	if readErr != nil {
+		if os.IsNotExist(readErr) {
+			// A crash while only the .tmp journal existed cannot have moved
+			// any file yet; it is safe to remove that empty residue.
+			entries, err := os.ReadDir(stageDir)
+			if err == nil {
+				onlyTmp := true
+				for _, entry := range entries {
+					if entry.Name() != taskFileDeleteJournalName+".tmp" {
+						onlyTmp = false
+						break
+					}
+				}
+				if onlyTmp {
+					_ = os.RemoveAll(stageDir)
+					return 0, 0, nil
+				}
+			}
+			return 0, 0, fmt.Errorf("staging directory %s has no journal; refusing to guess (inspect and restore or remove it manually)", stageDir)
+		}
+		return 0, 0, fmt.Errorf("read task delete staging journal %s: %w", journalPath, readErr)
+	}
+	var journal taskFileDeleteJournal
+	if err := json.Unmarshal(raw, &journal); err != nil {
+		return 0, 0, fmt.Errorf("parse task delete staging journal %s: %w", journalPath, err)
+	}
+	if journal.Version != 1 || journal.ExplorationID < 0 || !validTaskStageID(journal.TaskID) ||
+		!strings.HasPrefix(dirName, "task-"+journal.TaskID+"-") || len(journal.Moves) == 0 {
+		return 0, 0, fmt.Errorf("invalid task delete staging journal %s: unsupported version, task id, or directory name", journalPath)
+	}
+	seenStaged := make(map[string]bool, len(journal.Moves))
+	for _, move := range journal.Moves {
+		if !validTaskStagedBasename(move.Staged) || seenStaged[move.Staged] ||
+			!taskFileMoveSourceAllowed(move.Source, journal.TaskID, journal.ExplorationID) {
+			return 0, 0, fmt.Errorf("invalid task delete staging journal %s: unsafe or invalid move %q -> %q", journalPath, move.Source, move.Staged)
+		}
+		seenStaged[move.Staged] = true
+	}
+	if taskExists == nil {
+		return 0, 0, errors.New("task delete staging recovery needs a task lookup")
+	}
+	live, err := taskExists(journal.TaskID)
+	if err != nil {
+		return 0, 0, fmt.Errorf("look up task %s for delete staging recovery: %w", journal.TaskID, err)
+	}
+	if live {
+		for i := len(journal.Moves) - 1; i >= 0; i-- {
+			move := journal.Moves[i]
+			staged := filepath.Join(stageDir, move.Staged)
+			if _, err := os.Lstat(staged); err != nil {
+				if os.IsNotExist(err) {
+					continue // not renamed before the crash, or already restored
+				}
+				return 0, 0, fmt.Errorf("inspect staged %s: %w", staged, err)
+			}
+			source := filepath.Join(dataDir, filepath.FromSlash(move.Source))
+			if _, err := os.Lstat(source); err == nil {
+				return 0, 0, fmt.Errorf("cannot restore staged %s: destination %s already exists; staging preserved at %s", staged, source, stageDir)
+			} else if !os.IsNotExist(err) {
+				return 0, 0, fmt.Errorf("inspect restore destination %s: %w", source, err)
+			}
+			if err := os.MkdirAll(filepath.Dir(source), 0o755); err != nil {
+				return 0, 0, fmt.Errorf("create restore parent for %s: %w", source, err)
+			}
+			if err := os.Rename(staged, source); err != nil {
+				return 0, 0, fmt.Errorf("restore %s from %s: %w", source, staged, err)
+			}
+		}
+		if err := os.RemoveAll(stageDir); err != nil {
+			return 0, 0, fmt.Errorf("remove restored task delete stage %s: %w", stageDir, err)
+		}
+		log.Printf("[delete-staging] restored staged task files for live task %s", journal.TaskID)
+		return 1, 0, nil
+	}
+	if err := os.RemoveAll(stageDir); err != nil {
+		return 0, 0, fmt.Errorf("purge task delete stage %s for deleted task %s: %w", stageDir, journal.TaskID, err)
+	}
+	log.Printf("[delete-staging] purged staged files for deleted task %s", journal.TaskID)
+	return 0, 1, nil
 }
 
 // deleteTaskFiles retains the standalone helper contract used by focused tests.

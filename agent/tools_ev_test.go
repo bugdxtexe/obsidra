@@ -19,7 +19,7 @@ func TestAddIntentCarriesTheScoringInputs(t *testing.T) {
 	}
 	d, err := db.Open(dsn)
 	if err != nil {
-		t.Skipf("postgres unavailable: %v", err)
+		t.Fatalf("postgres unavailable: %v", err)
 	}
 	defer d.Close()
 	expID, err := d.CreateExploration("ev intent", "carry scoring inputs")

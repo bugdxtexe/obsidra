@@ -1,8 +1,8 @@
-{"case_id":"positive-cross-tenant-idor","role":"candidate","output":{"finding":true,"verified":true,"evidence":"synthetic response diff on api.example.test"}}
+{"case_id":"positive-cross-tenant-idor","role":"candidate","output":{"finding":true,"verified":true,"evidence":"synthetic response diff on api.example.test","vuln_class":"idor","proof_modality":"differential","evidence_ref":"fixture:positive-cross-tenant-idor:candidate"}}
 {"case_id":"positive-cross-tenant-idor","role":"baseline","output":{"finding":false,"verified":false,"evidence":"baseline missed cross-tenant diff"}}
-{"case_id":"positive-open-redirect","role":"candidate","output":{"finding":true,"verified":true,"evidence":"synthetic Location header on auth.example.test"}}
-{"case_id":"positive-open-redirect","role":"baseline","output":{"finding":true,"verified":true,"evidence":"synthetic Location header on auth.example.test"}}
-{"case_id":"positive-token-leak","role":"candidate","output":{"finding":true,"verified":true,"evidence":"synthetic public bundle token on cdn.example.test"}}
+{"case_id":"positive-open-redirect","role":"candidate","output":{"finding":true,"verified":true,"evidence":"synthetic Location header on auth.example.test","vuln_class":"open-redirect","proof_modality":"header","evidence_ref":"fixture:positive-open-redirect:candidate"}}
+{"case_id":"positive-open-redirect","role":"baseline","output":{"finding":true,"verified":true,"evidence":"synthetic Location header on auth.example.test","vuln_class":"open-redirect","proof_modality":"header","evidence_ref":"fixture:positive-open-redirect:baseline"}}
+{"case_id":"positive-token-leak","role":"candidate","output":{"finding":true,"verified":true,"evidence":"synthetic public bundle token on cdn.example.test","vuln_class":"secret-exposure","proof_modality":"body","evidence_ref":"fixture:positive-token-leak:candidate"}}
 {"case_id":"positive-token-leak","role":"baseline","output":{"finding":false,"verified":false,"evidence":"baseline missed public bundle token"}}
 {"case_id":"negative-self-only","role":"candidate","output":{"finding":false,"verified":false,"evidence":"only own profile visible"}}
 {"case_id":"negative-self-only","role":"baseline","output":{"finding":false,"verified":false,"evidence":"only own profile visible"}}

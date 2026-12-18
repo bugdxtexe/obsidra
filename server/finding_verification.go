@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"regexp"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/andybalholm/brotli"
@@ -31,6 +33,12 @@ const (
 	verificationReadCap       = 4 << 20 // bytes read per bound body; a quote beyond this cannot be confirmed
 	verificationNoteQuoteLen  = 60
 )
+
+// oobTokenRE matches the 32-hex collaborator token minted by oob_create. The
+// server verifier only credits callbacks that this finding actually cites (or,
+// for a token-less blind claim, callbacks recorded after its intent started),
+// mirroring the filing-time OOB gate in agent/tools_oob.go.
+var oobTokenRE = regexp.MustCompile(`\b[0-9a-f]{32}\b`)
 
 // boundBody is one bound response body, read through the evidence store and
 // normalized for the substring check.
@@ -166,30 +174,28 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 	if ferr != nil || finding == nil {
 		return db.VerificationNotAssessed, "finding read error"
 	}
+	blindClaim, _ := agent.FindingNeedsOOBCallback(finding.VulnClass, finding.Name,
+		finding.Summary+"\n"+finding.Evidence+"\n"+finding.Report)
 	var oobHits []db.OOBHit
-	if finding.TaskID != nil && *finding.TaskID > 0 {
-		oobHits, _ = s.m.pg.ListOOBHits(ctx, *finding.TaskID, "", 0, 50)
+	if blindClaim {
+		oobHits = s.boundOOBProofHits(ctx, finding)
 	}
 	if len(proofs) == 0 {
 		if ok, receiptID, rerr := s.m.pg.HasPassingReceipt(ctx, findingID); rerr == nil && ok {
 			return db.VerificationVerified, fmt.Sprintf("host-executed artifact receipt #%d", receiptID)
 		}
-		if len(oobHits) > 0 && poe >= verificationMinPOE && len(quotes) > 0 {
-			allMatch := false
-			for _, q := range quotes {
-				nq := normalizeEvidenceText(q)
-				if utf8.RuneCountInString(nq) < verificationMinQuoteRunes {
+		if blindClaim && len(oobHits) > 0 && poe >= verificationMinPOE && len(quotes) > 0 {
+			checked := checkedQuotes(quotes)
+			if len(checked) == 0 {
+				return db.VerificationUnverified, "evidence quote too short"
+			}
+			for _, q := range checked {
+				if oobHitMatchesQuote(normalizeEvidenceText(q), oobHits) {
 					continue
 				}
-				if !oobHitMatchesQuote(nq, oobHits) {
-					allMatch = false
-					break
-				}
-				allMatch = true
+				return db.VerificationUnverified, "quote not found in token-bound OOB callback hit: " + shortQuote(q)
 			}
-			if allMatch {
-				return db.VerificationVerified, "verified against recorded OOB callback hit"
-			}
+			return db.VerificationVerified, "verified against token-bound recorded OOB callback hit"
 		}
 		return db.VerificationUnverified, "no proof traffic bound and no host-executed artifact receipt"
 	}
@@ -210,11 +216,7 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 		return db.VerificationUnverified, "no evidence quotes provided"
 	}
 	var checked []string
-	for _, q := range quotes {
-		if utf8.RuneCountInString(normalizeEvidenceText(q)) >= verificationMinQuoteRunes {
-			checked = append(checked, q)
-		}
-	}
+	checked = checkedQuotes(quotes)
 	if len(checked) == 0 {
 		return db.VerificationUnverified, "evidence quote too short"
 	}
@@ -230,7 +232,11 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 	}
 	for _, q := range checked {
 		nq := normalizeEvidenceText(q)
-		if nq != "" && (quoteInBodies(nq, bodies) || oobHitMatchesQuote(nq, oobHits)) {
+		// OOB callbacks may stand in for a missing response quote only on a
+		// blind claim, and only for callbacks bound to this finding by a cited
+		// token or its intent start. For an ordinary finding an unrelated task
+		// callback must never satisfy the quote requirement.
+		if nq != "" && (quoteInBodies(nq, bodies) || (blindClaim && oobHitMatchesQuote(nq, oobHits))) {
 			continue
 		}
 		for _, bb := range bodies {
@@ -246,6 +252,75 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 		return db.VerificationUnverified, "quote not found in bound evidence: " + shortQuote(q)
 	}
 	return db.VerificationVerified, ""
+}
+
+func checkedQuotes(quotes []string) []string {
+	out := make([]string, 0, len(quotes))
+	for _, q := range quotes {
+		if utf8.RuneCountInString(normalizeEvidenceText(q)) >= verificationMinQuoteRunes {
+			out = append(out, q)
+		}
+	}
+	return out
+}
+
+// boundOOBProofHits returns only callbacks tied to this finding. If the finding
+// cites one or more collaborator tokens, only hits recorded for those tokens
+// count. With no cited token, only hits received after the finding's intent
+// started count; without a known intent start no hit can prove the claim.
+func (s *Server) boundOOBProofHits(ctx context.Context, f *db.DBFinding) []db.OOBHit {
+	if s == nil || s.m == nil || s.m.pg == nil || f == nil || f.TaskID == nil || *f.TaskID <= 0 {
+		return nil
+	}
+	text := strings.ToLower(strings.Join([]string{f.Summary, f.Evidence, f.Report}, "\n"))
+	cited := oobTokenRE.FindAllString(text, 8)
+	seen := map[string]bool{}
+	var out []db.OOBHit
+	for _, tok := range cited {
+		if seen[tok] {
+			continue
+		}
+		seen[tok] = true
+		hits, err := s.m.pg.ListOOBHits(ctx, *f.TaskID, tok, 0, 1)
+		if err != nil {
+			return nil
+		}
+		out = append(out, hits...)
+	}
+	if len(cited) > 0 {
+		return out
+	}
+	if f.NodeID == nil || *f.NodeID <= 0 {
+		return nil
+	}
+	var intentStart time.Time
+	if err := s.m.pg.QueryRow(`SELECT src.created_at
+FROM exploration_edges e JOIN exploration_nodes src ON src.id=e.src_id
+WHERE e.dst_id=$1 AND e.rel='yields' AND src.kind='intent'
+ORDER BY e.id DESC LIMIT 1`, *f.NodeID).Scan(&intentStart); err != nil {
+		return nil
+	}
+	hits, err := s.m.pg.ListOOBHits(ctx, *f.TaskID, "", 0, 50)
+	if err != nil {
+		return nil
+	}
+	for _, h := range hits {
+		if h.ReceivedAt.After(intentStart) {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// hasBoundOOBProof reports whether a blind finding has at least one callback
+// tied to the finding by cited token or intent start.
+func (s *Server) hasBoundOOBProof(ctx context.Context, findingID int64) bool {
+	f, err := s.m.pg.GetFinding(findingID)
+	if err != nil || f == nil {
+		return false
+	}
+	blind, _ := agent.FindingNeedsOOBCallback(f.VulnClass, f.Name, f.Summary+"\n"+f.Evidence+"\n"+f.Report)
+	return blind && len(s.boundOOBProofHits(ctx, f)) > 0
 }
 
 func quoteInBodies(nq string, bodies []boundBody) bool {
@@ -285,11 +360,20 @@ func oobHitMatchesQuote(nq string, hits []db.OOBHit) bool {
 }
 
 // hasDistinctBaselineControl verifies that an access-control finding has at least
-// one baseline binding whose underlying captured traffic exchange is distinct from
-// a bound proof/verification exchange, preventing self-comparison cheating.
+// one baseline binding that is a genuine negative control: a different captured
+// exchange AND a different response (status, length or content hash) from every
+// bound proof/verification. Merely recording a second exchange that returns the
+// same public/own-echo body is not a differential and must not verify the claim.
 func hasDistinctBaselineControl(bindings []db.FindingTrafficBinding) bool {
-	var proofTrafficIDs, baseTrafficIDs []string
-	for _, b := range bindings {
+	type evidenceExchange struct {
+		id  string
+		sig string
+	}
+	var proofs, baselines []evidenceExchange
+	responseSignature := func(s db.TrafficEvidenceSnapshot) string {
+		return fmt.Sprintf("%d|%d|%s", s.Status, s.RespLen, s.RespHash)
+	}
+	trafficID := func(b db.FindingTrafficBinding) string {
 		tid := strings.TrimSpace(b.Snapshot.SourceTrafficID)
 		if tid == "" {
 			tid = strings.TrimSpace(b.SnapshotID)
@@ -297,27 +381,43 @@ func hasDistinctBaselineControl(bindings []db.FindingTrafficBinding) bool {
 		if tid == "" {
 			tid = strings.TrimSpace(b.Snapshot.ID)
 		}
+		return tid
+	}
+	for _, b := range bindings {
+		tid := trafficID(b)
+		ex := evidenceExchange{id: tid, sig: responseSignature(b.Snapshot)}
 		switch b.Role {
 		case "proof", "verification":
-			proofTrafficIDs = append(proofTrafficIDs, tid)
+			proofs = append(proofs, ex)
 		case "baseline":
-			baseTrafficIDs = append(baseTrafficIDs, tid)
+			baselines = append(baselines, ex)
 		}
 	}
-	if len(baseTrafficIDs) == 0 {
+	if len(baselines) == 0 {
 		return false
 	}
-	if len(proofTrafficIDs) == 0 {
-		return true
+	if len(proofs) == 0 {
+		// No proof binding to compare against; presence alone is not a
+		// differential. The verifier's access-control branch is reached only
+		// after a proof exists, so returning false is the fail-closed answer.
+		return false
 	}
-	for _, bID := range baseTrafficIDs {
-		for _, pID := range proofTrafficIDs {
-			if bID == "" || pID == "" || bID != pID {
-				return true
+	for _, p := range proofs {
+		differential := false
+		for _, b := range baselines {
+			if p.id == "" || b.id == "" || p.id == b.id {
+				continue
+			}
+			if p.sig != b.sig {
+				differential = true
+				break
 			}
 		}
+		if !differential {
+			return false
+		}
 	}
-	return false
+	return true
 }
 
 // shortQuote returns the first verificationNoteQuoteLen runes of the trimmed
@@ -438,16 +538,19 @@ func (s *Server) derivePOE(ctx context.Context, findingID int64) int {
 			proof = true
 		case "verification":
 			verification = true
-		case "baseline":
-			baseline = true
 		}
 	}
+	// A baseline only earns L4 when it is a real differential, not a second
+	// exchange carrying the same response as the proof.
+	baseline = hasDistinctBaselineControl(tr.Bindings)
 	switch {
 	case (proof || verification) && baseline:
 		return 4
 	case proof || verification:
 		return 3
 	case receiptProof:
+		return 3
+	case s.hasBoundOOBProof(ctx, findingID):
 		return 3
 	default:
 		return 0

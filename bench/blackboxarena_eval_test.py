@@ -558,6 +558,39 @@ class FindingEvidenceAndTelemetryTest(unittest.TestCase):
         self.assertIn("lab card state unavailable", str(exc.exception))
         self.assertFalse(plugin.started, "must not start a paid instance without card state")
 
+    def test_compare_quarantines_already_solved_history_as_non_authoritative(self):
+        with tempfile.TemporaryDirectory() as td:
+            old = os.path.join(td, "old.jsonl")
+            new = os.path.join(td, "new.jsonl")
+            def write(path, total):
+                with open(path, "w") as f:
+                    f.write(json.dumps({"event": "run_summary", "solved": total, "submissions": total}) + "\n")
+                    for i in range(total):
+                        f.write(json.dumps({"event": "flag_solved", "flag_sha": f"h{i}",
+                                            "solved_total": i + 1, "response_status": "already_solved"}) + "\n")
+            write(old, 1)
+            write(new, 2)
+            out = io.StringIO()
+            with redirect_stdout(out):
+                ok = ev.compare(old, new)
+            self.assertFalse(ok, "already_solved arena flag totals must not be authoritative")
+            text = out.getvalue().lower()
+            self.assertIn("historical evidence boundary", text)
+            self.assertIn("not authoritative", text)
+
+            # A fresh, finding/proof-bound solve can still be compared.
+            for path, total in ((old, 1), (new, 1)):
+                with open(path, "w") as f:
+                    f.write(json.dumps({"event": "run_summary", "solved": total, "submissions": total}) + "\n")
+                    for i in range(total):
+                        f.write(json.dumps({"event": "flag_solved", "flag_sha": f"f{i}",
+                                            "solved_total": i + 1, "response_status": "fresh_solved",
+                                            "finding_id": f"finding-{i}", "proof_ref": f"proof-{i}"}) + "\n")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                ok = ev.compare(old, new)
+            self.assertTrue(ok)
+
     def test_compare_warns_on_mismatched_lab_state_framing(self):
         with tempfile.TemporaryDirectory() as td:
             old = os.path.join(td, "old.jsonl")

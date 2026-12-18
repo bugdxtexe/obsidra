@@ -39,13 +39,29 @@ func TestCriticReviewsIdempotencyModesAndTransitions(t *testing.T) {
 	if f.Status != FindingPending || f.Severity != "high" {
 		t.Fatalf("shadow review mutated finding: status=%s sev=%s", f.Status, f.Severity)
 	}
-	// Idempotent replay same (finding, trigger, evidence_version): existing row returned, no duplicate, no mutation.
-	rev2, created2, err := d.RecordCriticReview(ctx, CriticReviewInput{
+	// Idempotent replay in the same mode returns the existing row, no duplicate.
+	revShadowReplay, createdShadowReplay, err := d.RecordCriticReview(ctx, CriticReviewInput{
 		FindingID: fid, Trigger: CriticTriggerPeriodic, EvidenceVersion: ev, Verdict: CriticVerdictOverturn,
-		PreviousStatus: status, Reason: "different verdict same key", Actor: "operator", Mode: "on",
+		PreviousStatus: status, Reason: "different verdict same key", Actor: "operator", Mode: "shadow",
 	})
-	if err != nil || created2 || rev2.ID != rev.ID || rev2.Verdict != CriticVerdictDowngrade {
-		t.Fatalf("idempotent review = id=%d created=%v verdict=%s err=%v", rev2.ID, created2, rev2.Verdict, err)
+	if err != nil || createdShadowReplay || revShadowReplay.ID != rev.ID || revShadowReplay.Verdict != CriticVerdictDowngrade {
+		t.Fatalf("idempotent shadow replay = id=%d created=%v verdict=%s err=%v", revShadowReplay.ID, createdShadowReplay, revShadowReplay.Verdict, err)
+	}
+	// M11: idempotency is mode-scoped. A shadow review must not suppress a later
+	// on-mode review at the same (finding, trigger, evidence_version) key.
+	revOn, createdOn, err := d.RecordCriticReview(ctx, CriticReviewInput{
+		FindingID: fid, Trigger: CriticTriggerPeriodic, EvidenceVersion: ev, Verdict: CriticVerdictOverturn,
+		PreviousStatus: status, Reason: "on-mode review after shadow", Actor: "operator", Mode: "on",
+	})
+	if err != nil || !createdOn || revOn.ID == rev.ID || revOn.Mode != "on" || revOn.Verdict != CriticVerdictOverturn {
+		t.Fatalf("on-mode review after shadow = %+v created=%v err=%v", revOn, createdOn, err)
+	}
+	revOnReplay, createdOnReplay, err := d.RecordCriticReview(ctx, CriticReviewInput{
+		FindingID: fid, Trigger: CriticTriggerPeriodic, EvidenceVersion: ev, Verdict: CriticVerdictUpheld,
+		PreviousStatus: status, Reason: "retry with different verdict", Actor: "operator", Mode: "on",
+	})
+	if err != nil || createdOnReplay || revOnReplay.ID != revOn.ID || revOnReplay.Verdict != CriticVerdictOverturn {
+		t.Fatalf("idempotent on-mode replay = %+v created=%v err=%v", revOnReplay, createdOnReplay, err)
 	}
 	// On-mode overturn applies transition: status false_positive + audit/event.
 	f, _ = d.GetFinding(fid)

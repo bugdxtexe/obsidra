@@ -23,21 +23,92 @@ const (
 	maxWorkspaceUpload = 512 << 20 // 512 MiB per upload request
 )
 
+// Names of workspace-root entries that belong to the platform rather than to the
+// shared work dir. The workspace API is rooted at the data dir, so these sit
+// beside ordinary explorer-visible files: the signing key dir and key files,
+// .env and the control-plane stores (transcripts, captures, archives, imports,
+// browser profiles). They are never listed, read, written, created, deleted,
+// downloaded or used as an upload directory through the workspace API. The
+// nested data/protected subtree, top-level dot entries and top-level key-file
+// names are denied by wsDeniedPath alongside this list.
+var wsDeniedTopLevel = map[string]struct{}{
+	"transcripts":      {},
+	"imports":          {},
+	"archives":         {},
+	"backups":          {},
+	"blobs":            {},
+	"mcp":              {},
+	"browser-profiles": {},
+	"evidence":         {},
+	"traffic":          {},
+	// Root-level secret/state files: the default master.key lives here and
+	// older installs kept jwt.key beside it.
+	"master.key":       {},
+	"jwt.key":          {},
+	".env":             {},
+	"traffic.db":       {},
+	"index.sqlite":     {},
+	"index.sqlite-wal": {},
+	"index.sqlite-shm": {},
+}
+
+// wsDeniedKeySuffixes are root-level file-name suffixes treated as key material.
+var wsDeniedKeySuffixes = []string{".key", ".pem", ".p12", ".pfx", ".jks"}
+
+// wsDeniedPath reports whether rel (a cleaned, workspace-relative slash path) is
+// at or under a secret/control-plane entry. The rule is lexical and
+// case-insensitive so it refuses a path before it exists (a write or mkdir
+// target) and on case-sensitive filesystems too. wsResolve also runs it on the
+// symlink-resolved target, so a link planted anywhere in the workspace is an
+// alias of the denied path it points at.
+func wsDeniedPath(rel string) bool {
+	rel = strings.Trim(filepath.ToSlash(rel), "/")
+	if rel == "" || rel == "." {
+		return false
+	}
+	top := rel
+	if i := strings.IndexByte(rel, '/'); i >= 0 {
+		top = rel[:i]
+	}
+	top = strings.ToLower(top)
+	// Every top-level dot entry is platform state or a workspace-local config
+	// store (.keys, .env, .delete-staging, .git, ...).
+	if strings.HasPrefix(top, ".") {
+		return true
+	}
+	if _, denied := wsDeniedTopLevel[top]; denied {
+		return true
+	}
+	for _, suffix := range wsDeniedKeySuffixes {
+		if strings.HasSuffix(top, suffix) {
+			return true
+		}
+	}
+	// A backup/copy of a key file is still key material.
+	if strings.HasPrefix(top, "master.key.") || strings.HasPrefix(top, "jwt.key.") {
+		return true
+	}
+	// The protected evidence subtree (raw assessment artifacts, captured JS
+	// bodies and secrets) stays reachable only through its audited reveal path.
+	lower := strings.ToLower(rel)
+	return lower == "data/protected" || strings.HasPrefix(lower, "data/protected/")
+}
+
 // wsResolve maps a user-supplied relative path to an absolute path INSIDE the work
-// dir. It returns ok=false if the path would escape the root. filepath.Clean on a
-// rooted copy collapses any ".." so nothing can climb above the root.
+// dir. It returns ok=false if the path would escape the root or lands on a denied
+// platform entry. filepath.Clean on a rooted copy collapses any ".." so nothing
+// can climb above the root (traversal is clamped, not rejected).
 //
-// The lexical check alone does not cover a symlink that already sits under the
-// work dir: the agent has shell access to that same directory and can plant
-// ln -s /app/jwt.key workspace/leak, after which reading workspace/leak through
-// this API resolves outside the root while every path string stays inside it.
-// withinRealRoot resolves the real target and re-checks it, which covers every
-// call site because they all pass through here.
+// A lexical check alone does not cover a symlink that already sits under the work
+// dir: the agent has shell access to that same directory and can plant
+// ln -s ../../.keys/jwt.key workspace/leak, after which every path string stays
+// inside the root while the real target is a secret. resolveWorkspaceRealPath
+// resolves the real target — including a dangling link whose target does not
+// exist yet — and the deny policy is applied to that target as well.
 //
-// The data/protected subtree (raw, unreviewed assessment artifacts such as
-// exported JavaScript bodies and captured secrets) is excluded from ordinary
-// workspace list/read/download: those files require an explicit, audited reveal
-// rather than the generic file browser.
+// The data/protected subtree and the platform's keys and control-plane stores are
+// excluded from the ordinary workspace browser: those files require an explicit,
+// audited reveal rather than generic list/read/write/delete/download/upload.
 func (s *Server) wsResolve(rel string) (string, bool) {
 	base := filepath.Clean(s.m.dir)
 	rel = strings.TrimPrefix(strings.TrimSpace(rel), "/")
@@ -46,25 +117,101 @@ func (s *Server) wsResolve(rel string) (string, bool) {
 	if abs != base && !strings.HasPrefix(abs, base+string(os.PathSeparator)) {
 		return "", false
 	}
-	// Reject the protected subtree: resolve the rel path against the root and
-	// refuse anything at or under data/protected (the rooted Clean above has
-	// already collapsed traversal, so a prefix check on the cleaned slash path
-	// is sufficient — including "data/protected" itself and every child).
 	slashRel := filepath.ToSlash(strings.TrimPrefix(abs, base))
 	slashRel = strings.TrimPrefix(slashRel, "/")
-	if slashRel == "data/protected" || strings.HasPrefix(slashRel, "data/protected/") {
+	if wsDeniedPath(slashRel) {
 		return "", false
 	}
-	// Then resolve symlinks: a link under the root can point outside it.
+	// Reject an existing symlink escape, then resolve the path ourselves so a
+	// dangling link to a denied or outside target is judged by where it points.
 	if !withinRealRoot(base, abs) {
 		return "", false
 	}
-	// The protected check above is lexical, so a link planted under the root would
-	// still reach the protected subtree through its real target.
+	resolved, ok := resolveWorkspaceRealPath(abs)
+	if !ok {
+		return "", false
+	}
+	realBase, ok := resolveWorkspaceRealPath(base)
+	if !ok {
+		return "", false
+	}
+	if resolved != realBase && !strings.HasPrefix(resolved, realBase+string(os.PathSeparator)) {
+		return "", false
+	}
+	realRel, err := filepath.Rel(realBase, resolved)
+	if err != nil || realRel == ".." || strings.HasPrefix(realRel, ".."+string(os.PathSeparator)) {
+		return "", false
+	}
+	// The lexical check above cannot see a symlink alias or a case alias on a
+	// case-insensitive filesystem, so apply the same policy to the real target.
+	if wsDeniedPath(filepath.ToSlash(realRel)) {
+		return "", false
+	}
+	// Keep the inode-identity guard for the protected evidence subtree so any
+	// remaining alias of that directory is refused too.
 	if withinProtected(base, abs) {
 		return "", false
 	}
 	return abs, true
+}
+
+// resolveWorkspaceRealPath resolves every symlink in path, including a link
+// whose target does not exist yet. Write and mkdir targets are allowed to be
+// missing, so filepath.EvalSymlinks alone rejects them; walking component by
+// component keeps a missing tail literal while still resolving links in the
+// existing prefix. It reports ok=false on a symlink loop or an unreadable
+// component.
+func resolveWorkspaceRealPath(path string) (string, bool) {
+	if !filepath.IsAbs(path) {
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return "", false
+		}
+		path = abs
+	}
+	return resolveWorkspaceRealPathDepth(filepath.Clean(path), 0)
+}
+
+func resolveWorkspaceRealPathDepth(path string, depth int) (string, bool) {
+	if depth > 64 {
+		return "", false
+	}
+	path = filepath.Clean(path)
+	vol := filepath.VolumeName(path)
+	rest := strings.TrimPrefix(path, vol)
+	parts := strings.Split(strings.Trim(rest, string(os.PathSeparator)), string(os.PathSeparator))
+	current := vol + string(os.PathSeparator)
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		next := filepath.Join(current, part)
+		info, err := os.Lstat(next)
+		if err != nil {
+			if os.IsNotExist(err) {
+				// Nothing from here down exists, so the tail cannot contain a
+				// symlink yet; attach it literally.
+				for _, tail := range parts[i:] {
+					current = filepath.Join(current, tail)
+				}
+				return filepath.Clean(current), true
+			}
+			return "", false
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(next)
+			if err != nil {
+				return "", false
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(current, target)
+			}
+			combined := filepath.Join(append([]string{target}, parts[i+1:]...)...)
+			return resolveWorkspaceRealPathDepth(combined, depth+1)
+		}
+		current = next
+	}
+	return filepath.Clean(current), true
 }
 
 // withinRealRoot reports whether abs's real (symlink-resolved) location is base
@@ -170,16 +317,33 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	fi, err := os.Stat(abs)
+	root, rel, ok := s.wsSafeRootAndRel(abs)
+	if !ok {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	dir, err := workspaceSafeOpen(root, rel)
 	if err != nil {
-		writeErr(w, 404, "path does not exist")
+		if os.IsNotExist(err) {
+			writeErr(w, 404, "path does not exist")
+		} else {
+			writeErr(w, 500, err.Error())
+		}
+		return
+	}
+	fi, err := dir.Stat()
+	if err != nil {
+		_ = dir.Close()
+		writeErr(w, 500, err.Error())
 		return
 	}
 	if !fi.IsDir() {
+		_ = dir.Close()
 		writeErr(w, 400, "not a directory")
 		return
 	}
-	ents, err := os.ReadDir(abs)
+	ents, err := dir.ReadDir(-1)
+	_ = dir.Close()
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
@@ -188,6 +352,18 @@ func (s *Server) wsList(w http.ResponseWriter, r *http.Request) {
 	for _, e := range ents {
 		info, err := e.Info()
 		if err != nil {
+			continue
+		}
+		// Hide denied children and symlink aliases to denied/outside paths, so a
+		// listing never reveals the platform entries the API refuses to serve.
+		childRel := strings.TrimSpace(s.wsRel(filepath.Join(abs, e.Name())))
+		if wsDeniedPath(childRel) {
+			continue
+		}
+		// Also check the resolved path: the listed directory itself may have been
+		// reached through a link (rootlink -> . or data-alias -> data), in which
+		// case a child spelling no longer looks like a denied top-level name.
+		if _, ok := s.wsResolve(childRel); !ok {
 			continue
 		}
 		out = append(out, wsEntry{
@@ -216,9 +392,24 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	fi, err := os.Stat(abs)
+	root, rel, ok := s.wsSafeRootAndRel(abs)
+	if !ok {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	f, err := workspaceSafeOpen(root, rel)
 	if err != nil {
-		writeErr(w, 404, "file does not exist")
+		if os.IsNotExist(err) {
+			writeErr(w, 404, "file does not exist")
+		} else {
+			writeErr(w, 500, err.Error())
+		}
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		writeErr(w, 500, err.Error())
 		return
 	}
 	if fi.IsDir() {
@@ -229,9 +420,13 @@ func (s *Server) wsRead(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": fi.Size(), "too_large": true, "binary": true})
 		return
 	}
-	data, err := os.ReadFile(abs)
+	data, err := io.ReadAll(io.LimitReader(f, maxWorkspaceRead+1))
 	if err != nil {
 		writeErr(w, 500, err.Error())
+		return
+	}
+	if len(data) > maxWorkspaceRead {
+		writeJSON(w, 200, map[string]any{"path": s.wsRel(abs), "size": int64(len(data)), "too_large": true, "binary": true})
 		return
 	}
 	if bytes.IndexByte(data, 0) >= 0 || !utf8.Valid(data) {
@@ -256,15 +451,20 @@ func (s *Server) wsWrite(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	if fi, err := os.Stat(abs); err == nil && fi.IsDir() {
-		writeErr(w, 400, "the target is a directory")
+	root, rel, ok := s.wsSafeRootAndRel(abs)
+	if !ok {
+		writeErr(w, 400, "invalid path")
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		writeErr(w, 500, err.Error())
-		return
+	if f, err := workspaceSafeOpen(root, rel); err == nil {
+		fi, statErr := f.Stat()
+		_ = f.Close()
+		if statErr == nil && fi.IsDir() {
+			writeErr(w, 400, "the target is a directory")
+			return
+		}
 	}
-	if err := os.WriteFile(abs, []byte(req.Content), 0o644); err != nil {
+	if err := workspaceSafeWriteFile(root, rel, []byte(req.Content)); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -285,7 +485,12 @@ func (s *Server) wsMkdir(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	if err := os.MkdirAll(abs, 0o755); err != nil {
+	root, rel, ok := s.wsSafeRootAndRel(abs)
+	if !ok {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	if err := workspaceSafeMkdirAll(root, rel); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -308,11 +513,69 @@ func (s *Server) wsDelete(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "path does not exist")
 		return
 	}
-	if err := os.RemoveAll(abs); err != nil {
+	// A denied entry cannot be deleted directly (wsResolve refused it above),
+	// but deleting an allowed ancestor would remove it as a side effect.
+	// Deleting "data", for example, would take data/protected with it.
+	if wsDeleteWouldRemoveDenied(filepath.Clean(s.m.dir), abs) {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	root, rel, ok := s.wsSafeRootAndOriginalRel(abs)
+	if !ok {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	if err := workspaceSafeRemoveAll(root, rel); err != nil {
+		if os.IsNotExist(err) {
+			writeErr(w, 404, "path does not exist")
+			return
+		}
 		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// wsDeleteWouldRemoveDenied reports whether removing abs would also remove a
+// denied entry (deleting "data" would take data/protected; a link to the root
+// would take everything). The ancestor check uses the symlink-resolved path, so
+// a link in the path cannot turn a parent delete into a deny-policy bypass.
+func wsDeleteWouldRemoveDenied(base, abs string) bool {
+	resolved, ok := resolveWorkspaceRealPath(abs)
+	if !ok {
+		return false
+	}
+	realBase, ok := resolveWorkspaceRealPath(base)
+	if !ok {
+		return false
+	}
+	rel, err := filepath.Rel(realBase, resolved)
+	if err != nil {
+		return false
+	}
+	rel = filepath.ToSlash(rel)
+	if rel == "." {
+		return true
+	}
+	// Denied top-level entries can only be inside the root, which is refused
+	// above; the one nested denied root is data/protected.
+	denied := filepath.Join(realBase, "data", "protected")
+	if strings.HasPrefix(denied, resolved+string(os.PathSeparator)) {
+		if _, err := os.Lstat(denied); err == nil {
+			return true
+		}
+	}
+	// A top-level directory that is an ancestor of a denied entry (only
+	// possible for the root itself, but keep the rule general).
+	for name := range wsDeniedTopLevel {
+		target := filepath.Join(realBase, name)
+		if strings.HasPrefix(target, resolved+string(os.PathSeparator)) {
+			if _, err := os.Lstat(target); err == nil {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // GET /api/workspace/download?path=<rel> — stream a file as an attachment.
@@ -322,7 +585,18 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	fi, err := os.Stat(abs)
+	root, rel, ok := s.wsSafeRootAndRel(abs)
+	if !ok {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	f, err := workspaceSafeOpen(root, rel)
+	if err != nil {
+		writeErr(w, 404, "file does not exist")
+		return
+	}
+	defer f.Close()
+	fi, err := f.Stat()
 	if err != nil || fi.IsDir() {
 		writeErr(w, 404, "file does not exist")
 		return
@@ -334,7 +608,7 @@ func (s *Server) wsDownload(w http.ResponseWriter, r *http.Request) {
 	// second-guessing the type if the disposition is ever relaxed. The task-file
 	// endpoint sets it for the same reason.
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeFile(w, r, abs)
+	http.ServeContent(w, r, name, fi.ModTime(), f)
 }
 
 // POST /api/workspace/upload?path=<dir> — multipart form field "file" (one or more).
@@ -344,7 +618,19 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid path")
 		return
 	}
-	if fi, err := os.Stat(dirAbs); err != nil || !fi.IsDir() {
+	root, dirRel, ok := s.wsSafeRootAndRel(dirAbs)
+	if !ok {
+		writeErr(w, 400, "invalid path")
+		return
+	}
+	dirFile, err := workspaceSafeOpen(root, dirRel)
+	if err != nil {
+		writeErr(w, 400, "the target directory does not exist")
+		return
+	}
+	dirInfo, err := dirFile.Stat()
+	_ = dirFile.Close()
+	if err != nil || !dirInfo.IsDir() {
 		writeErr(w, 400, "the target directory does not exist")
 		return
 	}
@@ -358,7 +644,12 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "no uploaded file (form field file)")
 		return
 	}
-	saved := 0
+	type uploadTarget struct {
+		hdr  *multipart.FileHeader
+		root string
+		rel  string
+	}
+	targets := make([]uploadTarget, 0, len(files))
 	for _, hdr := range files {
 		name := filepath.Base(hdr.Filename) // strip any path component
 		if name == "" || name == "." || name == ".." {
@@ -366,15 +657,48 @@ func (s *Server) wsUpload(w http.ResponseWriter, r *http.Request) {
 		}
 		destAbs, okd := s.wsResolve(filepath.Join(s.wsRel(dirAbs), name))
 		if !okd {
-			continue
+			// Refuse a denied/escaping destination (a key dir, the root master
+			// key, .env, a control-plane store, data/protected) rather than
+			// writing or silently skipping it.
+			writeErr(w, 400, "invalid path")
+			return
 		}
-		if err := saveUpload(hdr, destAbs); err != nil {
+		destRoot, destRel, okr := s.wsSafeRootAndRel(destAbs)
+		if !okr {
+			writeErr(w, 400, "invalid path")
+			return
+		}
+		targets = append(targets, uploadTarget{hdr: hdr, root: destRoot, rel: destRel})
+	}
+	saved := 0
+	for _, target := range targets {
+		if err := saveUploadSafe(target.hdr, target.root, target.rel); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
 		saved++
 	}
 	writeJSON(w, 200, map[string]any{"uploaded": saved})
+}
+
+// saveUploadSafe writes an uploaded file through the no-symlink fd-based
+// workspace helpers. The multipart source is opened by the stdlib; the
+// destination is confined to the real workspace root.
+func saveUploadSafe(hdr *multipart.FileHeader, root, rel string) error {
+	src, err := hdr.Open()
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	out, err := workspaceSafeCreate(root, rel)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, src); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
 }
 
 func saveUpload(hdr *multipart.FileHeader, dest string) error {

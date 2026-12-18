@@ -54,16 +54,20 @@ type JSRecord struct {
 }
 
 // JavaScript returns metadata and streamed hashes for captured JavaScript.
-// It does not create files or expose response bodies.
+// It does not create files or expose response bodies. Results are ordered
+// newest-first; callers that need lossless incremental pagination use
+// ExportJavaScriptScopedPage.
 func (t *Traffic) JavaScript(ctx context.Context, limit int) ([]JSRecord, error) {
-	return t.collectJavaScript(ctx, limit, "", false, nil, 0)
+	records, _, err := t.collectJavaScript(ctx, limit, "", false, nil, 0, JavaScriptCursor{}, false)
+	return records, err
 }
 
 // ExportJavaScript copies captured JavaScript into a protected task directory.
 // Each response is consumed and its destination file closed inside ReadEvidence,
 // so neither evidence readers nor the traffic writer lock escape this method.
 func (t *Traffic) ExportJavaScript(ctx context.Context, limit int, dir string) ([]JSRecord, error) {
-	return t.collectJavaScript(ctx, limit, dir, true, nil, 0)
+	records, _, err := t.collectJavaScript(ctx, limit, dir, true, nil, 0, JavaScriptCursor{}, false)
+	return records, err
 }
 
 // ExportJavaScriptScoped is ExportJavaScript bounded to one task's world: only
@@ -72,32 +76,89 @@ func (t *Traffic) ExportJavaScript(ctx context.Context, limit int, dir string) (
 // shared recorder analyzes other tasks' JavaScript (and, after a lab restart, the
 // PREVIOUS task's poisoned responses on the same hostname).
 func (t *Traffic) ExportJavaScriptScoped(ctx context.Context, limit int, dir string, hostSuffixes []string, sinceTS int64) ([]JSRecord, error) {
-	return t.collectJavaScript(ctx, limit, dir, true, hostSuffixes, sinceTS)
+	records, _, err := t.collectJavaScript(ctx, limit, dir, true, hostSuffixes, sinceTS, JavaScriptCursor{}, false)
+	return records, err
 }
 
-func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, export bool, hostSuffixes []string, sinceTS int64) ([]JSRecord, error) {
-	if t == nil || t.db == nil {
-		return nil, errors.New("traffic javascript: recording storage is unavailable")
-	}
-	if limit <= 0 {
-		limit = 100
-	}
-	if export {
-		if err := prepareJavaScriptDestination(dir); err != nil {
-			return nil, err
-		}
-	}
+// JavaScriptCursor is a stable resume position in the recorder's (ts,id)
+// ordering. A zero value means "start at the supplied sinceTS floor".
+type JavaScriptCursor struct {
+	TS int64
+	ID string
+}
 
-	query := `SELECT id,url,content_type,status,ts FROM exchanges`
+func (c JavaScriptCursor) isSet() bool { return c.TS > 0 || c.ID != "" }
+
+// jsHostScopeSQL builds a LABEL-BOUNDED host predicate for a task's domain
+// suffixes. The previous `host LIKE '%suffix'` matched unrelated registrable
+// names sharing a suffix (`notin.scope.test`, `notexample.com`) and could even
+// import foreign bodies into the protected task directory when a caller did
+// not post-filter. A host is in scope only when it equals the suffix or is a
+// true subdomain of it (`%.suffix`). Suffixes containing SQL LIKE wildcards are
+// refused rather than interpreted, so an unusual scope row cannot broaden the
+// export.
+func jsHostScopeSQL(hostSuffixes []string) (string, []any) {
+	var parts []string
+	var args []any
+	for _, raw := range hostSuffixes {
+		s := strings.ToLower(strings.TrimSpace(raw))
+		s = strings.TrimSuffix(strings.TrimPrefix(s, "."), ".")
+		if s == "" || strings.ContainsAny(s, "%_*/\\") {
+			continue
+		}
+		parts = append(parts, `(lower(host) = ? OR lower(host) LIKE '%.' || ?)`)
+		args = append(args, s, s)
+	}
+	if len(parts) == 0 {
+		return "", nil
+	}
+	return "(" + strings.Join(parts, ` OR `) + ")", args
+}
+
+// JavaScriptPage is one bounded incremental export pass plus the position of
+// the last exchange it examined. Callers must persist Cursor only when err is
+// nil: an error leaves their previous cursor intact so an unseen candidate is
+// never skipped.
+type JavaScriptPage struct {
+	Records []JSRecord
+	Cursor  JavaScriptCursor
+}
+
+// ExportJavaScriptScopedPage exports a bounded, oldest-first page of in-scope
+// JavaScript candidates after the (ts,id) cursor. The stable ordering lets a
+// caller drain older bundles across cycles without a descending timestamp
+// watermark skipping past them. It returns an error (and no usable cursor) if
+// the page cannot be read completely; the caller must not advance its cursor
+// on error.
+func (t *Traffic) ExportJavaScriptScopedPage(ctx context.Context, limit int, dir string, hostSuffixes []string, sinceTS int64, after JavaScriptCursor) (JavaScriptPage, error) {
+	records, cursor, err := t.collectJavaScript(ctx, limit, dir, true, hostSuffixes, sinceTS, after, true)
+	if err != nil {
+		return JavaScriptPage{}, err
+	}
+	return JavaScriptPage{Records: records, Cursor: cursor}, nil
+}
+
+// javascriptCandidateSQL is a SQL superset of isJavaScriptCandidate. Candidate
+// filtering must happen before the LIMIT so a burst of newer JSON/HTML cannot
+// starve older JS bundles; Go still applies isJavaScriptCandidate to every
+// returned row. The suffix patterns include query/fragment forms and do not
+// match ".json" (the suffix must end the URL or be followed by ? or #).
+const javascriptCandidateSQL = `(COALESCE(lower(url),'') LIKE '%.js' OR COALESCE(lower(url),'') LIKE '%.js?%' OR COALESCE(lower(url),'') LIKE '%.js#%'
+ OR COALESCE(lower(url),'') LIKE '%.mjs' OR COALESCE(lower(url),'') LIKE '%.mjs?%' OR COALESCE(lower(url),'') LIKE '%.mjs#%'
+ OR COALESCE(lower(url),'') LIKE '%.cjs' OR COALESCE(lower(url),'') LIKE '%.cjs?%' OR COALESCE(lower(url),'') LIKE '%.cjs#%'
+ OR COALESCE(lower(url),'') LIKE '%.map' OR COALESCE(lower(url),'') LIKE '%.map?%' OR COALESCE(lower(url),'') LIKE '%.map#%'
+ OR COALESCE(lower(content_type),'') LIKE '%javascript%' OR COALESCE(lower(content_type),'') LIKE '%ecmascript%')`
+
+// maxScopedExchangeCursor returns the newest exchange in the scope/time range.
+// Incremental pages use it as a fallback when the filtered query matched no
+// candidate at all, so the next cycle does not rescan the same empty range.
+func (t *Traffic) maxScopedExchangeCursor(ctx context.Context, hostSuffixes []string, sinceTS int64) (JavaScriptCursor, error) {
+	query := `SELECT ts,id FROM exchanges`
 	var conds []string
 	var args []any
-	if len(hostSuffixes) > 0 {
-		ph := make([]string, 0, len(hostSuffixes))
-		for _, h := range hostSuffixes {
-			ph = append(ph, `host LIKE ?`)
-			args = append(args, "%"+h)
-		}
-		conds = append(conds, `(`+strings.Join(ph, ` OR `)+`)`)
+	if hostScope, hostArgs := jsHostScopeSQL(hostSuffixes); hostScope != "" {
+		conds = append(conds, hostScope)
+		args = append(args, hostArgs...)
 	}
 	if sinceTS > 0 {
 		conds = append(conds, `ts >= ?`)
@@ -106,9 +167,66 @@ func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, 
 	if len(conds) > 0 {
 		query += ` WHERE ` + strings.Join(conds, ` AND `)
 	}
-	// TR-9: bound the SQL scan. The sweep is a multiple of the requested
-	// limit (many candidates are HTML errors or duplicates that never
-	// export), hard-capped so one export cannot stream the whole index.
+	query += ` ORDER BY ts DESC,id DESC LIMIT 1`
+	rows, err := t.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		if ctx.Err() != nil {
+			return JavaScriptCursor{}, ctx.Err()
+		}
+		return JavaScriptCursor{}, errors.New("traffic javascript: query exchange cursor boundary")
+	}
+	defer rows.Close()
+	var cursor JavaScriptCursor
+	if rows.Next() {
+		if err := rows.Scan(&cursor.TS, &cursor.ID); err != nil {
+			return JavaScriptCursor{}, errors.New("traffic javascript: read exchange cursor boundary")
+		}
+	}
+	if err := rows.Err(); err != nil {
+		if ctx.Err() != nil {
+			return JavaScriptCursor{}, ctx.Err()
+		}
+		return JavaScriptCursor{}, errors.New("traffic javascript: read exchange cursor boundary")
+	}
+	return cursor, nil
+}
+
+func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, export bool, hostSuffixes []string, sinceTS int64, after JavaScriptCursor, ascending bool) ([]JSRecord, JavaScriptCursor, error) {
+	if t == nil || t.db == nil {
+		return nil, JavaScriptCursor{}, errors.New("traffic javascript: recording storage is unavailable")
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	if export {
+		if err := prepareJavaScriptDestination(dir); err != nil {
+			return nil, JavaScriptCursor{}, err
+		}
+	}
+
+	query := `SELECT id,url,content_type,status,ts FROM exchanges`
+	var conds []string
+	var args []any
+	if hostScope, hostArgs := jsHostScopeSQL(hostSuffixes); hostScope != "" {
+		conds = append(conds, hostScope)
+		args = append(args, hostArgs...)
+	}
+	if sinceTS > 0 {
+		conds = append(conds, `ts >= ?`)
+		args = append(args, sinceTS)
+	}
+	conds = append(conds, javascriptCandidateSQL)
+	if ascending && after.isSet() {
+		conds = append(conds, `(ts > ? OR (ts = ? AND id > ?))`)
+		args = append(args, after.TS, after.TS, after.ID)
+	}
+	if len(conds) > 0 {
+		query += ` WHERE ` + strings.Join(conds, ` AND `)
+	}
+	// TR-9: bound the candidate scan. Candidate filtering now runs in SQL, so
+	// the sweep is spent on JS candidates rather than unrelated JSON/API
+	// traffic. Ascending pages resume from the cursor after the last examined
+	// candidate, so a capped sweep cannot permanently lose older bundles.
 	sweep := limit * 8
 	if sweep < limit {
 		sweep = limit
@@ -116,22 +234,28 @@ func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, 
 	if sweep > 10000 {
 		sweep = 10000
 	}
-	query += ` ORDER BY ts DESC,id DESC LIMIT ?`
+	if ascending {
+		query += ` ORDER BY ts ASC,id ASC LIMIT ?`
+	} else {
+		query += ` ORDER BY ts DESC,id DESC LIMIT ?`
+	}
 	args = append(args, sweep)
 	rows, err := t.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, JavaScriptCursor{}, ctx.Err()
 		}
-		return nil, errors.New("traffic javascript: query exchange index")
+		return nil, JavaScriptCursor{}, errors.New("traffic javascript: query exchange index")
 	}
 	var candidates []JSRecord
+	var lastQueried JavaScriptCursor
 	for rows.Next() {
 		var record JSRecord
 		if err := rows.Scan(&record.ID, &record.URL, &record.ContentType, &record.Status, &record.TS); err != nil {
 			rows.Close()
-			return nil, errors.New("traffic javascript: read exchange index")
+			return nil, JavaScriptCursor{}, errors.New("traffic javascript: read exchange index")
 		}
+		lastQueried = JavaScriptCursor{TS: record.TS, ID: record.ID}
 		if isJavaScriptCandidate(record.URL, record.ContentType) {
 			candidates = append(candidates, record)
 		}
@@ -139,21 +263,31 @@ func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, 
 	if err := rows.Err(); err != nil {
 		rows.Close()
 		if ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, JavaScriptCursor{}, ctx.Err()
 		}
-		return nil, errors.New("traffic javascript: read exchange index")
+		return nil, JavaScriptCursor{}, errors.New("traffic javascript: read exchange index")
 	}
 	if err := rows.Close(); err != nil {
-		return nil, errors.New("traffic javascript: close exchange index")
+		return nil, JavaScriptCursor{}, errors.New("traffic javascript: close exchange index")
+	}
+	if ascending && lastQueried == (JavaScriptCursor{}) {
+		boundary, berr := t.maxScopedExchangeCursor(ctx, hostSuffixes, sinceTS)
+		if berr != nil {
+			return nil, JavaScriptCursor{}, berr
+		}
+		lastQueried = boundary
 	}
 
 	out := make([]JSRecord, 0, min(limit, len(candidates)))
+	var lastDone JavaScriptCursor
+	stoppedAtLimit := false
 	for _, candidate := range candidates {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, JavaScriptCursor{}, err
 		}
 		// TR-9: skip candidates rejected recently (negative cache TTL).
 		if t.jsRejectedRecently(candidate.ID) {
+			lastDone = JavaScriptCursor{TS: candidate.TS, ID: candidate.ID}
 			continue
 		}
 		var exported JSRecord
@@ -199,13 +333,14 @@ func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, 
 		})
 		if err != nil {
 			if ctx.Err() != nil {
-				return nil, ctx.Err()
+				return nil, JavaScriptCursor{}, ctx.Err()
 			}
 			// ReadEvidence already names the exchange; masking the cause behind one
 			// generic message is what made a deterministic hash mismatch look like
 			// "no JavaScript in traffic" to every caller that hit it.
-			return nil, err
+			return nil, JavaScriptCursor{}, err
 		}
+		lastDone = JavaScriptCursor{TS: candidate.TS, ID: candidate.ID}
 		if rejected {
 			t.markJSRejected(candidate.ID)
 			continue
@@ -213,11 +348,21 @@ func (t *Traffic) collectJavaScript(ctx context.Context, limit int, dir string, 
 		if found {
 			out = append(out, exported)
 			if len(out) == limit {
+				stoppedAtLimit = true
 				break
 			}
 		}
 	}
-	return out, nil
+	cursor := lastDone
+	if cursor == (JavaScriptCursor{}) {
+		// The query matched only SQL-superset rows that Go filtered out; still
+		// advance over them so the next page starts after the examined window.
+		cursor = lastQueried
+	}
+	if !stoppedAtLimit && lastQueried != (JavaScriptCursor{}) {
+		cursor = lastQueried
+	}
+	return out, cursor, nil
 }
 
 // jsRejectTTL bounds how long a rejected JS candidate stays negative-cached

@@ -126,7 +126,7 @@ func stageTaskArchiveFiles(dataDir string, archiveID int64, taskID string, explo
 	// The protected subtree (captured JS bodies, browser profiles, downloads,
 	// screenshots) belongs to the task too: an archive that omitted it would restore
 	// a task whose evidence pointers point at files nobody saved.
-	protectedDir := filepath.Join(dataDir, "protected", "tasks", taskID)
+	protectedDir := filepath.Join(dataDir, "data", "protected", "tasks", taskID)
 	if _, err := os.Lstat(protectedDir); err == nil {
 		targets = append(targets, archiveFileMove{
 			Source: protectedDir, Relative: filepath.Join("files", "protected", "tasks", taskID),
@@ -248,7 +248,7 @@ func installTaskArchiveFiles(dataDir, extractedDir, taskID string, archiveID int
 	protected := filepath.Join(extractedDir, "files", "protected", "tasks", taskID)
 	if _, err := os.Stat(protected); err == nil {
 		sources = append(sources, restoredArchivePath{
-			Source: protected, Destination: filepath.Join(dataDir, "protected", "tasks", taskID),
+			Source: protected, Destination: filepath.Join(dataDir, "data", "protected", "tasks", taskID),
 		})
 	}
 	workspace := filepath.Join(extractedDir, "files", "tasks", taskID)

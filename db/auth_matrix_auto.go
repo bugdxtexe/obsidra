@@ -2,10 +2,13 @@ package db
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"log"
+	"math"
 	"strings"
 )
 
@@ -376,4 +379,183 @@ FROM observed_objects WHERE task_id=$1 ORDER BY id DESC LIMIT 20`, taskID); err 
 		oRows.Close()
 	}
 	return out, nil
+}
+
+// AuthMatrixProbeInput records the outcome of one authorization-matrix probe.
+// The row is the same (route, optional object, optional actor, relation) cell
+// the passive planner creates; recording the probe updates that cell in place
+// instead of duplicating it under a second outcome row.
+type AuthMatrixProbeInput struct {
+	TaskID           int64
+	RouteID          int64
+	ObjectID         *int64
+	ActorPrincipalID *int64
+	IntentID         *int64
+	Relation         string
+	ProbeExchangeID  string
+	ProbeStatus      int
+	SimilarityScore  *float64
+	Verdict          string
+}
+
+func validAuthMatrixRelation(relation string) bool {
+	switch relation {
+	case "owner", "same_tenant_peer", "cross_tenant", "lower_role", "higher_role", "unauthenticated":
+		return true
+	}
+	return false
+}
+
+func validAuthMatrixProbeVerdict(verdict string) bool {
+	switch verdict {
+	case "enforced", "anomaly_candidate", "confirmed_bypass", "blocked_env":
+		return true
+	}
+	return false
+}
+
+// validateAuthMatrixCoordinates checks that every referenced row belongs to the
+// supplied task. Foreign keys alone check existence, not ownership: a cell must
+// never point at another task's route/object/principal.
+func (d *DB) validateAuthMatrixCoordinates(ctx context.Context, taskID, routeID int64, objectID, actorID, intentID *int64) error {
+	if d == nil || taskID <= 0 || routeID <= 0 {
+		return fmt.Errorf("auth matrix probe requires task_id and route_id")
+	}
+	var owner int64
+	if err := d.QueryRowContext(ctx, `SELECT task_id FROM canonical_routes WHERE id=$1`, routeID).Scan(&owner); err != nil {
+		return fmt.Errorf("auth matrix route %d: %w", routeID, err)
+	}
+	if owner != taskID {
+		return fmt.Errorf("auth matrix route %d belongs to task %d, not %d", routeID, owner, taskID)
+	}
+	check := func(label, query string, id *int64) error {
+		if id == nil {
+			return nil
+		}
+		if *id <= 0 {
+			return fmt.Errorf("auth matrix %s id must be positive", label)
+		}
+		var rowTask int64
+		if err := d.QueryRowContext(ctx, query, *id).Scan(&rowTask); err != nil {
+			return fmt.Errorf("auth matrix %s %d: %w", label, *id, err)
+		}
+		if rowTask != taskID {
+			return fmt.Errorf("auth matrix %s %d belongs to task %d, not %d", label, *id, rowTask, taskID)
+		}
+		return nil
+	}
+	if err := check("object", `SELECT task_id FROM observed_objects WHERE id=$1`, objectID); err != nil {
+		return err
+	}
+	if err := check("principal", `SELECT task_id FROM test_principals WHERE id=$1`, actorID); err != nil {
+		return err
+	}
+	if err := check("intent", `SELECT t.id FROM exploration_nodes n JOIN tasks t ON t.exploration_id=n.exploration_id WHERE n.id=$1 AND n.kind='intent'`, intentID); err != nil {
+		return err
+	}
+	return nil
+}
+
+// EnsureAuthMatrixCell plans (or reuses) one untested authorization cell. It is
+// the write path campaign workers use for routes that lack the object IDs the
+// passive traffic planner needs. ON CONFLICT keeps the same identity as
+// planMatrixCellsForHost, including NULL object/actor coordinates.
+func (d *DB) EnsureAuthMatrixCell(ctx context.Context, taskID, routeID int64, relation string, objectID, actorPrincipalID *int64) (int64, error) {
+	if !validAuthMatrixRelation(relation) {
+		return 0, fmt.Errorf("invalid auth matrix relation %q", relation)
+	}
+	if err := d.validateAuthMatrixCoordinates(ctx, taskID, routeID, objectID, actorPrincipalID, nil); err != nil {
+		return 0, err
+	}
+	var objArg, actorArg any
+	if objectID != nil {
+		objArg = *objectID
+	}
+	if actorPrincipalID != nil {
+		actorArg = *actorPrincipalID
+	}
+	var id int64
+	err := d.QueryRowContext(ctx, `
+INSERT INTO auth_matrix_cells(task_id, route_id, object_id, actor_principal_id, relation, verdict)
+VALUES ($1, $2, $3, $4, $5, 'untested')
+ON CONFLICT (route_id, COALESCE(object_id, 0), COALESCE(actor_principal_id, 0), relation) DO NOTHING
+RETURNING id`, taskID, routeID, objArg, actorArg, relation).Scan(&id)
+	if err == nil {
+		return id, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("ensure auth matrix cell: %w", err)
+	}
+	// DO NOTHING returns no row when the planner already owns this cell.
+	// Resolve that existing row under the same expression-index identity.
+	if qerr := d.QueryRowContext(ctx, `
+SELECT id FROM auth_matrix_cells
+WHERE route_id=$1
+  AND COALESCE(object_id,0)=COALESCE($2::bigint,0)
+  AND COALESCE(actor_principal_id,0)=COALESCE($3::bigint,0)
+  AND relation=$4`, routeID, objArg, actorArg, relation).Scan(&id); qerr != nil {
+		return 0, fmt.Errorf("ensure auth matrix cell: %w (insert: %v)", qerr, err)
+	}
+	return id, nil
+}
+
+// RecordAuthMatrixProbe atomically records one real probe result on its cell.
+// Retention semantics are additive with the passive planner: an existing
+// untested cell keeps its id, the probe status/similarity/verdict are replaced
+// only by this explicit write, and a foreign task's coordinates are refused.
+//
+// ProbeExchangeID is durable evidence provenance. Traffic-backed callers pass
+// the recorded exchange id; the local campaign runner records its observation
+// reference here because its capture store is PostgreSQL, not the SQLite proxy.
+func (d *DB) RecordAuthMatrixProbe(ctx context.Context, in AuthMatrixProbeInput) (int64, error) {
+	if !validAuthMatrixRelation(in.Relation) {
+		return 0, fmt.Errorf("invalid auth matrix relation %q", in.Relation)
+	}
+	if !validAuthMatrixProbeVerdict(in.Verdict) {
+		return 0, fmt.Errorf("invalid auth matrix probe verdict %q", in.Verdict)
+	}
+	if in.ProbeStatus < 0 || in.ProbeStatus > 599 {
+		return 0, fmt.Errorf("invalid auth matrix probe status %d", in.ProbeStatus)
+	}
+	if in.SimilarityScore != nil && (math.IsNaN(*in.SimilarityScore) || math.IsInf(*in.SimilarityScore, 0) || *in.SimilarityScore < 0 || *in.SimilarityScore > 1) {
+		return 0, fmt.Errorf("auth matrix similarity score must be in [0,1]")
+	}
+	ref := strings.TrimSpace(in.ProbeExchangeID)
+	if ref == "" || len(ref) > 512 || strings.ContainsAny(ref, "\r\n\x00") {
+		return 0, fmt.Errorf("auth matrix probe requires a bounded, single-line probe exchange reference")
+	}
+	if err := d.validateAuthMatrixCoordinates(ctx, in.TaskID, in.RouteID, in.ObjectID, in.ActorPrincipalID, in.IntentID); err != nil {
+		return 0, err
+	}
+	var objArg, actorArg, intentArg, scoreArg any
+	if in.ObjectID != nil {
+		objArg = *in.ObjectID
+	}
+	if in.ActorPrincipalID != nil {
+		actorArg = *in.ActorPrincipalID
+	}
+	if in.IntentID != nil {
+		intentArg = *in.IntentID
+	}
+	if in.SimilarityScore != nil {
+		scoreArg = *in.SimilarityScore
+	}
+	var id int64
+	err := d.QueryRowContext(ctx, `
+INSERT INTO auth_matrix_cells(task_id, route_id, object_id, actor_principal_id, relation,
+                            probe_exchange_id, probe_status, similarity_score, verdict, intent_id, updated_at)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, now())
+ON CONFLICT (route_id, COALESCE(object_id, 0), COALESCE(actor_principal_id, 0), relation) DO UPDATE
+SET probe_exchange_id = EXCLUDED.probe_exchange_id,
+    probe_status = EXCLUDED.probe_status,
+    similarity_score = EXCLUDED.similarity_score,
+    verdict = EXCLUDED.verdict,
+    intent_id = COALESCE(EXCLUDED.intent_id, auth_matrix_cells.intent_id),
+    updated_at = now()
+WHERE auth_matrix_cells.task_id = EXCLUDED.task_id
+RETURNING id`, in.TaskID, in.RouteID, objArg, actorArg, in.Relation, ref, in.ProbeStatus, scoreArg, in.Verdict, intentArg).Scan(&id)
+	if err != nil {
+		return 0, fmt.Errorf("record auth matrix probe: %w", err)
+	}
+	return id, nil
 }

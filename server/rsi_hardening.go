@@ -20,9 +20,12 @@ import (
 
 const rsiHardeningBodyMaxBytes = 32 << 10
 
-// criticChallengeFn is an optional model-backed critic hook; when nil the
-// deterministic evidence classifier is used. Errors produce a fail-closed
-// blocked verdict with no finding mutation.
+// criticChallengeFn is an optional model-backed critic hook (tests/admin).
+// When nil, criticChallenge resolves the finding task's active LLM profile or
+// the global provider; if none is configured, on-mode fails closed while
+// shadow-mode operator challenges fall back to the deterministic evidence
+// classifier. Errors produce a fail-closed blocked verdict with no finding
+// mutation.
 type criticChallengeFn func(ctx context.Context, evidence string) (verdict, reason string, err error)
 
 // GET /api/rsi/edge/stats?task_id=&since=&limit=
@@ -346,61 +349,48 @@ func (s *Server) rsiFindingChallenge(w http.ResponseWriter, r *http.Request) {
 		"vuln_class": f.VulnClass, "evidence_text": evidenceText,
 	}
 	promptEvidence := db.CriticPromptEvidence(evidenceMap)
-	_ = promptEvidence
+	taskID := int64(0)
+	if f.TaskID != nil {
+		taskID = *f.TaskID
+	}
 	verdict, critiqueReason := db.ClassifyCriticVerdict(strings.ToLower(evidenceText + " " + reason))
-	if modeRes.Mode == db.RSICriticModeOn && s.criticChallengeFn == nil {
-		// F1: on-mode transitions require a wired evidence-grounded critic; without
-		// one, fail closed rather than drive mutations from keyword heuristics.
+	if v, rr, configured := s.criticChallenge(r.Context(), taskID, promptEvidence); configured {
+		verdict, critiqueReason = v, rr
+	} else if modeRes.Mode == db.RSICriticModeOn {
+		// F1: on-mode transitions require an evidence-grounded critic; without a
+		// configured provider, fail closed rather than drive mutations from
+		// keyword heuristics.
 		verdict, critiqueReason = db.CriticVerdictBlocked, "provider_unconfigured: critic provider not wired for on-mode; failing closed"
-	} else if s.criticChallengeFn != nil {
-		v, rr, cerr := s.criticChallengeFn(r.Context(), promptEvidence)
-		if cerr != nil {
-			verdict, critiqueReason = db.CriticVerdictBlocked, "provider_error: critic invocation failed; failing closed"
-		} else {
-			verdict, critiqueReason = strings.ToLower(strings.TrimSpace(v)), strings.TrimSpace(rr)
-		}
 	}
-	switch verdict {
-	case db.CriticVerdictUpheld, db.CriticVerdictDowngrade, db.CriticVerdictOverturn, db.CriticVerdictBlocked:
-	default:
-		verdict, critiqueReason = db.CriticVerdictBlocked, "malformed critic verdict; failing closed"
-	}
-	if len(critiqueReason) > 2000 {
-		critiqueReason = critiqueReason[:2000]
+	if utf8.RuneCountInString(critiqueReason) > 2000 {
+		critiqueReason = string([]rune(critiqueReason)[:2000])
 	}
 	previous := f.Status
 	expectedNew := previous
 	if modeRes.Mode == db.RSICriticModeOn {
-		switch verdict {
-		case db.CriticVerdictDowngrade:
-			expectedNew = db.FindingNeedsReview
-		case db.CriticVerdictOverturn:
-			expectedNew = db.FindingFalsePositive
-		}
+		expectedNew = db.CriticTransitionNewStatus(previous, verdict)
 	}
-	review, created, err := pg.RecordCriticReview(r.Context(), db.CriticReviewInput{
+	// EV-11: persist the review and apply its bounded on-mode transition in
+	// one transaction. A stale finding packet or a failed transition rolls the
+	// review insert back, so a retry is not suppressed by an orphaned review.
+	review, created, newStatus, _, err := pg.RecordCriticReviewAndApplyIfCurrent(r.Context(), db.CriticReviewInput{
 		FindingID: findingID, Trigger: db.CriticTriggerOperator, EvidenceVersion: f.EvidenceVersion,
 		Verdict: verdict, PreviousStatus: previous, NewStatus: expectedNew, Evidence: evidenceMap,
 		Reason: critiqueReason, Actor: rsiOperatorActor(), Mode: modeRes.Mode,
-	})
+	}, f.EvidenceVersion, f.Status, f.Severity)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeErr(w, http.StatusNotFound, "finding not found")
 			return
 		}
+		if errors.Is(err, db.ErrCriticStaleReview) {
+			log.Printf("[rsi] critic review #%d stale: %v", findingID, err)
+			writeErr(w, http.StatusConflict, "critic review is stale: evidence changed during review; retry against the current finding packet")
+			return
+		}
 		log.Printf("[rsi] record critic review #%d failed: %v", findingID, err)
 		writeErr(w, http.StatusInternalServerError, "record critic review failed")
 		return
-	}
-	newStatus := previous
-	if created && modeRes.Mode == db.RSICriticModeOn && (verdict == db.CriticVerdictDowngrade || verdict == db.CriticVerdictOverturn) {
-		_, ns, _, aerr := pg.ApplyCriticFindingTransition(r.Context(), findingID, verdict, critiqueReason, rsiOperatorActor())
-		if aerr != nil {
-			log.Printf("[rsi] apply critic transition #%d failed: %v", findingID, aerr)
-			writeErr(w, http.StatusInternalServerError, "apply critic verdict failed")
-			return
-		}
-		newStatus = ns
 	}
 	f, _ = pg.GetFinding(findingID)
 	findingView := map[string]any{"id": findingID}

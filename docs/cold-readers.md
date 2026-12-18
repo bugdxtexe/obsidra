@@ -58,9 +58,11 @@ deterministic verification/readiness gates:
 - validator/owner output is stored in `finding_cold_reviews.details` with
   `evidence_version`; both calls are attributed in `llm_usage` to the finding's
   task and worker lanes `cold_validator` / `cold_owner`;
-- only genuine provider/transport outage (no completed reply) fails open when
-  no available role returned a non-accept verdict; the deterministic gates
-  still apply. Provider outages do not block every acceptance.
+- provider/transport outage (no completed reply), a missing role, or an
+  unavailable review lane fails closed: acceptance is refused, not waved
+  through. The triager must retry when the review lane is available or use
+  `needs_evidence` as the interim verdict. Deterministic verification gates
+  still apply independently.
 
 ## Second-account replay
 
@@ -75,18 +77,36 @@ Tool `record_second_account_replay` (triager-bound) and endpoint
 3. `auth_header` must be one of `Authorization`, `Cookie`, `X-API-Key`,
    `X-Auth-Token`, `X-Session-Token`; `auth_value` is used only for the
    outbound replay and is never stored or logged by this path. The request is
-   re-sent with that header replaced, no redirects followed, response capped
-   at 1 MiB.
+   re-sent with that header replaced through the direct validating dialer
+   (`netguard.ValidatingDialContext`, no capture proxy), no redirects followed,
+   response capped at 1 MiB.
 4. `second_account` label must differ from the writer and cold roles;
-   `expected_marker` (≥3 chars) is required — a status-only replay is refused.
-5. A pass requires `observed_status == expected_status` (default: recorded
-   proof status) **and** the expected marker in the replayed response.
+   `second_principal_id` must name an active `test_principals` row in the
+   finding's task whose host-observed credential fingerprint
+   (`vault_account_id`) matches `auth_value`. The replayed credential must
+   also differ from the credential recorded in the proof request, so a
+   relabelled own-account request cannot pass as a second identity.
+5. `expected_marker` (≥8 runes, single line) is required — a short/trivial or
+   status-only replay is refused. `expected_status` is required explicitly
+   (100..599; there is no proof-status default).
+6. A distinct baseline negative-control binding is required, and the expected
+   marker must be absent from the baseline/own-account response. Unreadable,
+   binary or truncated baseline bodies fail closed.
+7. A pass requires `observed_status == expected_status` **and** the expected
+   marker in the replayed response.
    - Pass: `finding_receipts` row (`created_by=second_account_replay:<label>`,
      sanitized URL without userinfo/query, output digest, redacted excerpt,
      `control_ok=true`), `finding_cold_reviews` row `clean_replay` verdict
      `replay_ok`, verification set to `verified` at POE ≥3, finding event +
-     triage re-arm.
+     triage re-arm. Result details carry the host-observed principal id,
+     tenant/role and fingerprint-binding flags.
    - Fail: no receipt; `clean_replay` row verdict `replay_failed` with reason.
+
+The direct validating dialer is deliberate: routing replay through the capture
+proxy would let the proxy resolve the target and reopen the DNS-rebinding SSRF
+seam closed by the dial-time IP checks. Wire-level attribution headers paced
+through the normal capture path therefore remain a residual limitation rather
+than being claimed as covered by this receipt.
 
 The deterministic clean-replay pass in `RunColdReview` then reports:
 `replay_stable` when a passing second-account replay receipt (or artifact
@@ -100,5 +120,6 @@ receipt insert + `HasPassingReceipt`, zero-tool separation and no
 validator→owner leakage, replay request rewrite/body preservation, auth
 redaction, and test-server replay.
 
-Not deployed while the Tarnbuckle baseline (task 81) runs; schema v59 is
-already committed and the cold/replay path needs no additional schema change.
+Not deployed while the Tarnbuckle baseline (task 81) runs; the current schema
+(v73) already carries `test_principals`, and the stricter replay contract needs
+no schema change.

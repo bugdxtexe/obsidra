@@ -419,9 +419,16 @@ func (s *Server) rsiMemoryHealth(w http.ResponseWriter, r *http.Request) {
 	health["legislation_pending"] = legPending
 	health["legislation_applied"] = legApplied
 	res := s.rsiDreamerMode(ctx)
-	paused, _ := s.rsiAutomationPaused(ctx)
+	paused, perr := s.rsiAutomationPaused(ctx)
 	health["dreamer_mode"] = res.Mode
 	health["automation_paused"] = paused
+	health["pause_read_error"] = ""
+	if perr != nil {
+		// Fail closed in reporting too: execution guards treat an unreadable
+		// pause switch as paused, so health must never report unpaused here.
+		health["automation_paused"] = true
+		health["pause_read_error"] = "pause state unreadable; automation fails closed"
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"health": health})
 }
 
@@ -443,7 +450,10 @@ func (s *Server) rsiKBList(w http.ResponseWriter, r *http.Request) {
 		writeRSINoDB(w)
 		return
 	}
-	entries, hasMore, err := pg.ListKBEntries(r.Context(), status, limit, beforeID)
+	qraw := strings.ToLower(strings.TrimSpace(q.Get("q")))
+	// F-L11: q and before_id are evaluated in SQL before LIMIT, so a page cannot
+	// be emptied by filtering the newest rows in memory.
+	entries, hasMore, err := pg.ListKBEntriesFiltered(r.Context(), status, limit, beforeID, qraw)
 	if err != nil {
 		if errors.Is(err, db.ErrKBEntryLifecycle) {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -452,16 +462,6 @@ func (s *Server) rsiKBList(w http.ResponseWriter, r *http.Request) {
 		log.Printf("[rsi] list kb failed: %v", err)
 		writeErr(w, http.StatusInternalServerError, "list kb entries failed")
 		return
-	}
-	if qraw := strings.ToLower(strings.TrimSpace(q.Get("q"))); qraw != "" {
-		filtered := entries[:0]
-		for _, e := range entries {
-			hay := strings.ToLower(e.Title + " " + e.Description + " " + strings.Join(e.Tags, " "))
-			if strings.Contains(hay, qraw) {
-				filtered = append(filtered, e)
-			}
-		}
-		entries = filtered
 	}
 	resp := map[string]any{"entries": entries, "has_more": hasMore}
 	if hasMore && len(entries) > 0 {
@@ -572,21 +572,16 @@ func (s *Server) rsiLegislationList(w http.ResponseWriter, r *http.Request) {
 		writeRSINoDB(w)
 		return
 	}
-	list, err := pg.ListLegislationProposals(r.Context(), status, limit)
+	list, hasMore, err := pg.ListLegislationProposalsPage(r.Context(), status, limit, beforeID)
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "list legislation failed")
 		return
 	}
-	if beforeID > 0 {
-		filtered := list[:0]
-		for _, p := range list {
-			if p.ID < beforeID {
-				filtered = append(filtered, p)
-			}
-		}
-		list = filtered
+	resp := map[string]any{"proposals": list, "has_more": hasMore}
+	if hasMore && len(list) > 0 {
+		resp["next_before_id"] = list[len(list)-1].ID
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"proposals": list})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) rsiLegislationGet(w http.ResponseWriter, r *http.Request) {
@@ -794,7 +789,7 @@ func (s *Server) rsiLearningsList(w http.ResponseWriter, r *http.Request) {
 		writeRSINoDB(w)
 		return
 	}
-	list, err := pg.ListTargetLearnings(r.Context(), f, limit)
+	list, hasMore, err := pg.ListTargetLearningsPage(r.Context(), f, limit, beforeID)
 	if err != nil {
 		if errors.Is(err, db.ErrTargetLearningLifecycle) {
 			writeErr(w, http.StatusBadRequest, err.Error())
@@ -804,16 +799,11 @@ func (s *Server) rsiLearningsList(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "list learnings failed")
 		return
 	}
-	if beforeID > 0 {
-		filtered := list[:0]
-		for _, l := range list {
-			if l.ID < beforeID {
-				filtered = append(filtered, l)
-			}
-		}
-		list = filtered
+	resp := map[string]any{"learnings": list, "has_more": hasMore}
+	if hasMore && len(list) > 0 {
+		resp["next_before_id"] = list[len(list)-1].ID
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"learnings": list})
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) rsiLearningScope(w http.ResponseWriter, r *http.Request) {

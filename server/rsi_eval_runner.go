@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -188,18 +187,39 @@ func (s *Server) runShadowEvaluation(ctx context.Context, evalID int64, req rsiE
 		}
 		completed := time.Now().UTC()
 		fev := bench.RunFixtureEvaluation(suite, rows, ev.BaselineVersion, ev.CandidateVersion, started, completed)
-		metrics, _ = json.Marshal(fev.Metrics)
-		reproObj := map[string]any{
-			"evaluator_version":     bench.FixtureRunnerID,
-			"suite_key":             suite.SuiteKey,
-			"suite_version":         suite.SuiteVersion,
-			"fixture_version":       suite.FixtureVersion,
-			"suite_manifest_sha256": bench.FixtureManifestSHA256(rawManifest),
-			"environment":           map[string]any{"provider": suite.Provider, "model": suite.Model},
-			"started_at":            started,
-			"completed_at":          completed,
+		if fev.Status != "completed" || fev.Error != "" || fev.Verdict == "" {
+			// Incomplete fixture coverage is never a completed evaluation and
+			// must not reach the promotion gate.
+			errText = strings.TrimSpace(fev.Error)
+			if errText == "" {
+				errText = "fixture evaluation did not complete"
+			}
+			break
 		}
-		repro, _ = json.Marshal(reproObj)
+		mbytes, merr := json.Marshal(fev.Metrics)
+		if merr != nil {
+			errText = fmt.Sprintf("fixture metrics could not be serialized: %v", merr)
+			break
+		}
+		metrics = mbytes
+		reproObj := map[string]any{
+			"evaluator_version":            bench.FixtureRunnerID,
+			"evidence_class":               "synthetic_fixture_smoke",
+			"strategy_evidence_registered": false,
+			"suite_key":                    suite.SuiteKey,
+			"suite_version":                suite.SuiteVersion,
+			"fixture_version":              suite.FixtureVersion,
+			"suite_manifest_sha256":        bench.FixtureManifestSHA256(rawManifest),
+			"environment":                  map[string]any{"provider": suite.Provider, "model": suite.Model},
+			"started_at":                   started,
+			"completed_at":                 completed,
+		}
+		rbytes, rerr := json.Marshal(reproObj)
+		if rerr != nil {
+			errText = fmt.Sprintf("fixture reproducibility could not be serialized: %v", rerr)
+			break
+		}
+		repro = rbytes
 		status = db.ShadowEvalCompleted
 		verdict = fev.Verdict
 	case bench.BenchReportImportID:
@@ -235,11 +255,12 @@ type importedBenchMetrics struct {
 }
 
 // importBenchReport imports an existing local bench report artifact. No URL
-// fetch and no live target traffic. Security-hardened (Slice 2 review F2): the
-// report must bind to the evaluated candidate artifact (subject_kind=candidate,
-// subject_version, subject_sha256 == evaluation candidate_sha256), declare
-// numeric samples.cases > 0 and at least one allowlisted numeric metric; only
-// allowlisted metric/sample/failure/regression fields are copied.
+// fetch and no live target traffic. The report must bind to the evaluated
+// candidate artifact, declare the canonical schema/evaluator, and carry
+// metrics whose verdict is derived from the supplied baseline/candidate
+// metrics, count-consistent samples/failures and recognized regression
+// severities (R-09/EVAL-03/R-13). Flat legacy metrics and the fixture runner's
+// canonical nested shape are both accepted and normalized to one stored shape.
 func (s *Server) importBenchReport(ctx context.Context, ref string, ev db.ShadowEvaluation, started time.Time) (importedBenchMetrics, error) {
 	var out importedBenchMetrics
 	resolved, err := db.ValidateRSIArtifactRef(ref, nil)
@@ -256,14 +277,17 @@ func (s *Server) importBenchReport(ctx context.Context, ref string, ev db.Shadow
 	}
 	sum := sha256.Sum256(raw)
 	var report struct {
-		SuiteKey       string         `json:"suite_key"`
-		SuiteVersion   string         `json:"suite_version"`
-		FixtureVersion string         `json:"fixture_version"`
-		Verdict        string         `json:"verdict"`
-		SubjectKind    string         `json:"subject_kind"`
-		SubjectVersion string         `json:"subject_version"`
-		SubjectSHA256  string         `json:"subject_sha256"`
-		Metrics        map[string]any `json:"metrics"`
+		Schema         string          `json:"schema"`
+		SuiteKey       string          `json:"suite_key"`
+		SuiteVersion   string          `json:"suite_version"`
+		FixtureVersion string          `json:"fixture_version"`
+		Evaluator      string          `json:"evaluator"`
+		Verdict        string          `json:"verdict"`
+		SubjectKind    string          `json:"subject_kind"`
+		SubjectVersion string          `json:"subject_version"`
+		SubjectSHA256  string          `json:"subject_sha256"`
+		Thresholds     json.RawMessage `json:"thresholds"`
+		Metrics        json.RawMessage `json:"metrics"`
 	}
 	if err := json.Unmarshal(raw, &report); err != nil {
 		return out, fmt.Errorf("report_ref is not valid JSON")
@@ -274,7 +298,7 @@ func (s *Server) importBenchReport(ctx context.Context, ref string, ev db.Shadow
 	default:
 		return out, fmt.Errorf("report_ref verdict is missing or invalid")
 	}
-	if req := strings.TrimSpace(report.SubjectKind); req != db.BenchmarkSubjectCandidate {
+	if subjectKind := strings.TrimSpace(report.SubjectKind); subjectKind != db.BenchmarkSubjectCandidate {
 		return out, fmt.Errorf("report_ref subject_kind must be candidate")
 	}
 	if strings.TrimSpace(report.SubjectVersion) == "" {
@@ -290,6 +314,17 @@ func (s *Server) importBenchReport(ctx context.Context, ref string, ev db.Shadow
 	if subjectSHA != ev.CandidateSHA256 {
 		return out, fmt.Errorf("report_ref subject_sha256 does not match the evaluated candidate artifact")
 	}
+	report.Schema = strings.TrimSpace(report.Schema)
+	if report.Schema != "" && report.Schema != bench.BenchReportSchemaVersion {
+		return out, fmt.Errorf("report_ref schema %q is not supported (want %q)", report.Schema, bench.BenchReportSchemaVersion)
+	}
+	report.Evaluator = strings.TrimSpace(report.Evaluator)
+	if report.Evaluator == "" {
+		return out, fmt.Errorf("report_ref evaluator is required and must match %q", ev.Evaluator)
+	}
+	if report.Evaluator != ev.Evaluator {
+		return out, fmt.Errorf("report_ref evaluator %q does not match evaluation evaluator %q", report.Evaluator, ev.Evaluator)
+	}
 	if report.SuiteKey != ev.SuiteKey {
 		return out, fmt.Errorf("report_ref suite_key %q does not match evaluation suite %q", report.SuiteKey, ev.SuiteKey)
 	}
@@ -299,149 +334,43 @@ func (s *Server) importBenchReport(ctx context.Context, ref string, ev db.Shadow
 	if report.FixtureVersion != "" && report.FixtureVersion != ev.FixtureVersion {
 		return out, fmt.Errorf("report_ref fixture_version %q does not match evaluation fixture_version %q", report.FixtureVersion, ev.FixtureVersion)
 	}
-	if len(report.Metrics) == 0 {
+	if len(bytes.TrimSpace(report.Metrics)) == 0 {
 		return out, fmt.Errorf("report_ref metrics object is required")
 	}
-
-	metricKeys := []string{"vulnerability_recall", "evidence_recall", "precision", "acceptance_rate", "false_positive_rate", "cost_usd", "latency_ms", "cost_ratio", "latency_ratio", "verified_findings"}
-	parseNumeric := func(v any) (float64, bool) {
-		switch x := v.(type) {
-		case float64:
-			if math.IsNaN(x) || math.IsInf(x, 0) {
-				return 0, false
-			}
-			return x, true
-		case int:
-			return float64(x), true
-		case json.Number:
-			f, err := x.Float64()
-			return f, err == nil
-		}
-		return 0, false
+	normalized, verr := bench.ValidateBenchmarkMetrics(report.Verdict, report.Metrics, report.Thresholds)
+	if verr != nil {
+		return out, fmt.Errorf("report_ref metrics: %v", verr)
 	}
-	candidate := map[string]float64{}
-	baseline := map[string]float64{}
-	for _, key := range metricKeys {
-		if v, ok := report.Metrics[key]; ok {
-			f, ok := parseNumeric(v)
-			if !ok {
-				return out, fmt.Errorf("report_ref metric %s must be numeric", key)
-			}
-			candidate[key] = f
-		}
-		if v, ok := report.Metrics["baseline_"+key]; ok {
-			f, ok := parseNumeric(v)
-			if !ok {
-				return out, fmt.Errorf("report_ref metric baseline_%s must be numeric", key)
-			}
-			baseline[key] = f
-		}
+	metricsJSON, merr := json.Marshal(normalized)
+	if merr != nil {
+		return out, fmt.Errorf("report_ref metrics could not be serialized: %v", merr)
 	}
-	if len(candidate) == 0 {
-		return out, fmt.Errorf("report_ref must include at least one allowlisted numeric metric")
+	if len(bytes.TrimSpace(metricsJSON)) == 0 || string(bytes.TrimSpace(metricsJSON)) == "{}" {
+		return out, fmt.Errorf("report_ref produced empty metrics")
 	}
-	// samples.cases must be a positive integer (no missing/zero/string coercion).
-	rawSamples, ok := report.Metrics["samples"].(map[string]any)
-	if !ok {
-		return out, fmt.Errorf("report_ref samples object with numeric cases is required")
-	}
-	samples := map[string]any{}
-	for _, key := range []string{"cases", "positive", "negative", "control", "baseline", "candidate", "verified_findings"} {
-		v, ok := rawSamples[key]
-		if !ok {
-			continue
-		}
-		f, ok := parseNumeric(v)
-		if !ok || f != math.Trunc(f) || f < 0 {
-			return out, fmt.Errorf("report_ref samples.%s must be a non-negative integer", key)
-		}
-		samples[key] = int64(f)
-	}
-	cases, _ := samples["cases"].(int64)
-	if cases <= 0 {
-		return out, fmt.Errorf("report_ref samples.cases must be a positive integer")
-	}
-	failures := map[string]any{}
-	if rawFailures, ok := report.Metrics["failures"]; ok {
-		switch fv := rawFailures.(type) {
-		case map[string]any:
-			for _, key := range []string{"baseline", "candidate", "total"} {
-				v, ok := fv[key]
-				if !ok {
-					continue
-				}
-				f, ok := parseNumeric(v)
-				if !ok || f != math.Trunc(f) || f < 0 {
-					return out, fmt.Errorf("report_ref failures.%s must be a non-negative integer", key)
-				}
-				failures[key] = int64(f)
-			}
-		default:
-			f, ok := parseNumeric(rawFailures)
-			if !ok || f != math.Trunc(f) || f < 0 {
-				return out, fmt.Errorf("report_ref failures must be a non-negative integer or object")
-			}
-			failures["total"] = int64(f)
-		}
-	}
-	regressions := []rsiEvalRegression{}
-	if rawRegs, ok := report.Metrics["regressions"]; ok && rawRegs != nil {
-		regRaw, _ := json.Marshal(rawRegs)
-		var parsed []rsiEvalRegression
-		if err := json.Unmarshal(regRaw, &parsed); err != nil {
-			return out, fmt.Errorf("report_ref regressions must be an array of regression objects")
-		}
-		if len(parsed) > 64 {
-			return out, fmt.Errorf("report_ref regressions exceeds 64 entries")
-		}
-		for _, r := range parsed {
-			r.Metric = strings.TrimSpace(r.Metric)
-			r.Severity = strings.TrimSpace(r.Severity)
-			if r.Metric == "" || len(r.Metric) > 120 || len(r.Severity) > 40 {
-				return out, fmt.Errorf("report_ref regression entry is invalid")
-			}
-			regressions = append(regressions, r)
-		}
-	}
-	delta := map[string]float64{}
-	for _, key := range []string{"vulnerability_recall", "evidence_recall", "precision", "acceptance_rate", "false_positive_rate", "cost_usd", "latency_ms"} {
-		cv, cok := candidate[key]
-		bv, bok := baseline[key]
-		if cok && bok {
-			delta[key] = cv - bv
-		} else if cok {
-			delta[key] = cv
-		}
-	}
-	if cb, ok := candidate["cost_usd"]; ok {
-		bb := baseline["cost_usd"]
-		if bb > 0 {
-			delta["cost_ratio"] = cb / bb
-		} else if cb <= 0 {
-			delta["cost_ratio"] = 1
-		} else {
-			delta["cost_ratio"] = cb
-		}
-	}
-	metricsJSON, _ := json.Marshal(map[string]any{
-		"baseline": baseline, "candidate": candidate, "delta": delta,
-		"samples": samples, "failures": failures, "regressions": regressions,
-	})
 	completed := time.Now().UTC()
 	reproObj := map[string]any{
-		"evaluator_version": bench.BenchReportImportID,
-		"report_ref":        ref,
-		"report_sha256":     hex.EncodeToString(sum[:]),
-		"suite_key":         ev.SuiteKey,
-		"suite_version":     ev.SuiteVersion,
-		"fixture_version":   ev.FixtureVersion,
-		"subject_kind":      report.SubjectKind,
-		"subject_version":   report.SubjectVersion,
-		"subject_sha256":    subjectSHA,
-		"started_at":        started,
-		"completed_at":      completed,
+		"evaluator_version":            bench.BenchReportImportID,
+		"evidence_class":               "subject_bound_benchmark_report",
+		"strategy_evidence_registered": true,
+		"report_schema":                report.Schema,
+		"report_evaluator":             report.Evaluator,
+		"metrics_schema_version":       normalized.SchemaVersion,
+		"report_ref":                   ref,
+		"report_sha256":                hex.EncodeToString(sum[:]),
+		"suite_key":                    ev.SuiteKey,
+		"suite_version":                ev.SuiteVersion,
+		"fixture_version":              ev.FixtureVersion,
+		"subject_kind":                 report.SubjectKind,
+		"subject_version":              report.SubjectVersion,
+		"subject_sha256":               subjectSHA,
+		"started_at":                   started,
+		"completed_at":                 completed,
 	}
-	reproJSON, _ := json.Marshal(reproObj)
+	reproJSON, rerr := json.Marshal(reproObj)
+	if rerr != nil {
+		return out, fmt.Errorf("report_ref reproducibility record could not be serialized: %v", rerr)
+	}
 	return importedBenchMetrics{metrics: metricsJSON, repro: reproJSON, verdict: report.Verdict}, nil
 }
 
@@ -458,8 +387,8 @@ func rsiSanitizeFixtureError(msg, dir, suiteKey string) string {
 		}
 		msg = strings.ReplaceAll(msg, root, "rsi_suites")
 	}
-	if len(msg) > 1000 {
-		msg = msg[:1000]
+	if utf8.RuneCountInString(msg) > 1000 {
+		msg = string([]rune(msg)[:1000])
 	}
 	return msg
 }

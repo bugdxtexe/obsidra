@@ -67,7 +67,7 @@ ON CONFLICT (target) DO UPDATE SET active_version_id=EXCLUDED.active_version_id,
 	if !overlayText(resolved.Worker, "worker-prompt", "WORKER OVERLAY TEXT") || !overlayText(resolved.Worker, "tool-guidance:"+toolName, "TOOL GUIDANCE TEXT") {
 		t.Fatalf("worker overlays = %+v", resolved.Worker)
 	}
-	if !strings.Contains(resolved.SkillOverlays[skillName], "SKILL OVERLAY TEXT") {
+	if !strings.Contains(resolved.SkillOverlays[skillName].Text, "SKILL OVERLAY TEXT") {
 		t.Fatalf("skill overlays = %+v", resolved.SkillOverlays)
 	}
 
@@ -84,7 +84,7 @@ ON CONFLICT (target) DO UPDATE SET active_version_id=EXCLUDED.active_version_id,
 		t.Fatalf("worker provenance = %+v", wp)
 	}
 	sp := wk.StrategySkillOverlayProvenance()
-	if len(sp) != 1 || sp[0].Target != "skill:"+skillName {
+	if len(sp) != 1 || sp[0].Target != "skill:"+skillName || sp[0].VersionID != vSkill.ID || sp[0].ArtifactSHA256 != vSkill.ArtifactSHA256 || sp[0].Text == "" {
 		t.Fatalf("skill provenance = %+v", sp)
 	}
 	foundPlanner := false

@@ -232,21 +232,39 @@ func clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// POST /api/auth/logout clears the browser's HttpOnly session cookie. The UI
+// calls this before redirecting to /login; clearing only in-memory JS state
+// leaves the seven-day cookie valid, so the login page's /api/auth/me probe
+// would redirect the operator straight back into the app. Clearing is
+// idempotent and deliberately succeeds even if the caller is already logged out
+// or the cookie is stale.
+func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
+	clearSessionCookie(w, r)
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // isStreamPath reports whether a ?token=/?ticket= credential is acceptable
 // for this route. Long-lived JWTs in URLs leak to logs/history, so query
 // credentials are restricted to the streaming endpoints that cannot set
 // headers (EventSource/<img>/H.264); everything else uses header or cookie.
 func isStreamPath(p string) bool {
-	switch {
-	case strings.HasPrefix(p, "/api/exploration/activity/stream"),
-		strings.HasPrefix(p, "/api/logs/stream"),
-		strings.HasPrefix(p, "/api/side-questions/"),
-		strings.HasPrefix(p, "/api/mobile/device/stream"),
-		strings.HasPrefix(p, "/api/mobile/device/h264"),
-		strings.HasPrefix(p, "/api/mobile/device/screenshot"):
+	switch p {
+	case "/api/exploration/activity/stream",
+		"/api/logs/stream",
+		"/api/mobile/device/stream",
+		"/api/mobile/device/h264",
+		"/api/mobile/device/screenshot":
 		return true
 	}
-	return false
+	// Only the GET /api/side-questions/{requestID}/events stream route takes
+	// query credentials. The sibling POST .../cancel is mutating and must
+	// never accept a JWT or ticket from its URL.
+	const prefix = "/api/side-questions/"
+	if !strings.HasPrefix(p, prefix) || !strings.HasSuffix(p, "/events") {
+		return false
+	}
+	id := strings.TrimSuffix(strings.TrimPrefix(p, prefix), "/events")
+	return id != "" && !strings.Contains(id, "/")
 }
 
 // sseTicketStore issues single-use, 60-second tickets bound to a validated
@@ -315,7 +333,10 @@ func extractToken(r *http.Request) string {
 	if tok := tokenFromHeaderOrCookie(r); tok != "" && r.Header.Get("Authorization") != "" {
 		return tok
 	}
-	if isStreamPath(r.URL.Path) {
+	// EventSource (GET) cannot set headers; every mutating request must carry
+	// its credential in Authorization or the HttpOnly cookie. Refusing query
+	// credentials here also means a refused POST never consumes a ticket.
+	if r.Method == http.MethodGet && isStreamPath(r.URL.Path) {
 		if t := r.URL.Query().Get("ticket"); t != "" {
 			if tok, ok := globalSseTickets.consume(t); ok {
 				return tok
@@ -501,29 +522,22 @@ func (s *Server) authInit(w http.ResponseWriter, r *http.Request) {
 }
 
 // settingStore is the slice of the settings store that password rotation
-// needs. The db layer exposes only per-key GetSetting/SetSetting — there is no
-// multi-key transaction helper — so rotation is two writes (SV-3).
+// needs. SetSettingsAtomic commits the hash and epoch together so a failed
+// epoch write rolls the password hash back with it.
 type settingStore interface {
 	GetSetting(key string) (string, bool, error)
 	SetSetting(key, value string) error
+	SetSettingsAtomic(values map[string]string) error
 }
 
 // rotatePasswordHash stores the new password hash and bumps the session epoch
-// so every token issued under the old password dies with the rotation. The two
-// writes cannot be atomic without a db-layer transaction, so the contract is
-// strict: EITHER write failing returns an error, and the caller must then not
-// answer 200. (If the epoch write fails after the hash landed, the password
-// has changed but old tokens remain valid until a retry succeeds — which is
-// exactly why the caller answers 503: the user must know the rotation did not
-// complete, instead of believing old sessions were revoked.)
+// so every token issued under the old password dies with the rotation. Both
+// settings are written in one transaction: either both land or neither does.
 func rotatePasswordHash(store settingStore, newHash string, now time.Time) error {
-	if err := store.SetSetting(authPassKey, newHash); err != nil {
-		return err
-	}
-	if err := store.SetSetting(authSessionEpochKey, strconv.FormatInt(now.Unix(), 10)); err != nil {
-		return err
-	}
-	return nil
+	return store.SetSettingsAtomic(map[string]string{
+		authPassKey:         newHash,
+		authSessionEpochKey: strconv.FormatInt(now.Unix(), 10),
+	})
 }
 
 // POST /api/auth/change-password — changes the admin password. Requires a valid

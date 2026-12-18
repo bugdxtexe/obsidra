@@ -288,7 +288,7 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 			}
 		}
 	}
-	if finalStatus == "completed" && verdict == "fixed" {
+	if finalStatus == "completed" && verdict == "fixed" && retestFixedPromotable(priorFindingStatus) {
 		// Uses the notifying variant, sharing one set of semantics with a human changing the
 		// status on the detail page.
 		//
@@ -338,10 +338,25 @@ func (d *DB) FinishFindingRetest(id int64, status, reason string) error {
 	if finalStatus == "completed" {
 		if outcome := retestVerdictLessonOutcome(verdict); outcome != "" {
 			ref := id
-			d.associateFindingLessonOutcome(context.Background(), findingID, outcome, "finding_retest", &ref, "retester")
+			d.associateFindingLessonOutcome(context.Background(), findingID, outcome, "finding_retest", &ref, "retester", verdict == "inconclusive")
 		}
 	}
 	return nil
+}
+
+// retestFixedPromotable reports whether a completed "fixed" retest may move a
+// finding to the deliverable fixed state. Dismissed and unproven states
+// (false_positive, ignored, duplicate, quarantined, needs_evidence, needs_review)
+// are not promotions: the retest still records its verdict and evidence, but
+// the finding's triage state stays as the operator/triager left it.
+func retestFixedPromotable(priorStatus string) bool {
+	switch priorStatus {
+	case FindingFalsePositive, FindingIgnored, FindingDuplicate, FindingQuarantined,
+		FindingNeedsEvidence, FindingNeedsReview:
+		return false
+	default:
+		return true
+	}
 }
 
 func (d *DB) RecoverFindingRetests() error {

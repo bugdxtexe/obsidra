@@ -246,11 +246,7 @@ func (s *Server) taskCanonicalSurface(w http.ResponseWriter, r *http.Request) {
 	objectIDs := 0
 	stateTokens := 0
 	for _, rt := range routes {
-		m := strings.ToUpper(strings.TrimSpace(rt.Method))
-		if m == "" {
-			m = "GET"
-		}
-		byMethod[m]++
+		byMethod[db.CanonicalMethodLabel(rt.Method)]++
 	}
 	for _, in := range inputs {
 		byLocation[in.Location]++

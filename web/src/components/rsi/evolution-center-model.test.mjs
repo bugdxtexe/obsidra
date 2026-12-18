@@ -3,7 +3,16 @@ import {
   formatNumber,
   kpiState,
   mapDashboard,
+  mapLegislationProposal,
+  mapMemoryProposal,
+  mapMetricDefinition,
+  mapRollback,
+  mapSkillEffectiveness,
+  mapStrategyTarget,
+  mapTargetLearning,
   PERIODS,
+  proposalActionDoneMessage,
+  runOperatorAction,
   selectPeriod,
 } from "./evolution-center-model.mjs";
 import assert from "node:assert/strict";
@@ -111,4 +120,138 @@ test("console mapping does not echo an environment sentinel", () => {
   const serialized = JSON.stringify({ mapped, actions });
   assert.equal(serialized.includes(sentinel), false);
   delete process.env.OBSIDRA_RSI_TEST_SENTINEL;
+});
+
+// AUD-WEB-02: panel mapping must read the JSON field names emitted by the
+// server DTOs; null version pointers are the only values rendered "builtin".
+test("read-only panel mappers bind server DTO fields", () => {
+  assert.deepEqual(mapStrategyTarget({ target: "tool-guidance", active_version_id: 7, previous_version_id: null }), {
+    target: "tool-guidance",
+    activeVersion: "7",
+    previousVersion: "builtin",
+  });
+  assert.deepEqual(mapStrategyTarget({ target: "code-prompt", active_version_id: null }), {
+    target: "code-prompt",
+    activeVersion: "builtin",
+    previousVersion: "builtin",
+  });
+
+  assert.deepEqual(
+    mapRollback({
+      id: 4,
+      target: "tool-guidance",
+      outcome: "failed",
+      trigger: "automatic",
+      reason: "acceptance regression",
+    }),
+    { id: 4, target: "tool-guidance", outcome: "failed", trigger: "automatic", reason: "acceptance regression" },
+  );
+
+  assert.deepEqual(
+    mapTargetLearning({
+      id: 9,
+      scope_kind: "host",
+      host: "api.example.test",
+      kind: "fact",
+      line: "The admin route accepts a signed tenant header.",
+      status: "active",
+    }),
+    {
+      id: 9,
+      scope: "host",
+      host: "api.example.test",
+      kind: "fact",
+      line: "The admin route accepts a signed tenant header.",
+      status: "active",
+    },
+  );
+
+  const legislation = mapLegislationProposal({
+    id: 3,
+    title: "Check signed tenant headers",
+    kind: "kb",
+    description: "Verify the signature before trusting tenant scope.",
+    basis: { evidence: 2 },
+    status: "pending",
+  });
+  assert.equal(legislation.title, "Check signed tenant headers");
+  assert.equal(legislation.kind, "kb");
+  assert.equal(legislation.description, "Verify the signature before trusting tenant scope.");
+  assert.match(legislation.basis, /evidence/);
+
+  const metric = mapMetricDefinition({
+    metric_key: "benchmark_lift",
+    display_name: "Benchmark lift",
+    description: "Acceptance delta",
+    numerator: "sum(delta)",
+    denominator: "count",
+    window_rule: "completed_at window",
+  });
+  assert.equal(metric.windowRule, "completed_at window");
+  assert.equal(metric.definition, "Acceptance delta");
+
+  const skill = mapSkillEffectiveness({ skill: "scan", decisions: 4, selected: 2, score: 0.5 });
+  assert.deepEqual(skill, { key: "scan", label: "scan", selected: "2", score: "0.5" });
+  assert.equal(mapSkillEffectiveness({ skill: "zero", decisions: 1, score: 0 }).score, "0");
+});
+
+// AUD-WEB-02: memory proposals carry their human-readable claim inside the
+// payload JSON, not in top-level summary fields.
+test("memory proposal mapper decodes payload JSON and object payloads", () => {
+  const proposal = mapMemoryProposal({
+    id: 11,
+    kind: "fact",
+    status: "pending",
+    payload: '{"summary":"Only the staging tenant allows cross-account replay","text":"fallback"}',
+  });
+  assert.deepEqual(proposal, {
+    id: 11,
+    kind: "fact",
+    summary: "Only the staging tenant allows cross-account replay",
+  });
+  const advice = mapMemoryProposal({
+    id: 12,
+    kind: "blindspot",
+    payload: { text: "Missing replay evidence", category: "gap" },
+  });
+  assert.equal(advice.summary, "Missing replay evidence");
+  const malformed = mapMemoryProposal({ id: 13, kind: "fact", payload: "{not-json" });
+  assert.equal(malformed.summary, "");
+});
+
+// AUD-WEB-04: action feedback helper must retain errors, reload only after
+// success, and use grammatical past-tense labels.
+test("operator action helper reloads only on success and preserves failure messages", async () => {
+  const messages = [];
+  let reloads = 0;
+  const failure = await runOperatorAction({
+    action: async () => {
+      throw new Error("reason is required to reject a proposal");
+    },
+    okMessage: "Proposal 7 rejected",
+    onMessage: (message) => messages.push(message),
+    reload: async () => {
+      reloads += 1;
+    },
+  });
+  assert.equal(failure, false);
+  assert.equal(reloads, 0);
+  assert.deepEqual(messages, ["reason is required to reject a proposal"]);
+
+  messages.length = 0;
+  const success = await runOperatorAction({
+    action: async () => {},
+    okMessage: "Proposal 7 rejected",
+    onMessage: (message) => messages.push(message),
+    reload: async () => {
+      reloads += 1;
+    },
+  });
+  assert.equal(success, true);
+  assert.equal(reloads, 1);
+  assert.deepEqual(messages, ["Proposal 7 rejected"]);
+
+  assert.equal(proposalActionDoneMessage(7, "approve"), "Proposal 7 approved");
+  assert.equal(proposalActionDoneMessage(7, "reject"), "Proposal 7 rejected");
+  assert.equal(proposalActionDoneMessage(7, "withdraw"), "Proposal 7 withdrawn");
 });

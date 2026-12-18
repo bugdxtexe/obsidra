@@ -22,7 +22,8 @@ func TestMain(m *testing.M) {
 	}
 	conn, err := sql.Open("pgx", dsn)
 	if err != nil {
-		os.Exit(runAndDropScratch(m))
+		fmt.Fprintf(os.Stderr, "db tests: postgres is not reachable (%s); failing the suite\n", dsn)
+		os.Exit(1)
 	}
 	if conn.Ping() != nil {
 		// A fresh DSN names a database nothing has created yet: Open creates it
@@ -34,15 +35,16 @@ func TestMain(m *testing.M) {
 			_ = created.Close()
 		}
 		if conn.Ping() != nil {
-			// Still unreachable: run without the lock only when there is no database
-			// to collide on, which is no longer the case here.
-			fmt.Fprintf(os.Stderr, "db tests: postgres is not reachable (%s); skipping the suite\n", dsn)
-			os.Exit(0)
+			// A configured database that stays unreachable must fail the suite,
+			// never exit 0 with zero executed database tests.
+			fmt.Fprintf(os.Stderr, "db tests: postgres is not reachable (%s); failing the suite\n", dsn)
+			os.Exit(1)
 		}
 	}
 	defer conn.Close()
 	if _, err := conn.Exec(`SELECT pg_advisory_lock(7337741002)`); err != nil {
-		os.Exit(runAndDropScratch(m))
+		fmt.Fprintf(os.Stderr, "db tests: acquire advisory lock: %v; failing the suite\n", err)
+		os.Exit(1)
 	}
 	defer conn.Exec(`SELECT pg_advisory_unlock(7337741002)`) //nolint:errcheck
 	os.Exit(runAndDropScratch(m))

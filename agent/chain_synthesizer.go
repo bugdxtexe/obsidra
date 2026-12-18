@@ -69,10 +69,11 @@ func SynthesizeChainOpportunities(in ChainSynthesisInput, maxOut int) []ChainOpp
 	// Build fast signal indexes from routes, facts, hints, findings, and capabilities.
 	var oauthRoutes, mutatingRoutes, adminRoutes, internalRoutes []string
 	for _, r := range in.Routes {
-		full := strings.TrimSpace(r.Method + " " + r.Authority + r.PathTemplate)
+		methodLabel := db.CanonicalMethodLabel(r.Method)
+		full := strings.TrimSpace(methodLabel + " " + r.Authority + r.PathTemplate)
 		lowP := strings.ToLower(r.PathTemplate)
 		lowA := strings.ToLower(r.Authority)
-		m := strings.ToUpper(r.Method)
+		m := methodLabel
 		if (strings.Contains(lowP, "oauth") || strings.Contains(lowP, "authorize") || strings.Contains(lowP, "callback") || strings.Contains(lowP, "sso") || strings.Contains(lowP, "oidc")) && len(oauthRoutes) < 3 {
 			oauthRoutes = append(oauthRoutes, full)
 		}

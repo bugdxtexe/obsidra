@@ -37,7 +37,7 @@ flowchart TB
   end
 
   subgraph Data["Persistent Storage"]
-    PG[("PostgreSQL (Schema v50)\nAsset Graph · Exploration Graph · Canonical Surface\nAuth Matrix · Scope Exclusions · Findings & Escalations")]
+    PG[("PostgreSQL (Schema v73)\nAsset Graph · Exploration Graph · Canonical Surface\nAuth Matrix · Scope Exclusions · Findings & Escalations")]
     TSQ[("Traffic SQLite + Content-Addressed Blobs\nFull Raw HTTP Exchanges & FTS5")]
   end
 
@@ -67,7 +67,7 @@ flowchart TB
 
 | Component | Default Bind | Responsibility |
 | --- | --- | --- |
-| Console & API (`obsidra`) | published `127.0.0.1:8787` (binary `-addr` default `:8787` inside the container) | Embedded Next.js UI, REST `/api/*`, HttpOnly cookie session (`obsidra_token`; Bearer JWT still accepted for API clients, `?token=`/`?ticket=` only on streaming routes), same-origin SSE activity stream (flushes `: connected` immediately for Firefox `EventSource.onopen`). |
+| Console & API (`obsidra`) | published `127.0.0.1:8787` (binary `-addr` default `:8787` inside the container) | Embedded Next.js UI, REST `/api/*`, HttpOnly cookie session (`obsidra_token`; Bearer JWT still accepted for API clients; stream-only `?token=`/`?ticket=` remain for non-browser clients), cookie-authenticated SSE (`EventSource` with credentials; exact-origin credentialed CORS allowlist `OBSIDRA_CORS_ORIGINS`, dev defaults `http://localhost:5173`/`http://127.0.0.1:5173`; CSRF/Origin checks in `server/csrf.go`), same-origin SSE activity stream (flushes `: connected` immediately for Firefox `EventSource.onopen`). |
 | Recording Proxy (`traffic`) | published `127.0.0.1:8788` (binary `-proxy` default `127.0.0.1:8788`; the image runs `-proxy :8788` in-container) | Full MITM traffic capture, per-host policy header injection (`X-HackerOne`, custom `User-Agent`), per-host token-bucket RPS pacing, and a health-checked upstream that **fails closed** — when a configured egress gateway is unreachable the request errors instead of dialing direct from the real IP (direct fallback only when no upstream is configured, or an explicit per-instance opt-in is set). In the production compose file `8788` is published before `8787` so OrbStack's bare hostname routes to the console. |
 | Rotating Egress Gateway (`cmd/egressgw`) | `127.0.0.1:18080` | Optional standalone rotating HTTP proxy (not a compose service) forwarding across http/https/SOCKS5 exits with automatic failover. Requires `EGRESS_AUTH_TOKEN` as the `Proxy-Authorization` password and refuses to start without it; fails closed with `502` when every upstream is cooling down. |
 | PostgreSQL | `5432` on the compose network only (no host port in `docker-compose.yml`) | Authoritative relational store for all graphs, scopes, exclusions, canonical routes/inputs, principals, observed objects, findings, and transcripts. Host access is loopback-only where a deployment asks for it: `127.0.0.1:5432` for the `install.sh` local PostgreSQL, `127.0.0.1:15432` in the bench compose file. |
@@ -155,7 +155,7 @@ sequenceDiagram
   TD->>JS: Export newly captured JS (SHA-256 deduped)
   JS->>JS: Scan bundles + recovered .js.map (secrets, postMessage, GraphQL, gRPC, S3/GCS/Blob, auth gates)
   JS->>DB: Promote endpoints -> canonical_routes + emit deduped mining hints
-  JS-->>TD: Fetch up to 8 authorized uncached lazy chunks / .js.map via :8788
+  JS-->>TD: Fetch up to 15 authorized uncached lazy chunks / .js.map via :8788 (16 candidates, per-hop host re-authorization)
 
   PL->>DB: Read graph_overview (wildcard_host_triage + recommended_untested_classes + auth_matrix_summary)
   PL->>SY: Synthesize top-8 EV 2-step chain_opportunities
