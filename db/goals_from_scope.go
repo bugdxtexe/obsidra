@@ -57,12 +57,11 @@ WHERE exploration_id=$1 AND kind='goal' AND payload->'target' ? $2)`, expID, pri
 			continue
 		}
 		payload := map[string]any{
-			"text":               draft.Text,
-			"target":             draft.Target,
-			"success_criteria":   draft.SuccessCriteria,
-			"proof_required":     draft.ProofRequired,
-			"budget_max_intents": draft.BudgetMaxIntents,
-			"source":             "scope",
+			"text":             draft.Text,
+			"target":           draft.Target,
+			"success_criteria": draft.SuccessCriteria,
+			"proof_required":   draft.ProofRequired,
+			"source":           "scope",
 		}
 		if _, err := ts.AddGoal(payload, "system"); err != nil {
 			return created, err

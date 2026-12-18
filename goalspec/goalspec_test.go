@@ -28,7 +28,7 @@ func TestDeriveStructuredGoalsFromDescription(t *testing.T) {
 	}
 	byTarget := map[string]Draft{}
 	for _, d := range drafts {
-		if len(d.Target) != 1 || d.SuccessCriteria == "" || d.BudgetMaxIntents != 12 {
+		if len(d.Target) != 1 || d.SuccessCriteria == "" {
 			t.Fatalf("draft not structured: %+v", d)
 		}
 		byTarget[d.Target[0]] = d

@@ -13,11 +13,10 @@ import (
 
 // Draft is one structured goal derived from prose.
 type Draft struct {
-	Text             string
-	Target           []string
-	SuccessCriteria  string
-	ProofRequired    string
-	BudgetMaxIntents int
+	Text            string
+	Target          []string
+	SuccessCriteria string
+	ProofRequired   string
 }
 
 // platformHosts are program-marketplace hosts that are never the target themselves.
@@ -119,8 +118,7 @@ func Derive(description string) []Draft {
 			Target: []string{t},
 			SuccessCriteria: "A verified finding on " + t + " reproduced with recorded traffic and demonstrated impact" +
 				" (cross-account where the surface is authenticated).",
-			ProofRequired:    proof,
-			BudgetMaxIntents: 12,
+			ProofRequired: proof,
 		})
 	}
 	return drafts
@@ -196,11 +194,10 @@ func DeriveAreaGoals(hosts []string, description string) []Draft {
 			}
 		}
 		other := Draft{
-			Text:             "Find " + qual + " vulnerabilities across the remaining in-scope assets (" + strings.Join(exemplars, ", ") + ", and " + fmt.Sprint(len(rest)-len(exemplars)+3) + " more domains).",
-			Target:           exemplars,
-			SuccessCriteria:  "A verified finding on one of the remaining in-scope domains reproduced with recorded HTTP evidence and demonstrated cross-account impact where authenticated.",
-			ProofRequired:    "reproducible PoC + recorded request/response evidence + demonstrated impact",
-			BudgetMaxIntents: 12,
+			Text:            "Find " + qual + " vulnerabilities across the remaining in-scope assets (" + strings.Join(exemplars, ", ") + ", and " + fmt.Sprint(len(rest)-len(exemplars)+3) + " more domains).",
+			Target:          exemplars,
+			SuccessCriteria: "A verified finding on one of the remaining in-scope domains reproduced with recorded HTTP evidence and demonstrated cross-account impact where authenticated.",
+			ProofRequired:   "reproducible PoC + recorded request/response evidence + demonstrated impact",
 		}
 		drafts = append(kept, other)
 	}
@@ -261,11 +258,10 @@ func DeriveFromHosts(hosts []string) []Draft {
 			primary = r
 		}
 		drafts = append(drafts, Draft{
-			Text:             "Find critical-severity vulnerabilities in the " + r + " product area reachable through " + primary + ".",
-			Target:           targets,
-			SuccessCriteria:  "A verified finding on " + r + " reproduced with recorded HTTP evidence and demonstrated cross-account/cross-tenant impact where the surface is authenticated.",
-			ProofRequired:    "reproducible PoC + recorded request/response evidence + demonstrated impact (no own-account-only or theoretical findings)",
-			BudgetMaxIntents: 12,
+			Text:            "Find critical-severity vulnerabilities in the " + r + " product area reachable through " + primary + ".",
+			Target:          targets,
+			SuccessCriteria: "A verified finding on " + r + " reproduced with recorded HTTP evidence and demonstrated cross-account/cross-tenant impact where the surface is authenticated.",
+			ProofRequired:   "reproducible PoC + recorded request/response evidence + demonstrated impact (no own-account-only or theoretical findings)",
 		})
 	}
 	return drafts

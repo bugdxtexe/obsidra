@@ -137,8 +137,11 @@ func TestCreateTaskGoalOnlyStoresStructuredGoal(t *testing.T) {
 	if err := json.Unmarshal(node.Payload, &payload); err != nil {
 		t.Fatal(err)
 	}
-	if payload["success_criteria"] == nil || payload["budget_max_intents"] == nil {
+	if payload["success_criteria"] == nil {
 		t.Fatalf("structured fields missing: %v", payload)
+	}
+	if v, ok := payload["budget_max_intents"]; ok && v != nil {
+		t.Fatalf("finite goal must not receive an invented default intent cap, got %v", v)
 	}
 	if payload["goal_mode"] != "finite" {
 		t.Fatalf("goal_mode = %v, want finite for a concrete deliverable", payload["goal_mode"])
@@ -183,21 +186,20 @@ func TestCreateTaskTargetOnlyUsesDefaultHuntGoal(t *testing.T) {
 
 // TestStructuredFallbackGoalSetsGoalMode: the deterministic fallback must stamp
 // an explicit goal_mode instead of leaving it to wording inference. Exhaustive
-// wording is open_ended (and drops the finite intent cap); finite and negated
-// wording stay finite and keep their budget. Capture objectives stay finite.
+// wording is open_ended; finite and negated wording stay finite. No fallback goal
+// gets a default intent cap: a fixed quota can strand a multi-flag capture.
 func TestGoalStructuredFallbackSetsGoalMode(t *testing.T) {
 	cases := []struct {
-		name       string
-		text       string
-		wantMode   string
-		wantBudget bool
+		name     string
+		text     string
+		wantMode string
 	}{
-		{"default hunt goal", agent.DefaultHuntGoal, "open_ended", false},
-		{"find all exploitable wording", "Find all exploitable vulnerabilities across acme.test", "open_ended", false},
-		{"as many as possible wording", "Find as many RCE vulnerabilities as possible", "open_ended", false},
-		{"negated as many wording", "Do not hunt for as many issues as possible; verify the IDOR on acme.test", "finite", true},
-		{"finite deliverable", "Prove IDOR on https://acme.test/api/orders by reading another user's order", "finite", true},
-		{"capture objective", "Capture as many flags as possible", "finite", true},
+		{"default hunt goal", agent.DefaultHuntGoal, "open_ended"},
+		{"find all exploitable wording", "Find all exploitable vulnerabilities across acme.test", "open_ended"},
+		{"as many as possible wording", "Find as many RCE vulnerabilities as possible", "open_ended"},
+		{"negated as many wording", "Do not hunt for as many issues as possible; verify the IDOR on acme.test", "finite"},
+		{"finite deliverable", "Prove IDOR on https://acme.test/api/orders by reading another user's order", "finite"},
+		{"capture objective", "Capture as many flags as possible", "finite"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -205,32 +207,29 @@ func TestGoalStructuredFallbackSetsGoalMode(t *testing.T) {
 			if payload["goal_mode"] != tc.wantMode {
 				t.Fatalf("goal_mode = %v, want %q (payload %v)", payload["goal_mode"], tc.wantMode, payload)
 			}
-			_, hasBudget := payload["budget_max_intents"]
-			if hasBudget != tc.wantBudget {
-				t.Fatalf("budget_max_intents present = %v, want %v (payload %v)", hasBudget, tc.wantBudget, payload)
+			if v, hasBudget := payload["budget_max_intents"]; hasBudget && v != nil {
+				t.Fatalf("fallback goal must not invent an intent cap, got %v (payload %v)", v, payload)
 			}
 		})
 	}
 }
 
 // TestGoalDescriptionDerivedPayloadCarriesMode: description-derived fallback
-// goals must carry an explicit goal_mode too. A finite derived goal keeps its
-// budget cap; an open-ended derivation (exhaustive operator description) drops
-// the finite intent cap and uses the exhaustion success criterion.
+// goals must carry an explicit goal_mode too. Neither finite nor open-ended
+// derivations invent an intent cap; open-ended uses the exhaustion criterion.
 func TestGoalDescriptionDerivedPayloadCarriesMode(t *testing.T) {
 	draft := goalspec.Draft{
-		Text:             "On acme.test, demonstrate and reproduce at least one exploitable vulnerability.",
-		Target:           []string{"acme.test"},
-		SuccessCriteria:  "A verified finding on acme.test reproduced with recorded traffic and demonstrated impact",
-		ProofRequired:    "reproducible PoC with recorded HTTP evidence",
-		BudgetMaxIntents: 12,
+		Text:            "On acme.test, demonstrate and reproduce at least one exploitable vulnerability.",
+		Target:          []string{"acme.test"},
+		SuccessCriteria: "A verified finding on acme.test reproduced with recorded traffic and demonstrated impact",
+		ProofRequired:   "reproducible PoC with recorded HTTP evidence",
 	}
 	finite := descriptionDerivedGoalPayload(draft, agent.GoalModeFinite)
 	if finite["goal_mode"] != "finite" {
 		t.Fatalf("finite description-derived goal_mode = %v, want finite", finite["goal_mode"])
 	}
-	if finite["budget_max_intents"] == nil {
-		t.Fatalf("finite description-derived goal lost its budget cap: %v", finite)
+	if v, ok := finite["budget_max_intents"]; ok && v != nil {
+		t.Fatalf("finite description-derived goal must not invent an intent cap, got %v", v)
 	}
 	if finite["success_criteria"] != draft.SuccessCriteria {
 		t.Fatalf("finite description-derived success_criteria changed: %v", finite["success_criteria"])

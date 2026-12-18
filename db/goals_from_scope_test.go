@@ -3,8 +3,8 @@ package db
 import "testing"
 
 // TestCreateGoalsFromScope: imported program scope becomes one structured goal per
-// eligible declared host, with success criteria, evidence bar and budget; re-running
-// adds nothing.
+// eligible declared host, with success criteria and evidence bar; no default intent
+// cap is invented. Re-running adds nothing.
 func TestCreateGoalsFromScope(t *testing.T) {
 	d := reviewDB(t)
 	task, err := d.CreateTaskWithOptions("scope-goals", "goal", TaskCreateOptions{})
@@ -34,7 +34,7 @@ FROM exploration_nodes WHERE exploration_id=$1 AND kind='goal' ORDER BY id LIMIT
 		Scan(&host, &criteria, &proof, &budget); err != nil {
 		t.Fatal(err)
 	}
-	if host == "" || len(criteria) < 20 || proof == "" || budget != 12 {
+	if host == "" || len(criteria) < 20 || proof == "" || budget != 0 {
 		t.Fatalf("structured goal = host %q criteria %q proof %q budget %d", host, criteria, proof, budget)
 	}
 	if n2, err := d.CreateGoalsFromScope(task.ID); err != nil || n2 != 0 {

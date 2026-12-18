@@ -466,17 +466,17 @@ func (s *Server) reviveTask(t *Task) {
 func structuredFallbackGoal(text, source string) map[string]any {
 	text = strings.TrimSpace(text)
 	// Stamp the explicit proof mode so the gate never has to guess from wording:
-	// exhaustive operator text is open_ended (requires exhaustion, no finite
-	// intent cap); finite/concrete goals stay finite, even when the text happens
-	// to contain "as many ... as possible".
+	// exhaustive operator text is open_ended (requires exhaustion); finite/concrete
+	// goals stay finite, even when the text happens to contain "as many ... as
+	// possible". No default intent cap is stamped: a fixed quota strands multi-step
+	// or multi-flag goals (a four-flag capture goal hit 12/12 with one flag found).
 	mode := agent.InferGoalMode(text, "")
 	payload := map[string]any{
-		"text":               text,
-		"success_criteria":   "The goal statement is demonstrably satisfied with reproducible evidence and recorded impact.",
-		"proof_required":     "reproducible PoC/request-response evidence with demonstrated impact",
-		"budget_max_intents": 12,
-		"goal_mode":          mode,
-		"source":             source,
+		"text":             text,
+		"success_criteria": "The goal statement is demonstrably satisfied with reproducible evidence and recorded impact.",
+		"proof_required":   "reproducible PoC/request-response evidence with demonstrated impact",
+		"goal_mode":        mode,
+		"source":           source,
 	}
 	if drafts := goalspec.Derive(text); len(drafts) > 0 {
 		targets := make([]string, 0, len(drafts))
@@ -489,11 +489,9 @@ func structuredFallbackGoal(text, source string) map[string]any {
 	}
 	if mode == agent.GoalModeOpenEnded {
 		// An open-ended hunt has no finite intent quota: it stays open until
-		// the hunt is exhausted after its frontier drains. Task-level budgets
-		// and timeouts still bound cost, but the goal itself must not turn a
-		// 12-intent cap into an early "met" proof.
+		// the hunt is exhausted after its frontier drains. Task-level budgets and
+		// timeouts still bound cost.
 		payload["success_criteria"] = agent.DefaultHuntSuccessCriteria
-		delete(payload, "budget_max_intents")
 	}
 	return payload
 }
@@ -502,8 +500,8 @@ func structuredFallbackGoal(text, source string) map[string]any {
 // deterministically from a task description. goal_mode is explicit so the
 // proof gate never re-infers it from the sanitized draft text alone (the draft
 // says "at least one vulnerability" even when the operator asked for an
-// exhaustive hunt). An open_ended derived goal carries the exhaustion
-// criterion and no finite intent cap.
+// exhaustive hunt). An open_ended derived goal carries the exhaustion criterion.
+// Derived goals get no intent cap; only an explicit operator/model request does.
 func descriptionDerivedGoalPayload(d goalspec.Draft, goalMode string) map[string]any {
 	payload := map[string]any{
 		"text": d.Text, "target": d.Target, "success_criteria": d.SuccessCriteria,
@@ -511,9 +509,7 @@ func descriptionDerivedGoalPayload(d goalspec.Draft, goalMode string) map[string
 	}
 	if goalMode == agent.GoalModeOpenEnded {
 		payload["success_criteria"] = agent.DefaultHuntSuccessCriteria
-		return payload
 	}
-	payload["budget_max_intents"] = d.BudgetMaxIntents
 	return payload
 }
 

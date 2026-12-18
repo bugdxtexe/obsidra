@@ -3228,7 +3228,7 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 			"target":             map[string]any{"type": "array", "items": str("declared in-scope host or host/path tree"), "description": "Assets this goal is about (optional but strongly recommended)."},
 			"success_criteria":   str("REQUIRED: the observable condition that proves the goal (e.g. 'a verified finding on host X with a reproducible PoC and cross-account impact'). A goal without a criterion will not be accepted."),
 			"proof_required":     str("Optional evidence bar, e.g. 'two-account cross-tenant repro' or 'unauth read of another user's data'."),
-			"budget_max_intents": intp("Optional cap on intents spent trying to prove this goal (default: unset). Ignored for open_ended goals: an open-ended hunt has no finite intent cap."),
+			"budget_max_intents": intp("Optional explicit cap on intents spent trying to prove this goal. Omit by default; never invent a cap for a finite goal. Ignored for open_ended goals."),
 			"coverage_min_pct":   num("Optional: the share (0-100) of in-scope assets that must be tested before this goal can be proven. Set it when the goal is about coverage of a scope, for example a full hunt on one program. Omit it for goals about a single target."),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
