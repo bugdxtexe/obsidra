@@ -663,6 +663,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedPlannerEscalationDismiss()
 	s.unbindGoalMetDefault()
 	s.reseedGoalsPrompt()             // goals prompt gains the "extract operating constraints" step -> append a new default version on old DBs (one-shot)
+	s.reseedGoalsPromptNoDefaultCap() // goals prompt: no invented 12-intent cap + explicit goal_mode (one-shot, marker-gated)
 	s.reseedMainAgentPrompt()         // mainagent prompt gains "after goals are met, add_intent asks whether to register a goal" (one-shot)
 	s.reseedPlannerPrompt()           // planner prompt: 3-layer gist contract (single-line ≤280-rune summary/hint, detail via node_detail) (one-shot)
 	s.reseedWorkerPrompt()            // worker prompt: 3-layer gist contract for fact summaries/hints (one-shot)
@@ -688,7 +689,7 @@ func (s *Server) seedOrchestrationTools() {
 // silently skipped the refresh, which is what made the schema-drift test fail for weeks
 // while looking "pre-existing". Bump toolSchemaRefreshVersion on every code-default
 // schema/description change.
-const toolSchemaRefreshVersion = 15
+const toolSchemaRefreshVersion = 16
 
 // bump this when the schema/descriptions below change.
 func (s *Server) refreshBuiltinToolSchemas() {
@@ -721,7 +722,7 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	//     closed-hypothesis guard, and upsert_hypothesis gained vuln_class/route_id/
 	//     input_id/terminal_cause. Old seeded schemas would hide the parameters from the
 	//     model, leaving the guard with no inputs.
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true, "add_intent": true, "upsert_hypothesis": true, "obsidra_test_account": true}
+	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true, "add_intent": true, "upsert_hypothesis": true, "obsidra_test_account": true, "set_goals": true}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {
 			continue
@@ -780,6 +781,53 @@ func (s *Server) reseedGoalsPrompt() {
 		return
 	}
 	log.Printf("[prompts] appended a new default version of the goals prompt (adds the extract-constraints step, one-shot)")
+}
+
+// reseedGoalsPromptNoDefaultCap refreshes old DBs whose goals prompt still
+// tells the decomposer to invent a default "sane cap (about 12)" for every
+// finite goal. SeedPromptIfEmpty is first-insert only and the earlier
+// reseedGoalsPrompt one-shot is already spent on those DBs, so without this
+// upgrade every new task keeps stamping budget_max_intents=12 into its goal
+// payload and strands multi-flag goals at 12 intents. Marker-gated: only the
+// untouched old seeded wording is upgraded; operator edits are preserved.
+func (s *Server) reseedGoalsPromptNoDefaultCap() {
+	const flag = "goals_prompt_no_default_intent_cap_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // attempt once regardless of success
+	a, err := s.m.pg.GetAgentByKey("goals")
+	if err != nil || a == nil {
+		return // fresh DBs seed the latest default directly via seedPrompts
+	}
+	tmpl := agent.BuiltinPromptSeeds()["goals"]
+	if tmpl == "" {
+		return
+	}
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil {
+		log.Printf("[prompts] reading goals prompt before no-default-cap upgrade: %v", err)
+		return
+	}
+	if cur == tmpl {
+		return // already current (fresh DB or previously upgraded)
+	}
+	oldMarkers := []string{
+		"- budget_max_intents: a sane cap (about 12) for how many intents this goal may consume.",
+	}
+	newMarkers := []string{
+		"never invent a default cap",
+		"goal_mode (REQUIRED)",
+	}
+	if !promptMatchesOldSeededDefault(cur, oldMarkers, newMarkers) || s.promptCurrentVersionOperatorEdited(a.ID) {
+		log.Printf("[prompts] goals prompt is customized or already upgraded; preserving it (skipping default reset)")
+		return
+	}
+	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+		log.Printf("[prompts] failed to reseed goals prompt to the no-default-cap default: %v", err)
+		return
+	}
+	log.Printf("[prompts] appended a new default version of the goals prompt (no invented intent cap + explicit goal_mode, one-shot)")
 }
 
 // promptMatchesOldSeededDefault reports whether a persisted prompt still carries

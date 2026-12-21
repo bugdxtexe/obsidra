@@ -153,3 +153,57 @@ complete that one intent, write the findings back into the knowledge graph, then
 		t.Fatalf("rewritten worker prompt without old markers was clobbered: cur=%q err=%v", cur[:min(120, len(cur))], err)
 	}
 }
+
+// The old goals default told the decomposer to invent a "sane cap (about 12)"
+// for every finite goal. SeedPromptIfEmpty is first-insert only and the
+// earlier goals prompt reseed is a spent one-shot, so existing DBs need this
+// dedicated upgrade or every new task keeps stamping budget_max_intents=12.
+func TestGoalsPromptUpgradeRemovesInvented12IntentCap(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg}}
+	g, err := f.pg.GetAgentByKey("goals")
+	if err != nil || g == nil {
+		t.Fatalf("goals agent: %v", err)
+	}
+	oldGoals := "You are a penetration-test goal decomposer.\n" +
+		"- budget_max_intents: a sane cap (about 12) for how many intents this goal may consume.\n" +
+		"Call set_goals to submit the result."
+	if _, err := f.pg.SavePrompt(g.ID, oldGoals, "legacy seeded goals", "system"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pg.Exec(`DELETE FROM settings WHERE key='goals_prompt_no_default_intent_cap_v1'`); err != nil {
+		t.Fatal(err)
+	}
+	s.reseedGoalsPromptNoDefaultCap()
+	cur, err := f.pg.CurrentPrompt(g.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur != agent.BuiltinPromptSeeds()["goals"] {
+		t.Fatalf("goals prompt was not upgraded to the no-default-cap default")
+	}
+	if strings.Contains(cur, "sane cap (about 12)") || !strings.Contains(cur, "never invent a default cap") {
+		t.Fatalf("goals prompt still carries the invented cap or lacks the new wording")
+	}
+}
+
+func TestGoalsPromptUpgradePreservesOperatorEditedPrompt(t *testing.T) {
+	f := newAPIFixture(t)
+	s := &Server{m: &Manager{pg: f.pg}}
+	g, err := f.pg.GetAgentByKey("goals")
+	if err != nil || g == nil {
+		t.Fatalf("goals agent: %v", err)
+	}
+	custom := "CUSTOM-GOALS: only test /health.\n" +
+		"- budget_max_intents: a sane cap (about 12) for how many intents this goal may consume."
+	if _, err := f.pg.SavePrompt(g.ID, custom, "operator goals customization", "ui"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.pg.Exec(`DELETE FROM settings WHERE key='goals_prompt_no_default_intent_cap_v1'`); err != nil {
+		t.Fatal(err)
+	}
+	s.reseedGoalsPromptNoDefaultCap()
+	if cur, err := f.pg.CurrentPrompt(g.ID); err != nil || cur != custom {
+		t.Fatalf("operator-customized goals prompt was clobbered: cur=%q err=%v", cur, err)
+	}
+}

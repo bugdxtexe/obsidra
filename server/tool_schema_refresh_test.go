@@ -64,3 +64,48 @@ func TestUpdateFindingReportRejectsStringPOE(t *testing.T) {
 }
 
 func jsonNumber(n int64) string { return strconv.FormatInt(n, 10) }
+
+// The stored set_goals schema in old DBs predates goal_mode and still describes
+// budget_max_intents as a plain optional cap; without this refresh the model
+// never sees the "omit by default / never invent a cap" contract or goal_mode.
+func TestSetGoalsSchemaRefreshIncludesGoalModeAndNoDefaultCap(t *testing.T) {
+	s, _, _ := trafficEvidenceServer(t)
+	pg := s.m.pg
+	row, err := pg.GetTool("set_goals")
+	if err != nil || row == nil {
+		t.Fatalf("tool row: %v", err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(row.Schema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	props, _ := schema["properties"].(map[string]any)
+	delete(props, "goal_mode")
+	props["budget_max_intents"] = map[string]any{"type": "integer", "description": "Optional cap on intents spent trying to prove this goal (default: unset)."}
+	raw, _ := json.Marshal(schema)
+	agents, _ := json.Marshal(row.Agents)
+	if err := pg.UpdateTool(row.Key, row.Description, raw, agents, row.Enabled); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(`DELETE FROM settings WHERE key='tool_schema_version'`); err != nil {
+		t.Fatal(err)
+	}
+	s.refreshBuiltinToolSchemas()
+	row, err = pg.GetTool("set_goals")
+	if err != nil || row == nil {
+		t.Fatalf("reload tool: %v", err)
+	}
+	var refreshed map[string]any
+	if err := json.Unmarshal(row.Schema, &refreshed); err != nil {
+		t.Fatal(err)
+	}
+	refreshedProps, _ := refreshed["properties"].(map[string]any)
+	if _, ok := refreshedProps["goal_mode"]; !ok {
+		t.Fatalf("refreshed set_goals schema missing goal_mode: %s", row.Schema)
+	}
+	budget, _ := refreshedProps["budget_max_intents"].(map[string]any)
+	desc, _ := budget["description"].(string)
+	if !strings.Contains(desc, "never invent a cap") {
+		t.Fatalf("refreshed budget_max_intents description is stale: %q", desc)
+	}
+}
