@@ -38,8 +38,33 @@ type CoverageWorkItem struct {
 // the per-host dispatch map used to avoid suppressing recommendations for
 // untouched hosts.
 func dispatchedClassesForWorklist(intents []*db.Node) (map[string]int, map[string]map[string]int) {
+	return dispatchedClassesForWorklistWithAssets(intents, nil)
+}
+
+// dispatchedClassesForWorklistWithAssets is dispatchedClassesForWorklist plus
+// host attribution from the whole intent payload and from asset ids.
+//
+// Hosts are read from the summary AND the detail (planners put the target URL
+// in detail, not in the summary) and, when assetHosts is non-nil, from the
+// intent's asset_ids. Reading only the summary made the per-host credit miss
+// every sweep whose summary named paths but not the authority host, so
+// coverage_worklist kept recommending the same already-dispatched classes:
+// Gablewrick task 103 returned file-upload / cache-poisoning / open-redirect
+// for 67 minutes after intents 27725/27728/27745 (with those vuln_class
+// values) had been dispatched and finished.
+func dispatchedClassesForWorklistWithAssets(intents []*db.Node, assetHosts func([]int64) []string) (map[string]int, map[string]map[string]int) {
 	byClass := map[string]int{}
 	byHost := map[string]map[string]int{}
+	addHost := func(cls, h string) {
+		h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+		if h == "" {
+			return
+		}
+		if byHost[cls] == nil {
+			byHost[cls] = map[string]int{}
+		}
+		byHost[cls][h]++
+	}
 	for _, n := range intents {
 		if n == nil {
 			continue
@@ -62,25 +87,62 @@ func dispatchedClassesForWorklist(intents []*db.Node) (map[string]int, map[strin
 				}
 			}
 		}
+		summary, _ := ip["summary"].(string)
 		if cls == "" {
-			if v, ok := ip["summary"].(string); ok {
-				cls = db.IntentClassFromSummary(v)
-			}
+			cls = db.IntentClassFromSummary(summary)
 		}
 		if cls == "" {
 			continue
 		}
 		byClass[cls]++
-		if summary, _ := ip["summary"].(string); summary != "" {
-			for _, h := range extractDiscoveryClaimHosts(summary) {
-				if byHost[cls] == nil {
-					byHost[cls] = map[string]int{}
-				}
-				byHost[cls][h]++
+		detail, _ := ip["detail"].(string)
+		for _, h := range extractDiscoveryClaimHosts(summary + " " + detail) {
+			addHost(cls, h)
+		}
+		if assetHosts != nil {
+			for _, h := range assetHosts(payloadInt64IDs(ip["asset_ids"])) {
+				addHost(cls, h)
 			}
 		}
 	}
 	return byClass, byHost
+}
+
+// payloadInt64IDs reads an id array out of a decoded JSON payload (numbers
+// decode to float64 through map[string]any).
+func payloadInt64IDs(v any) []int64 {
+	switch t := v.(type) {
+	case []any:
+		out := make([]int64, 0, len(t))
+		for _, e := range t {
+			if f, ok := e.(float64); ok && f > 0 {
+				out = append(out, int64(f))
+			}
+		}
+		return out
+	case []int64:
+		return t
+	}
+	return nil
+}
+
+// dispatchedClassesForWorklistDB is dispatchedClassesForWorklistWithAssets wired
+// to the database: intent asset_ids resolve to their asset hosts.
+func dispatchedClassesForWorklistDB(ctx context.Context, d *db.DB, intents []*db.Node) (map[string]int, map[string]map[string]int) {
+	var assetHosts func([]int64) []string
+	if d != nil {
+		assetHosts = func(ids []int64) []string {
+			if len(ids) == 0 {
+				return nil
+			}
+			hosts, err := d.HuntHostsForAssets(ctx, ids)
+			if err != nil {
+				return nil
+			}
+			return hosts
+		}
+	}
+	return dispatchedClassesForWorklistWithAssets(intents, assetHosts)
 }
 
 // BuildCoverageWorklist turns the canonical surface plus the intent
@@ -209,7 +271,7 @@ func (t *ToolSet) coverageWorklist() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf("coverage_worklist intent read failed: " + err.Error()), nil
 			}
-			dispatched, byHost := dispatchedClassesForWorklist(intents)
+			dispatched, byHost := dispatchedClassesForWorklistDB(ctx, t.ts.DB(), intents)
 			items := BuildCoverageWorklist(routes, inputs, dispatched, byHost, limit)
 			return jsonResult(map[string]any{
 				"items":        items,

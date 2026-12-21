@@ -745,8 +745,15 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	scoutIntentsDispatched := 0
 	var cachedPortfolio *db.WildcardHostPortfolio
 	{
-		classCounts := map[string]int{}
-		dispatchedByHost := map[string]map[string]int{}
+		// One shared computation with coverage_worklist: class histogram plus
+		// per-host dispatch credit read from summary, detail AND asset ids.
+		var classCounts map[string]int
+		var dispatchedByHost map[string]map[string]int
+		if t.ts != nil && t.ts.DB() != nil {
+			classCounts, dispatchedByHost = dispatchedClassesForWorklistDB(context.Background(), t.ts.DB(), all)
+		} else {
+			classCounts, dispatchedByHost = dispatchedClassesForWorklist(all)
+		}
 		for _, n := range all {
 			var ip map[string]any
 			if json.Unmarshal(n.Payload, &ip) != nil {
@@ -754,39 +761,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 			if tier, _ := ip["tier"].(string); strings.EqualFold(strings.TrimSpace(tier), "scout") {
 				scoutIntentsDispatched++
-			}
-			cls := ""
-			for _, k := range []string{"vuln_class", "class"} {
-				if v, ok := ip[k].(string); ok && strings.TrimSpace(v) != "" {
-					cls = db.NormalizeIntentClass(v)
-					break
-				}
-			}
-			if cls == "" {
-				if ev, ok := ip["ev"].(map[string]any); ok {
-					if v, ok := ev["class"].(string); ok {
-						cls = db.NormalizeIntentClass(v)
-					}
-				}
-			}
-			if cls == "" {
-				if v, ok := ip["summary"].(string); ok {
-					cls = db.IntentClassFromSummary(v)
-				}
-			}
-			if cls != "" {
-				classCounts[cls]++
-				// Per-host dispatched sets (AG-9): hosts named in the intent
-				// summary mark that host as dispatched for the class, so an
-				// untouched host keeps its recommendation.
-				if summary, _ := ip["summary"].(string); summary != "" {
-					for _, h := range extractDiscoveryClaimHosts(summary) {
-						if dispatchedByHost[cls] == nil {
-							dispatchedByHost[cls] = map[string]int{}
-						}
-						dispatchedByHost[cls][h]++
-					}
-				}
 			}
 		}
 		if len(classCounts) > 0 {
@@ -820,6 +794,21 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				}
 			}
 			out["class_coverage"] = classCov
+		}
+	}
+	// flag_gap_ledger: the planner's own per-missing-bug hypotheses with their
+	// next decisive test and kill criterion, carried every round so it does not
+	// have to recount running intents or lose the thread between rounds.
+	if t.ts != nil && t.ts.DB() != nil && t.taskID > 0 {
+		if rows := t.flagGapLedgerRows(12); len(rows) > 0 {
+			open, killed, confirmed := t.flagGapCounts()
+			out["flag_gap_ledger"] = map[string]any{
+				"entries":   rows,
+				"open":      open,
+				"killed":    killed,
+				"confirmed": confirmed,
+				"note":      "Per-gap ledger for the missing flags/bugs: dispatch the next_test of open entries first; never re-dispatch a killed gap; update entries with record_flag_gap.",
+			}
 		}
 	}
 	// target_state: which generation of the target's state this run is attacking. A lab
@@ -3859,6 +3848,10 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// bug-bounty coverage worklist + untested authorization-matrix backlog (deterministic reads):
 		// the planner dispatches uncovered cells instead of relying on recall.
 		t.coverageWorklist(), t.authzSweepPlan(),
+		// flag-gap ledger: one entry per missing flag/bug (hypothesis, evidence,
+		// next decisive test, kill criterion) so the planner stops recounting
+		// running intents and never re-dispatches a killed gap.
+		t.flagGapLedger(), t.recordFlagGap(),
 		// capability ledger (#613): the chain state a goal-proof can rest on.
 		t.recordCapability(),
 		t.knowledgeLookup(),

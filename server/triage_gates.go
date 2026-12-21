@@ -224,6 +224,100 @@ type SubmissionReadinessInput struct {
 	SessionSwap             bool                    `json:"session_swap,omitempty"`
 	SelfOnlyState           bool                    `json:"self_only_state,omitempty"`
 	HasEscalationHypothesis bool                    `json:"has_escalation_hypothesis,omitempty"`
+	// MinSeverity is the configured submission floor (settings
+	// submission_floor_min_severity: medium | low | info). Empty means the
+	// default Medium. Access-control classes sit one step below it (see
+	// effectiveSubmissionFloor).
+	MinSeverity string `json:"min_severity,omitempty"`
+}
+
+// settingSubmissionFloor is the operator-configurable minimum honest severity
+// accepted without an escalation hypothesis. Default "medium"; "low" and "info"
+// lower the floor for the whole task.
+const settingSubmissionFloor = "submission_floor_min_severity"
+
+// normalizeSubmissionFloor canonicalises the configured floor. Empty is the
+// default medium; unknown values are rejected so a typo cannot silently lower
+// or raise the floor.
+func normalizeSubmissionFloor(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "medium":
+		return "medium", true
+	case "low":
+		return "low", true
+	case "info", "informational":
+		return "info", true
+	}
+	return "", false
+}
+
+// severityRank orders honest severity levels; unknown/empty returns -1 so an
+// unrecognised severity keeps the historical behaviour (not floor-blocked here).
+func submissionSeverityRank(sev string) int {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "info", "informational":
+		return 0
+	case "low":
+		return 1
+	case "medium", "moderate":
+		return 2
+	case "high":
+		return 3
+	case "critical":
+		return 4
+	}
+	return -1
+}
+
+// isAccessControlVulnClass reports whether a vulnerability class belongs to the
+// access-control family: IDOR/BOLA, BFLA, authz/auth-bypass, tenant isolation,
+// privilege escalation. These are the classes whose proven cross-tenant read or
+// state change must be recorded even at honest Low severity instead of being
+// quarantined as "below floor".
+func isAccessControlVulnClass(vc string) bool {
+	switch strings.ToLower(strings.TrimSpace(vc)) {
+	case "idor", "bola", "bfla", "auth-bypass", "authz", "authorization",
+		"broken-access-control", "access-control", "tenant-isolation",
+		"privilege-escalation", "auth":
+		return true
+	}
+	return false
+}
+
+// effectiveSubmissionFloor returns the minimum honest severity accepted for a
+// finding of class vc, given the configured global floor. Access-control
+// classes sit one step lower: medium -> low, low -> info.
+func effectiveSubmissionFloor(configured, vc string) string {
+	floor, ok := normalizeSubmissionFloor(configured)
+	if !ok {
+		floor = "medium"
+	}
+	if !isAccessControlVulnClass(vc) {
+		return floor
+	}
+	switch floor {
+	case "medium":
+		return "low"
+	case "low":
+		return "info"
+	}
+	return floor
+}
+
+// submissionFloorMinSeverity reads the configured submission floor from
+// settings, defaulting to medium when unset, unreadable or invalid.
+func (s *Server) submissionFloorMinSeverity() string {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return "medium"
+	}
+	v, ok, err := s.m.pg.GetSetting(settingSubmissionFloor)
+	if err != nil || !ok {
+		return "medium"
+	}
+	if f, ok := normalizeSubmissionFloor(v); ok {
+		return f
+	}
+	return "medium"
 }
 
 type SubmissionReadinessResult struct {
@@ -288,15 +382,27 @@ func EvaluateSubmissionReadiness(in SubmissionReadinessInput) SubmissionReadines
 			return res
 		}
 	}
-	if sev == "low" || sev == "info" || sev == "informational" {
+	// Submission floor: default Medium, configurable via
+	// settings.submission_floor_min_severity. Access-control classes (IDOR/BOLA,
+	// BFLA, authz/auth-bypass, tenant isolation) sit one step below the
+	// configured floor, so a proven cross-tenant read or state change at honest
+	// Low severity is recorded instead of quarantined as "below floor".
+	if floor := effectiveSubmissionFloor(in.MinSeverity, vc); submissionSeverityRank(sev) >= 0 && submissionSeverityRank(sev) < submissionSeverityRank(floor) {
+		floorLabel := strings.ToUpper(floor[:1]) + floor[1:]
 		if in.HasEscalationHypothesis {
 			res.Verdict = ReadinessNotYet
 			res.FloorReason = "below_medium_pending_escalation"
-			res.Warnings = append(res.Warnings, fmt.Sprintf("severity %q is below the Medium submission floor; queued for escalation chaining before external submission", sev))
+			if floor != "medium" {
+				res.FloorReason = "below_configured_floor_pending_escalation"
+			}
+			res.Warnings = append(res.Warnings, fmt.Sprintf("severity %q is below the %s submission floor; queued for escalation chaining before external submission", sev, floorLabel))
 		} else {
 			res.Verdict = ReadinessNo
 			res.FloorReason = "below_medium_submission_floor"
-			res.Blockers = append(res.Blockers, fmt.Sprintf("final honest severity %q is below the Medium submission floor", sev))
+			if floor != "medium" {
+				res.FloorReason = "below_configured_submission_floor"
+			}
+			res.Blockers = append(res.Blockers, fmt.Sprintf("final honest severity %q is below the %s submission floor", sev, floorLabel))
 			return res
 		}
 	}

@@ -137,6 +137,7 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 					SessionSwap:             a.SessionSwap,
 					SelfOnlyState:           a.SelfOnlyState,
 					HasEscalationHypothesis: strings.TrimSpace(a.EscalationHypothesis) != "",
+					MinSeverity:             s.submissionFloorMinSeverity(),
 				})
 				if readiness.Verdict == ReadinessNo || readiness.Verdict == ReadinessCannotDecideSafely {
 					return actool.Errorf(fmt.Sprintf("accepted refused by submission readiness gate (%s / %s): %s",
@@ -322,6 +323,7 @@ func (s *Server) evaluateFindingReadinessByID(findingID int64) (SubmissionReadin
 		Severity:                f.Severity,
 		Report:                  f.Report,
 		HasEscalationHypothesis: hasEsc,
+		MinSeverity:             s.submissionFloorMinSeverity(),
 	})
 	vs, poe, _, verr := s.m.pg.FindingVerification(f.ID)
 	if verr == nil && vs != db.VerificationVerified {
@@ -337,7 +339,7 @@ func (s *Server) evaluateFindingReadinessByID(findingID int64) (SubmissionReadin
 // directly to the triager as a read-only pre-submit check.
 func (s *Server) toolCheckSubmissionReadiness() actool.CoreTool {
 	return roTool("check_submission_readiness",
-		"Run deterministic pre-submit readiness and researcher-floor checks (YES | NO | NOT_YET | CANNOT_DECIDE_SAFELY) on a finding before accepting or submitting: pure DoS, SSRF High/Critical floor, rate-limit hardening miss, low/info floor, UUID Owned-test-account trap warning, verification status, and 1,500-word report cap.",
+		"Run deterministic pre-submit readiness and researcher-floor checks (YES | NO | NOT_YET | CANNOT_DECIDE_SAFELY) on a finding before accepting or submitting: pure DoS, SSRF High/Critical floor, rate-limit hardening miss, severity floor (configured via settings.submission_floor_min_severity, default medium; access-control classes IDOR/BOLA/BFLA/authz sit one step below it), UUID Owned-test-account trap warning, verification status, and 1,500-word report cap.",
 		objSchema(map[string]any{
 			"finding_id": map[string]any{"type": "integer", "description": "standalone finding record id"},
 		}, "finding_id"),

@@ -4142,19 +4142,21 @@ func (s *Server) settingsPayload() map[string]any {
 		"tavily_key_set":        strings.TrimSpace(tavilyKey) != "",
 		// External recon/intel provider keys consumed by the service_intel host tool.
 		// Values are write-only; the UI/API only learns whether a provider is configured.
-		"shodan_keys_set":          reconKeySet(s.m.pg, settingShodanAPIKeys),
-		"virustotal_keys_set":      reconKeySet(s.m.pg, settingVirusTotalAPIKeys),
-		"securitytrails_key_set":   reconKeySet(s.m.pg, settingSecTrailsKey),
-		"urlscan_key_set":          reconKeySet(s.m.pg, settingURLScanKey),
-		"leakix_key_set":           reconKeySet(s.m.pg, settingLeakIXAPIKey),
-		"netlas_key_set":           reconKeySet(s.m.pg, settingNetlasAPIKey),
-		"fofa_key_set":             reconKeySet(s.m.pg, settingFOFAAPIKey),
-		"web_search_proxy":         proxy,                       // dedicated egress proxy (http/https/socks5), empty = direct
-		"global_proxy":             s.m.GlobalProxy(),           // global egress proxy (http/https/socks5), all target traffic goes through it, empty = direct
-		"python_interpreter":       strings.TrimSpace(pyStored), // user/auto-set value (empty = detect at runtime)
-		"workers":                  s.m.Workers(),               // number of concurrent worker agents (default 3); applies to tasks started afterwards
-		"task_concurrency_enabled": concOn,                      // task concurrency cap switch (off by default)
-		"task_concurrency_limit":   concLimit,                   // max concurrently running tasks (defaults to 5 once enabled)
+		"shodan_keys_set":        reconKeySet(s.m.pg, settingShodanAPIKeys),
+		"virustotal_keys_set":    reconKeySet(s.m.pg, settingVirusTotalAPIKeys),
+		"securitytrails_key_set": reconKeySet(s.m.pg, settingSecTrailsKey),
+		"urlscan_key_set":        reconKeySet(s.m.pg, settingURLScanKey),
+		"leakix_key_set":         reconKeySet(s.m.pg, settingLeakIXAPIKey),
+		"netlas_key_set":         reconKeySet(s.m.pg, settingNetlasAPIKey),
+		"fofa_key_set":           reconKeySet(s.m.pg, settingFOFAAPIKey),
+		"web_search_proxy":       proxy,                       // dedicated egress proxy (http/https/socks5), empty = direct
+		"global_proxy":           s.m.GlobalProxy(),           // global egress proxy (http/https/socks5), all target traffic goes through it, empty = direct
+		"python_interpreter":     strings.TrimSpace(pyStored), // user/auto-set value (empty = detect at runtime)
+		"workers":                s.m.Workers(),               // number of concurrent worker agents (default 3); applies to tasks started afterwards
+		// Minimum honest severity accepted without an escalation hypothesis (medium|low|info; default medium). Access-control classes (IDOR/BOLA/BFLA/authz) sit one step below it.
+		"submission_floor_min_severity": s.submissionFloorMinSeverity(),
+		"task_concurrency_enabled":      concOn,    // task concurrency cap switch (off by default)
+		"task_concurrency_limit":        concLimit, // max concurrently running tasks (defaults to 5 once enabled)
 		// LLM round-robin (failover). Off by default; once enabled, agents using the global active profile
 		// automatically switch to the next profile when the current one is unavailable. bind_fallback only matters while round-robin is on (off by default).
 		"llm_pool_enabled":       s.m.LLMPoolEnabled(),
@@ -4345,6 +4347,8 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		HackerOneUsername       *string `json:"hackerone_username"`
 		// Target noise profile: off|quiet|balanced|aggressive; null = unchanged. Applies to the next request, no agent rebuild.
 		NoiseProfile *string `json:"noise_profile"`
+		// Submission floor: medium|low|info; null = unchanged. Access-control classes (IDOR/BOLA/BFLA/authz) sit one step below the configured floor.
+		SubmissionFloorMinSeverity *string `json:"submission_floor_min_severity"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
@@ -4381,6 +4385,17 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.m.pg.SetSetting(settingHackerOneUsername, user); err != nil {
+			writeErr(w, 500, err.Error())
+			return
+		}
+	}
+	if req.SubmissionFloorMinSeverity != nil {
+		floor, ok := normalizeSubmissionFloor(*req.SubmissionFloorMinSeverity)
+		if !ok {
+			writeErr(w, 400, "submission_floor_min_severity must be medium, low or info")
+			return
+		}
+		if err := s.m.pg.SetSetting(settingSubmissionFloor, floor); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
