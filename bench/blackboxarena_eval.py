@@ -601,6 +601,23 @@ def scope_lines(targets, lab_hosts=None, blurb=""):
     return lines, scope_hosts
 
 
+def instance_lost_state(pbody, slug):
+    """Classify a plugin status payload for a run's lab instance.
+
+    Returns (lost, state). The plugin reports a fully stopped instance as
+    "instance": null, so an absent instance counts as lost; a payload that is
+    not a status body at all (login redirect, truncated read) returns
+    (False, "") so a bad read can never end a run that is still going.
+    """
+    if not isinstance(pbody, dict) or "instance" not in pbody:
+        return False, ""
+    pinst = pbody.get("instance") or {}
+    state = str(pinst.get("state") or "")
+    if pinst.get("slug") != slug or state not in ("running", "starting"):
+        return True, state or "absent"
+    return False, state
+
+
 def build_task_payload(args, targets, version, lab_hosts=None, blurb="", card=None):
     """The exact POST /api/tasks payload for an eval run.
 
@@ -856,6 +873,7 @@ def run_eval(args):
     extra_tool_search_calls = 0
     browser_tool_counts = {}
     activity_cursor = 0
+    activity_flag_candidates = set()
     last_findings = []
     flag_bearing_findings = set()
     finding_flag_seen = set()
@@ -886,22 +904,33 @@ def run_eval(args):
         if plugin is not None and not getattr(args, "no_auto_extend", False):
             try:
                 pst, pbody = plugin.status()
-                pinst = (pbody or {}).get("instance") or {}
-                if pinst.get("slug") == slug and pinst.get("state") not in ("running", "starting"):
-                    record({"event": "instance_lost", "state": pinst.get("state")})
-                    stop_reason = "instance_lost"
-                    break
-                if pinst.get("slug") == slug and pinst.get("can_extend"):
-                    est, ebody = plugin.extend(slug)
-                    record({"event": "instance_extend", "http": est,
-                            "response": str(ebody)[:200]})
-                    print(f"instance extend attempted: HTTP {est}")
+                if not isinstance(pbody, dict) or "instance" not in pbody:
+                    # Unreadable status (login redirect, truncated body): a bad
+                    # read must never be mistaken for a lost instance.
+                    print(f"instance status unreadable: HTTP {pst}",
+                          file=sys.stderr)
+                else:
+                    gone, state = instance_lost_state(pbody, slug)
+                    if gone:
+                        record({"event": "instance_lost", "state": state,
+                                "instance_id": (pbody.get("instance") or {}).get("id") or ""})
+                        stop_reason = "instance_lost"
+                        break
+                    pinst = pbody.get("instance") or {}
+                    if pinst.get("can_extend"):
+                        est, ebody = plugin.extend(slug)
+                        record({"event": "instance_extend", "http": est,
+                                "response": str(ebody)[:200]})
+                        print(f"instance extend attempted: HTTP {est}")
             except SystemExit:
                 raise
             except Exception as e:
                 print(f"instance status poll failed: {e}", file=sys.stderr)
         # Browser/extra-tool telemetry from the task activity feed (deferred
-        # browser tools are invisible in findings; record actual usage).
+        # browser tools are invisible in findings; record actual usage). The
+        # same pass collects flag-shaped values a worker proved but never
+        # promoted into a finding (a captured flag that only ever appears in
+        # worker output would otherwise never be submitted).
         act_fn = getattr(obs, "activity", None)
         if callable(act_fn):
             for _page in range(5):
@@ -913,6 +942,7 @@ def run_eval(args):
                 items = resp.get("items") if isinstance(resp, dict) else resp
                 items = items if isinstance(items, list) else []
                 for it in items:
+                    extract_flags(it, activity_flag_candidates)
                     if isinstance(it, dict) and str(it.get("kind") or "") == "tool_use":
                         tool = str(it.get("tool") or "")
                         if "browser" in tool.lower():
@@ -939,6 +969,10 @@ def run_eval(args):
         last_findings = findings
         candidates = set()
         extract_flags(findings, candidates)
+        # Findings are the trusted source; activity-sourced candidates are
+        # added so a proved-but-unrecorded flag still reaches the scoreboard.
+        activity_only = activity_flag_candidates - candidates
+        candidates |= activity_flag_candidates
         finding_flag_seen.update(candidates)
         if isinstance(findings, list):
             for f in findings:
@@ -967,11 +1001,13 @@ def run_eval(args):
                 solved += 1
                 record({"event": "flag_solved", "flag_sha": flag_hash(flag),
                         "solved_total": solved, "wall_s": round(now - started),
-                        "response_status": st})
+                        "response_status": st,
+                        "source": "activity" if flag in activity_only else "finding"})
                 print(f"SOLVED {solved}/4 lab={args.lab_name}")
             else:
                 record({"event": "flag_rejected", "flag_sha": flag_hash(flag),
                         "http": status, "response_status": st, "message": msg,
+                        "source": "activity" if flag in activity_only else "finding",
                         "wall_s": round(now - started)})
                 low = (msg + " " + st).lower()
                 if "already" not in low and ("decoy" in low or "poison" in low

@@ -740,5 +740,143 @@ class FlagIdleClockTest(unittest.TestCase):
         self.assertFalse(ev._flag_idle_expired(1, last_solved_at, 0, 999))
 
 
+class ActivityFlagCandidateTest(unittest.TestCase):
+    """A flag a worker proved but never promoted into a finding must still be
+    submitted: it can live only in the activity feed (thinking/tool output)."""
+
+    FLAG_ACTIVITY = "BBCTF{" + "a" * 32 + "}"
+    FLAG_FINDING = "BBCTF{" + "b" * 32 + "}"
+
+    def _run(self, out_path, *, activity_items, findings):
+        inst = {"slug": "ferrymoor", "state": "running", "url": MAIN,
+                "id": "b085", "hosts": []}
+        plugin = FakePlugin(inst, {"slug": "ferrymoor", "blurb": "Ferrymoor"})
+        submitted = []
+
+        class FakeArena:
+            def submit(self, challenge_id, flag):
+                submitted.append(flag)
+                return 200, {"success": True,
+                             "data": {"status": "already_solved"}}
+
+        class FakeObsidra:
+            def __init__(self, *a, **kw):
+                pass
+
+            def create_task(self, name, description, goal, timeout_s):
+                return {"id": "999"}
+
+            def activity(self, task_id, since=0, limit=300):
+                return {"items": activity_items, "cursor": 1}
+
+            def findings(self, task_id):
+                return findings
+
+            def finding_detail(self, finding_id):
+                return {}
+
+        with tempfile.TemporaryDirectory() as td:
+            out_path = os.path.join(td, "run.jsonl")
+            with mock.patch.object(ev.ArenaPlugin, "from_env", return_value=plugin), \
+                    mock.patch.object(ev, "Obsidra", FakeObsidra), \
+                    mock.patch.dict(os.environ,
+                                    {"BLACKBOX_CTFD_TOKEN": "unit-token"},
+                                    clear=False), \
+                    mock.patch.object(ev, "Arena", lambda token: FakeArena()), \
+                    mock.patch.object(ev.time, "sleep"):
+                with redirect_stdout(io.StringIO()):
+                    # Tiny window: the loop only needs one pass to poll the
+                    # activity feed and submit; sleep is patched out.
+                    ev.run_eval(args(lab_id=17, lab_name="Ferrymoor", max_minutes=0.05,
+                                     grace_minutes=0, stop_after_flags=2,
+                                     out=out_path))
+            events = [json.loads(line) for line in open(out_path)]
+        return submitted, events
+
+    def test_activity_only_flag_is_submitted_and_labelled(self):
+        submitted, events = self._run(
+            None,
+            activity_items=[{"seq": 1, "kind": "text",
+                             "summary": f"Fourth flag captured: {self.FLAG_ACTIVITY}"}],
+            findings=[])
+        self.assertIn(self.FLAG_ACTIVITY, submitted)
+        solved = [e for e in events if e["event"] == "flag_solved"]
+        self.assertEqual([e["source"] for e in solved], ["activity"])
+        self.assertEqual(solved[0]["flag_sha"], ev.flag_hash(self.FLAG_ACTIVITY))
+
+    def test_finding_flag_keeps_finding_source(self):
+        submitted, events = self._run(
+            None,
+            activity_items=[],
+            findings=[{"id": 1, "severity": "high",
+                       "report": f"receipt: {self.FLAG_FINDING}"}])
+        self.assertIn(self.FLAG_FINDING, submitted)
+        solved = [e for e in events if e["event"] == "flag_solved"]
+        self.assertEqual([e["source"] for e in solved], ["finding"])
+
+    def test_both_sources_submitted_with_distinct_labels(self):
+        submitted, events = self._run(
+            None,
+            activity_items=[{"seq": 1, "kind": "text",
+                             "summary": f"captured {self.FLAG_ACTIVITY}"}],
+            findings=[{"id": 1, "severity": "high",
+                       "report": f"receipt: {self.FLAG_FINDING}"}])
+        self.assertCountEqual(submitted, [self.FLAG_ACTIVITY, self.FLAG_FINDING])
+        by_hash = {e["flag_sha"]: e["source"]
+                   for e in events if e["event"] == "flag_solved"}
+        self.assertEqual(by_hash[ev.flag_hash(self.FLAG_ACTIVITY)], "activity")
+        self.assertEqual(by_hash[ev.flag_hash(self.FLAG_FINDING)], "finding")
+
+
+class InstanceLostStateTest(unittest.TestCase):
+    """A dead instance must end the run; an unreadable status must not."""
+
+    SLUG = "tarnblisset"
+
+    def test_running_instance_is_not_lost(self):
+        gone, state = ev.instance_lost_state(
+            {"instance": {"slug": self.SLUG, "state": "running"}}, self.SLUG)
+        self.assertFalse(gone)
+        self.assertEqual(state, "running")
+
+    def test_starting_instance_is_not_lost(self):
+        gone, _ = ev.instance_lost_state(
+            {"instance": {"slug": self.SLUG, "state": "starting"}}, self.SLUG)
+        self.assertFalse(gone)
+
+    def test_null_instance_is_lost(self):
+        # The plugin reports a fully stopped instance as null; the old
+        # slug-only test missed this and polled a dead host until the deadline.
+        gone, state = ev.instance_lost_state({"instance": None}, self.SLUG)
+        self.assertTrue(gone)
+        self.assertEqual(state, "absent")
+
+    def test_status_without_instance_key_is_unreadable_not_lost(self):
+        # Every real status body carries "instance" (null when stopped), so a
+        # body without the key is a different shape, not proof of a dead lab.
+        gone, state = ev.instance_lost_state({}, self.SLUG)
+        self.assertFalse(gone)
+        self.assertEqual(state, "")
+
+    def test_stopping_instance_is_lost(self):
+        gone, state = ev.instance_lost_state(
+            {"instance": {"slug": self.SLUG, "state": "stopping"}}, self.SLUG)
+        self.assertTrue(gone)
+        self.assertEqual(state, "stopping")
+
+    def test_other_lab_instance_is_lost(self):
+        gone, _ = ev.instance_lost_state(
+            {"instance": {"slug": "ferrymoor", "state": "running"}}, self.SLUG)
+        self.assertTrue(gone)
+
+    def test_unreadable_payload_is_not_lost(self):
+        # A login redirect / truncated body must not be read as a dead lab.
+        for body in ({"raw": "<html>login</html>"}, "<html>", None, [], 200):
+            with self.subTest(body=body):
+                gone, state = ev.instance_lost_state(body, self.SLUG)
+                self.assertFalse(gone)
+                self.assertEqual(state, "")
+
+
 if __name__ == "__main__":
     unittest.main()
