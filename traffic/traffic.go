@@ -933,8 +933,8 @@ func (t *Traffic) upstreamReachable(u *url.URL) bool {
 
 // probeUpstreamHandshake proves an upstream is actually a proxy, not merely a
 // listening socket (TR-2): HTTP proxies must answer CONNECT, SOCKS5 servers
-// must complete greeting + CONNECT. Any listener that cannot do either is
-// reported unreachable.
+// must complete the version/method greeting (plus auth when configured). Any
+// listener that cannot do either is reported unreachable.
 func probeUpstreamHandshake(u *url.URL) (bool, error) {
 	addr := upstreamDialAddr(u)
 	if addr == "" {
@@ -1020,20 +1020,13 @@ func probeSOCKS5Handshake(conn net.Conn, u *url.URL) (bool, error) {
 	} else if resp[1] != 0x00 {
 		return false, fmt.Errorf("socks5 greeting rejected method %d", resp[1])
 	}
-	host := "probe.invalid"
-	req := []byte{0x05, 0x01, 0x00, 0x03, byte(len(host))}
-	req = append(req, host...)
-	req = append(req, 0x00, 0x50) // port 80
-	if _, err := conn.Write(req); err != nil {
-		return false, err
-	}
-	head := make([]byte, 4)
-	if _, err := io.ReadFull(conn, head); err != nil {
-		return false, err
-	}
-	if head[1] != 0x00 {
-		return false, fmt.Errorf("socks5 CONNECT reply %d", head[1])
-	}
+	// A valid SOCKS5 greeting (and auth, when configured) is the protocol-level
+	// proof that this listener is a SOCKS5 proxy. Do not send a CONNECT to a
+	// synthetic "probe.invalid" host: a real SOCKS server resolves/connects that
+	// name and replies with a failure (SOCKS reply 5), which would mark every
+	// healthy SOCKS5 upstream unreachable and fail closed — notably an SSH jump
+	// host whose only reachable hosts are internal targets. Real target
+	// reachability is validated by the actual request.
 	return true, nil
 }
 

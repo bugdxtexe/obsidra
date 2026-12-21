@@ -3,6 +3,7 @@ package traffic
 import (
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -108,6 +109,60 @@ func TestUpstreamFailClosedWhenConfigured(t *testing.T) {
 	u, err = tr2.upstreamForRequest(&http.Request{})
 	if err != nil || u != nil {
 		t.Fatalf("no upstream configured: got (%v,%v), want (nil,nil)", u, err)
+	}
+}
+
+// A real SOCKS5 upstream (notably the SOCKS-over-SSH listener for a jump host
+// that can only reach internal targets) answers the greeting correctly but
+// replies 5 to a CONNECT for "probe.invalid". Health must be decided by the
+// greeting, not by that synthetic CONNECT, or every jump-host request fails
+// closed with 502.
+func TestSOCKS5UpstreamHealthUsesGreetingNotProbeInvalidConnect(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				head := make([]byte, 2)
+				if _, err := io.ReadFull(c, head); err != nil {
+					return
+				}
+				methods := make([]byte, int(head[1]))
+				if _, err := io.ReadFull(c, methods); err != nil {
+					return
+				}
+				_, _ = c.Write([]byte{0x05, 0x00})
+				req := make([]byte, 4)
+				if _, err := io.ReadFull(c, req); err != nil {
+					return
+				}
+				// Any CONNECT is refused, exactly like SSH direct-tcpip for probe.invalid.
+				_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
+			}(c)
+		}
+	}()
+	raw := "socks5://" + ln.Addr().String()
+	u, err := url.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := probeUpstreamHandshake(u); !ok || err != nil {
+		t.Fatalf("valid SOCKS5 greeting reported unhealthy: ok=%v err=%v", ok, err)
+	}
+	tr := &Traffic{}
+	if err := tr.SetUpstreamProxy(raw); err != nil {
+		t.Fatal(err)
+	}
+	if got := tr.healthyUpstream(); got == nil {
+		t.Fatal("SOCKS5 upstream with a valid greeting must be healthy")
 	}
 }
 
