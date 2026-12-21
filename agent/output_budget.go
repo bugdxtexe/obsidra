@@ -67,6 +67,7 @@ func isDeltaEligibleTool(name string) bool {
 	switch name {
 	case "oob_hits", "traffic_search", "list_assets", "list_facts", "list_goals",
 		"canonical_surface_matrix", "graph_overview", "js_inventory",
+		"coverage_worklist", "authz_sweep_plan",
 		"hunt_memory", "recall_learnings", "get_worker_trace":
 		return true
 	}

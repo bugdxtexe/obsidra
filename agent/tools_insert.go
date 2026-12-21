@@ -477,6 +477,9 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// canonical surface, hypothesis, capability & chain-checkpoint ledgers: workers
 		// record reusable primitives/tokens/gates and mid-chain handovers directly.
 		t.canonicalSurfaceMatrix(), t.proposeHypothesis(), t.recordCapability(), t.recordChainCheckpoint(),
+		// deterministic bug-bounty backlog reads: uncovered class/input cells and the
+		// untested principal x route x method x object authorization cells.
+		t.coverageWorklist(), t.authzSweepPlan(),
 		t.knowledgeLookup(),
 		// ghidra_*: optional static binary analysis sidecar (OBSIDRA_GHIDRA_URL).
 		// Kept in this list for DB catalog seeding; the worker composition drops

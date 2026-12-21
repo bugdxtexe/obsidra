@@ -810,6 +810,13 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 					if recs := RecommendUntestedClassesForSurfaceDispatched(routes, inputs, classCounts, byHost); len(recs) > 0 {
 						classCov["recommended_untested_classes"] = recs
 					}
+					// Deterministic, payout-weighted coverage backlog: the same signal-driven
+					// recommendations plus untested object-ID inputs, ready for dispatch
+					// (bug-bounty ranking #2). The planner is told to dispatch its top items;
+					// it is code-generated so coverage never depends on model recall.
+					if work := BuildCoverageWorklist(routes, inputs, classCounts, byHost, 10); len(work) > 0 {
+						classCov["bug_bounty_worklist"] = work
+					}
 				}
 			}
 			out["class_coverage"] = classCov
@@ -909,6 +916,15 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				"principals":             ams.Principals,
 				"top_observed_objects":   ams.TopObservedObjects,
 				"note":                   "Traffic-discovered authenticated principals, object IDs, and planned BOLA/BFLA matrix cells. Use these object IDs and cross-principal pairs directly instead of re-discovering them.",
+			}
+			// The "mandatory scripted sweep" backlog: actual untested cells, not just counts.
+			// Top 8 are enough for the planner to dispatch an authorization sweep intent;
+			// authz_sweep_plan returns more with the procedure text.
+			if cells, cerr := t.ts.DB().ListUntestedAuthMatrixCells(context.Background(), t.taskID, 8); cerr == nil && len(cells) > 0 {
+				if ams2, ok := out["auth_matrix_summary"].(map[string]any); ok {
+					ams2["untested_cells_top"] = cells
+					ams2["note"] = ams2["note"].(string) + " When untested_cells > 0, dispatch an authorization sweep intent using authz_sweep_plan: two accounts in different tenants plus anonymous, every object-id route x method, scripted over every cell."
+				}
 			}
 		}
 	}
@@ -3840,6 +3856,9 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.listUntestedAssets(),
 		// canonical surface & hypothesis ledger (v41): structured route/input denominator and durable leads.
 		t.canonicalSurfaceMatrix(), t.proposeHypothesis(), t.upsertHypothesis(),
+		// bug-bounty coverage worklist + untested authorization-matrix backlog (deterministic reads):
+		// the planner dispatches uncovered cells instead of relying on recall.
+		t.coverageWorklist(), t.authzSweepPlan(),
 		// capability ledger (#613): the chain state a goal-proof can rest on.
 		t.recordCapability(),
 		t.knowledgeLookup(),

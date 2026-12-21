@@ -725,7 +725,7 @@ Read wide_scope_portfolio in the situation block before every add_intent:
 
 func plannerSystem(goal, dataDir, workDir string) string {
 	body := renderSystem("planner", plannerDefaultTmpl, PlannerVars{Goal: goal, DataDir: dataDir, Now: nowStr()})
-	return body + evGuidance + escalationGuidance + artifactSpec(workDir) + untrustedDataRules + jsGuidance + humanNamingGuidance
+	return body + evGuidance + escalationGuidance + artifactSpec(workDir) + untrustedDataRules + jsGuidance + humanNamingGuidance + bugBountyPlannerGuidance
 }
 
 // PlannerStallMarker is the prefix of plannerStallNote. The engine keys its
