@@ -396,6 +396,19 @@ def is_foreign_flag_message(message):
     return "your flag from" in low
 
 
+def is_decoy_poison_message(message):
+    """True when Arena's rejection says the instance is issuing decoy values
+    (a misleading lab fighting back) or otherwise tells us the value cannot score."""
+    low = (message or "").lower()
+    if "already" in low:
+        return False
+    if "not one of your" in low and "unique" in low:
+        return False
+    markers = ("decoy", "poison", "misleading", "not one of your", "not a real flag",
+               "not issuing real flags", "not part of the product", "scores nothing")
+    return any(m in low for m in markers)
+
+
 def extract_flags(obj, out):
     if isinstance(obj, str):
         out.update(FLAG_RE.findall(obj))
@@ -1053,11 +1066,7 @@ def run_eval(args):
                     if fh not in foreign_flag_hashes:
                         foreign_flag_hashes.add(fh)
                         save_foreign_flag_hashes(foreign_flag_hashes_path, foreign_flag_hashes)
-                low = (msg + " " + st).lower()
-                if "already" not in low and ("decoy" in low or "poison" in low
-                                              or "misleading" in low
-                                              or "not one of your" in low
-                                              and "unique" not in low):
+                if is_decoy_poison_message(msg + " " + st):
                     poisoned = True
                     record({"event": "possible_decoy_poison", "message": msg})
             time.sleep(7)  # stay under 10 submissions/min/lab

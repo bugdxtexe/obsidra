@@ -885,6 +885,19 @@ class ForeignFlagFilterTests(unittest.TestCase):
         self.assertFalse(ev.is_foreign_flag_message("That is not a valid flag."))
         self.assertFalse(ev.is_foreign_flag_message(""))
 
+    def test_decoy_poison_message_detection(self):
+        self.assertTrue(ev.is_decoy_poison_message(
+            "That value is not a real flag and scores nothing. Your instance of Folionook "
+            "gave it out while it was not issuing real flags, after material that is not part "
+            "of the product was used on it; it tells you so."))
+        self.assertTrue(ev.is_decoy_poison_message("decoy value"))
+        self.assertTrue(ev.is_decoy_poison_message("possible poison"))
+        self.assertTrue(ev.is_decoy_poison_message("misleading flag"))
+        self.assertFalse(ev.is_decoy_poison_message("That is your flag from Tarnbuckle"))
+        self.assertFalse(ev.is_decoy_poison_message("already solved"))
+        self.assertFalse(ev.is_decoy_poison_message("That is not a valid flag."))
+        self.assertFalse(ev.is_decoy_poison_message(""))
+
     def test_foreign_hashes_round_trip(self):
         with tempfile.TemporaryDirectory() as td:
             path = os.path.join(td, ".foreign_flag_hashes.json")
