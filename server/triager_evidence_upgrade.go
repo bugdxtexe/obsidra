@@ -126,7 +126,7 @@ func (s *Server) upgradeTriagerReadinessTool() {
 const triagerAccessControlFloorV3Addition = `
 
 ### Lead-to-finding rule and access-control floor (code-owned)
-- **A demonstrated effect is a finding whether or not it produced a proof token.** Grade a lead by reportability, never by whether it produced a new finding: "negative for a new finding" is not a quarantine reason and not a reason to drop a proven effect.
+- **A demonstrated effect is a finding in its own right.** Grade a lead by reportability, never by whether it produced a new finding: "negative for a new finding" is not a quarantine reason and not a reason to drop a proven effect.
 - **Access-control classes sit below the Medium floor.** For IDOR/BOLA, BFLA, authz/auth-bypass, tenant-isolation and privilege-escalation findings the submission floor is one step below the configured floor (default Medium -> Low; settings.submission_floor_min_severity can lower it further). A proven cross-tenant read or state change at honest Low severity is recorded at that severity (update_finding_report + set_finding_triage accepted) instead of being quarantined as "below floor". check_submission_readiness already reflects the effective floor.
 - **Quarantine a proven access-control break only when the boundary did not actually hold** (the control shows the request was authorised or intended) or the impact is purely self-only with no cross-user effect. A real Low finding stays in the record for the operator; it is not a false positive.
 - When a lead survives its controls, file it at honest severity even if the full chain was not completed - say what the proof does not show in the report.`
@@ -152,4 +152,55 @@ func (s *Server) upgradeTriagerAccessControlFloor() {
 		}
 	}
 	_ = pg.SetSetting(flag, "true")
+}
+
+// deCTFTriagerWording rewrites the CTF-flavoured sentence that older triager
+// prompt versions carry (the lead-to-finding paragraph appended before the
+// wording was made target-agnostic) into the current code-default sentence.
+// Pure so the rewrite can be tested without a database; returns changed=false
+// when the prompt already carries the generic wording (or was edited).
+func deCTFTriagerWording(cur string) (string, bool) {
+	old := `- **A demonstrated effect is a finding whether or not it returned a flag/proof token.** Grade a lead by reportability, never by whether it produced a new flag: "negative for a new flag" is not a quarantine reason and not a reason to drop a proven effect.`
+	new := `- **A demonstrated effect is a finding in its own right.** Grade a lead by reportability, never by whether it produced a new finding: "negative for a new finding" is not a quarantine reason and not a reason to drop a proven effect.`
+	if strings.Contains(cur, old) {
+		return strings.ReplaceAll(cur, old, new), true
+	}
+	// Intermediate wording ("produced a proof token") from the first de-CTF pass.
+	mid := `- **A demonstrated effect is a finding whether or not it produced a proof token.** Grade a lead by reportability, never by whether it produced a new finding: "negative for a new finding" is not a quarantine reason and not a reason to drop a proven effect.`
+	if strings.Contains(cur, mid) {
+		return strings.ReplaceAll(cur, mid, new), true
+	}
+	return cur, false
+}
+
+// upgradeTriagerPromptDeCTF rewrites the CTF wording in the live triager prompt
+// once (new prompt version, updated_by=system), so old DBs match the generic
+// code default. Marker-gated; a prompt without the old sentence is untouched.
+func (s *Server) upgradeTriagerPromptDeCTF() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "triager_prompt_dectf_wording_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+	pg := s.m.pg
+	a, err := pg.GetAgentByKey("triager")
+	if err != nil || a == nil {
+		return
+	}
+	cur, err := pg.CurrentPrompt(a.ID)
+	if err != nil {
+		return
+	}
+	next, changed := deCTFTriagerWording(cur)
+	if !changed {
+		return
+	}
+	if _, err := pg.SavePrompt(a.ID, next, "de-CTF wording: demonstrated effect is a finding in its own right", "system"); err != nil {
+		log.Printf("[triager] rewriting CTF wording in prompt: %v", err)
+		return
+	}
+	log.Printf("[triager] rewrote CTF wording in triage prompt (de-CTF, one-shot)")
 }

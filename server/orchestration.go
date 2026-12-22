@@ -476,7 +476,7 @@ func (s *Server) toolGetTaskGraph() actool.CoreTool {
 }
 
 func (s *Server) toolListTaskFindings() actool.CoreTool {
-	return roTool("list_task_findings", "Read the given task's confirmed findings (including flag/PoC; each carries id/task_id/intent_id/vulnclass/severity/summary/status); specify the task with task_id.",
+	return roTool("list_task_findings", "Read the given task's confirmed findings (including proof of concept; each carries id/task_id/intent_id/vulnclass/severity/summary/status); specify the task with task_id.",
 		objSchema(map[string]any{"task_id": strParam("task id")}, "task_id"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			return s.delegateToTask(ctx, in, (*agent.ToolSet).ListFindingsTool)
@@ -664,6 +664,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.unbindGoalMetDefault()
 	s.reseedGoalsPrompt()             // goals prompt gains the "extract operating constraints" step -> append a new default version on old DBs (one-shot)
 	s.reseedGoalsPromptNoDefaultCap() // goals prompt: no invented 12-intent cap + explicit goal_mode (one-shot, marker-gated)
+	s.reseedPromptsDeCTF()            // de-CTF wording: stale seeded planner/goals/auto prompts + triager lead-to-finding paragraph (one-shot, marker-gated)
 	s.removeCTFFlagGapTools()         // remove the CTF-only flag-gap ledger tools from existing DBs (one-shot)
 	s.reseedMainAgentPrompt()         // mainagent prompt gains "after goals are met, add_intent asks whether to register a goal" (one-shot)
 	s.reseedPlannerPrompt()           // planner prompt: 3-layer gist contract (single-line ≤280-rune summary/hint, detail via node_detail) (one-shot)
@@ -690,7 +691,7 @@ func (s *Server) seedOrchestrationTools() {
 // silently skipped the refresh, which is what made the schema-drift test fail for weeks
 // while looking "pre-existing". Bump toolSchemaRefreshVersion on every code-default
 // schema/description change.
-const toolSchemaRefreshVersion = 16
+const toolSchemaRefreshVersion = 17
 
 // bump this when the schema/descriptions below change.
 func (s *Server) refreshBuiltinToolSchemas() {
@@ -723,7 +724,13 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	//     closed-hypothesis guard, and upsert_hypothesis gained vuln_class/route_id/
 	//     input_id/terminal_cause. Old seeded schemas would hide the parameters from the
 	//     model, leaving the guard with no inputs.
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true, "add_intent": true, "upsert_hypothesis": true, "obsidra_test_account": true, "set_goals": true}
+	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true, "add_intent": true, "upsert_hypothesis": true, "obsidra_test_account": true, "set_goals": true,
+		// v17: add_intent gained model_ref/kind and upsert_hypothesis gained
+		// terminal_cause needs_source (6315b46), and the threat-model /
+		// assumption ledger descriptions were made target-agnostic (94fea01).
+		// SeedTool is first-insert only, so old DB rows hid these params from
+		// the model until refreshed here.
+		"threat_model": true, "record_threat_model": true, "assumption_ledger": true, "record_assumption": true}
 	for _, sd := range agent.BuiltinToolSeeds() {
 		if !refreshBuiltin[sd.Key] {
 			continue
@@ -846,6 +853,57 @@ func (s *Server) removeCTFFlagGapTools() {
 		return
 	}
 	log.Printf("[tools] removed CTF flag-gap ledger tools (flag_gap_ledger, record_flag_gap)")
+}
+
+// reseedPromptsDeCTF replaces the remaining CTF/lab wording that older seeded
+// prompt versions carry (flag captures, proof tokens) with target-agnostic
+// wording. The code defaults were de-CTF'd, but prompt seeding is first-insert
+// only and upgrades are one-shot, so old DBs keep the stale text. Marker-gated:
+// only untouched old seeded wording is reset; operator edits are preserved.
+func (s *Server) reseedPromptsDeCTF() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "prompts_dectf_wording_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }() // attempt once regardless of success
+	pg := s.m.pg
+	seeds := agent.BuiltinPromptSeeds()
+	type spec struct {
+		key        string
+		oldMarkers []string
+		newMarkers []string
+	}
+	for _, sp := range []spec{
+		{key: "goals", oldMarkers: []string{"multi-step or multi-flag goals"}, newMarkers: []string{"multi-step goals"}},
+		{key: "planner", oldMarkers: []string{"capturing N flags"}, newMarkers: []string{"a required number of confirmed findings"}},
+		{key: "auto", oldMarkers: []string{"vulnerabilities (including flags)"}, newMarkers: []string{"vulnerabilities, get_task_worker_trace"}},
+	} {
+		tmpl := seeds[sp.key]
+		if tmpl == "" {
+			continue
+		}
+		a, err := pg.GetAgentByKey(sp.key)
+		if err != nil || a == nil {
+			continue
+		}
+		cur, err := pg.CurrentPrompt(a.ID)
+		if err != nil || cur == tmpl {
+			continue
+		}
+		if !promptMatchesOldSeededDefault(cur, sp.oldMarkers, sp.newMarkers) || s.promptCurrentVersionOperatorEdited(a.ID) {
+			log.Printf("[prompts] %s prompt is customized or already de-CTF'd; preserving it", sp.key)
+			continue
+		}
+		if _, err := pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+			log.Printf("[prompts] failed to reseed %s prompt to the de-CTF default: %v", sp.key, err)
+			continue
+		}
+		log.Printf("[prompts] appended a new default version of the %s prompt (de-CTF wording, one-shot)", sp.key)
+	}
+	s.upgradeTriagerPromptDeCTF()
 }
 
 // promptMatchesOldSeededDefault reports whether a persisted prompt still carries
