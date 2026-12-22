@@ -84,3 +84,42 @@ func TestOOBProofIgnoresSelfTestHit(t *testing.T) {
 		t.Fatal("self-test hit vouched for a blind claim")
 	}
 }
+
+// limitOOB is a collaborator whose ListOOBHits honours limit (newest first),
+// like the real DB query.
+type limitOOB struct {
+	hits []db.OOBHit
+}
+
+func (l *limitOOB) NewOOBToken(context.Context, int64, string, time.Duration) (*db.OOBToken, error) {
+	return &db.OOBToken{Token: strings.Repeat("c", 32), TaskID: 5}, nil
+}
+func (l *limitOOB) ListOOBHits(_ context.Context, _ int64, token string, afterID int64, limit int) ([]db.OOBHit, error) {
+	out := []db.OOBHit{}
+	for i := len(l.hits) - 1; i >= 0; i-- {
+		h := l.hits[i]
+		if h.ID <= afterID || (token != "" && h.Token != token) {
+			continue
+		}
+		out = append(out, h)
+	}
+	if limit > 0 && len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+func (l *limitOOB) OOBPublicURL() string { return "https://oob.example" }
+
+// A real cited-token hit must not be masked by a newer self-test hit when the
+// lookup is limited (regression for the limit=1 -> 5 fix).
+func TestOOBProofCitedTokenNotMaskedBySelfTestHit(t *testing.T) {
+	tok := strings.Repeat("c", 32)
+	f := &limitOOB{hits: []db.OOBHit{
+		{ID: 1, Token: tok, TaskID: 5, UserAgent: "curl/8.0", ReceivedAt: time.Now()},
+		{ID: 2, Token: tok, TaskID: 5, UserAgent: db.OOBSelfTestUserAgent, ReceivedAt: time.Now()},
+	}}
+	ts := &ToolSet{taskID: 5, oob: f}
+	if proven, _ := ts.oobProofForBlind(context.Background(), "blind SSRF via https://oob.example/oob/"+tok); !proven {
+		t.Fatal("real cited-token hit was masked by a newer self-test hit")
+	}
+}

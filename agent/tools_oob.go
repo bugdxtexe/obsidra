@@ -253,7 +253,9 @@ func (t *ToolSet) oobProofForBlindSince(ctx context.Context, text string, intent
 			continue
 		}
 		seen[tok] = true
-		hits, err := t.oob.ListOOBHits(ctx, t.taskID, tok, 0, 1)
+		// limit 5, not 1: the oob_create self-test hit is filtered below, so a
+		// single newest self-test hit must not mask a real hit behind it.
+		hits, err := t.oob.ListOOBHits(ctx, t.taskID, tok, 0, 5)
 		if err != nil {
 			return false, ""
 		}
