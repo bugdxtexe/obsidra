@@ -402,14 +402,7 @@ func (s *Server) coldReviewForVersion(ctx context.Context, f *db.DBFinding) (Col
 	// Rows are newest first: keep the first (newest) match for each role.
 	for i := range items {
 		it := items[i]
-		ev, ok := it.Details["evidence_version"]
-		if !ok || evidenceVersionOf(ev) != cur.EvidenceVersion {
-			continue
-		}
-		gotHash, hok := it.Details["packet_hash"].(string)
-		if !hok || gotHash == "" || gotHash != wantHash {
-			// A different packet, or a legacy row recorded before packet
-			// hashes existed: never reuse.
+		if !coldReviewRowReusable(it, cur.EvidenceVersion, wantHash) {
 			continue
 		}
 		switch it.Role {
@@ -436,6 +429,29 @@ func (s *Server) coldReviewForVersion(ctx context.Context, f *db.DBFinding) (Col
 	out.ColdVerified = out.Validator.Verdict == "accept" && out.Owner.Verdict == "accept" &&
 		out.CleanReplay != nil && coldReplayPasses(out.CleanReplay.Verdict)
 	return out, true, nil
+}
+
+// coldReviewRowReusable reports whether a persisted cold-review row may be
+// reused as the cached outcome for the current evidence version and packet
+// hash. Rows from a different packet (or legacy rows without a packet hash)
+// are never reused.
+func coldReviewRowReusable(it db.FindingColdReview, evidenceVersion int64, wantHash string) bool {
+	ev, ok := it.Details["evidence_version"]
+	if !ok || evidenceVersionOf(ev) != evidenceVersion {
+		return false
+	}
+	gotHash, hok := it.Details["packet_hash"].(string)
+	if !hok || gotHash == "" || gotHash != wantHash {
+		return false
+	}
+	// invalid_response is a reply that failed to parse after the retry: a failed
+	// review lane, not a verdict about the finding. Never reuse it as the cached
+	// outcome; skipping it lets the next acceptance attempt re-run the cold
+	// readers (e.g. after the reasoning-budget fix) instead of vetoing forever.
+	if strings.EqualFold(strings.TrimSpace(it.Verdict), coldInvalidReplyVerdict) {
+		return false
+	}
+	return true
 }
 
 func evidenceVersionOf(raw any) int64 {
@@ -551,38 +567,55 @@ func coldReviewVetoMessage(out ColdReviewOutcome, f *db.DBFinding) string {
 }
 
 func callColdReader(ctx context.Context, prov llm.Provider, systemPrompt, userPrompt string) (*ColdReviewVerdict, error) {
-	// Live A/B found the first 900-token cap truncating the JSON reply (output
-	// tokens exactly 900, parse failure "unexpected end of JSON input"), which
-	// made every cold review fail open. Give the first call room for reasoning
-	// plus JSON, then retry once with a compact-JSON suffix if the reply still
-	// does not parse. Provider/transport errors are returned immediately.
+	// The cold reader is a classification call: it must not spend its output
+	// budget on reasoning. With a reasoning model behind the task profile (e.g.
+	// Fireworks deepseek-v4p1-flash-1214, reasoning_effort=max) the 1800/1600
+	// token caps were consumed entirely by reasoning and the provider returned
+	// stop_reason=max_tokens with empty text (llm_records 74169/74173, task 106):
+	// the reply failed to parse and the gate vetoed acceptance as
+	// invalid_response for a finding whose evidence was complete. Thinking
+	// "disabled" is the same per-request switch compaction and the reviewer use
+	// to suppress reasoning for utility calls; the retry then RAISES the budget
+	// instead of lowering it, and a max_tokens stop reason is recorded as a
+	// truncation rather than a verdict. Provider/transport errors still return
+	// immediately (they may fail open); an unparseable completed reply is a hard
+	// non-accept outcome.
 	type attempt struct {
 		maxTokens int
+		thinking  string
 		suffix    string
+		timeout   time.Duration
 	}
 	attempts := []attempt{
-		{maxTokens: 1800},
-		{maxTokens: 1600, suffix: "\n\nYour previous reply was not valid JSON. Return ONLY one compact, complete JSON object on a single line: no markdown fences, no prose, no reasoning outside the JSON."},
+		{maxTokens: 1800, thinking: "disabled", timeout: 45 * time.Second},
+		{maxTokens: 4096, thinking: "disabled", timeout: 90 * time.Second,
+			suffix: "\n\nYour previous reply was not valid JSON (it was empty or truncated). Return ONLY one compact, complete JSON object on a single line: no markdown fences, no prose, no reasoning outside the JSON."},
 	}
 	var lastErr error
 	for _, a := range attempts {
-		callCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+		callCtx, cancel := context.WithTimeout(ctx, a.timeout)
 		// Zero Tools: cold readers structurally cannot mutate reports or state.
-		msg, _, _, err := prov.Complete(callCtx, llm.CompletionRequest{
+		msg, stop, _, err := prov.Complete(callCtx, llm.CompletionRequest{
 			System:    []string{systemPrompt + a.suffix},
 			Messages:  []llm.Message{llm.UserText(userPrompt)},
 			MaxTokens: a.maxTokens,
+			Thinking:  a.thinking,
 		})
 		cancel()
 		if err != nil {
 			// Provider/transport failure (including timeout/cancel): may fail open.
 			return nil, err
 		}
-		v, perr := parseColdReviewJSON(extractLLMMessageText(msg))
+		text := extractLLMMessageText(msg)
+		v, perr := parseColdReviewJSON(text)
 		if perr == nil {
 			return v, nil
 		}
-		lastErr = perr
+		if stop == "max_tokens" {
+			lastErr = fmt.Errorf("reply truncated at max_tokens (output cap %d, text %d chars): %w", a.maxTokens, len(text), perr)
+		} else {
+			lastErr = perr
+		}
 	}
 	// Both attempts completed with a reply, but neither parsed: this is a hard
 	// non-accept outcome, not a transient provider error.

@@ -100,7 +100,7 @@ func TestEvaluateSubmissionReadinessAccessControlFloor(t *testing.T) {
 func TestTriagerAccessControlFloorPromptText(t *testing.T) {
 	for _, want := range []string{
 		"Lead-to-finding rule and access-control floor",
-		"negative for a new flag",
+		"is not a quarantine reason",
 		"Access-control classes sit below the Medium floor",
 		"check_submission_readiness already reflects the effective floor",
 	} {

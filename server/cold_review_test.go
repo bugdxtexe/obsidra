@@ -833,3 +833,108 @@ func TestColdReviewProofOnlyInconclusiveReplayVetoesAcceptance(t *testing.T) {
 		t.Fatalf("cached outcome = %+v cached=%v err=%v; want cached, not cold_verified", out2, cached, err)
 	}
 }
+
+// coldReasoningModelProvider reproduces the live Fireworks deepseek-v4p1-flash
+// behaviour (reasoning_effort=max, llm_records 74169/74173, task 106): while
+// the request leaves reasoning enabled the whole output budget is spent on
+// reasoning and the provider returns stop_reason=max_tokens with no text.
+type coldReasoningModelProvider struct {
+	reqs []llm.CompletionRequest
+}
+
+func (p *coldReasoningModelProvider) Complete(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.reqs = append(p.reqs, req)
+	if req.Thinking != "disabled" {
+		return llm.Message{Role: llm.RoleAssistant}, "max_tokens", llm.Usage{OutputTokens: req.MaxTokens}, nil
+	}
+	reply := `{"verdict":"accept","confidence":"high","severity_ok":true,"summary":"evidence complete","issues":[]}`
+	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(reply)}}, "end_turn", llm.Usage{}, nil
+}
+
+func (p *coldReasoningModelProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {}
+}
+
+func TestColdReaderDisablesReasoningForReasoningModels(t *testing.T) {
+	prov := &coldReasoningModelProvider{}
+	v, err := callColdReader(context.Background(), prov, coldValidatorSystemPrompt, "finding packet")
+	if err != nil || v == nil || v.Verdict != "accept" {
+		t.Fatalf("callColdReader on a reasoning model = %+v err=%v; want accept (thinking disabled)", v, err)
+	}
+	if len(prov.reqs) != 1 {
+		t.Fatalf("attempts = %d, want 1 when thinking is disabled", len(prov.reqs))
+	}
+	if prov.reqs[0].Thinking != "disabled" {
+		t.Fatalf("cold reader must disable reasoning (Thinking=disabled), got %q", prov.reqs[0].Thinking)
+	}
+	if len(prov.reqs[0].Tools) != 0 {
+		t.Fatalf("cold reader must pass zero tools")
+	}
+}
+
+// coldTruncatingProvider returns a max_tokens-truncated (empty) reply on the
+// first call regardless of thinking, then a valid JSON reply.
+type coldTruncatingProvider struct {
+	reqs []llm.CompletionRequest
+}
+
+func (p *coldTruncatingProvider) Complete(_ context.Context, req llm.CompletionRequest) (llm.Message, string, llm.Usage, error) {
+	p.reqs = append(p.reqs, req)
+	if len(p.reqs) == 1 {
+		return llm.Message{Role: llm.RoleAssistant}, "max_tokens", llm.Usage{OutputTokens: req.MaxTokens}, nil
+	}
+	reply := `{"verdict":"accept","confidence":"high","severity_ok":true,"summary":"complete","issues":[]}`
+	return llm.Message{Role: llm.RoleAssistant, Content: []llm.ContentBlock{llm.TextBlock(reply)}}, "end_turn", llm.Usage{}, nil
+}
+
+func (p *coldTruncatingProvider) Stream(context.Context, llm.CompletionRequest) iter.Seq2[llm.StreamEvent, error] {
+	return func(yield func(llm.StreamEvent, error) bool) {}
+}
+
+func TestColdReaderRetryRaisesBudgetOnMaxTokens(t *testing.T) {
+	prov := &coldTruncatingProvider{}
+	v, err := callColdReader(context.Background(), prov, coldValidatorSystemPrompt, "finding packet")
+	if err != nil || v == nil || v.Verdict != "accept" {
+		t.Fatalf("retry after max_tokens truncation = %+v err=%v", v, err)
+	}
+	if len(prov.reqs) != 2 {
+		t.Fatalf("attempts = %d, want 2", len(prov.reqs))
+	}
+	if prov.reqs[1].MaxTokens <= prov.reqs[0].MaxTokens {
+		t.Fatalf("retry must raise the output budget after max_tokens truncation: first=%d retry=%d", prov.reqs[0].MaxTokens, prov.reqs[1].MaxTokens)
+	}
+	for i, r := range prov.reqs {
+		if r.Thinking != "disabled" {
+			t.Fatalf("attempt %d Thinking = %q, want disabled", i, r.Thinking)
+		}
+	}
+}
+
+func TestColdReviewCacheSkipsInvalidResponseRows(t *testing.T) {
+	good := db.FindingColdReview{
+		Role:    db.ColdRoleValidator,
+		Verdict: "accept",
+		Details: map[string]any{"evidence_version": float64(2), "packet_hash": "hash-a"},
+	}
+	if !coldReviewRowReusable(good, 2, "hash-a") {
+		t.Fatal("a matching accept row must be reusable")
+	}
+	invalid := db.FindingColdReview{
+		Role:    db.ColdRoleValidator,
+		Verdict: coldInvalidReplyVerdict,
+		Details: map[string]any{"evidence_version": float64(2), "packet_hash": "hash-a", "parse_error": true},
+	}
+	if coldReviewRowReusable(invalid, 2, "hash-a") {
+		t.Fatal("an invalid_response (parse failure) row must not be reused as a cached verdict; it is a failed review lane and must be re-run")
+	}
+	if coldReviewRowReusable(good, 3, "hash-a") {
+		t.Fatal("wrong evidence version must not be reusable")
+	}
+	if coldReviewRowReusable(good, 2, "hash-b") {
+		t.Fatal("wrong packet hash must not be reusable")
+	}
+	legacy := db.FindingColdReview{Role: db.ColdRoleValidator, Verdict: "accept", Details: map[string]any{}}
+	if coldReviewRowReusable(legacy, 2, "hash-a") {
+		t.Fatal("legacy row without hash must not be reusable")
+	}
+}
