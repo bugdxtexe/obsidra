@@ -33,9 +33,6 @@ func TestOpenHuntProofIssueRules(t *testing.T) {
 	if got := openHuntProofIssue("Find as many RCE vulnerabilities as possible", "", full, false, false, 0); !strings.Contains(got, "open-ended") {
 		t.Fatalf("open-ended phrasing must require exhaustion, got %q", got)
 	}
-	if got := openHuntProofIssue("Capture as many flags as possible", "", full, false, false, 0); got != "" {
-		t.Fatalf("capture objective must keep its own proof rules, got %q", got)
-	}
 	// Legacy goals (no structured goal_mode) still infer from wording, but the
 	// inference must see exhaustive phrasing beyond the literal "as many ...
 	// as possible" pair and must not invert on a prohibition.
@@ -231,7 +228,7 @@ func TestProveGoalHonorsStructuredGoalMode(t *testing.T) {
 // TestGoalModeInferenceAndNormalization covers the legacy wording fallback and
 // the explicit-mode normalization: exhaustive wording beyond the literal
 // "as many ... as possible" pair is recognized, prohibitions/negations are not,
-// capture objectives keep their own rule, and explicit modes override wording.
+// and explicit modes override wording.
 func TestGoalModeInferenceAndNormalization(t *testing.T) {
 	openCases := []struct {
 		name string
@@ -249,7 +246,6 @@ func TestGoalModeInferenceAndNormalization(t *testing.T) {
 		{"not required", "Finding as many issues as possible is not required; verify the SSRF on acme.test", false},
 		{"positive request followed by do not stop", "Find as many issues as possible, do not stop early", true},
 		{"finite", "Find IDOR in acme.test", false},
-		{"capture objective", "Capture as many flags as possible", false},
 	}
 	for _, tc := range openCases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -280,16 +276,12 @@ func TestGoalModeInferenceAndNormalization(t *testing.T) {
 		}
 	}
 
-	// Explicit mode wins over wording (and over the capture-objective legacy
-	// exception); an unknown explicit mode fails closed.
+	// Explicit mode wins over wording; an unknown explicit mode fails closed.
 	if open, ok := goalOpenEndedForMode("Find IDOR in acme.test", "", GoalModeOpenEnded); !ok || !open {
 		t.Fatalf("explicit open_ended must override finite wording")
 	}
 	if open, ok := goalOpenEndedForMode("Find as many RCE vulnerabilities as possible", "", GoalModeFinite); !ok || open {
 		t.Fatalf("explicit finite must override phrase-y wording")
-	}
-	if open, ok := goalOpenEndedForMode("Capture as many flags as possible", "", GoalModeOpenEnded); !ok || !open {
-		t.Fatalf("explicit open_ended must override the capture-objective exception")
 	}
 	if _, ok := goalOpenEndedForMode("Find IDOR in acme.test", "", "sometimes"); ok {
 		t.Fatal("unrecognized explicit goal_mode must fail closed")

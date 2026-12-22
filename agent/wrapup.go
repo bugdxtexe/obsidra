@@ -134,7 +134,7 @@ var taskTimeoutWrapupDefaults = map[string]string{
 	"planner": plannerTaskTimeoutDefault,
 }
 
-const workerTaskTimeoutDefault = "**The whole task has reached its timeout limit and is about to end** (this is not your run's budget, it is the entire exploration reaching its deadline). This is the last chance: (1) if your last Bash command was interrupted while writing output files (`.tmp`, `.out`, `.json`), inspect those newest files in your working directory with `Read` first so no just-captured flag or finding is stranded on disk; (2) persist [everything] you have identified but have not written back - new assets with insert_assets, exploration conclusions/facts with record_fact, confirmed vulnerabilities with report_finding; (3) do not start any new command/probe; (4) **lastly, in a single plain-text sentence**, summarize your key conclusions on this intent."
+const workerTaskTimeoutDefault = "**The whole task has reached its timeout limit and is about to end** (this is not your run's budget, it is the entire exploration reaching its deadline). This is the last chance: (1) if your last Bash command was interrupted while writing output files (`.tmp`, `.out`, `.json`), inspect those newest files in your working directory with `Read` first so no just-captured finding or evidence is stranded on disk; (2) persist [everything] you have identified but have not written back - new assets with insert_assets, exploration conclusions/facts with record_fact, confirmed vulnerabilities with report_finding; (3) do not start any new command/probe; (4) **lastly, in a single plain-text sentence**, summarize your key conclusions on this intent."
 
 const plannerTaskTimeoutDefault = "**The whole task has reached its timeout limit and is about to end** (not this round - the entire task is terminating). Based on the current [full] set of facts and findings, make the final goal judgment: for goals already proven by evidence, call prove_goal to mark them met (do not miss any). **Do not generate any new intents** (an intent dispatched now will not be executed). Finish the judgment and wrap up; no summary text needed."
 
@@ -195,7 +195,7 @@ func wrapupSettlementForTask(agentKey string, disabledTools []string, clamped bo
 	return st
 }
 
-var strandedArtifactSignalRe = regexp.MustCompile(`(?i)\b(?:BBCTF|FLAG|CTF)\{[A-Za-z0-9_\-]{6,128}\}|"notice"\s*:\s*"[^"]{8,}"|"flag"\s*:\s*"[^"]{6,}"`)
+var strandedArtifactSignalRe = regexp.MustCompile(`(?i)"notice"\s*:\s*"[^"]{8,}"`)
 
 // StrandedArtifact captures a high-signal output file left behind in an intent's
 // working directory right before a deadline or step-budget interrupt.
@@ -208,7 +208,7 @@ type StrandedArtifact struct {
 
 // ScanStrandedRunDirArtifacts inspects regular files modified within maxAge inside
 // runDir (ignoring .tool-spill and cmd-output) for high-signal unpersisted markers
-// such as captured flags or notice payloads written seconds before timeout.
+// such as notice payloads written seconds before timeout.
 func ScanStrandedRunDirArtifacts(runDir string, maxAge time.Duration) []StrandedArtifact {
 	if strings.TrimSpace(runDir) == "" {
 		return nil
@@ -272,7 +272,7 @@ func ScanStrandedRunDirArtifacts(runDir string, maxAge time.Duration) []Stranded
 
 // harvestStrandedRunDirArtifacts records a deduplicated hint node for any
 // high-signal output files written right before a deadline/budget interrupt so
-// discoveries like Tarnbuckle Flag #4 are never lost on disk.
+// discoveries are never lost on disk.
 func harvestStrandedRunDirArtifacts(ts *db.ExplorationStore, intentID int64, runDir string) int {
 	if ts == nil || runDir == "" {
 		return 0

@@ -288,7 +288,7 @@ func replayEvidenceExcerpt(body []byte, authValue string) string {
 }
 
 // safeReplayURL keeps scheme/host/path for receipts and drops userinfo, query
-// and fragment, so query-carried tokens or flag refs never enter receipt rows.
+// and fragment, so query-carried tokens never enter receipt rows.
 func safeReplayURL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Host == "" {

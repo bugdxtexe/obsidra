@@ -664,6 +664,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.unbindGoalMetDefault()
 	s.reseedGoalsPrompt()             // goals prompt gains the "extract operating constraints" step -> append a new default version on old DBs (one-shot)
 	s.reseedGoalsPromptNoDefaultCap() // goals prompt: no invented 12-intent cap + explicit goal_mode (one-shot, marker-gated)
+	s.removeCTFFlagGapTools()         // remove the CTF-only flag-gap ledger tools from existing DBs (one-shot)
 	s.reseedMainAgentPrompt()         // mainagent prompt gains "after goals are met, add_intent asks whether to register a goal" (one-shot)
 	s.reseedPlannerPrompt()           // planner prompt: 3-layer gist contract (single-line ≤280-rune summary/hint, detail via node_detail) (one-shot)
 	s.reseedWorkerPrompt()            // worker prompt: 3-layer gist contract for fact summaries/hints (one-shot)
@@ -788,7 +789,7 @@ func (s *Server) reseedGoalsPrompt() {
 // finite goal. SeedPromptIfEmpty is first-insert only and the earlier
 // reseedGoalsPrompt one-shot is already spent on those DBs, so without this
 // upgrade every new task keeps stamping budget_max_intents=12 into its goal
-// payload and strands multi-flag goals at 12 intents. Marker-gated: only the
+// payload and strands multi-step goals at 12 intents. Marker-gated: only the
 // untouched old seeded wording is upgraded; operator edits are preserved.
 func (s *Server) reseedGoalsPromptNoDefaultCap() {
 	const flag = "goals_prompt_no_default_intent_cap_v1"
@@ -828,6 +829,23 @@ func (s *Server) reseedGoalsPromptNoDefaultCap() {
 		return
 	}
 	log.Printf("[prompts] appended a new default version of the goals prompt (no invented intent cap + explicit goal_mode, one-shot)")
+}
+
+// removeCTFFlagGapTools deletes the CTF-only flag-gap ledger rows that older
+// deployments seeded into the tools catalog. The feature was removed from the
+// agent code; leaving its rows would keep two dead tools visible in the UI and
+// bound to the planner. One-shot and idempotent.
+func (s *Server) removeCTFFlagGapTools() {
+	const flag = "remove_ctf_flag_gap_tools_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+	if _, err := s.m.pg.Exec(`DELETE FROM tools WHERE key IN ('flag_gap_ledger','record_flag_gap')`); err != nil {
+		log.Printf("[tools] removing CTF flag-gap ledger tools: %v", err)
+		return
+	}
+	log.Printf("[tools] removed CTF flag-gap ledger tools (flag_gap_ledger, record_flag_gap)")
 }
 
 // promptMatchesOldSeededDefault reports whether a persisted prompt still carries

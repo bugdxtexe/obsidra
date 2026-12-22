@@ -187,7 +187,7 @@ func TestCreateTaskTargetOnlyUsesDefaultHuntGoal(t *testing.T) {
 // TestStructuredFallbackGoalSetsGoalMode: the deterministic fallback must stamp
 // an explicit goal_mode instead of leaving it to wording inference. Exhaustive
 // wording is open_ended; finite and negated wording stay finite. No fallback goal
-// gets a default intent cap: a fixed quota can strand a multi-flag capture.
+// gets a default intent cap: a fixed quota can strand a multi-step goal.
 func TestGoalStructuredFallbackSetsGoalMode(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -199,7 +199,6 @@ func TestGoalStructuredFallbackSetsGoalMode(t *testing.T) {
 		{"as many as possible wording", "Find as many RCE vulnerabilities as possible", "open_ended"},
 		{"negated as many wording", "Do not hunt for as many issues as possible; verify the IDOR on acme.test", "finite"},
 		{"finite deliverable", "Prove IDOR on https://acme.test/api/orders by reading another user's order", "finite"},
-		{"capture objective", "Capture as many flags as possible", "finite"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

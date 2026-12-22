@@ -469,7 +469,7 @@ func structuredFallbackGoal(text, source string) map[string]any {
 	// exhaustive operator text is open_ended (requires exhaustion); finite/concrete
 	// goals stay finite, even when the text happens to contain "as many ... as
 	// possible". No default intent cap is stamped: a fixed quota strands multi-step
-	// or multi-flag goals (a four-flag capture goal hit 12/12 with one flag found).
+	// goals before their success criteria are proven.
 	mode := agent.InferGoalMode(text, "")
 	payload := map[string]any{
 		"text":             text,

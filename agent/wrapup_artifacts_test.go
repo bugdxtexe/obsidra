@@ -8,10 +8,10 @@ import (
 	"time"
 )
 
-func TestScanStrandedRunDirArtifactsCatchesFlagWrittenBeforeDeadline(t *testing.T) {
+func TestScanStrandedRunDirArtifactsCatchesNoticeWrittenBeforeDeadline(t *testing.T) {
 	dir := t.TempDir()
-	// Simulate Tarnbuckle i14537/opk.tmp written 2 seconds before timeout interrupt.
-	payload := `{"organisation":"partner_2bdb99cd99","cycle":"cycle_4836296f44","notice":"BBCTF{793310af24c025db9809e7c21f83dee4}"}`
+	// Simulate a high-signal notice payload written 2 seconds before timeout interrupt.
+	payload := `{"organisation":"partner_2bdb99cd99","cycle":"cycle_4836296f44","notice":"cross-tenant export accepted"}`
 	if err := os.WriteFile(filepath.Join(dir, "opk.tmp"), []byte(payload), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -22,7 +22,7 @@ func TestScanStrandedRunDirArtifactsCatchesFlagWrittenBeforeDeadline(t *testing.
 	if len(arts) != 1 {
 		t.Fatalf("expected 1 recovered artifact, got %d: %+v", len(arts), arts)
 	}
-	if arts[0].File != "opk.tmp" || !strings.Contains(strings.Join(arts[0].Matches, ","), "BBCTF{793310af24c025db9809e7c21f83dee4}") {
+	if arts[0].File != "opk.tmp" || !strings.Contains(strings.Join(arts[0].Matches, ","), "cross-tenant export accepted") {
 		t.Fatalf("unexpected recovered artifact: %+v", arts[0])
 	}
 }

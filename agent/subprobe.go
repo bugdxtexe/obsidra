@@ -47,7 +47,7 @@ var subprobeAllowedTools = map[string]bool{
 	"graph_overview": true, "node_detail": true, "list_goals": true,
 	"get_worker_trace": true, "search_all_worker_traces": true, "get_worker_output": true,
 	"honeypot_check": true, "canonical_surface_matrix": true, "knowledge_lookup": true,
-	"coverage_worklist": true, "authz_sweep_plan": true, "flag_gap_ledger": true,
+	"coverage_worklist": true, "authz_sweep_plan": true,
 	"expand_digest":  true,
 	"traffic_search": true, "traffic_get": true, "traffic_blob": true,
 	"js_inventory": true,

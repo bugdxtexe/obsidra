@@ -24,12 +24,12 @@ func (t *ToolSet) captureControlTool() actool.CoreTool {
 	return t.writeExpTool("capture_control",
 		"Capture ONE evidence-gated working control (a proven target recipe) into cross-run memory. "+
 			"Code REFUSES unless BOTH evidence_ref (the working row) and control_ref (the distinct negative/control row) resolve to recorded activity/finding/node/receipt/exchange rows OF THIS TASK whose content matches the control's host/method/path (exchange refs must also resolve a URL and be in task scope); "+
-			"the recipe stores only field names/actions/markers (never secret or flag values), and code owns a 24h last-confirmed expiry plus contradiction triggers. "+
+			"the recipe stores only field names/actions/markers (never secret values), and code owns a 24h last-confirmed expiry plus contradiction triggers. "+
 			"Re-capturing the same (host,name) refreshes last_confirmed_at and increments confirmations. No opinions: only captured evidence counts.",
 		obj(map[string]any{
 			"host":                    str("target hostname this control applies to"),
 			"name":                    str("stable lower-case control key, e.g. mark_review_payout"),
-			"line":                    str("single-line atomic recipe <=320 chars, no flag/secret values"),
+			"line":                    str("single-line atomic recipe <=320 chars, no secret values"),
 			"action":                  str("target action/field discriminator, e.g. mark_review"),
 			"method":                  str("HTTP method, e.g. POST"),
 			"path_prefix":             str("URL path prefix, e.g. /api/partner/v1/export"),

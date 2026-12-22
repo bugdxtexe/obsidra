@@ -126,7 +126,7 @@ func (s *Server) upgradeTriagerReadinessTool() {
 const triagerAccessControlFloorV3Addition = `
 
 ### Lead-to-finding rule and access-control floor (code-owned)
-- **A demonstrated effect is a finding whether or not it returned a flag/proof token.** Grade a lead by reportability, never by whether it produced a new flag: "negative for a new flag" is not a quarantine reason and not a reason to drop a proven effect.
+- **A demonstrated effect is a finding whether or not it produced a proof token.** Grade a lead by reportability, never by whether it produced a new finding: "negative for a new finding" is not a quarantine reason and not a reason to drop a proven effect.
 - **Access-control classes sit below the Medium floor.** For IDOR/BOLA, BFLA, authz/auth-bypass, tenant-isolation and privilege-escalation findings the submission floor is one step below the configured floor (default Medium -> Low; settings.submission_floor_min_severity can lower it further). A proven cross-tenant read or state change at honest Low severity is recorded at that severity (update_finding_report + set_finding_triage accepted) instead of being quarantined as "below floor". check_submission_readiness already reflects the effective floor.
 - **Quarantine a proven access-control break only when the boundary did not actually hold** (the control shows the request was authorised or intended) or the impact is purely self-only with no cross-user effect. A real Low finding stays in the record for the operator; it is not a false positive.
 - When a lead survives its controls, file it at honest severity even if the full chain was not completed - say what the proof does not show in the report.`

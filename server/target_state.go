@@ -272,7 +272,7 @@ func (e *Engine) recordTargetEpoch(t *Task, host, state, detail string) {
 		log.Printf("[target-state] task %s epoch fact: %v", t.ID, err)
 		return
 	}
-	hint := map[string]any{"text": fmt.Sprintf("TARGET EPOCH %d (%s): the target reset. Everything you learned about *state* before this point (accounts, sessions, seeded tenants, fixture contents, 'no flag found' sweeps) is stale. Re-register, re-verify the seeded fixtures named in the goal, and never use a pre-reset fact as evidence that the surface is exhausted.", epoch, host)}
+	hint := map[string]any{"text": fmt.Sprintf("TARGET EPOCH %d (%s): the target reset. Everything you learned about *state* before this point (accounts, sessions, seeded tenants, fixture contents, 'no findings' sweeps) is stale. Re-register, re-verify the seeded fixtures named in the goal, and never use a pre-reset fact as evidence that the surface is exhausted.", epoch, host)}
 	if _, err := t.Store.AddNode(db.KindHint, hint, 0, "active", "system", nil); err != nil {
 		log.Printf("[target-state] task %s epoch hint: %v", t.ID, err)
 	}

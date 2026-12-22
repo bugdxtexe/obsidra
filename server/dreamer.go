@@ -591,7 +591,7 @@ var dreamerMetaPhrases = []string{
 	"no target observation", "no supplied observation", "scope-record population", "tool error", "stalled",
 	"stalls", "tooling]", "[tooling", "bookkeeping", "record integrit",
 	"records contain only", "capability scope is inconsistent",
-	"flag format", "required flag", "review the records", "documentation or evidence review",
+	"review the records", "documentation or evidence review",
 	"records need documentation", "asset-query", "q-parameter variant", "dsl field",
 }
 
@@ -611,7 +611,7 @@ func isDreamerMetaText(text string) bool {
 var dreamerTargetEvidenceKeywords = []string{
 	"http", "/api", "endpoint", "host", "url", "header", "cookie", "token", "jwt",
 	"payload", "response", "request", "status", "auth", "partner", "payout",
-	"mark_review", "session", "flag", "route", "/v1/", "/v2/",
+	"mark_review", "session", "route", "/v1/", "/v2/",
 }
 
 func dreamerSourceIndex(sources []agent.DreamerSource) map[string]agent.DreamerSource {

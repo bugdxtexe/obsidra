@@ -796,21 +796,6 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			out["class_coverage"] = classCov
 		}
 	}
-	// flag_gap_ledger: the planner's own per-missing-bug hypotheses with their
-	// next decisive test and kill criterion, carried every round so it does not
-	// have to recount running intents or lose the thread between rounds.
-	if t.ts != nil && t.ts.DB() != nil && t.taskID > 0 {
-		if rows := t.flagGapLedgerRows(12); len(rows) > 0 {
-			open, killed, confirmed := t.flagGapCounts()
-			out["flag_gap_ledger"] = map[string]any{
-				"entries":   rows,
-				"open":      open,
-				"killed":    killed,
-				"confirmed": confirmed,
-				"note":      "Per-gap ledger for the missing flags/bugs: dispatch the next_test of open entries first; never re-dispatch a killed gap; update entries with record_flag_gap.",
-			}
-		}
-	}
 	// target_state: which generation of the target's state this run is attacking. A lab
 	// instance (or a staging deploy) can reset under the run; everything learned about
 	// state before that reset is stale, so the planner sees the epoch and the reset
@@ -2469,17 +2454,16 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if issue := openHuntProofIssueForMode(reqs.Text, reqs.SuccessCriteria, reqs.GoalMode, cov, t.coverageDisabled, a.Exhausted, activeIntents); issue != "" {
 				return actool.Errorf("goal not proven: " + issue), nil
 			}
-			// An achievement/capture goal (no vulnclass) is closed by a captured fact, so
-			// the fact has to be a POSITIVE capture: a fact saying the target stopped, the
+			// An achievement goal (no vulnclass) is closed by a positive evidence fact, so
+			// the fact has to be POSITIVE: a fact saying the target stopped, the
 			// budget ran out, or the goal is unreachable must never close it. The goal stays
 			// open and the operator can restart the target and resume the task.
-			// exhausted=true on a non-capture area goal is the planner declaring the area
+			// exhausted=true on an area goal is the planner declaring the area
 			// tested with nothing found (mirroring the class-goal exhausted path): the
 			// negative summary IS the declaration, so the blocked-marker scan must not
-			// reject it. Capture goals keep the scan unconditionally.
-			captureGoal := goalIsCaptureObjective(reqs.Text, reqs.SuccessCriteria)
-			if reqs.VulnClass == "" && evidenceNode.Kind == db.KindFact && proofDeclaresBlocked(a.Reason, evidenceNode.Payload) && (!a.Exhausted || captureGoal) {
-				return actool.Errorf("goal not proven: the reason or evidence says the goal is blocked, unreachable, or the target stopped — that proves nothing. Leave the goal open; when the target is back, resume and capture the actual evidence"), nil
+			// reject it.
+			if reqs.VulnClass == "" && evidenceNode.Kind == db.KindFact && proofDeclaresBlocked(a.Reason, evidenceNode.Payload) && !a.Exhausted {
+				return actool.Errorf("goal not proven: the reason or evidence says the goal is blocked, unreachable, or the target stopped — that proves nothing. Leave the goal open; when the target is back, resume and collect the actual evidence"), nil
 			}
 			// A target reset invalidates every pre-reset observation: an exhausted proof
 			// built on a sweep from the previous epoch describes state that no longer
@@ -2584,7 +2568,7 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 }
 
 func (t *ToolSet) goalMet() actool.CoreTool {
-	return writeTool("goal_met", "[End the whole task now] - call only when you are sure [every goal of the task is truly achieved and the whole thing is wrapped up] (note this is the task as a [whole]; achieving just one of its goals/one flag/one vulnerability [does not count] - in that case just mark that goal with prove_goal). ⚠️It is not for \"ending this planning round\": whether this round has no new intent to dispatch or is waiting on worker output, [just end the round, do not call this tool] (0 intents is perfectly normal). Normal judgment should prefer proving goals one by one with prove_goal: goal_met verifies every goal is already proven met (via prove_goal) and no completion blockers remain, and refuses otherwise — it cannot skip per-goal proof.",
+	return writeTool("goal_met", "[End the whole task now] - call only when you are sure [every goal of the task is truly achieved and the whole thing is wrapped up] (note this is the task as a [whole]; achieving just one of its goals/one finding/one vulnerability [does not count] - in that case just mark that goal with prove_goal). ⚠️It is not for \"ending this planning round\": whether this round has no new intent to dispatch or is waiting on worker output, [just end the round, do not call this tool] (0 intents is perfectly normal). Normal judgment should prefer proving goals one by one with prove_goal: goal_met verifies every goal is already proven met (via prove_goal) and no completion blockers remain, and refuses otherwise — it cannot skip per-goal proof.",
 		obj(map[string]any{"reason": str("reason for completion (must be evidence that the goal is truly achieved, not a round-ending reason like \"no new direction this round\")")}, "reason"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ Reason string }
@@ -3848,10 +3832,6 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// bug-bounty coverage worklist + untested authorization-matrix backlog (deterministic reads):
 		// the planner dispatches uncovered cells instead of relying on recall.
 		t.coverageWorklist(), t.authzSweepPlan(),
-		// flag-gap ledger: one entry per missing flag/bug (hypothesis, evidence,
-		// next decisive test, kill criterion) so the planner stops recounting
-		// running intents and never re-dispatches a killed gap.
-		t.flagGapLedger(), t.recordFlagGap(),
 		// capability ledger (#613): the chain state a goal-proof can rest on.
 		t.recordCapability(),
 		t.knowledgeLookup(),

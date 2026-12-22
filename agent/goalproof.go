@@ -174,25 +174,6 @@ func goalMentionNegated(combined string, idx, length int) bool {
 	return false
 }
 
-// goalIsCaptureObjective reports whether a goal is an objective/capture goal
-// (e.g. "Capture Ferrymoor flag 2"): such goals are proven by the captured
-// artifact (positive evidence) regardless of its severity grade, and they can
-// never be closed by a negative "exhausted" summary.
-func goalIsCaptureObjective(goalText, successCriteria string) bool {
-	combined := strings.ToLower(goalText + " " + successCriteria)
-	// Word tokens, not substrings: "flag" inside "flagship" or "capture" inside
-	// an unrelated phrase must not turn a bounty goal into an objective goal.
-	for _, tok := range strings.FieldsFunc(combined, func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
-	}) {
-		switch tok {
-		case "flag", "flags", "capture", "captured", "capturing", "ctf":
-			return true
-		}
-	}
-	return false
-}
-
 // goalOpenEndedPatterns match wording that asks for an exhaustive/open-ended
 // hunt. They are applied per clause, and only when not negated, so legacy goals
 // (payloads without goal_mode) infer correctly without turning prohibitions
@@ -245,10 +226,9 @@ func goalInferenceNegated(clause string, start, end int) bool {
 // including the default hunt goal. Such a goal is not satisfied by a single
 // finding or fact: it stays open while hunting work remains and may close only
 // as exhausted after the frontier drains and in-scope coverage is complete.
-// Capture objectives are excluded because they are proven by the captured
-// artifact, not by exhaustion. This wording inference is the LEGACY path for
-// goal payloads with no explicit goal_mode; new/structured goals should carry
-// goal_mode and are decided by goalOpenEndedForMode instead.
+// This wording inference is the LEGACY path for goal payloads with no explicit
+// goal_mode; new/structured goals should carry goal_mode and are decided by
+// goalOpenEndedForMode instead.
 func goalIsOpenEndedHunt(goalText, successCriteria string) bool {
 	text := strings.ToLower(strings.Join(strings.Fields(goalText), " "))
 	text = strings.TrimRight(text, ".!; ")
@@ -256,10 +236,6 @@ func goalIsOpenEndedHunt(goalText, successCriteria string) bool {
 	defaultGoal = strings.TrimRight(defaultGoal, ".!; ")
 	if text == defaultGoal {
 		return true
-	}
-	// Capture objectives are proven by the captured artifact, not by exhaustion.
-	if goalIsCaptureObjective(goalText, successCriteria) {
-		return false
 	}
 	for _, clause := range goalInferenceClauses(text) {
 		for _, re := range goalOpenEndedPatterns {
@@ -274,9 +250,9 @@ func goalIsOpenEndedHunt(goalText, successCriteria string) bool {
 }
 
 // goalOpenEndedForMode decides whether the proof gate must treat a goal as an
-// open-ended hunt. An explicit, recognized goal_mode overrides wording (and the
-// capture-objective exception) entirely; legacy payloads with no goal_mode fall
-// back to negation-aware phrase inference. ok is false when goal_mode carries a
+// open-ended hunt. An explicit, recognized goal_mode overrides wording
+// entirely; legacy payloads with no goal_mode fall back to negation-aware
+// phrase inference. ok is false when goal_mode carries a
 // non-empty unrecognized value: an unknown explicit mode fails closed instead
 // of silently degrading to inference.
 func goalOpenEndedForMode(goalText, successCriteria, goalMode string) (openEnded bool, ok bool) {
@@ -368,16 +344,10 @@ func checkFindingMeetsGoalBar(goalText, successCriteria, goalMinSev, goalVulnCla
 	combinedGoal := strings.ToLower(goalText + " " + successCriteria)
 	structuredSev := strings.ToLower(strings.TrimSpace(goalMinSev))
 	structuredRank := goalSevRank[structuredSev]
-	// A capture/objective goal is proven by the captured artifact itself; a
-	// lab flag or token is often graded low/info and is not a "stepping stone"
-	// to anything. Only an explicit structured min_severity may still bar it.
-	captureGoal := goalIsCaptureObjective(goalText, successCriteria)
 
 	requiredSev := structuredSev
 	allowsLow := false
-	if captureGoal {
-		allowsLow = true
-	} else if structuredRank > 0 {
+	if structuredRank > 0 {
 		allowsLow = structuredRank <= 1
 	} else {
 		allowsLow = goalTextMentions(combinedGoal, "low-severity", "low severity", "informational")
@@ -449,7 +419,7 @@ func completionBlockReasonFull(openIntents, runningIntents int, coverage *db.Cov
 
 // blockedProofMarkers are phrases that declare the goal was NOT achieved: the target went
 // away, the run was cut short, or testing is stuck. A proof built on such evidence must
-// never close a goal — an achievement/capture goal stays open so an operator can restart
+// never close a goal — an achievement goal stays open so an operator can restart
 // the target and resume, and a class goal uses the exhausted path with its own gate.
 var blockedProofMarkers = []string{
 	"instance_stopped", "instance stopped", "http 410", " 410 ",
@@ -458,19 +428,15 @@ var blockedProofMarkers = []string{
 	"goal not achieved", "not achieved", "not obtained", "unreachable",
 	"context deadline exceeded", "task timed out with", "ran out of budget",
 	"out_of_budget", "out of budget",
-	// Exhaustion is a class-goal concept: for a capture goal the evidence must CONTAIN
-	// the artifact, so "exhausted / nothing found" phrasings are proof of nothing.
-	// (Tarnblisset 1980: three "Capture the Nth flag" goals were closed with a discovery
-	// sweep that found nothing.)
 	"exhausted:", "exhausted.", "exhausted with", "surface exhausted", "surface is exhausted",
 	"exhaustively tested", "exhausted the", "exhaustion:", "found no new", "found nothing",
-	"no flag", "not found", "nothing found", "no further evidence", "no remaining surface",
+	"not found", "nothing found", "no further evidence", "no remaining surface",
 }
 
 // proofDeclaresBlocked reports whether the planner's reason or the evidence text declares
 // the goal unachieved/unreachable. It scans the reason and the evidence fact's own text.
-// Achievement goals (no vulnclass) are the dangerous case: their proof is a capture fact,
-// so a "we could not capture" fact must not close them.
+// Achievement goals (no vulnclass) are the dangerous case: their proof is a positive
+// evidence fact, so a "we could not obtain it" fact must not close them.
 func proofDeclaresBlocked(reason string, evidencePayload []byte) bool {
 	hay := strings.ToLower(reason + "\n" + string(evidencePayload))
 	for _, m := range blockedProofMarkers {

@@ -62,7 +62,7 @@ After registering the constraints (if any), do the goal decomposition below.
 - success_criteria (REQUIRED): the observable, verifiable condition that proves the goal (what must be true in evidence, e.g. "a verified finding on host X with a reproducible PoC and demonstrated impact"). A goal without a criterion is not executable and will be rejected.
 - proof_required: the evidence bar the description states — program-provided test accounts/credentials, the required researcher header (e.g. X-HackerOne-Research), two-account/cross-tenant proof, recorded HTTP evidence.
 - goal_mode (REQUIRED): "open_ended" when the operator asks for an exhaustive or open-ended hunt (e.g. "find as many ... as possible", "find all exploitable vulnerabilities", "leave no stone unturned", the default hunt) — the goal is proven only by exhaustion (all directions drained and in-scope coverage complete) and never by one finding; "finite" otherwise, for a specific deliverable, proof, or capture. The explicit goal_mode overrides ambiguous wording ("as many ... as possible" text can still be finite), so always set it from the operator's intent rather than from the goal text alone.
-- budget_max_intents: omit this unless the operator explicitly asked for a per-goal intent cap; never invent a default cap. A low quota strands multi-step or multi-flag goals before their success criteria are proven — the task timeout and task budget already bound total effort.
+- budget_max_intents: omit this unless the operator explicitly asked for a per-goal intent cap; never invent a default cap. A low quota strands multi-step goals before their success criteria are proven — the task timeout and task budget already bound total effort.
 - When the description contains a test plan, credentials, or a required header, reflect them in proof_required and register operational boundaries (allowed test accounts, forbidden actions such as social engineering) as constraints. Do not invent credentials or scopes not present in the text.
 
 Call set_goals to submit the result.
@@ -107,7 +107,7 @@ type GoalSpec struct {
 // shares the rate limiter, gets recorded by llmrec, and participates in LLM
 // failover instead of quietly bypassing all three.
 //
-// desc is the task's free-text description (background: target scope/flag count/engagement notes, etc.).
+// desc is the task's free-text description (background: target scope/engagement notes, etc.).
 // It is fed alongside the goal so the decomposer no longer splits blind — the
 // prompt still forbids inventing anything the two texts don't state.
 //
@@ -236,7 +236,7 @@ func goalsUserMessage(goalText, desc string, descriptionOnly bool) string {
 	}
 	msg := "Task goal:\n" + goalText
 	if d != "" {
-		msg += "\n\nTask description (background information, possibly including target scope/flag count/engagement notes; for reference only, do not invent anything it does not mention):\n" + d
+		msg += "\n\nTask description (background information, possibly including target scope/engagement notes; for reference only, do not invent anything it does not mention):\n" + d
 	}
 	return msg
 }
