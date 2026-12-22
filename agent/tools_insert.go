@@ -480,6 +480,9 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// deterministic bug-bounty backlog reads: uncovered class/input cells and the
 		// untested principal x route x method x object authorization cells.
 		t.coverageWorklist(), t.authzSweepPlan(),
+		// threat-model + assumption ledgers: workers see them in graph_overview and
+		// update the row/claim their intent proved or refuted.
+		t.threatModelLedger(), t.recordThreatModel(), t.assumptionLedger(), t.recordAssumption(),
 		t.knowledgeLookup(),
 		// ghidra_*: optional static binary analysis sidecar (OBSIDRA_GHIDRA_URL).
 		// Kept in this list for DB catalog seeding; the worker composition drops

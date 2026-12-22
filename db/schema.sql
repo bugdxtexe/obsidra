@@ -3944,7 +3944,7 @@ CREATE INDEX IF NOT EXISTS idx_surface_access_edge ON surface_access_state(task_
 
 ALTER TABLE hypotheses DROP CONSTRAINT IF EXISTS hypotheses_terminal_cause_check;
 ALTER TABLE hypotheses ADD CONSTRAINT hypotheses_terminal_cause_check
-    CHECK (terminal_cause IN ('','clean_negative','waf_filtered','auth_expired','rate_limited','tool_error','budget_exhausted','finding_filed','edge_rate_limited','edge_challenge','edge_soft_404','edge_waf_block','edge_gateway_error','edge_timeout','edge_ambiguous','genuine'));
+    CHECK (terminal_cause IN ('','clean_negative','waf_filtered','auth_expired','rate_limited','tool_error','budget_exhausted','finding_filed','edge_rate_limited','edge_challenge','edge_soft_404','edge_waf_block','edge_gateway_error','edge_timeout','edge_ambiguous','genuine','needs_source'));
 
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS risk_tier TEXT NOT NULL DEFAULT '';
 ALTER TABLE findings ADD COLUMN IF NOT EXISTS cold_accepted_evidence_version BIGINT NOT NULL DEFAULT 0;

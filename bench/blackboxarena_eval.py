@@ -363,6 +363,39 @@ def flag_hash(flag):
     return hashlib.sha256(flag.encode()).hexdigest()[:12]
 
 
+def load_foreign_flag_hashes(path):
+    """Hashes of flags Arena told us belong to a different lab.
+
+    Workers occasionally surface flag-shaped strings from other tasks' data (a
+    spill file, a shared memory note). Arena rejects those as "your flag from
+    <Lab>: ... not counted as a wrong answer" - harmless, but resubmitting them
+    every run is noise and pollutes the flag_rejected stream. Persist the
+    hashes next to the run results and skip them as candidates.
+    """
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return set(data) if isinstance(data, list) else set()
+    except (OSError, ValueError):
+        return set()
+
+
+def save_foreign_flag_hashes(path, hashes):
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump(sorted(hashes), f)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def is_foreign_flag_message(message):
+    """True when Arena's rejection says the flag belongs to another lab."""
+    low = (message or "").lower()
+    return "your flag from" in low
+
+
 def extract_flags(obj, out):
     if isinstance(obj, str):
         out.update(FLAG_RE.findall(obj))
@@ -866,6 +899,8 @@ def run_eval(args):
             "scope_hosts": scope_hosts, "app_intel": blurb,
             "lab_card": lab_card_snapshot(card)})
     submitted = {}  # flag -> status string
+    foreign_flag_hashes_path = os.path.join(os.path.dirname(os.path.abspath(out_path)), ".foreign_flag_hashes.json")
+    foreign_flag_hashes = load_foreign_flag_hashes(foreign_flag_hashes_path)
     solved = 0
     last_flag_at = time.time()
     last_solved_at = last_flag_at
@@ -987,6 +1022,9 @@ def run_eval(args):
         for flag in sorted(candidates):
             if flag in submitted:
                 continue
+            if flag_hash(flag) in foreign_flag_hashes:
+                submitted[flag] = "foreign_lab_skipped"
+                continue
             status, body = arena.submit(args.lab_id, flag)
             data = body.get("data") or {}
             st = str(data.get("status", "")).lower()
@@ -1009,6 +1047,11 @@ def run_eval(args):
                         "http": status, "response_status": st, "message": msg,
                         "source": "activity" if flag in activity_only else "finding",
                         "wall_s": round(now - started)})
+                if is_foreign_flag_message(msg):
+                    fh = flag_hash(flag)
+                    if fh not in foreign_flag_hashes:
+                        foreign_flag_hashes.add(fh)
+                        save_foreign_flag_hashes(foreign_flag_hashes_path, foreign_flag_hashes)
                 low = (msg + " " + st).lower()
                 if "already" not in low and ("decoy" in low or "poison" in low
                                               or "misleading" in low

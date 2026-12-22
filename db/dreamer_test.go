@@ -12,8 +12,8 @@ import (
 // tables, the paging index and the lease-invalidation trigger are present in
 // schema.sql, guarded so re-running the script is idempotent.
 func TestDreamerSchemaV55Contract(t *testing.T) {
-	if schemaVersion != 73 {
-		t.Fatalf("schemaVersion = %d, want 73 (see db/migrate.go for the version history; current version adds worker blindspot provenance)", schemaVersion)
+	if schemaVersion != 74 {
+		t.Fatalf("schemaVersion = %d, want 74 (see db/migrate.go for the version history; current version adds hypotheses.terminal_cause needs_source)", schemaVersion)
 	}
 	for _, s := range []string{
 		"CREATE TABLE IF NOT EXISTS task_dreamer_batches",

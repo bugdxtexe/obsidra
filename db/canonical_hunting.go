@@ -734,6 +734,10 @@ func shouldMarkHypothesisCoordinatesTested(state string) bool {
 var blockingTerminalCauses = map[string]bool{
 	"waf_filtered": true, "auth_expired": true, "rate_limited": true,
 	"tool_error": true, "budget_exhausted": true,
+	// needs_source: a value-gated direction whose value's source is not known
+	// yet. It closes as blocked (coordinates are NOT marked tested) and the
+	// variant guard skips it, so the direction stays open for new variants.
+	"needs_source":      true,
 	"edge_rate_limited": true, "edge_challenge": true, "edge_soft_404": true,
 	"edge_waf_block": true, "edge_gateway_error": true, "edge_timeout": true, "edge_ambiguous": true,
 }
@@ -750,7 +754,7 @@ var validTerminalCauses = map[string]bool{
 	"rate_limited": true, "tool_error": true, "budget_exhausted": true, "finding_filed": true,
 	"edge_rate_limited": true, "edge_challenge": true, "edge_soft_404": true,
 	"edge_waf_block": true, "edge_gateway_error": true, "edge_timeout": true, "edge_ambiguous": true,
-	"genuine": true,
+	"genuine": true, "needs_source": true,
 }
 
 // CloseStateForCause maps a terminal cause to the terminal state: a blocking

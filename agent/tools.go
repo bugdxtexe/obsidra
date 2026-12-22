@@ -796,6 +796,38 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			out["class_coverage"] = classCov
 		}
 	}
+	// threat_model + assumption ledger: the planner's model of the target (actors,
+	// assets, trust boundaries, flows, proof-trigger conditions) and its explicit
+	// beliefs. Carried every round so a value-gated direction stays open as
+	// needs_source instead of being killed on a failed guess. Counts are always
+	// present so the planner knows the ledgers exist even while empty.
+	{
+		tmCounts := t.threatModelCounts()
+		tmOut := map[string]any{"counts": tmCounts, "model_gaps": t.modelGaps(),
+			"note": "Target model rows (actor|asset|boundary|flow|trigger) keyed by key. Cite the key in add_intent model_ref; update with record_threat_model; model_gaps = rows no intent has exercised yet."}
+		if rows := t.threatModelRows(14); len(rows) > 0 {
+			compact := make([]map[string]any, 0, len(rows))
+			for _, r := range rows {
+				compact = append(compact, map[string]any{"key": r.Key, "section": r.Section, "status": r.Status, "statement": clipCoverageRunes(r.Statement, 160)})
+			}
+			tmOut["entries"] = compact
+		}
+		out["threat_model"] = tmOut
+		asCounts := t.assumptionCounts()
+		asOut := map[string]any{"counts": asCounts,
+			"note": "Explicit beliefs about the target. killed/refuted only when the mechanism is disproven; a value you cannot derive yet is needs_source with provenance + reopen_on. Update with record_assumption."}
+		if rows := t.assumptionRows(10); len(rows) > 0 {
+			compact := make([]map[string]any, 0, len(rows))
+			for _, r := range rows {
+				compact = append(compact, map[string]any{"claim": r.Claim, "status": r.Status, "provenance": clipCoverageRunes(r.Provenance, 80), "falsifier": clipCoverageRunes(r.Falsifier, 110)})
+			}
+			asOut["entries"] = compact
+		}
+		if rc := t.assumptionReopenCandidates(5); len(rc) > 0 {
+			asOut["reopen_candidates"] = rc
+		}
+		out["assumption_ledger"] = asOut
+	}
 	// target_state: which generation of the target's state this run is attacking. A lab
 	// instance (or a staging deploy) can reset under the run; everything learned about
 	// state before that reset is stale, so the planner sees the epoch and the reset
@@ -1913,6 +1945,28 @@ type intentItem struct {
 	// optional for legacy/worker/human callers (flagged legacy_unstructured).
 	Experiment json.RawMessage `json:"experiment"`
 	GoalID     json.RawMessage `json:"goal_id"`
+	// Threat-model citation + intent kind: every direction should name the model
+	// row it tests and what kind of work it is (recon|matrix|exploit|followup) so
+	// the planner can balance enumeration against depth.
+	ModelRef string `json:"model_ref"`
+	Kind     string `json:"kind"`
+}
+
+// normalizeIntentKind canonicalizes the optional intent kind.
+func normalizeIntentKind(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return "", nil
+	case "recon", "reconnaissance", "discovery":
+		return "recon", nil
+	case "matrix", "sweep", "enumeration":
+		return "matrix", nil
+	case "exploit", "exploitation", "chain":
+		return "exploit", nil
+	case "followup", "follow-up", "follow_up":
+		return "followup", nil
+	}
+	return "", fmt.Errorf("kind must be recon, matrix, exploit or followup")
 }
 
 // addOneIntent creates one intent node and links its upstream lineage, returning the id.
@@ -2068,6 +2122,14 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if gid := pid(it.GoalID); gid > 0 {
 		payload["goal_id"] = gid
 	}
+	if ref := strings.TrimSpace(it.ModelRef); ref != "" {
+		payload["model_ref"] = ref
+	}
+	if k, kerr := normalizeIntentKind(it.Kind); kerr != nil {
+		return 0, kerr
+	} else if k != "" {
+		payload["kind"] = k
+	}
 	if len(it.Experiment) > 0 && string(it.Experiment) != "null" {
 		var expMap map[string]any
 		if err := json.Unmarshal(it.Experiment, &expMap); err != nil {
@@ -2160,6 +2222,8 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"input_id":                   intp("optional canonical_inputs.id this intent exercises; same guard/backlog linkage as route_id."),
 			"new_evidence":               str("optional: new fact/finding summary that invalidates a closed hypothesis' close_reason"),
 			"reopen_reason":              str("optional: why the closed hypothesis' close_reason no longer holds"),
+			"model_ref":                  str("optional but expected: the threat-model row key (threat_model / record_threat_model) this direction tests, e.g. \"flow:supersedes\" or \"trigger:estate_peer_gate\". model_gaps in graph_overview lists rows no intent has cited yet."),
+			"kind":                       map[string]any{"type": "string", "enum": []string{"recon", "matrix", "exploit", "followup"}, "description": "optional: what kind of work this direction is. Enumeration (recon/matrix) should stay a small share of the round; exploit/followup directions test a modelled flow or trigger."},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -3832,6 +3896,10 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// bug-bounty coverage worklist + untested authorization-matrix backlog (deterministic reads):
 		// the planner dispatches uncovered cells instead of relying on recall.
 		t.coverageWorklist(), t.authzSweepPlan(),
+		// threat-model + assumption ledgers: the target model (actors, assets, boundaries,
+		// flows, proof-trigger conditions) and explicit beliefs that stay needs_source
+		// instead of being killed on a failed guess.
+		t.threatModelLedger(), t.recordThreatModel(), t.assumptionLedger(), t.recordAssumption(),
 		// capability ledger (#613): the chain state a goal-proof can rest on.
 		t.recordCapability(),
 		t.knowledgeLookup(),

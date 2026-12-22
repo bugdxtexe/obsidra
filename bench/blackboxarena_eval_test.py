@@ -878,5 +878,22 @@ class InstanceLostStateTest(unittest.TestCase):
                 self.assertEqual(state, "")
 
 
+class ForeignFlagFilterTests(unittest.TestCase):
+    def test_foreign_message_detection(self):
+        self.assertTrue(ev.is_foreign_flag_message(
+            "That is your flag from Tarnbuckle: paste it into the Tarnbuckle card. It is not counted as a wrong answer."))
+        self.assertFalse(ev.is_foreign_flag_message("That is not a valid flag."))
+        self.assertFalse(ev.is_foreign_flag_message(""))
+
+    def test_foreign_hashes_round_trip(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, ".foreign_flag_hashes.json")
+            self.assertEqual(ev.load_foreign_flag_hashes(path), set())
+            ev.save_foreign_flag_hashes(path, {"abc123"})
+            self.assertEqual(ev.load_foreign_flag_hashes(path), {"abc123"})
+            ev.save_foreign_flag_hashes(path, {"abc123", "def456"})
+            self.assertEqual(ev.load_foreign_flag_hashes(path), {"abc123", "def456"})
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -586,9 +586,14 @@ func callColdReader(ctx context.Context, prov llm.Provider, systemPrompt, userPr
 		suffix    string
 		timeout   time.Duration
 	}
+	// Budgets raised again after task 106's reviewer records showed the same
+	// Fireworks model still burning 5000 output tokens with no text even with
+	// Thinking disabled (llm_records 75506/75517): omitting reasoning.effort
+	// does not stop this model from reasoning. 3600 then 8192 gives the
+	// reasoning room to finish before the JSON is emitted.
 	attempts := []attempt{
-		{maxTokens: 1800, thinking: "disabled", timeout: 45 * time.Second},
-		{maxTokens: 4096, thinking: "disabled", timeout: 90 * time.Second,
+		{maxTokens: 3600, thinking: "disabled", timeout: 60 * time.Second},
+		{maxTokens: 8192, thinking: "disabled", timeout: 150 * time.Second,
 			suffix: "\n\nYour previous reply was not valid JSON (it was empty or truncated). Return ONLY one compact, complete JSON object on a single line: no markdown fences, no prose, no reasoning outside the JSON."},
 	}
 	var lastErr error

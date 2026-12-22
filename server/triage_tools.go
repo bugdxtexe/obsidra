@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -13,6 +14,17 @@ import (
 	"obsidra/agent"
 	"obsidra/db"
 )
+
+// flagTokenRe matches a lab proof token (BBCTF{32 hex}). Candidate findings
+// from other tasks can carry the token their report captured; the candidate
+// list is for duplicate comparison, not for harvesting another task's proof,
+// and workers grep their task directory (spill files) - so scrub it at source.
+var flagTokenRe = regexp.MustCompile(`BBCTF\{[0-9a-fA-F]{32}\}`)
+
+// scrubFlagTokens replaces proof-token-shaped strings with a redaction marker.
+func scrubFlagTokens(s string) string {
+	return flagTokenRe.ReplaceAllString(s, "BBCTF{[redacted]}")
+}
 
 // toolFindFindingCandidates exposes the global candidate set to the triager.
 // It is read-only and intentionally returns same-vulnclass findings only; the
@@ -53,7 +65,7 @@ func (s *Server) toolFindFindingCandidates() actool.CoreTool {
 				out = append(out, map[string]any{
 					"finding_id": c.ID, "node_id": c.NodeID, "task_id": c.TaskID,
 					"vulnclass": c.VulnClass, "severity": c.Severity, "status": c.Status,
-					"name": c.Name, "summary": c.Summary, "evidence": evidence,
+					"name": scrubFlagTokens(c.Name), "summary": scrubFlagTokens(c.Summary), "evidence": scrubFlagTokens(evidence),
 					"asset_ids": c.AssetIDs,
 				})
 			}
