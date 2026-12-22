@@ -32,16 +32,6 @@ const (
 	FactSubtypeAssumption = "assumption"
 )
 
-var threatModelSections = map[string]bool{
-	"actor": true, "asset": true, "boundary": true, "flow": true, "trigger": true,
-}
-
-var threatModelStatuses = map[string]bool{"assumed": true, "verified": true}
-
-var assumptionStatuses = map[string]bool{
-	"assumed": true, "verified": true, "refuted": true, "needs_source": true,
-}
-
 func normalizeThreatModelSection(raw string) string {
 	s := strings.ToLower(strings.TrimSpace(raw))
 	switch s {

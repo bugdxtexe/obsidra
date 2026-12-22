@@ -76,3 +76,21 @@ func TestOpenAIChatReasoningEffortOverride(t *testing.T) {
 		t.Fatalf("reasoning_effort = %v, want low (per-request override)", body["reasoning_effort"])
 	}
 }
+
+// A profile with no reasoning effort configured (non-reasoning model) must not
+// receive a reasoning field just because a utility call sets an override.
+func TestResponsesReasoningEffortOverrideIgnoredWhenProfileHasNone(t *testing.T) {
+	body := captureCompleteBody(t, Config{Format: FormatOpenAIResponses},
+		CompletionRequest{Thinking: "disabled", ReasoningEffort: "low", MaxTokens: 1000, Messages: []Message{UserText("go")}}, responsesStubJSON)
+	if _, present := body["reasoning"]; present {
+		t.Fatalf("reasoning sent for a profile with no reasoning effort: %v", body["reasoning"])
+	}
+}
+
+func TestOpenAIChatReasoningEffortOverrideIgnoredWhenProfileHasNone(t *testing.T) {
+	body := captureCompleteBody(t, Config{Format: FormatOpenAI},
+		CompletionRequest{Thinking: "disabled", ReasoningEffort: "low", MaxTokens: 1000, Messages: []Message{UserText("go")}}, chatStubJSON)
+	if _, present := body["reasoning_effort"]; present {
+		t.Fatalf("reasoning_effort sent for a profile with no reasoning effort: %v", body["reasoning_effort"])
+	}
+}

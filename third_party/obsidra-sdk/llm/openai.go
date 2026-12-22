@@ -264,12 +264,22 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 		thinkingType = req.Thinking
 	}
 	msgs := toOpenAIMessages(joinSystem(req.System), req.Messages)
+	// Effective reasoning effort: a per-request override wins over the profile's
+	// configured effort, but only for profiles that already have a reasoning
+	// effort configured (a non-reasoning profile must not receive a
+	// reasoning_effort field it would reject).
+	effort := p.cfg.ReasoningEffort
+	if effort != "" {
+		if override := strings.TrimSpace(req.ReasoningEffort); override != "" {
+			effort = override
+		}
+	}
 	// The request is in thinking mode when either a thinking type is set (a
 	// `thinking` body field goes out), a reasoning effort is configured, or the
 	// model has already emitted reasoning_content in this transcript (unless
 	// thinking is explicitly disabled) — the same providers that then demand
 	// reasoning_content be echoed back on tool_calls turns.
-	thinking := thinkingType != "disabled" && (thinkingType != "" || p.cfg.ReasoningEffort != "" || hasReasoningTurn(msgs))
+	thinking := thinkingType != "disabled" && (thinkingType != "" || effort != "" || hasReasoningTurn(msgs))
 	msgs = sanitizeOpenAIMessages(msgs, thinking)
 
 	body := oaReq{
@@ -299,13 +309,7 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 	if thinkingType != "" {
 		body.Thinking = &oaThinking{Type: thinkingType}
 	}
-	// A per-request ReasoningEffort override wins over the profile's configured
-	// effort (omitempty drops the field when neither is set).
-	if override := strings.TrimSpace(req.ReasoningEffort); override != "" {
-		body.ReasoningEffort = override
-	} else {
-		body.ReasoningEffort = p.cfg.ReasoningEffort
-	}
+	body.ReasoningEffort = effort // omitempty drops it when neither is set
 	for _, t := range req.Tools {
 		var ot oaTool
 		ot.Type = "function"

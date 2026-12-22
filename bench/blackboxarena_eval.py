@@ -899,6 +899,7 @@ def run_eval(args):
             "scope_hosts": scope_hosts, "app_intel": blurb,
             "lab_card": lab_card_snapshot(card)})
     submitted = {}  # flag -> status string
+    foreign_skipped = set()  # candidates skipped as known other-lab flags (not submissions)
     foreign_flag_hashes_path = os.path.join(os.path.dirname(os.path.abspath(out_path)), ".foreign_flag_hashes.json")
     foreign_flag_hashes = load_foreign_flag_hashes(foreign_flag_hashes_path)
     solved = 0
@@ -1023,7 +1024,7 @@ def run_eval(args):
             if flag in submitted:
                 continue
             if flag_hash(flag) in foreign_flag_hashes:
-                submitted[flag] = "foreign_lab_skipped"
+                foreign_skipped.add(flag)
                 continue
             status, body = arena.submit(args.lab_id, flag)
             data = body.get("data") or {}
@@ -1087,6 +1088,7 @@ def run_eval(args):
             "wall_s": wall,
             "grace_used": wall > args.max_minutes * 60,
             "submissions": len(submitted), "poisoned_suspect": poisoned,
+            "foreign_flags_skipped": len(foreign_skipped),
             "stop_reason": stop_reason,
             "out": out_path, "targets": targets,
             "scope_hosts": scope_hosts, "app_intel": blurb,

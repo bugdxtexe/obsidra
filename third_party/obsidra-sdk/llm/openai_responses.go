@@ -79,10 +79,17 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 	// reasoning model from burning its budget. Otherwise a per-request
 	// "disabled" (compaction's summary call) suppresses it; otherwise send it
 	// only when configured.
-	if override := strings.TrimSpace(req.ReasoningEffort); override != "" {
-		body.Reasoning = &orReasoning{Effort: override}
-	} else if req.Thinking != "disabled" && p.cfg.ReasoningEffort != "" {
-		body.Reasoning = &orReasoning{Effort: p.cfg.ReasoningEffort}
+	// The override only applies to profiles that already have a reasoning
+	// effort configured: a non-reasoning profile must not suddenly receive a
+	// reasoning field (providers reject it for non-reasoning models).
+	effort := strings.TrimSpace(p.cfg.ReasoningEffort)
+	if effort != "" {
+		if override := strings.TrimSpace(req.ReasoningEffort); override != "" {
+			effort = override
+		}
+	}
+	if effort != "" && (req.Thinking != "disabled" || strings.TrimSpace(req.ReasoningEffort) != "") {
+		body.Reasoning = &orReasoning{Effort: effort}
 	}
 	for _, t := range req.Tools {
 		body.Tools = append(body.Tools, orTool{Type: "function", Name: t.Name, Description: t.Description, Parameters: t.InputSchema})
