@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
 	"regexp"
 	"sort"
 	"strings"
@@ -70,6 +72,10 @@ func (t *ToolSet) oobCreate() actool.CoreTool {
 			}
 			base := t.oob.OOBPublicURL()
 			url := base + "/oob/" + tok.Token
+			verified := false
+			if base != "" {
+				verified = oobSelfProbe(ctx, t.oob, url, t.taskID, tok.Token)
+			}
 			out := map[string]any{
 				"token":      tok.Token,
 				"url":        url,
@@ -77,10 +83,13 @@ func (t *ToolSet) oobCreate() actool.CoreTool {
 				"purpose":    tok.Purpose,
 				"expires_at": tok.ExpiresAt,
 				"configured": base != "",
+				"verified":   verified,
 				"how_to_use": "Put url inside the payload. For DNS-only payloads use <token>.<host_hint> if the deployment resolves wildcard subdomains, otherwise use the url. Then call oob_hits.",
 			}
 			if base == "" {
 				out["warning"] = "no public callback URL is configured for this deployment, so this URL cannot be reached from the internet; ask the operator to set settings/oob public_url"
+			} else if !verified {
+				out["warning"] = "callback instrument UNVERIFIED: a probe request to url did not produce a recorded hit in oob_hits, so the configured public URL is not served by this deployment (external collaborator, wrong host, or unreachable). An empty oob_hits is NOT a negative result here; report the blind class as unproven and continue with in-band evidence."
 			}
 			raw, _ := json.Marshal(out)
 			return actool.Text(string(raw)), nil
@@ -116,6 +125,7 @@ func (t *ToolSet) oobHits() actool.CoreTool {
 				if err != nil {
 					return actool.Result{}, fmt.Errorf("reading callbacks: %w", err)
 				}
+				hits = visibleOOBHits(hits)
 				if len(hits) > 0 || a.WaitSeconds <= 0 || time.Now().After(deadline) {
 					sort.Slice(hits, func(i, j int) bool { return hits[i].ID > hits[j].ID })
 					raw, _ := json.Marshal(map[string]any{
@@ -136,9 +146,53 @@ func (t *ToolSet) oobHits() actool.CoreTool {
 
 func oobHitsNote(n int) string {
 	if n == 0 {
-		return "no callback yet; a blind vulnerability is unproven without one"
+		return "no callback yet; a blind vulnerability is unproven without one. Only trust this empty result when oob_create reported verified=true; otherwise the callback URL is not recorded here and the result proves nothing"
 	}
 	return "a recorded callback is proof the target contacted your collaborator: cite remote_addr and headers in the finding"
+}
+
+// oobSelfProbe requests the minted callback URL once with a self-test user
+// agent and then asks the collaborator whether that hit was recorded. It is
+// the difference between "no callback arrived" and "callbacks are not recorded
+// at all": when the configured public URL is an external collaborator (or an
+// unreachable/wrong host), the probe leaves no hit and verified is false.
+func oobSelfProbe(ctx context.Context, c OOBCollaborator, url string, taskID int64, token string) bool {
+	reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("User-Agent", db.OOBSelfTestUserAgent)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+	_ = resp.Body.Close()
+	hits, err := c.ListOOBHits(ctx, taskID, token, 0, 20)
+	if err != nil {
+		return false
+	}
+	for _, h := range hits {
+		if strings.EqualFold(strings.TrimSpace(h.UserAgent), db.OOBSelfTestUserAgent) {
+			return true
+		}
+	}
+	return false
+}
+
+// visibleOOBHits drops the oob_create self-test probe: it is a liveness check,
+// not a callback from the target.
+func visibleOOBHits(hits []db.OOBHit) []db.OOBHit {
+	out := make([]db.OOBHit, 0, len(hits))
+	for _, h := range hits {
+		if strings.EqualFold(strings.TrimSpace(h.UserAgent), db.OOBSelfTestUserAgent) {
+			continue
+		}
+		out = append(out, h)
+	}
+	return out
 }
 
 // oobHostHint renders the hostname a DNS payload should use, or "" when no public URL is
@@ -203,6 +257,7 @@ func (t *ToolSet) oobProofForBlindSince(ctx context.Context, text string, intent
 		if err != nil {
 			return false, ""
 		}
+		hits = visibleOOBHits(hits)
 		if len(hits) > 0 {
 			return true, oobProofDetail(hits[0])
 		}
@@ -220,6 +275,7 @@ func (t *ToolSet) oobProofForBlindSince(ctx context.Context, text string, intent
 	if err != nil {
 		return false, ""
 	}
+	hits = visibleOOBHits(hits)
 	for _, h := range hits {
 		if h.ReceivedAt.After(intentStart) {
 			return true, oobProofDetail(h)

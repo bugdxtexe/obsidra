@@ -120,6 +120,11 @@ RETURNING id, task_id, received_at`,
 // ListOOBHits returns a task's callbacks, newest first, optionally limited to one token
 // and to hits newer than afterID. afterID is what makes "wait for a new hit" cheap: the
 // caller keeps the highest id it has seen.
+// OOBSelfTestUserAgent is the user agent oob_create sends when it probes the
+// configured callback URL once to check that hits are actually recorded by
+// this deployment. Hits carrying it are never shown as target callbacks.
+const OOBSelfTestUserAgent = "obsidra-oob-selftest"
+
 func (d *DB) ListOOBHits(ctx context.Context, taskID int64, token string, afterID int64, limit int) ([]OOBHit, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50

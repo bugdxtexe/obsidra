@@ -48,9 +48,14 @@ var wrapupDefaults = map[string]string{
 // phase (can be overridden by a backend value > 0). All are 10 turns, guaranteeing
 // enough steps to persist results during wrap-up. Unmatched keys use genericWrapupTurns.
 var wrapupTurnDefaults = map[string]int{
-	"worker":    10,
-	"planner":   10,
-	"mainagent": 10,
+	"worker": 10, // workers write back many facts during wrap-up
+	// planner and mainagent wrap-up prompts ask only for the conclusions already
+	// worked out (one add_intent batch / a sentence). 10 turns let a 5-minute
+	// planning round run ~11 minutes: r5 task 107 had 5/19 rounds end at
+	// 8-12.5 min after the budget hit because the wrap-up phase kept taking
+	// 10 more model turns with the wall-clock deadline lifted.
+	"planner":   3,
+	"mainagent": 3,
 }
 
 const genericWrapupTurns = 10
