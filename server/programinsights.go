@@ -699,10 +699,11 @@ func (svc *programInsightService) callModel(ctx context.Context, prov llm.Provid
 	callCtx, cancel := context.WithTimeout(llmrec.WithWorker(ctx, insightWorkerLane), svc.callTimeoutValue())
 	defer cancel()
 	msg, _, _, err := prov.Complete(callCtx, llm.CompletionRequest{
-		System:    []string{system},
-		Messages:  messages,
-		MaxTokens: insightMaxTokens,
-		Thinking:  "disabled",
+		System:          []string{system},
+		Messages:        messages,
+		MaxTokens:       insightMaxTokens,
+		Thinking:        "disabled",
+		ReasoningEffort: "low",
 	})
 	if err != nil {
 		return "", err

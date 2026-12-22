@@ -62,10 +62,11 @@ func streamSummary(ctx context.Context, p llm.Provider, maxOut int, head []llm.M
 	reqMsgs = append(reqMsgs, head...)
 	reqMsgs = append(reqMsgs, llm.UserText(compactPrompt))
 	req := llm.CompletionRequest{
-		System:    []string{summarySystemPrompt},
-		Messages:  reqMsgs,
-		MaxTokens: maxOut,
-		Thinking:  "disabled",
+		System:          []string{summarySystemPrompt},
+		Messages:        reqMsgs,
+		MaxTokens:       maxOut,
+		Thinking:        "disabled",
+		ReasoningEffort: "low",
 	}
 	var lastErr error
 	for range maxStreamingRetries {

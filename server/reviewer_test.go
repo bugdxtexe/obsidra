@@ -734,8 +734,11 @@ func TestReviewerAttemptsEscalateBudgetAndAskLowReasoningEffort(t *testing.T) {
 	if len(attempts) != 2 {
 		t.Fatalf("reviewer attempts = %d, want 2", len(attempts))
 	}
-	if attempts[0].maxTokens < 8000 {
-		t.Fatalf("first reviewer attempt maxTokens = %d, want >= 8000 (5000 was burnt on reasoning)", attempts[0].maxTokens)
+	if attempts[0].maxTokens < 6000 {
+		t.Fatalf("first reviewer attempt maxTokens = %d, want >= 6000 (5000 was burnt on reasoning)", attempts[0].maxTokens)
+	}
+	if attempts[1].maxTokens > 8192 {
+		t.Fatalf("reviewer retry maxTokens = %d, want <= 8192 (highest cap verified accepted by the provider)", attempts[1].maxTokens)
 	}
 	if attempts[1].maxTokens <= attempts[0].maxTokens {
 		t.Fatalf("reviewer retry must raise the output budget: first=%d retry=%d", attempts[0].maxTokens, attempts[1].maxTokens)

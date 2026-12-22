@@ -483,9 +483,12 @@ type reviewerAttempt struct {
 // retry therefore RAISES the budget instead of lowering it, and every attempt
 // asks for effort "low" explicitly (Fireworks accepts low/medium/high).
 func reviewerAttempts() []reviewerAttempt {
+	// 8192 is the highest output cap verified accepted by the active Fireworks
+	// profile (agent.TestConnection sends MaxTokens 8192 and /api/llm/test
+	// passes); 16000 was never verified against the provider's max-output limit.
 	return []reviewerAttempt{
-		{maxTokens: 8000},
-		{maxTokens: 16000, suffix: "\n\nYour previous reply was not valid complete JSON. Return ONLY one compact, complete JSON object on a single line: no markdown fences, no prose outside the JSON."},
+		{maxTokens: 6000},
+		{maxTokens: 8192, suffix: "\n\nYour previous reply was not valid complete JSON. Return ONLY one compact, complete JSON object on a single line: no markdown fences, no prose outside the JSON."},
 	}
 }
 

@@ -1,6 +1,9 @@
 package agent
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestSummarizeIntentStats(t *testing.T) {
 	byTool := map[int64]map[string]int{
@@ -37,5 +40,25 @@ func TestSummarizeIntentStats(t *testing.T) {
 	}
 	if empty := summarizeIntentStats(map[int64]map[string]int{}, nil, nil, nil, 12); empty["total_tool_calls"] != 0 {
 		t.Fatalf("empty stats wrong: %v", empty)
+	}
+}
+
+func TestDriftSignature(t *testing.T) {
+	rows := []map[string]any{
+		{"template": "/api/v1/renewals", "distinct_bodies": 3},
+		{"template": "/api/v1/estate", "distinct_bodies": 2},
+	}
+	sig, summary, ok := driftSignature(rows)
+	if !ok || sig != "/api/v1/estate=2|/api/v1/renewals=3" {
+		t.Fatalf("sig=%q summary=%q ok=%v", sig, summary, ok)
+	}
+	if !strings.Contains(summary, "/api/v1/estate (2 bodies)") {
+		t.Fatalf("summary=%q", summary)
+	}
+	if _, _, ok := driftSignature([]map[string]any{}); ok {
+		t.Fatal("empty drift rows must not produce a signature")
+	}
+	if _, _, ok := driftSignature("not rows"); ok {
+		t.Fatal("non-row value must not produce a signature")
 	}
 }

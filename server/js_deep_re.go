@@ -322,10 +322,11 @@ func (s *Server) deepAnalyzeJSFile(ctx context.Context, taskID, expID int64, fil
 		callCtx, cancel := context.WithTimeout(jsDeepRECallContext(ctx, taskID, file.ID), jsDeepRECallTimeout)
 		userPrompt := buildJSDeepREUserPrompt(file.URL, idx+1, len(slices), sl.Label, sl.Code)
 		msg, _, _, callErr := prov.Complete(callCtx, llm.CompletionRequest{
-			System:    []string{jsDeepRESystemPrompt},
-			Messages:  []llm.Message{llm.UserText(userPrompt)},
-			MaxTokens: jsDeepREMaxTokens,
-			Thinking:  "disabled",
+			System:          []string{jsDeepRESystemPrompt},
+			Messages:        []llm.Message{llm.UserText(userPrompt)},
+			MaxTokens:       jsDeepREMaxTokens,
+			Thinking:        "disabled",
+			ReasoningEffort: "low",
 		})
 		cancel()
 		if callErr != nil {

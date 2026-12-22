@@ -82,11 +82,12 @@ func (s *Server) criticChallengeModel(ctx context.Context, taskID int64, evidenc
 	}
 	temperature := 0.0
 	msg, _, _, err := prov.Complete(callCtx, llm.CompletionRequest{
-		System:      []string{criticProviderSystemPrompt},
-		Messages:    []llm.Message{llm.UserText(evidence)},
-		MaxTokens:   700,
-		Temperature: &temperature,
-		Thinking:    "disabled",
+		System:          []string{criticProviderSystemPrompt},
+		Messages:        []llm.Message{llm.UserText(evidence)},
+		MaxTokens:       700,
+		Temperature:     &temperature,
+		Thinking:        "disabled",
+		ReasoningEffort: "low",
 	})
 	if err != nil {
 		return "blocked", "provider_error: critic invocation failed; failing closed", true

@@ -2,7 +2,12 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"sort"
+	"strings"
+
+	"obsidra/db"
 )
 
 // intentStatRow is one intent's activity-derived effort profile: how many tool
@@ -172,5 +177,66 @@ func (t *ToolSet) trafficStats() map[string]any {
 	if err != nil || len(out) == 0 {
 		return nil
 	}
+	t.recordStateDrift(out)
 	return out
+}
+
+// FactSubtypeStateDrift marks a persisted state-drift snapshot: URL templates
+// whose GET 200 response body changed during the run, with a signature so the
+// same drift is not recorded twice.
+const FactSubtypeStateDrift = "state_drift"
+
+// driftSignature builds a deterministic signature and a short human summary
+// from the state_drift rows returned by the traffic stats seam. Pure.
+func driftSignature(raw any) (sig, summary string, ok bool) {
+	rows, isRows := raw.([]map[string]any)
+	if !isRows || len(rows) == 0 {
+		return "", "", false
+	}
+	parts := make([]string, 0, len(rows))
+	names := make([]string, 0, len(rows))
+	for _, r := range rows {
+		tpl, _ := r["template"].(string)
+		if tpl == "" {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s=%v", tpl, r["distinct_bodies"]))
+		names = append(names, fmt.Sprintf("%s (%v bodies)", tpl, r["distinct_bodies"]))
+	}
+	if len(parts) == 0 {
+		return "", "", false
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "|"), "State drift detected: " + strings.Join(names, ", "), true
+}
+
+// recordStateDrift persists a state_drift fact when the drift summary changed
+// since the last one, so the drift survives beyond the graph_overview call that
+// observed it (list_facts / node_detail show it; the planner can cite it).
+func (t *ToolSet) recordStateDrift(out map[string]any) {
+	if t == nil || t.ts == nil || t.ts.DB() == nil {
+		return
+	}
+	sig, summary, ok := driftSignature(out["state_drift"])
+	if !ok {
+		return
+	}
+	if facts, err := t.ts.ListByKind(db.KindFact, 400); err == nil {
+		for _, n := range facts {
+			var p struct {
+				Subtype   string `json:"subtype"`
+				Signature string `json:"signature"`
+			}
+			if json.Unmarshal(n.Payload, &p) == nil && p.Subtype == FactSubtypeStateDrift && p.Signature == sig {
+				return // same drift already recorded
+			}
+		}
+	}
+	_, _ = t.ts.AddNode(db.KindFact, map[string]any{
+		"subtype":     FactSubtypeStateDrift,
+		"signature":   sig,
+		"state_drift": out["state_drift"],
+		"summary":     summary,
+		"confidence":  "observed",
+	}, 7, "confirmed", t.worker, nil)
 }

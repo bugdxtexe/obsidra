@@ -165,11 +165,12 @@ func reviewCompletion(ctx context.Context, prov llm.Provider, prompt string, inp
 func streamCollectText(ctx context.Context, prov llm.Provider, system, user string) (string, error) {
 	temp := 0.0
 	req := llm.CompletionRequest{
-		System:      []string{system},
-		Messages:    []llm.Message{llm.UserText(user)},
-		MaxTokens:   1024,
-		Temperature: &temp,
-		Thinking:    "disabled",
+		System:          []string{system},
+		Messages:        []llm.Message{llm.UserText(user)},
+		MaxTokens:       1024,
+		Temperature:     &temp,
+		Thinking:        "disabled",
+		ReasoningEffort: "low",
 	}
 	var sb strings.Builder
 	for ev, err := range prov.Stream(ctx, req) {

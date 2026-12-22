@@ -803,10 +803,11 @@ func (c *Compactor) tryCompress(ctx context.Context, input string) (string, erro
 	var lastUsage llm.Usage
 	for i, budget := range budgets {
 		req := llm.CompletionRequest{
-			System:    []string{compressionSystemPrompt},
-			Messages:  []llm.Message{llm.UserText(input)},
-			MaxTokens: budget,
-			Thinking:  "disabled",
+			System:          []string{compressionSystemPrompt},
+			Messages:        []llm.Message{llm.UserText(input)},
+			MaxTokens:       budget,
+			Thinking:        "disabled",
+			ReasoningEffort: "low",
 		}
 		msg, stop, usage, err := c.prov.Complete(ctx, req)
 		if err != nil {

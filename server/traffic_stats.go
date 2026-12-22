@@ -90,9 +90,15 @@ func trafficTaskStats(pg *db.DB, tr *traffic.Traffic, taskID int64) (map[string]
 			}
 		}
 	}
+	if len(hosts) == 0 {
+		// No scope hosts recorded for this task: counting every exchange since
+		// task start would mix in other tasks' traffic. Omit the block rather
+		// than report numbers that look task-scoped but are not.
+		return nil, nil
+	}
 	where := "ts >= ?"
 	args := []any{start.Unix()}
-	if len(hosts) > 0 {
+	{
 		ph := make([]string, len(hosts))
 		for i, h := range hosts {
 			ph[i] = "?"
@@ -128,7 +134,7 @@ func trafficTaskStats(pg *db.DB, tr *traffic.Traffic, taskID int64) (map[string]
 	dq := `SELECT e.url_template, b.resp_body FROM exchanges e JOIN exchange_bodies b ON b.id = e.id
 	WHERE e.ts >= ?`
 	dargs := []any{start.Unix()}
-	if len(hosts) > 0 {
+	{
 		ph := make([]string, len(hosts))
 		for i, h := range hosts {
 			ph[i] = "?"
