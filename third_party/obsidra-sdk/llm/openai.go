@@ -299,7 +299,13 @@ func (p *openaiProvider) buildBody(req CompletionRequest, stream bool) ([]byte, 
 	if thinkingType != "" {
 		body.Thinking = &oaThinking{Type: thinkingType}
 	}
-	body.ReasoningEffort = p.cfg.ReasoningEffort // omitempty drops it when unset
+	// A per-request ReasoningEffort override wins over the profile's configured
+	// effort (omitempty drops the field when neither is set).
+	if override := strings.TrimSpace(req.ReasoningEffort); override != "" {
+		body.ReasoningEffort = override
+	} else {
+		body.ReasoningEffort = p.cfg.ReasoningEffort
+	}
 	for _, t := range req.Tools {
 		var ot oaTool
 		ot.Type = "function"

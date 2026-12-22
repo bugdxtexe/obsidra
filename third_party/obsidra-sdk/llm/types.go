@@ -204,4 +204,12 @@ type CompletionRequest struct {
 	// tokens on reasoning and never replays thinking blocks (which Anthropic
 	// rejects when thinking is off).
 	Thinking string
+	// ReasoningEffort overrides Config.ReasoningEffort for THIS request only
+	// (e.g. "low" for utility calls on a profile configured with "max").
+	// "" inherits Config.ReasoningEffort. Unlike Thinking "disabled" - which on
+	// the OpenAI Responses wire only OMITS the reasoning field, after which
+	// Fireworks defaults to effort "high" and a reasoning model can spend the
+	// whole output budget thinking without emitting text (llm_records 75506) -
+	// an explicit override is sent as reasoning.effort / reasoning_effort.
+	ReasoningEffort string
 }

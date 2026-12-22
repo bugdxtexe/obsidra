@@ -867,6 +867,12 @@ func TestColdReaderDisablesReasoningForReasoningModels(t *testing.T) {
 	if prov.reqs[0].Thinking != "disabled" {
 		t.Fatalf("cold reader must disable reasoning (Thinking=disabled), got %q", prov.reqs[0].Thinking)
 	}
+	// Thinking "disabled" alone only omits the reasoning field on the Responses
+	// wire, where Fireworks then defaults to effort "high"; the explicit low
+	// effort is what actually caps the reasoning budget.
+	if prov.reqs[0].ReasoningEffort != "low" {
+		t.Fatalf("cold reader must ask for low reasoning effort, got %q", prov.reqs[0].ReasoningEffort)
+	}
 	if len(prov.reqs[0].Tools) != 0 {
 		t.Fatalf("cold reader must pass zero tools")
 	}

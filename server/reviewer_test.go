@@ -722,3 +722,39 @@ func TestReviewerManualRunBlocksQueuedAutoDoubleSpend(t *testing.T) {
 	}
 	_ = factID
 }
+
+// The reviewer is a classification call on a reasoning model. On Fireworks'
+// Responses API, Thinking "disabled" only omits the reasoning field and the
+// API then defaults to effort "high": task 106's reviewer calls burned all
+// 5000 and 3000 output tokens on reasoning with empty text (llm_records
+// 75506/75517). Each attempt must therefore ask for effort "low" explicitly,
+// and the retry must RAISE the output budget instead of lowering it.
+func TestReviewerAttemptsEscalateBudgetAndAskLowReasoningEffort(t *testing.T) {
+	attempts := reviewerAttempts()
+	if len(attempts) != 2 {
+		t.Fatalf("reviewer attempts = %d, want 2", len(attempts))
+	}
+	if attempts[0].maxTokens < 8000 {
+		t.Fatalf("first reviewer attempt maxTokens = %d, want >= 8000 (5000 was burnt on reasoning)", attempts[0].maxTokens)
+	}
+	if attempts[1].maxTokens <= attempts[0].maxTokens {
+		t.Fatalf("reviewer retry must raise the output budget: first=%d retry=%d", attempts[0].maxTokens, attempts[1].maxTokens)
+	}
+	req := reviewerCompletionRequest(reviewerSystemPrompt, "packet", attempts[0])
+	if req.ReasoningEffort != "low" {
+		t.Fatalf("reviewer request ReasoningEffort = %q, want low", req.ReasoningEffort)
+	}
+	if req.Thinking != "disabled" {
+		t.Fatalf("reviewer request Thinking = %q, want disabled", req.Thinking)
+	}
+	if req.MaxTokens != attempts[0].maxTokens || len(req.Messages) != 1 || len(req.Tools) != 0 {
+		t.Fatalf("reviewer request shape wrong: %+v", req)
+	}
+	req2 := reviewerCompletionRequest(reviewerSystemPrompt, "packet", attempts[1])
+	if !strings.Contains(req2.System[0], "previous reply was not valid complete JSON") {
+		t.Fatalf("retry system prompt missing compact-JSON suffix: %q", req2.System[0])
+	}
+	if req2.MaxTokens <= req.MaxTokens || req2.ReasoningEffort != "low" {
+		t.Fatalf("retry request = maxTokens %d effort %q, want larger budget and low effort", req2.MaxTokens, req2.ReasoningEffort)
+	}
+}

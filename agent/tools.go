@@ -92,6 +92,10 @@ type ToolSet struct {
 	// SetTrafficURLResolver; agent code never reads the traffic store
 	// directly.
 	trafficURLResolver func(id string) (string, bool)
+	// trafficStatsFn, when wired by the server lane, returns the run's HTTP
+	// traffic totals (status classes, 404 share) and state_drift rows from the
+	// traffic store for one task. Nil = the http_traffic block is omitted.
+	trafficStatsFn func(taskID int64) (map[string]any, error)
 	// visionAnalyze, when set, lets the model read a screenshot: it returns a text summary
 	// from a separate vision profile, so image bytes never enter the main model history.
 	visionAnalyze func(ctx context.Context, imagePath, question string) (string, error)
@@ -827,6 +831,18 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			asOut["reopen_candidates"] = rc
 		}
 		out["assumption_ledger"] = asOut
+	}
+	// intent_stats: activity-derived effort per intent (tool calls, Bash vs
+	// workbench HTTP, errors, tokens) so the planner can see enumeration-heavy
+	// intents instead of guessing where the round went.
+	if stats := t.intentActivityStats(); stats != nil {
+		out["intent_stats"] = stats
+	}
+	// http_traffic: run-level status counts (404 share, auth denials) and
+	// state_drift (GET 200 response bodies that changed during the run) from the
+	// traffic store, when the server lane wired the seam.
+	if tr := t.trafficStats(); tr != nil {
+		out["http_traffic"] = tr
 	}
 	// target_state: which generation of the target's state this run is attacking. A lab
 	// instance (or a staging deploy) can reset under the run; everything learned about

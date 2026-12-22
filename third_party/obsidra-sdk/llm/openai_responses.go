@@ -72,9 +72,16 @@ func (p *openaiResponsesProvider) buildBody(req CompletionRequest, stream bool) 
 		Store:           false, // stateless: full history sent each call
 	}
 	// reasoning.effort is the Responses equivalent of reasoning_effort. A
-	// per-request "disabled" (compaction's summary call) suppresses it; otherwise
-	// send it only when configured.
-	if req.Thinking != "disabled" && p.cfg.ReasoningEffort != "" {
+	// per-request ReasoningEffort override is sent even when Thinking is
+	// "disabled": omitting the field makes Fireworks default to effort "high"
+	// (raw response of llm_records 75506: reasoning.effort=high, 5000/5000
+	// output tokens reasoning, empty text), so "disabled" alone does not stop a
+	// reasoning model from burning its budget. Otherwise a per-request
+	// "disabled" (compaction's summary call) suppresses it; otherwise send it
+	// only when configured.
+	if override := strings.TrimSpace(req.ReasoningEffort); override != "" {
+		body.Reasoning = &orReasoning{Effort: override}
+	} else if req.Thinking != "disabled" && p.cfg.ReasoningEffort != "" {
 		body.Reasoning = &orReasoning{Effort: p.cfg.ReasoningEffort}
 	}
 	for _, t := range req.Tools {

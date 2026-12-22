@@ -23,6 +23,7 @@ func wireToolsWithAccounts(m *Manager) {
 	if m == nil {
 		agent.AuthorizeAccountAction = nil
 		wireTrafficURLResolver(nil)
+		wireTrafficStats(nil)
 		return
 	}
 	// AG-4: traffic-id → URL resolver for ToolSet proof-role fingerprint
@@ -30,6 +31,7 @@ func wireToolsWithAccounts(m *Manager) {
 	// every task-bound ToolSet the wireTools closure builds.
 	trafficURLResolver := trafficURLResolverFor(m.Traffic())
 	wireTrafficURLResolver(trafficURLResolver)
+	wireTrafficStats(trafficStatsFor(m.pg, m.Traffic()))
 	domainReg := buildDomainReg(m.Assets(), trafficURLResolver)
 	wireTools(m.pg, domainReg)
 	configureSurfaceFetch(m)

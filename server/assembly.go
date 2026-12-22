@@ -37,6 +37,16 @@ func wireTrafficURLResolver(fn func(id string) (string, bool)) {
 	agent.SetDefaultTrafficURLResolver(fn)
 }
 
+// assembledTrafficStats returns the run's HTTP traffic totals and state_drift
+// rows for one task from the traffic store (trafficTaskStats). Installed at
+// startup next to the URL resolver; nil → graph_overview omits http_traffic.
+var assembledTrafficStats func(taskID int64) (map[string]any, error)
+
+func wireTrafficStats(fn func(taskID int64) (map[string]any, error)) {
+	assembledTrafficStats = fn
+	agent.SetDefaultTrafficStats(fn)
+}
+
 // trafficURLResolverFor adapts the traffic store to the agent seam:
 // exchange id → recorded URL via ReadEvidence (the store's by-id reader).
 // Nil store (capture disabled) resolves nothing.
@@ -389,6 +399,7 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool) {
 						taskTS.SetTaskID(runInfo.TaskID)
 						taskTS.SetOwnerNode(runInfo.IntentID)
 						taskTS.SetTrafficURLResolver(assembledTrafficURLResolver) // AG-4: proof-role URL keying
+						taskTS.SetTrafficStats(assembledTrafficStats)             // http_traffic block (status counts + state_drift)
 						if assembledVisionAnalyzer != nil {
 							taskTS.SetVisionAnalyzer(assembledVisionAnalyzer)
 						}

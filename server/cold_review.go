@@ -583,6 +583,7 @@ func callColdReader(ctx context.Context, prov llm.Provider, systemPrompt, userPr
 	type attempt struct {
 		maxTokens int
 		thinking  string
+		effort    string
 		suffix    string
 		timeout   time.Duration
 	}
@@ -592,8 +593,8 @@ func callColdReader(ctx context.Context, prov llm.Provider, systemPrompt, userPr
 	// does not stop this model from reasoning. 3600 then 8192 gives the
 	// reasoning room to finish before the JSON is emitted.
 	attempts := []attempt{
-		{maxTokens: 3600, thinking: "disabled", timeout: 60 * time.Second},
-		{maxTokens: 8192, thinking: "disabled", timeout: 150 * time.Second,
+		{maxTokens: 3600, thinking: "disabled", effort: "low", timeout: 60 * time.Second},
+		{maxTokens: 8192, thinking: "disabled", effort: "low", timeout: 150 * time.Second,
 			suffix: "\n\nYour previous reply was not valid JSON (it was empty or truncated). Return ONLY one compact, complete JSON object on a single line: no markdown fences, no prose, no reasoning outside the JSON."},
 	}
 	var lastErr error
@@ -601,10 +602,11 @@ func callColdReader(ctx context.Context, prov llm.Provider, systemPrompt, userPr
 		callCtx, cancel := context.WithTimeout(ctx, a.timeout)
 		// Zero Tools: cold readers structurally cannot mutate reports or state.
 		msg, stop, _, err := prov.Complete(callCtx, llm.CompletionRequest{
-			System:    []string{systemPrompt + a.suffix},
-			Messages:  []llm.Message{llm.UserText(userPrompt)},
-			MaxTokens: a.maxTokens,
-			Thinking:  a.thinking,
+			System:          []string{systemPrompt + a.suffix},
+			Messages:        []llm.Message{llm.UserText(userPrompt)},
+			MaxTokens:       a.maxTokens,
+			Thinking:        a.thinking,
+			ReasoningEffort: a.effort,
 		})
 		cancel()
 		if err != nil {
