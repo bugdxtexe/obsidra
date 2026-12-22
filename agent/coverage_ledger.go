@@ -166,3 +166,85 @@ func itoa(n int) string {
 	}
 	return string(buf[i:])
 }
+
+// coverageMatrixForTask builds the canonical class matrix from this task's
+// coverage ledger. Nil when the coverage feature is off or the store is absent.
+func (t *ToolSet) coverageMatrixForTask() *db.CoverageMatrix {
+	if t == nil || t.coverageDisabled || t.as == nil || t.taskID <= 0 {
+		return nil
+	}
+	l, err := t.as.CoverageLedger(t.taskID)
+	if err != nil || l == nil {
+		return nil
+	}
+	return db.BuildCoverageMatrix(l.Entries)
+}
+
+// coverageMatrixTool reads the canonical risk-class coverage matrix.
+func (t *ToolSet) coverageMatrixTool() actool.CoreTool {
+	return t.readExpTool("coverage_matrix",
+		"Read the canonical risk-class coverage matrix for this task: every class the sweep must account for (endpoint-scoped classes and target-scoped rows), its status (pending | follow_up | covered) and outcome counts, plus pending / follow_up class lists and any recorded risk_area outside the canonical list. "+
+			"Work the pending classes across eligible surfaces first and record each verdict with record_coverage (no_issue_found needs evidence; ruled_out / not_applicable need a reason; a dead verdict with controlled evidence counts as coverage). "+
+			"For a class that cannot apply to this target, record not_applicable on the target surface with the reason. Coverage first: finish the matrix before the chain/escalation pass.",
+		obj(map[string]any{}),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.coverageDisabled {
+				return actool.Errorf("the coverage feature is off for this task"), nil
+			}
+			m := t.coverageMatrixForTask()
+			if m == nil {
+				return actool.Errorf("no coverage ledger is available for this task"), nil
+			}
+			out := map[string]any{
+				"classes_total":       len(m.Classes),
+				"covered":             len(m.Covered),
+				"pending":             m.Pending,
+				"follow_up":           m.FollowUp,
+				"unmapped_risk_areas": m.Unmapped,
+				"classes":             m.Classes,
+			}
+			raw, _ := json.Marshal(out)
+			return actool.Text(string(raw)), nil
+		})
+}
+
+// coverageAuditTool is the closeout read: the matrix plus ledger gaps and the
+// run's completeness state, so the planner can write down what was not reached.
+func (t *ToolSet) coverageAuditTool() actool.CoreTool {
+	return t.readExpTool("coverage_audit",
+		"Closeout audit of the sweep: the canonical class matrix (pending / follow_up / covered), ledger gaps (needs_follow_up, missing evidence, missing reason, unexamined goal classes), findings by class and the run's completeness state. "+
+			"Call it before wrapping up: record what was not reached as needs_follow_up entries and write the audit as a fact so the next run does not re-test covered ground or mistake unexamined classes for clean ones.",
+		obj(map[string]any{}),
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.coverageDisabled {
+				return actool.Errorf("the coverage feature is off for this task"), nil
+			}
+			if t.as == nil || t.taskID <= 0 {
+				return actool.Errorf("no coverage ledger is available for this task"), nil
+			}
+			l, err := t.as.CoverageLedger(t.taskID)
+			if err != nil || l == nil {
+				return actool.Errorf("reading the coverage ledger: " + err.Error()), nil
+			}
+			m := db.BuildCoverageMatrix(l.Entries)
+			gaps := make([]string, 0, len(l.Gaps))
+			for _, g := range l.Gaps {
+				gaps = append(gaps, g.String())
+			}
+			out := map[string]any{
+				"classes_total":           len(m.Classes),
+				"covered":                 len(m.Covered),
+				"pending":                 m.Pending,
+				"follow_up":               m.FollowUp,
+				"unmapped_risk_areas":     m.Unmapped,
+				"ledger_gaps":             gaps,
+				"unexamined_goal_classes": l.Unexamined,
+				"findings_by_class":       l.FindingsByClass,
+				"completeness":            l.Completeness,
+				"entries":                 len(l.Entries),
+				"note":                    "Closeout: pending classes were not tested and are not clean. Record what was not reached as needs_follow_up, then write this audit as a fact before wrapping up.",
+			}
+			raw, _ := json.Marshal(out)
+			return actool.Text(string(raw)), nil
+		})
+}

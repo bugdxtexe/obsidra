@@ -641,6 +641,17 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	if block := t.coverageLedgerBlock(); block != "" {
 		out["coverage_ledger"] = block
 	}
+	// Canonical class matrix: which risk classes are still pending / follow_up
+	// across the task's coverage ledger (full matrix via coverage_matrix).
+	if m := t.coverageMatrixForTask(); m != nil {
+		out["coverage_matrix"] = map[string]any{
+			"classes_total":       len(m.Classes),
+			"covered":             len(m.Covered),
+			"pending":             m.Pending,
+			"follow_up":           m.FollowUp,
+			"unmapped_risk_areas": m.Unmapped,
+		}
+	}
 	// hints: strategic hints the human/main agent attached to the graph through add_hint; folded in so the
 	// planner reads them every round when generating intents (otherwise they are written but never read).
 	hints, _ := t.ts.ListByKind(db.KindHint, 50)
@@ -3912,6 +3923,8 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// bug-bounty coverage worklist + untested authorization-matrix backlog (deterministic reads):
 		// the planner dispatches uncovered cells instead of relying on recall.
 		t.coverageWorklist(), t.authzSweepPlan(),
+		// canonical class matrix + closeout audit: pending classes, follow-ups, gaps.
+		t.coverageMatrixTool(), t.coverageAuditTool(),
 		// threat-model + assumption ledgers: the target model (actors, assets, boundaries,
 		// flows, trigger conditions) and explicit beliefs that stay needs_source
 		// instead of being killed on a failed guess.
