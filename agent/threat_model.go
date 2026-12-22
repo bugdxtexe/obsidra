@@ -18,14 +18,14 @@ import (
 //
 // Why these exist (Gablewrick r4 postmortem): the planner kept a flat gap list
 // whose only terminal states were confirmed/killed. A direction that depended on
-// a value nobody could guess yet (an estate peer enrolment record, a release
-// credential) was "killed" after a failed guess sweep and never revisited, and
+// a value nobody could guess yet (an enrolment record, a token, a credential)
+// was "killed" after a failed guess sweep and never revisited, and
 // no artifact recorded the model of the target that would have said where the
 // value could come from. Threat-model rows say what the target is made of;
 // assumption rows say what we believe and how it could be falsified or reopened.
 const (
 	// FactSubtypeThreatModel marks a row of the target model: an actor, asset,
-	// trust boundary, flow or proof-trigger condition.
+	// trust boundary, flow or trigger condition.
 	FactSubtypeThreatModel = "threat_model"
 	// FactSubtypeAssumption marks an explicit belief about the target with its
 	// provenance, falsifier and reopen triggers.
@@ -43,7 +43,7 @@ func normalizeThreatModelSection(raw string) string {
 		return "boundary"
 	case "flow", "flows":
 		return "flow"
-	case "trigger", "triggers", "proof_trigger", "proof-trigger", "trigger_condition":
+	case "trigger", "triggers", "trigger_condition", "trigger-condition":
 		return "trigger"
 	}
 	return ""
@@ -104,7 +104,7 @@ func (e ThreatModelEntry) Validate() error {
 		return fmt.Errorf("section is required: actor | asset | boundary | flow | trigger")
 	}
 	if e.Key == "" {
-		return fmt.Errorf("key is required: a short stable key for this model row (e.g. \"estate_edge\", \"flow:supersedes\", \"trigger:supersede_other_owner\")")
+		return fmt.Errorf("key is required: a short stable key for this model row (e.g. \"auth:session\", \"flow:password_reset\", \"trigger:cross_tenant_read\")")
 	}
 	if e.Statement == "" {
 		return fmt.Errorf("statement is required: what the model claims about the target")
@@ -129,7 +129,7 @@ func (e ThreatModelEntry) Compact() string {
 // AssumptionEntry is one row of the assumption ledger: an explicit belief about
 // the target that is not a vulnerability hypothesis.
 type AssumptionEntry struct {
-	Claim      string `json:"claim"`      // stable key, e.g. "estate_peer_record_source"
+	Claim      string `json:"claim"`      // stable key, e.g. "reset_token_source"
 	Status     string `json:"status"`     // assumed | verified | refuted | needs_source
 	Provenance string `json:"provenance"` // where the value could come from: producer | leak | transport | timing | unknown
 	Falsifier  string `json:"falsifier"`  // observable result that would refute the claim
@@ -156,7 +156,7 @@ func (e AssumptionEntry) normalized() AssumptionEntry {
 // refuted claims carry the evidence that settled them.
 func (e AssumptionEntry) Validate() error {
 	if e.Claim == "" {
-		return fmt.Errorf("claim is required: a short stable key for the belief (e.g. \"estate_peer_record_source\")")
+		return fmt.Errorf("claim is required: a short stable key for the belief (e.g. \"reset_token_source\")")
 	}
 	switch e.Status {
 	case "assumed":
@@ -483,7 +483,7 @@ func (t *ToolSet) threatModelLedger() actool.CoreTool {
 				"total":      total,
 				"counts":     t.threatModelCounts(),
 				"model_gaps": t.modelGaps(),
-				"note":       "Target model rows: actors, assets, trust boundaries, flows and proof-trigger conditions. Every add_intent should cite the key it tests in model_ref; update rows with record_threat_model; model_gaps are rows no intent has exercised yet.",
+				"note":       "Target model rows: actors, assets, trust boundaries, flows and trigger conditions. Every add_intent should cite the key it tests in model_ref; update rows with record_threat_model; model_gaps are rows no intent has exercised yet.",
 			})
 		})
 }
@@ -491,10 +491,10 @@ func (t *ToolSet) threatModelLedger() actool.CoreTool {
 // recordThreatModel upserts one row of the target model.
 func (t *ToolSet) recordThreatModel() actool.CoreTool {
 	return t.writeExpTool("record_threat_model",
-		"Upsert one row of the task's threat model: section (actor|asset|boundary|flow|trigger), key, statement (what the model claims about the target), evidence (facts/exchange ids), status (assumed|verified), optional refs and reopen_on. Record the model before/while dispatching: who the actors are, what assets and trust boundaries exist, which flows connect them, and - for every confirmed bug - a trigger row saying what state was touched, whether the response carried a proof token, and what condition would make it fire. Reuse the same key to update a row.",
+		"Upsert one row of the task's threat model: section (actor|asset|boundary|flow|trigger), key, statement (what the model claims about the target), evidence (facts/exchange ids), status (assumed|verified), optional refs and reopen_on. Record the model before/while dispatching: who the actors are, what assets and trust boundaries exist, which flows connect them, and - for every confirmed bug - a trigger row saying what state was touched, what observable confirmed the effect (a changed object, a new record, a response field), and what condition produces it. Reuse the same key to update a row.",
 		obj(map[string]any{
 			"section":   map[string]any{"type": "string", "enum": []string{"actor", "asset", "boundary", "flow", "trigger"}, "description": "which part of the model this row is"},
-			"key":       str("stable key for the row, e.g. \"estate_edge\", \"flow:supersedes\", \"trigger:supersede_other_owner\"; add_intent model_ref cites it"),
+			"key":       str("stable key for the row, e.g. \"auth:session\", \"flow:password_reset\", \"trigger:cross_tenant_read\"; add_intent model_ref cites it"),
 			"statement": str("what the model claims about the target (one or two sentences)"),
 			"evidence":  str("facts, exchange ids or response quotes backing the row (required when status=verified)"),
 			"status":    map[string]any{"type": "string", "enum": []string{"assumed", "verified"}, "description": "row confidence (default assumed)"},
@@ -606,12 +606,12 @@ func (t *ToolSet) recordAssumption() actool.CoreTool {
 	return t.writeExpTool("record_assumption",
 		"Upsert one row of the task's assumption ledger: claim (stable key), status assumed|verified|refuted|needs_source, provenance (where the missing value could come from: producer | leak | transport | timing | unknown), falsifier (the observable result that would refute the claim), evidence, reopen_on (comma-separated artifacts/keywords that reopen it). Use needs_source - not killed - when a direction is blocked on a value nobody can derive yet; use refuted only when the mechanism itself is disproven.",
 		obj(map[string]any{
-			"claim":      str("stable key for the belief, e.g. \"estate_peer_record_source\""),
+			"claim":      str("stable key for the belief, e.g. \"reset_token_source\""),
 			"status":     map[string]any{"type": "string", "enum": []string{"assumed", "verified", "refuted", "needs_source"}, "description": "belief state (default assumed)"},
 			"provenance": str("for needs_source: the source class you are waiting for (producer | leak | transport | timing | unknown)"),
 			"falsifier":  str("the observable result that would refute the claim (required for assumed)"),
 			"evidence":   str("facts/exchange ids that settled it (required for verified/refuted)"),
-			"reopen_on":  str("optional: comma-separated artifacts/keywords that should reopen this claim when they appear (e.g. \"handshake,enrolment\")"),
+			"reopen_on":  str("optional: comma-separated artifacts/keywords that should reopen this claim when they appear (e.g. \"reset,invite\")"),
 		}, "claim"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var e AssumptionEntry

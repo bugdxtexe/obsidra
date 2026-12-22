@@ -801,7 +801,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 	}
 	// threat_model + assumption ledger: the planner's model of the target (actors,
-	// assets, trust boundaries, flows, proof-trigger conditions) and its explicit
+	// assets, trust boundaries, flows, trigger conditions) and its explicit
 	// beliefs. Carried every round so a value-gated direction stays open as
 	// needs_source instead of being killed on a failed guess. Counts are always
 	// present so the planner knows the ledgers exist even while empty.
@@ -2238,7 +2238,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"input_id":                   intp("optional canonical_inputs.id this intent exercises; same guard/backlog linkage as route_id."),
 			"new_evidence":               str("optional: new fact/finding summary that invalidates a closed hypothesis' close_reason"),
 			"reopen_reason":              str("optional: why the closed hypothesis' close_reason no longer holds"),
-			"model_ref":                  str("optional but expected: the threat-model row key (threat_model / record_threat_model) this direction tests, e.g. \"flow:supersedes\" or \"trigger:estate_peer_gate\". model_gaps in graph_overview lists rows no intent has cited yet."),
+			"model_ref":                  str("optional but expected: the threat-model row key (threat_model / record_threat_model) this direction tests, e.g. \"flow:password_reset\" or \"trigger:cross_tenant_read\". model_gaps in graph_overview lists rows no intent has cited yet."),
 			"kind":                       map[string]any{"type": "string", "enum": []string{"recon", "matrix", "exploit", "followup"}, "description": "optional: what kind of work this direction is. Enumeration (recon/matrix) should stay a small share of the round; exploit/followup directions test a modelled flow or trigger."},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
@@ -3913,7 +3913,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// the planner dispatches uncovered cells instead of relying on recall.
 		t.coverageWorklist(), t.authzSweepPlan(),
 		// threat-model + assumption ledgers: the target model (actors, assets, boundaries,
-		// flows, proof-trigger conditions) and explicit beliefs that stay needs_source
+		// flows, trigger conditions) and explicit beliefs that stay needs_source
 		// instead of being killed on a failed guess.
 		t.threatModelLedger(), t.recordThreatModel(), t.assumptionLedger(), t.recordAssumption(),
 		// capability ledger (#613): the chain state a goal-proof can rest on.
