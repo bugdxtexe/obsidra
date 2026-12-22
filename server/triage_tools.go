@@ -15,15 +15,23 @@ import (
 	"obsidra/db"
 )
 
-// flagTokenRe matches a lab proof token (BBCTF{32 hex}). Candidate findings
-// from other tasks can carry the token their report captured; the candidate
-// list is for duplicate comparison, not for harvesting another task's proof,
-// and workers grep their task directory (spill files) - so scrub it at source.
-var flagTokenRe = regexp.MustCompile(`BBCTF\{[0-9a-fA-F]{32}\}`)
+// Candidate findings from other tasks are for duplicate comparison only; their
+// evidence can carry captured secrets that must not be echoed into this task's
+// context (workers grep their task directory, so spill files would otherwise
+// leak them). Redact the generic secret shapes at source - bearer tokens,
+// key=value credentials, and proof-token-shaped strings (word{32 hex}).
+var (
+	proofTokenRe  = regexp.MustCompile(`\b([A-Za-z][A-Za-z0-9_]{1,15})\{[0-9a-fA-F]{32}\}`)
+	bearerTokenRe = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}`)
+	secretKVRe    = regexp.MustCompile(`(?i)\b((?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*)["']?[^\s"',}]{6,}`)
+)
 
-// scrubFlagTokens replaces proof-token-shaped strings with a redaction marker.
-func scrubFlagTokens(s string) string {
-	return flagTokenRe.ReplaceAllString(s, "BBCTF{[redacted]}")
+// scrubCandidateSecrets redacts secret-shaped values from candidate text.
+func scrubCandidateSecrets(s string) string {
+	s = proofTokenRe.ReplaceAllString(s, "${1}{[redacted]}")
+	s = bearerTokenRe.ReplaceAllString(s, "Bearer [redacted]")
+	s = secretKVRe.ReplaceAllString(s, "${1}[redacted]")
+	return s
 }
 
 // toolFindFindingCandidates exposes the global candidate set to the triager.
@@ -65,7 +73,7 @@ func (s *Server) toolFindFindingCandidates() actool.CoreTool {
 				out = append(out, map[string]any{
 					"finding_id": c.ID, "node_id": c.NodeID, "task_id": c.TaskID,
 					"vulnclass": c.VulnClass, "severity": c.Severity, "status": c.Status,
-					"name": scrubFlagTokens(c.Name), "summary": scrubFlagTokens(c.Summary), "evidence": scrubFlagTokens(evidence),
+					"name": scrubCandidateSecrets(c.Name), "summary": scrubCandidateSecrets(c.Summary), "evidence": scrubCandidateSecrets(evidence),
 					"asset_ids": c.AssetIDs,
 				})
 			}
