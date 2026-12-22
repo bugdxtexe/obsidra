@@ -480,6 +480,10 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// deterministic bug-bounty backlog reads: uncovered class/input cells and the
 		// untested principal x route x method x object authorization cells.
 		t.coverageWorklist(), t.authzSweepPlan(),
+		// flag-gap ledger: workers see the open gaps in graph_overview and must be able
+		// to update the entry their intent proved or killed (record_flag_gap) instead of
+		// hunting for a planner-only tool through SearchExtraTools.
+		t.flagGapLedger(), t.recordFlagGap(),
 		t.knowledgeLookup(),
 		// ghidra_*: optional static binary analysis sidecar (OBSIDRA_GHIDRA_URL).
 		// Kept in this list for DB catalog seeding; the worker composition drops

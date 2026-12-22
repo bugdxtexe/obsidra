@@ -84,25 +84,31 @@ func TestFlagGapEntryNormalizesAndRoundTripsThroughFactNode(t *testing.T) {
 	}
 }
 
-func TestFlagGapLedgerToolsRegisteredForPlannerAndRefuseWithoutTask(t *testing.T) {
-	ts := NewToolSet(nil, "planner")
+func TestFlagGapLedgerToolsRegisteredForPlannerAndWorker(t *testing.T) {
+	// Workers see the flag-gap ledger in graph_overview, so they must be able to
+	// read it and update the entry their intent proved or killed (task 106: workers
+	// burned 9 SearchExtraTools calls looking for a planner-only record_flag_gap).
+	planner := NewToolSet(nil, "planner")
+	worker := NewToolSet(nil, "worker")
 	for _, name := range []string{"flag_gap_ledger", "record_flag_gap"} {
-		tool := findTool(ts.PlannerTools(), name)
-		if tool == nil {
-			t.Fatalf("PlannerTools() missing %q", name)
-		}
-		if !ts.RequiresExploration(name) {
-			t.Fatalf("RequiresExploration(%q) = false, want true", name)
-		}
-		res, err := tool.Call(context.Background(), json.RawMessage(`{}`), nil)
-		if err != nil {
-			t.Fatalf("%s transport error: %v", name, err)
-		}
-		if !res.IsError || !strings.Contains(res.Flatten(), "needs task context") {
-			t.Fatalf("%s should refuse without task context, got IsError=%v %q", name, res.IsError, res.Flatten())
-		}
-		if findTool(NewToolSet(nil, "worker").WorkerTools(), name) != nil {
-			t.Fatalf("%q must stay planner-only", name)
+		for _, ts := range []*ToolSet{planner, worker} {
+			tool := findTool(ts.PlannerTools(), name)
+			if ts != planner {
+				tool = findTool(ts.WorkerTools(), name)
+			}
+			if tool == nil {
+				t.Fatalf("agent %q missing %q", ts.worker, name)
+			}
+			if !ts.RequiresExploration(name) {
+				t.Fatalf("RequiresExploration(%q) = false, want true", name)
+			}
+			res, err := tool.Call(context.Background(), json.RawMessage(`{}`), nil)
+			if err != nil {
+				t.Fatalf("%s transport error: %v", name, err)
+			}
+			if !res.IsError || !strings.Contains(res.Flatten(), "needs task context") {
+				t.Fatalf("%s should refuse without task context, got IsError=%v %q", name, res.IsError, res.Flatten())
+			}
 		}
 	}
 }

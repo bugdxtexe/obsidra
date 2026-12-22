@@ -58,6 +58,9 @@ const bugBountyWorkerProofGuidance = `
 **Credential acquisition (when a gate wants a value you cannot enumerate)**
 - Stop blind guessing after a bounded candidate set (about 50 values across the family). Try producers (issuance/registration/renewal routes and state transitions), leaks (audit, exports, notifications, errors, logs), alternate principals, transport identities (mTLS / client certificates, TLS-derived values, SNI/Host routing, source-IP trust headers), and timing comparison side-channels. Record the negative and hand the lead to the Planner; a different guess is not a new direction.
 
+**Flag-gap ledger (shared with the Planner)**
+- flag_gap_ledger reads the task's open gaps (one per missing flag/bug); record_flag_gap upserts one entry by its gap key (hypothesis, evidence, next_test, kill_criterion, status open|testing|killed|confirmed). When your intent proves or kills a gap, update that entry (same gap key) instead of only recording a fact.
+
 **Authorization sweep (when the intent is about objects, roles or tenants)**
 ` + authzSweepProcedure + `
 authz_sweep_plan lists this task's untested planned authorization cells (principal x route x method x observed object); use them as the cell list when they exist, and record each executed cell's outcome so the matrix stops reading untested.`
