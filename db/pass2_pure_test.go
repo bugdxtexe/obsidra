@@ -228,8 +228,8 @@ func TestMCPEnvSealRoundTripPass2(t *testing.T) {
 // Schema v47 contract (PG-free): the integrity constraints and indexes this
 // pass adds are present in schema.sql, and schemaVersion is bumped.
 func TestSchemaV47Contract(t *testing.T) {
-	if schemaVersion != 74 {
-		t.Fatalf("schemaVersion = %d, want 74 (see db/migrate.go for the version history; current version adds hypotheses.terminal_cause needs_source)", schemaVersion)
+	if schemaVersion != 75 {
+		t.Fatalf("schemaVersion = %d, want 75 (see db/migrate.go for the version history; current version adds finding_cvss)", schemaVersion)
 	}
 	mustContain := []string{
 		"uq_audit_chain_prev_hash",

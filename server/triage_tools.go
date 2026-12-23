@@ -102,6 +102,11 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			"session_swap":          map[string]any{"type": "boolean", "description": "set true for login CSRF / attacker-account session swap without proven High+ victim impact"},
 			"escalation_hypothesis": strParam("accepted only: one concrete higher-impact chain hypothesis for the planner; required for critical findings to be escalation candidates"),
 			"risk_tier":             map[string]any{"type": "string", "enum": []string{"R0", "R1", "R2", "R3", "R4"}, "description": "optional advisory R0-R4 risk-tier classification applied with this verdict (audited; never changes scope/egress gates)"},
+			"suggested_next_test":   strParam("needs_evidence/quarantined: one concrete bounded next test the planner can dispatch — which surface/parameter to test and what observation would prove or disprove it"),
+			"cvss_vector":           strParam("accepted only: CVSS v3.1 base vector, e.g. AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N"),
+			"cvss_score":            map[string]any{"type": "number", "description": "accepted only: CVSS v3.1 base score 0.0-10.0"},
+			"cvss_band":             map[string]any{"type": "string", "enum": []string{"critical", "high", "medium", "low"}, "description": "accepted only: qualitative band for cvss_score (9.0-10 critical, 7.0-8.9 high, 4.0-6.9 medium, 0.1-3.9 low)"},
+			"cvss_reasoning":        strParam("accepted only: why these CVSS metrics, and the delta vs the severity the reporter claimed"),
 		}, "finding_id", "status", "reason"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -119,6 +124,11 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 				SessionSwap          bool                    `json:"session_swap"`
 				EscalationHypothesis string                  `json:"escalation_hypothesis"`
 				RiskTier             string                  `json:"risk_tier"`
+				SuggestedNextTest    string                  `json:"suggested_next_test"`
+				CVSSVector           string                  `json:"cvss_vector"`
+				CVSSScore            *float64                `json:"cvss_score"`
+				CVSSBand             string                  `json:"cvss_band"`
+				CVSSReasoning        string                  `json:"cvss_reasoning"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("invalid input"), nil
@@ -134,6 +144,33 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			riskTier := strings.ToUpper(strings.TrimSpace(a.RiskTier))
 			if riskTier != "" && !db.ValidRiskTier(riskTier) {
 				return actool.Errorf("risk_tier must be R0, R1, R2, R3 or R4"), nil
+			}
+			// Structured CVSS v3.1 output: accepted requires it; any other verdict
+			// may carry it too, but when provided all four fields must be present and
+			// consistent (band derived from score, vector shaped like CVSS v3.1).
+			cvssBand := strings.ToLower(strings.TrimSpace(a.CVSSBand))
+			cvssVector := strings.TrimSpace(a.CVSSVector)
+			cvssReasoning := strings.TrimSpace(a.CVSSReasoning)
+			cvssProvided := cvssVector != "" || a.CVSSScore != nil || cvssBand != "" || cvssReasoning != ""
+			if a.Status == "accepted" && !cvssProvided {
+				return actool.Errorf("accepted requires structured CVSS v3.1: pass cvss_vector, cvss_score, cvss_band and cvss_reasoning"), nil
+			}
+			if cvssProvided {
+				if cvssVector == "" || a.CVSSScore == nil || cvssBand == "" || cvssReasoning == "" {
+					return actool.Errorf("structured CVSS requires all of cvss_vector, cvss_score, cvss_band and cvss_reasoning"), nil
+				}
+				if !db.ValidCVSSBand(cvssBand) {
+					return actool.Errorf("cvss_band must be critical, high, medium or low"), nil
+				}
+				if *a.CVSSScore < 0 || *a.CVSSScore > 10 {
+					return actool.Errorf("cvss_score must be between 0.0 and 10.0"), nil
+				}
+				if want := db.CVSSBandForScore(*a.CVSSScore); want != "" && want != cvssBand {
+					return actool.Errorf(fmt.Sprintf("cvss_band %q does not match cvss_score %.1f (expected %q)", cvssBand, *a.CVSSScore, want)), nil
+				}
+				if !strings.Contains(cvssVector, "AV:") {
+					return actool.Errorf("cvss_vector must be a CVSS v3.1 base vector (e.g. AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N)"), nil
+				}
 			}
 			var status string
 			var readinessWarnings []string
@@ -274,8 +311,21 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			if triageErr != nil {
 				return actool.Errorf(triageErr.Error()), nil
 			}
+			if cvssProvided {
+				reported := strings.ToLower(strings.TrimSpace(f.Severity))
+				if err := s.m.pg.UpsertFindingCVSS(&db.FindingCVSS{
+					FindingID: f.ID, Vector: cvssVector, Score: *a.CVSSScore, Band: cvssBand,
+					Reasoning: cvssReasoning, ReportedSeverity: reported,
+					Delta: db.CVSSSeverityDelta(reported, cvssBand), Actor: "triager",
+				}); err != nil {
+					return actool.Errorf("triage saved, but the structured CVSS record was not stored: " + err.Error()), nil
+				}
+			}
 			if a.Status == "needs_evidence" {
-				s.notifyTaskNeedsEvidence(ctx, f, reason, a.MissingEvidence)
+				s.notifyTaskNeedsEvidence(ctx, f, reason, a.MissingEvidence, a.SuggestedNextTest)
+			}
+			if a.Status == "quarantined" {
+				s.notifyTaskQuarantined(ctx, f, reason, a.MissingEvidence, a.SuggestedNextTest)
 			}
 			if a.Status == "accepted" {
 				s.notifyTaskFindingAccepted(ctx, f, a.EscalationHypothesis)
@@ -319,7 +369,11 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			if len(readinessWarnings) > 0 {
 				warnSuffix = " | readiness warnings: " + strings.Join(readinessWarnings, "; ")
 			}
-			return actool.Text(fmt.Sprintf("finding %d triage=%s (db status %s%s)%s", f.ID, a.Status, status, escalation, warnSuffix)), nil
+			cvssSuffix := ""
+			if cvssProvided {
+				cvssSuffix = fmt.Sprintf(" | cvss %s %.1f (reported %s, %s)", cvssBand, *a.CVSSScore, strings.ToLower(strings.TrimSpace(f.Severity)), db.CVSSSeverityDelta(f.Severity, cvssBand))
+			}
+			return actool.Text(fmt.Sprintf("finding %d triage=%s (db status %s%s)%s%s", f.ID, a.Status, status, escalation, warnSuffix, cvssSuffix)), nil
 		})
 }
 
@@ -394,16 +448,37 @@ func (s *Server) findingReadiness(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, res)
 }
 
-// buildNeedsEvidenceHint renders a concise, actionable planner/worker handoff
-// carrying the exact proof items the triager asked for, so needs_evidence
-// findings never silently stall out of the exploration loop.
+// buildNeedsEvidenceHint renders the needs_evidence handoff. Kept as a wrapper
+// around buildTriageFeedbackHint for callers that have no suggested next test.
 func buildNeedsEvidenceHint(f *db.DBFinding, reason string, missing []string) string {
+	return buildTriageFeedbackHint(f, db.FindingNeedsEvidence, reason, missing, "")
+}
+
+// clipTriageFeedbackText clips s to max runes with an ellipsis.
+func clipTriageFeedbackText(s string, max int) string {
+	r := []rune(strings.TrimSpace(s))
+	if len(r) <= max {
+		return string(r)
+	}
+	return strings.TrimSpace(string(r[:max])) + "..."
+}
+
+// buildTriageFeedbackHint renders the planner/worker handoff for a triage
+// verdict that did not accept the finding. needs_evidence carries the exact
+// proof items the triager asked for and the bounded next test it suggests;
+// quarantined states the claim is closed and only a materially new mechanism /
+// evidence source (the suggested test when given) justifies another dispatch.
+func buildTriageFeedbackHint(f *db.DBFinding, verdict, reason string, missing []string, suggestedNextTest string) string {
 	title := strings.TrimSpace(f.Name)
 	if title == "" {
 		title = strings.TrimSpace(f.VulnClass)
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Triager marked finding #%d [%s] (%s) as needs_evidence.", f.ID, f.VulnClass, title)
+	if verdict == db.FindingQuarantined {
+		fmt.Fprintf(&b, "Triager quarantined finding #%d [%s] (%s): the claim is closed as not reportable.", f.ID, f.VulnClass, title)
+	} else {
+		fmt.Fprintf(&b, "Triager marked finding #%d [%s] (%s) as needs_evidence.", f.ID, f.VulnClass, title)
+	}
 	if len(missing) > 0 {
 		b.WriteString(" Missing proof required to confirm: ")
 		for i, item := range missing {
@@ -417,12 +492,20 @@ func buildNeedsEvidenceHint(f *db.DBFinding, reason string, missing []string) st
 		}
 		b.WriteString(".")
 	} else if r := strings.TrimSpace(reason); r != "" {
-		if len(r) > 300 {
-			r = r[:300] + "..."
-		}
-		fmt.Fprintf(&b, " Reason: %s.", r)
+		fmt.Fprintf(&b, " Reason: %s.", clipTriageFeedbackText(r, 300))
 	}
-	fmt.Fprintf(&b, " Dispatch a focused CANDIDATE prerequisite-first worker (tier=\"candidate_prereq\") to resolve this exact prerequisite/control first before any report polishing, bind it with bind_finding_traffic(finding_id=%d), or record a clean disproof listing every source checked.", f.ID)
+	if s := strings.TrimSpace(suggestedNextTest); s != "" {
+		fmt.Fprintf(&b, " Suggested next test: %s.", clipTriageFeedbackText(s, 300))
+	}
+	if verdict == db.FindingQuarantined {
+		if strings.TrimSpace(suggestedNextTest) != "" {
+			b.WriteString(" Do not re-dispatch the same claim as-is; only a bounded intent on the suggested next test (a materially new mechanism or evidence source) is worth another worker.")
+		} else {
+			b.WriteString(" Do not re-dispatch the same claim unless a materially new mechanism or evidence source appears.")
+		}
+	} else {
+		fmt.Fprintf(&b, " Dispatch a focused CANDIDATE prerequisite-first worker (tier=\"candidate_prereq\") to resolve this exact prerequisite/control first before any report polishing, bind it with bind_finding_traffic(finding_id=%d), or record a clean disproof listing every source checked.", f.ID)
+	}
 	out := b.String()
 	if len(out) > 1400 {
 		out = out[:1400] + "..."
@@ -594,9 +677,25 @@ func (s *Server) rearmFindingTriageAfterEvidence(ctx context.Context, findingID 
 }
 
 // notifyTaskNeedsEvidence closes the triager -> planner feedback loop: when
-// triager marks a finding needs_evidence, emit one deduplicated hint into the
-// owning task's exploration graph and wake its planner.
-func (s *Server) notifyTaskNeedsEvidence(ctx context.Context, f *db.DBFinding, reason string, missing []string) {
+// triager marks a finding needs_evidence, emit one deduplicated structured hint
+// into the owning task's exploration graph and wake its planner.
+func (s *Server) notifyTaskNeedsEvidence(ctx context.Context, f *db.DBFinding, reason string, missing []string, suggestedNextTest string) {
+	s.notifyTaskTriageFeedback(ctx, f, db.FindingNeedsEvidence, reason, missing, suggestedNextTest)
+}
+
+// notifyTaskQuarantined closes the same loop for a rejected finding: the planner
+// gets the structured reason and the triager's suggested next test (if any) so a
+// quarantined claim is closed rather than silently forgotten.
+func (s *Server) notifyTaskQuarantined(ctx context.Context, f *db.DBFinding, reason string, missing []string, suggestedNextTest string) {
+	s.notifyTaskTriageFeedback(ctx, f, db.FindingQuarantined, reason, missing, suggestedNextTest)
+}
+
+// notifyTaskTriageFeedback writes the deduplicated triage-feedback hint into the
+// owning task's graph (kind=hint, payload triage_feedback=true, verdict,
+// missing_evidence, suggested_next_test, reason) and wakes the planner.
+// graph_overview surfaces the active entries as the structured triage_feedback
+// block, filtered by the finding's live status.
+func (s *Server) notifyTaskTriageFeedback(ctx context.Context, f *db.DBFinding, verdict, reason string, missing []string, suggestedNextTest string) {
 	if s == nil || s.m == nil || s.m.pg == nil || f == nil || f.TaskID == nil || *f.TaskID <= 0 {
 		return
 	}
@@ -606,6 +705,9 @@ func (s *Server) notifyTaskNeedsEvidence(ctx context.Context, f *db.DBFinding, r
 		return
 	}
 	dedup := fmt.Sprintf("triage_needs_evidence|f%d|ev%d", f.ID, f.EvidenceVersion)
+	if verdict == db.FindingQuarantined {
+		dedup = fmt.Sprintf("triage_quarantined|f%d|ev%d", f.ID, f.EvidenceVersion)
+	}
 	var existing int
 	// XC-12: a failed dedup scan reads as "not existing" and can duplicate
 	// the hint — log with exploration + dedup key.
@@ -615,14 +717,19 @@ func (s *Server) notifyTaskNeedsEvidence(ctx context.Context, f *db.DBFinding, r
 	if existing > 0 {
 		return
 	}
-	text := buildNeedsEvidenceHint(f, reason, missing)
-	_, _ = s.m.pg.Exploration(expID).AddNode(db.KindHint, map[string]any{
-		"text":             text,
-		"dedup_key":        dedup,
-		"finding_id":       f.ID,
-		"evidence_version": f.EvidenceVersion,
-		"missing_evidence": missing,
-	}, 0, "active", "triager", nil)
+	text := buildTriageFeedbackHint(f, verdict, reason, missing, suggestedNextTest)
+	payload := map[string]any{
+		"text":                text,
+		"dedup_key":           dedup,
+		"finding_id":          f.ID,
+		"evidence_version":    f.EvidenceVersion,
+		"missing_evidence":    missing,
+		"triage_feedback":     true,
+		"verdict":             verdict,
+		"suggested_next_test": strings.TrimSpace(suggestedNextTest),
+		"reason":              clipTriageFeedbackText(reason, 400),
+	}
+	_, _ = s.m.pg.Exploration(expID).AddNode(db.KindHint, payload, 0, "active", "triager", nil)
 	if t, ok := s.m.Task(fmt.Sprintf("%d", taskID)); ok && t != nil {
 		t.Notify()
 	}

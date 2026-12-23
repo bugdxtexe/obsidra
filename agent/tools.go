@@ -671,6 +671,12 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		hsum = append(hsum, hint)
 	}
 	out["hints"] = hsum
+	// Structured triage feedback (needs_evidence / quarantined): the triager's
+	// missing-proof checklist and suggested next test, surfaced as a first-class
+	// block so the planner reads it every round instead of mining hint prose.
+	if fb := t.triageFeedbackEntries(hints); len(fb) > 0 {
+		out["triage_feedback"] = fb
+	}
 	// lineage from the exploration edges: an intent's parents (what it
 	// derived_from — possibly several facts combined) and its yields (the
 	// facts/findings it produced). factFrom maps a fact → the intent that

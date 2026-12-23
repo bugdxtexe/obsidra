@@ -20,6 +20,7 @@ func TestAcceptedFindingBecomesEscalationCandidate(t *testing.T) {
 	}
 	workflowCall(t, ctx, s.toolSetFindingTriage(), map[string]any{
 		"finding_id": f.FindingID, "status": "accepted", "reason": "valid",
+		"cvss_vector": "AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N", "cvss_score": 8.1, "cvss_band": "high", "cvss_reasoning": "test fixture metrics",
 		"escalation_hypothesis": "chain the low-severity leak into account takeover",
 	}, false)
 	e, err := s.m.pg.GetFindingEscalation(f.FindingID)

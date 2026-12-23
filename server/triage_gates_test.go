@@ -236,6 +236,7 @@ func TestSetFindingTriageAndReadinessToolEndToEndLivePG(t *testing.T) {
 	// 1. Live toolSetFindingTriage rejects accepted when prerequisite_ledger has not_reachable.
 	badPrereq := workflowCall(t, ctx, s.toolSetFindingTriage(), map[string]any{
 		"finding_id": f.FindingID, "status": "accepted", "reason": "trying to accept",
+		"cvss_vector": "AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N", "cvss_score": 8.1, "cvss_band": "high", "cvss_reasoning": "test fixture metrics",
 		"prerequisite_ledger": []map[string]any{
 			{"prerequisite": "victim UUIDv4", "status": "not_reachable"},
 		},
@@ -250,6 +251,7 @@ func TestSetFindingTriageAndReadinessToolEndToEndLivePG(t *testing.T) {
 	}
 	lowReject := workflowCall(t, ctx, s.toolSetFindingTriage(), map[string]any{
 		"finding_id": f.FindingID, "status": "accepted", "reason": "standalone low",
+		"cvss_vector": "AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:N/A:N", "cvss_score": 4.3, "cvss_band": "medium", "cvss_reasoning": "test fixture metrics",
 	}, true)
 	if !strings.Contains(lowReject, "below_medium_submission_floor") {
 		t.Fatalf("expected below_medium_submission_floor rejection, got: %s", lowReject)
@@ -261,6 +263,7 @@ func TestSetFindingTriageAndReadinessToolEndToEndLivePG(t *testing.T) {
 	}
 	dosReject := workflowCall(t, ctx, s.toolSetFindingTriage(), map[string]any{
 		"finding_id": f.FindingID, "status": "accepted", "reason": "locks user out",
+		"cvss_vector": "AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H", "cvss_score": 7.5, "cvss_band": "high", "cvss_reasoning": "test fixture metrics",
 	}, true)
 	if !strings.Contains(dosReject, "pure_dos_rejected") {
 		t.Fatalf("expected pure_dos_rejected refusal, got: %s", dosReject)
@@ -284,6 +287,7 @@ func TestSetFindingTriageAndReadinessToolEndToEndLivePG(t *testing.T) {
 	}
 	workflowCall(t, ctx, s.toolSetFindingTriage(), map[string]any{
 		"finding_id": f.FindingID, "status": "accepted", "reason": "verified cross-tenant read",
+		"cvss_vector": "AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N", "cvss_score": 8.1, "cvss_band": "high", "cvss_reasoning": "test fixture metrics",
 		"business_intent": "security_bug",
 		"prerequisite_ledger": []map[string]any{
 			{"prerequisite": "sequential order_id", "acquisition_step": "enumerable integer", "status": "reachable"},

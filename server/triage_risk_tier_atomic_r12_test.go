@@ -120,6 +120,7 @@ func TestEvalR12AcceptedTriageRiskTierAtomicPath(t *testing.T) {
 	tool := s.toolSetFindingTriage()
 	workflowCall(t, ctx, tool, map[string]any{
 		"finding_id": f.FindingID, "status": "accepted", "reason": "accepted with atomic advisory tier",
+		"cvss_vector": "AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N", "cvss_score": 8.1, "cvss_band": "high", "cvss_reasoning": "test fixture metrics",
 		"risk_tier": "R2",
 	}, false)
 	row, err := pg.GetFinding(f.FindingID)

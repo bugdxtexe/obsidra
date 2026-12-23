@@ -204,3 +204,38 @@ func (s *Server) upgradeTriagerPromptDeCTF() {
 	}
 	log.Printf("[triager] rewrote CTF wording in triage prompt (de-CTF, one-shot)")
 }
+
+// triagerFeedbackCVSSAddition is appended to the existing triager prompt once:
+// the reviewer must leave a concrete suggested_next_test on non-accepted
+// verdicts and structured CVSS v3.1 fields on accepted ones (see
+// triage_tools.go set_finding_triage).
+const triagerFeedbackCVSSAddition = `
+
+### Structured triage output (feedback + CVSS, code-owned)
+- needs_evidence: pass missing_evidence (the exact proof items) AND suggested_next_test — one concrete bounded next test the planner can dispatch (which surface/parameter, which request, what observation would prove or disprove it). The host writes both into the planner's triage_feedback block next round.
+- quarantined: pass suggested_next_test only when a materially different, bounded test could still turn this lead into a finding (a new mechanism or evidence source, not a retry of the same claim); otherwise leave it empty. Quarantined feedback is also surfaced to the planner so the claim is closed, not silently dropped.
+- accepted: pass structured CVSS v3.1 fields — cvss_vector (base vector, e.g. AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N), cvss_score (0.0-10.0), cvss_band (critical 9.0-10.0 | high 7.0-8.9 | medium 4.0-6.9 | low 0.1-3.9; must match the score) and cvss_reasoning (why these metrics, and the delta vs the severity the reporter claimed). The host stores them with the finding and records the delta against the reported severity; accepted is refused without them.`
+
+// upgradeTriagerFeedbackCVSS appends the triage-feedback + structured-CVSS
+// paragraph to the existing triager prompt once (new prompt version, system
+// actor). Marker-gated: a prompt that already carries the paragraph is untouched.
+func (s *Server) upgradeTriagerFeedbackCVSS() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "triager_feedback_cvss_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	pg := s.m.pg
+	if a, err := pg.GetAgentByKey("triager"); err == nil && a != nil {
+		if cur, err := pg.CurrentPrompt(a.ID); err == nil && !strings.Contains(cur, "Structured triage output (feedback + CVSS") {
+			if _, err := pg.SavePrompt(a.ID, strings.TrimSpace(cur)+triagerFeedbackCVSSAddition, "add structured triage feedback and CVSS v3.1 output to existing triager", "system"); err != nil {
+				log.Printf("[triager] appending triage feedback + CVSS guidance: %v", err)
+				return
+			}
+			log.Printf("[triager] appended structured triage feedback + CVSS v3.1 guidance to the triage prompt")
+		}
+	}
+	_ = pg.SetSetting(flag, "true")
+}

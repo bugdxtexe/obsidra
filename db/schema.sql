@@ -4113,3 +4113,20 @@ CREATE INDEX IF NOT EXISTS idx_rsi_task_finding_outcomes_finding
     ON rsi_task_finding_outcomes(finding_id);
 
 ALTER TABLE rsi_lesson_usage ADD COLUMN IF NOT EXISTS outcome_provisional BOOLEAN NOT NULL DEFAULT false;
+
+-- =====================================================================
+-- Structured triage CVSS v3.1 record (schema v75).
+-- One row per finding: the triager's CVSS vector/score/band and reasoning,
+-- the reported severity it was compared against, and the delta between them.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS finding_cvss (
+    finding_id        BIGINT PRIMARY KEY REFERENCES findings(id) ON DELETE CASCADE,
+    vector            TEXT NOT NULL DEFAULT '',
+    score             DOUBLE PRECISION NOT NULL DEFAULT 0,
+    band              TEXT NOT NULL DEFAULT '',
+    reasoning         TEXT NOT NULL DEFAULT '',
+    reported_severity TEXT NOT NULL DEFAULT '',
+    delta             TEXT NOT NULL DEFAULT '',
+    actor             TEXT NOT NULL DEFAULT '',
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
+);

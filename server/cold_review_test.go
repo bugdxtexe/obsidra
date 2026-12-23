@@ -351,6 +351,7 @@ func TestTriageAcceptColdReviewVetoAndAllow(t *testing.T) {
 	}
 	acceptArgs := map[string]any{
 		"finding_id": f.FindingID, "status": "accepted", "reason": "verified cross-tenant read",
+		"cvss_vector": "AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N", "cvss_score": 8.1, "cvss_band": "high", "cvss_reasoning": "test fixture metrics",
 		"business_intent": "security_bug",
 		"prerequisite_ledger": []map[string]any{
 			{"prerequisite": "sequential order_id", "acquisition_step": "enumerable integer", "status": "reachable"},

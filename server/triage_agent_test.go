@@ -81,6 +81,7 @@ func TestSetFindingTriageRequiresReportForAccepted(t *testing.T) {
 	}
 	workflowCall(t, ctx, tool, map[string]any{
 		"finding_id": f.FindingID, "status": "accepted", "reason": "looks valid",
+		"cvss_vector": "AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N", "cvss_score": 8.1, "cvss_band": "high", "cvss_reasoning": "test fixture metrics",
 	}, true)
 	if _, err := s.m.pg.SetFindingReportByNodeID(f.NodeID, "# Detailed report\n\nVerified proof."); err != nil {
 		t.Fatal(err)
@@ -90,6 +91,7 @@ func TestSetFindingTriageRequiresReportForAccepted(t *testing.T) {
 	}
 	workflowCall(t, ctx, tool, map[string]any{
 		"finding_id": f.FindingID, "status": "accepted", "reason": "valid and evidenced",
+		"cvss_vector": "AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N", "cvss_score": 8.1, "cvss_band": "high", "cvss_reasoning": "test fixture metrics",
 	}, false)
 	row, err := s.m.pg.GetFinding(f.FindingID)
 	if err != nil || row.Status != "confirmed" {

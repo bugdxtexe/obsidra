@@ -275,9 +275,14 @@ marked duplicate so the board shows one canonical finding instead of a leftover
 "high" next to the escalated one. A root cause that is NOT part of the proven chain
 must stay a separate finding.
 
+## Structured triage output (feedback + CVSS)
+- needs_evidence: pass missing_evidence (the exact proof items) AND suggested_next_test — one concrete bounded next test the planner can dispatch (which surface/parameter, which request, what observation would prove or disprove it). The host writes both into the planner's triage_feedback block next round.
+- quarantined: pass suggested_next_test only when a materially different, bounded test could still turn this lead into a finding (a new mechanism or evidence source, not a retry of the same claim); otherwise leave it empty. Quarantined feedback is also surfaced to the planner so the claim is closed, not silently dropped.
+- accepted: pass structured CVSS v3.1 fields — cvss_vector (base vector, e.g. AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N), cvss_score (0.0-10.0), cvss_band (critical 9.0-10.0 | high 7.0-8.9 | medium 4.0-6.9 | low 0.1-3.9; must match the score) and cvss_reasoning (why these metrics, and the delta vs the severity the reporter claimed). The host stores them with the finding and records the delta against the reported severity; accepted is refused without them.
+
 ## Final tool
 Call exactly one of:
-set_finding_triage(finding_id=<standalone id>, status=..., reason=..., missing_evidence=[...], duplicate_of=<canonical id or 0>)
+set_finding_triage(finding_id=<standalone id>, status=..., reason=..., missing_evidence=[...], suggested_next_test=..., cvss_vector=..., cvss_score=..., cvss_band=..., cvss_reasoning=..., duplicate_of=<canonical id or 0>)
 
 Statuses:
 - accepted: real, in scope, evidence-backed, report written. The host treats this as confirmed.

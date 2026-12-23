@@ -363,7 +363,8 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		s.seedOrchestrationTools()
 		s.removeAttackChainGuideResidue()  // attack-chain guide removal: tool row + worker prompt paragraph
 		s.restrictScopeExpansion()         // discovery must not widen a task's authorized scope
-		s.upgradeTriagerEvidenceWorkflow() // reviewer can bind the proof traffic acceptance requires                                   // P2 cross-task orchestration tools seeded into the tools table (bindable per agent)
+		s.upgradeTriagerEvidenceWorkflow() // reviewer can bind the proof traffic acceptance requires
+		s.upgradeTriagerFeedbackCVSS()     // reviewer passes structured feedback (missing proof + suggested next test) and CVSS v3.1                                   // P2 cross-task orchestration tools seeded into the tools table (bindable per agent)
 		if err := s.seedFindingRetester(); err != nil {
 			log.Printf("[retester] seed: %v", err)
 		}

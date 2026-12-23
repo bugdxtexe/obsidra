@@ -692,7 +692,7 @@ func (s *Server) seedOrchestrationTools() {
 // silently skipped the refresh, which is what made the schema-drift test fail for weeks
 // while looking "pre-existing". Bump toolSchemaRefreshVersion on every code-default
 // schema/description change.
-const toolSchemaRefreshVersion = 17
+const toolSchemaRefreshVersion = 18 // 18: set_finding_triage gains suggested_next_test + structured CVSS v3.1 fields (cvss_vector/score/band/reasoning)
 
 // bump this when the schema/descriptions below change.
 func (s *Server) refreshBuiltinToolSchemas() {

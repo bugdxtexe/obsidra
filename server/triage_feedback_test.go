@@ -105,6 +105,7 @@ func TestAcceptedTriageNotifiesPlannerWithDedupedHint(t *testing.T) {
 	tool := s.toolSetFindingTriage()
 	workflowCall(t, ctx, tool, map[string]any{
 		"finding_id": f.FindingID, "status": "accepted", "reason": "proof verified",
+		"cvss_vector": "AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N", "cvss_score": 8.1, "cvss_band": "high", "cvss_reasoning": "test fixture metrics",
 		"business_intent": "security_bug", "escalation_hypothesis": "chain the read into admin takeover",
 	}, false)
 	payload, count := hintByDedupKey(t, pg, expID, dedup)
@@ -134,6 +135,7 @@ func TestAcceptedTriageNotifiesPlannerWithDedupedHint(t *testing.T) {
 	drainTaskNotify(task)
 	workflowCall(t, ctx, tool, map[string]any{
 		"finding_id": f.FindingID, "status": "accepted", "reason": "proof verified again",
+		"cvss_vector": "AV:N/AC:L/PR:L/UI:N/S:U/C:H/I:H/A:N", "cvss_score": 8.1, "cvss_band": "high", "cvss_reasoning": "test fixture metrics",
 		"business_intent": "security_bug", "escalation_hypothesis": "chain the read into admin takeover",
 	}, false)
 	if _, count := hintByDedupKey(t, pg, expID, dedup); count != 1 {

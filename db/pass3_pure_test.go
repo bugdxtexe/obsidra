@@ -13,8 +13,8 @@ import (
 // SV-4 (schema v49, lease column v50): scheduler_events outbox table
 // shape is present in schema.sql and the version was bumped 48 -> 49 -> 50.
 func TestSchemaV49SchedulerEventsContract(t *testing.T) {
-	if schemaVersion != 74 {
-		t.Fatalf("schemaVersion = %d, want 74 (see db/migrate.go for the version history; current version adds hypotheses.terminal_cause needs_source)", schemaVersion)
+	if schemaVersion != 75 {
+		t.Fatalf("schemaVersion = %d, want 75 (see db/migrate.go for the version history; current version adds finding_cvss)", schemaVersion)
 	}
 	start := strings.Index(schemaSQL, "CREATE TABLE IF NOT EXISTS scheduler_events")
 	if start < 0 {
