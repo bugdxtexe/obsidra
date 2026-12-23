@@ -270,6 +270,85 @@ func (s *Server) listTaskEscalations(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"candidates": candidates, "metrics": metrics})
 }
 
+// toolReopenEscalationCandidate lets the planner re-open a dismissed
+// escalation candidate when a materially new mechanism/hypothesis appears: a
+// dismissal is not a permanent lock on the finding (task 113 finding 346 was
+// dismissed at 14:16 and never became a candidate again, leaving the accepted
+// finding with no path to a bounded deepening attempt).
+func (s *Server) toolReopenEscalationCandidate() actool.CoreTool {
+	return wrTool("reopen_escalation_candidate",
+		"Re-open a dismissed escalation candidate on an accepted finding when a materially NEW mechanism or hypothesis appears. Records the new hypothesis and sets the escalation back to candidate, so the planner can dispatch one bounded escalation intent (escalation_finding_id=<finding_id>). Refused when the finding is already escalated or the hypothesis is unchanged from the dismissed one.",
+		objSchema(map[string]any{
+			"finding_id": map[string]any{"type": "integer", "description": "standalone finding id whose escalation candidate was dismissed"},
+			"hypothesis": strParam("the new concrete higher-impact chain hypothesis: which new mechanism/capability/prerequisite makes a higher impact reachable now"),
+			"reason":     strParam("why this is materially new relative to the dismissed hypothesis"),
+		}, "finding_id", "hypothesis", "reason"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			var a struct {
+				FindingID  int64  `json:"finding_id"`
+				Hypothesis string `json:"hypothesis"`
+				Reason     string `json:"reason"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("invalid input"), nil
+			}
+			hypothesis := strings.TrimSpace(a.Hypothesis)
+			reason := strings.TrimSpace(a.Reason)
+			if a.FindingID <= 0 || hypothesis == "" || reason == "" {
+				return actool.Errorf("finding_id, a non-empty new hypothesis and a reason are required"), nil
+			}
+			f, err := s.m.pg.GetFinding(a.FindingID)
+			if err != nil || f == nil {
+				return actool.Errorf("finding not found"), nil
+			}
+			existing, err := s.m.pg.GetFindingEscalation(f.ID)
+			if err != nil {
+				return actool.Errorf("escalation lookup: " + err.Error()), nil
+			}
+			if existing == nil {
+				return actool.Errorf(fmt.Sprintf("finding %d has no escalation record: candidates are queued by the triager on acceptance", f.ID)), nil
+			}
+			if existing.Status == db.EscalationEscalated {
+				return actool.Errorf("already escalated; only the triager's confirmation can change that"), nil
+			}
+			if existing.Status == db.EscalationCandidateStatus || existing.Status == db.EscalationRunning {
+				return actool.Text(fmt.Sprintf("finding %d escalation candidate is already open (status %s); dispatch it with escalation_finding_id=%d", f.ID, existing.Status, f.ID)), nil
+			}
+			if strings.EqualFold(strings.TrimSpace(existing.Hypothesis), hypothesis) {
+				return actool.Errorf("the hypothesis is unchanged from the dismissed candidate: reopen needs a materially new mechanism (a new capability, object class or prerequisite), not a retry"), nil
+			}
+			fromSeverity := f.Severity
+			if existing.FromSeverity != "" {
+				fromSeverity = existing.FromSeverity
+			}
+			if err := s.m.pg.UpsertFindingEscalation(&db.FindingEscalation{
+				FindingID: f.ID, Status: db.EscalationCandidateStatus, Hypothesis: hypothesis,
+				ParentFinding: existing.ParentFinding, FromSeverity: fromSeverity,
+				Result: "re-opened by planner: " + reason, Model: "planner",
+			}); err != nil {
+				return actool.Errorf("reopen escalation: " + err.Error()), nil
+			}
+			return actool.Text(fmt.Sprintf("finding %d escalation candidate re-opened with a new hypothesis; dispatch one bounded escalation intent (escalation_finding_id=%d)", f.ID, f.ID)), nil
+		})
+}
+
+// seedPlannerEscalationReopen seeds the planner-only reopen tool once and binds it.
+func (s *Server) seedPlannerEscalationReopen() {
+	const flag = "planner_escalation_reopen_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	tool := s.toolReopenEscalationCandidate()
+	schema, _ := json.Marshal(tool.InputSchema())
+	if err := s.m.pg.SeedTool(tool.Name(), tool.Description(), schema, json.RawMessage(`["planner"]`)); err != nil {
+		return
+	}
+	if err := s.m.pg.AddAgentToToolBinding("planner", []string{tool.Name()}); err != nil {
+		return
+	}
+	_ = s.m.pg.SetSetting(flag, "true")
+}
+
 // seedPlannerEscalationDismiss seeds the planner-only dismiss tool once and binds it,
 // so a candidate the planner declines to dispatch can be closed with a reason instead
 // of lingering as candidate forever (observed live: finding 910 skipped by the planner

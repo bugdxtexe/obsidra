@@ -136,6 +136,8 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolUpdateFindingEscalation(),
 		s.toolConfirmFindingEscalation(),
 		s.toolDismissEscalationCandidate(),
+		s.toolReopenEscalationCandidate(),
+		s.toolDismissTriageFeedback(),
 		s.toolRequestMobilePentest(),
 		s.toolMobileEnsureDevice(),
 		s.toolMobileShutdownDevice(),
@@ -661,6 +663,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedAutoReportFindingBinding()
 	_ = s.m.pg.AddAgentToToolBinding("worker", []string{"update_finding_escalation"})
 	s.seedPlannerEscalationDismiss()
+	s.seedPlannerEscalationReopen()
+	s.seedPlannerTriageFeedbackTools()
 	s.unbindGoalMetDefault()
 	s.reseedGoalsPrompt()             // goals prompt gains the "extract operating constraints" step -> append a new default version on old DBs (one-shot)
 	s.reseedGoalsPromptNoDefaultCap() // goals prompt: no invented 12-intent cap + explicit goal_mode (one-shot, marker-gated)
@@ -692,7 +696,7 @@ func (s *Server) seedOrchestrationTools() {
 // silently skipped the refresh, which is what made the schema-drift test fail for weeks
 // while looking "pre-existing". Bump toolSchemaRefreshVersion on every code-default
 // schema/description change.
-const toolSchemaRefreshVersion = 18 // 18: set_finding_triage gains suggested_next_test + structured CVSS v3.1 fields (cvss_vector/score/band/reasoning)
+const toolSchemaRefreshVersion = 19 // 19: planner gains reopen_escalation_candidate + dismiss_triage_feedback; 18: set_finding_triage gains suggested_next_test + structured CVSS v3.1 fields
 
 // bump this when the schema/descriptions below change.
 func (s *Server) refreshBuiltinToolSchemas() {

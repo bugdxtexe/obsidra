@@ -177,7 +177,10 @@ func (t *ToolSet) trafficStats() map[string]any {
 	if err != nil || len(out) == 0 {
 		return nil
 	}
-	t.recordStateDrift(out)
+	// State drift stays a live block in the traffic stats (graph_overview.http_traffic):
+	// persisting it as a fact on every change flooded the graph (49 of 244 facts on
+	// task 113 = 20% noise). recordStateDrift is kept for the driftSignature helper
+	// and old rows; list_facts hides subtype=state_drift legacy facts.
 	return out
 }
 

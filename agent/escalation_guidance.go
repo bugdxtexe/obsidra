@@ -35,4 +35,11 @@ candidate must NOT be dispatched (for example the hypothesis needs access the ta
 does not have, or it only repeats the same primitive), close it with
 dismiss_escalation_candidate(finding_id, reason) - never leave it sitting as
 candidate. The worker proves each hop; a different root cause is a new finding,
-not a fold into the canonical.`
+not a fold into the canonical.
+
+A dismissal is not a permanent lock on the finding. When a materially new
+mechanism appears later (a new verified capability, a new object class, a new
+prerequisite), re-open the candidate with
+reopen_escalation_candidate(finding_id, hypothesis=<new concrete chain>, reason=...)
+and then dispatch one bounded escalation intent (escalation_finding_id=<finding_id>).
+Re-open only for a new hypothesis, never to retry the dismissed one.`

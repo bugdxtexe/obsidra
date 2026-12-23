@@ -2,7 +2,9 @@ package agent
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
+	"time"
 
 	"obsidra/db"
 )
@@ -53,10 +55,21 @@ func (t *ToolSet) triageFeedbackEntries(hints []*db.Node) []map[string]any {
 			}
 		}
 		seen[fid] = true
+		disp, _ := p["disposition"].(string)
+		if strings.TrimSpace(disp) == "" {
+			disp = "open"
+		}
 		entry := map[string]any{
-			"finding_id": fid,
-			"verdict":    verdict,
-			"text":       p["text"],
+			"finding_id":  fid,
+			"verdict":     verdict,
+			"disposition": disp,
+			"text":        p["text"],
+		}
+		if v, _ := p["disposition_reason"].(string); strings.TrimSpace(v) != "" {
+			entry["disposition_reason"] = v
+		}
+		if v, ok := p["disposition_intent_id"]; ok {
+			entry["disposition_intent_id"] = v
 		}
 		if v, ok := p["missing_evidence"]; ok {
 			entry["missing_evidence"] = v
@@ -88,4 +101,35 @@ func payloadInt64(v any) int64 {
 		return i
 	}
 	return 0
+}
+
+// markTriageFeedbackDisposition records on the finding's triage-feedback hint
+// that the planner acted on it (dispatched an intent) or dismissed it. The
+// hint payload is extended in place (payload || {...}) so the original
+// feedback (missing_evidence, suggested_next_test, reason) stays intact and
+// graph_overview.triage_feedback shows the disposition on the next round.
+func (t *ToolSet) markTriageFeedbackDisposition(findingID int64, disposition, reason string, intentID int64) error {
+	if t == nil || t.ts == nil || t.ts.DB() == nil || findingID <= 0 || t.taskID <= 0 {
+		return nil
+	}
+	fields := map[string]any{
+		"disposition":    disposition,
+		"disposition_at": time.Now().UTC().Format(time.RFC3339),
+	}
+	if strings.TrimSpace(reason) != "" {
+		fields["disposition_reason"] = strings.TrimSpace(reason)
+	}
+	if intentID > 0 {
+		fields["disposition_intent_id"] = intentID
+	}
+	b, err := json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	_, err = t.ts.DB().Exec(`
+UPDATE exploration_nodes SET payload = payload || $2::jsonb
+WHERE exploration_id = (SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1)
+  AND kind='hint' AND payload->>'triage_feedback'='true' AND payload->>'finding_id'=$3`,
+		t.taskID, string(b), strconv.FormatInt(findingID, 10))
+	return err
 }

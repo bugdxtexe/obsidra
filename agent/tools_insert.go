@@ -497,7 +497,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		tools = append(tools, t.analyzeImage())
 	}
 	if !t.coverageDisabled {
-		tools = append(tools, t.recordCoverage())
+		tools = append(tools, t.recordCoverage(), t.markClassesInapplicable())
 	}
 	// OOB collaboration, cross-task memory, and evidence-gated expiring learnings are appended only when wired.
 	tools = append(tools, t.huntMemoryTools()...)

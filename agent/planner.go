@@ -24,7 +24,13 @@ import (
 )
 
 const (
-	defaultPlannerRoundTimeout = 5 * time.Minute
+	// 8m: a planner round on a dense graph spends several minutes reading
+	// (graph_overview + node_detail + facts + traces) before it dispatches. At
+	// 5m task 113 hit the deadline mid-read three times (authz_sweep_plan
+	// "context deadline exceeded" 14:38:24, Bash deadline exceeded 14:45:19 and
+	// 14:51:23; 22 synthetic "tool execution interrupted" results). The budget
+	// still bounds a hung LLM round.
+	defaultPlannerRoundTimeout = 8 * time.Minute
 	endgamePlannerRoundTimeout = 2 * time.Minute
 )
 

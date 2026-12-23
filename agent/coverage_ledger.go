@@ -125,6 +125,98 @@ func (t *ToolSet) recordCoverage() actool.CoreTool {
 		})
 }
 
+// markClassesInapplicable retires several canonical coverage classes that cannot
+// apply to this target in one call (outcome=not_applicable per class). One call
+// keeps coverage_matrix.pending as real work: coverage-first counts every
+// pending class, so leaving impossible target-scope classes (dns-takeover for a
+// single host, cloud-storage with no cloud refs, cswsh with no WebSocket
+// endpoint, auth-aware-infra with no admin surface) pending kept steering the
+// planner onto them (task 113: 11 not_applicable entries, most retired late).
+func (t *ToolSet) markClassesInapplicable() actool.CoreTool {
+	return t.writeExpTool("mark_classes_inapplicable",
+		"Retire canonical coverage classes that cannot apply to this target in ONE call: records outcome=not_applicable for each class (surface = class label, reason = your justification). Use it right after the opening scope triage for target-scope classes that do not exist here (e.g. dns-takeover on a single-host web target, cloud-storage with no cloud references, cswsh with no WebSocket endpoint, auth-aware-infra with no admin/debug surface). Only classes you can justify as inapplicable — never for classes you merely did not test. coverage_matrix.pending then lists real work only.",
+		obj(map[string]any{
+			"classes": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "canonical coverage class keys or labels to mark not_applicable, e.g. [\"dns-takeover\",\"cloud-storage\",\"cswsh\",\"auth-aware-infra\"]"},
+			"reason":  str("why these classes cannot apply to this target (shared by every class in the call)"),
+			"surface": str("optional surface label; default = \"class: <label>\""),
+		}, "classes", "reason"),
+		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+			if t.coverageDisabled {
+				return actool.Errorf("coverage is disabled: the coverage feature is off for this task"), nil
+			}
+			if t.taskID <= 0 && t.ts != nil {
+				if id, terr := t.ts.TaskID(); terr == nil && id > 0 {
+					t.taskID = id
+				}
+			}
+			if t.as == nil && t.ts != nil && t.ts.DB() != nil {
+				t.as = t.ts.DB().Assets()
+			}
+			if t.as == nil || t.taskID <= 0 {
+				return actool.Errorf("mark_classes_inapplicable requires a task context"), nil
+			}
+			var a struct {
+				Classes []string `json:"classes"`
+				Reason  string   `json:"reason"`
+				Surface string   `json:"surface"`
+			}
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("invalid arguments: " + err.Error()), nil
+			}
+			reason := strings.TrimSpace(a.Reason)
+			if len(a.Classes) == 0 || reason == "" {
+				return actool.Errorf("classes (non-empty) and reason are required"), nil
+			}
+			var done, unknown, failed []string
+			seen := map[string]bool{}
+			for _, raw := range a.Classes {
+				raw = strings.TrimSpace(raw)
+				if raw == "" {
+					continue
+				}
+				key, ok := db.CanonicalCoverageClass(raw)
+				if !ok {
+					unknown = append(unknown, raw)
+					continue
+				}
+				if seen[key] {
+					continue
+				}
+				seen[key] = true
+				label := key
+				for _, c := range db.CanonicalCoverageClasses {
+					if c.Key == key {
+						label = c.Label
+						break
+					}
+				}
+				surface := strings.TrimSpace(a.Surface)
+				if surface == "" {
+					surface = "class: " + label
+				}
+				if err := t.as.RecordCoverage(t.taskID, db.CoverageEntry{
+					Surface: surface, RiskArea: key, Outcome: db.OutcomeNotApplicable,
+					Reason: reason, Worker: t.worker, IntentID: t.ownerNode,
+				}); err != nil {
+					failed = append(failed, key+": "+err.Error())
+					continue
+				}
+				done = append(done, key)
+			}
+			msg := fmt.Sprintf("marked %d class(es) not_applicable: %s", len(done), strings.Join(done, ", "))
+			if len(unknown) > 0 {
+				msg += " | unknown classes ignored: " + strings.Join(unknown, ", ")
+			}
+			if len(failed) > 0 {
+				msg += " | failed: " + strings.Join(failed, "; ")
+			}
+			if len(done) == 0 {
+				return actool.Errorf(msg), nil
+			}
+			return actool.Text(msg), nil
+		})
+}
+
 // coverageLedgerBlock is the planner's compact ledger line: counters plus the top
 // gaps, absent when the feature is off or nothing was recorded yet.
 func (t *ToolSet) coverageLedgerBlock() string {

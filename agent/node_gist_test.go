@@ -46,20 +46,20 @@ func TestValidateGistTable(t *testing.T) {
 	}
 }
 
-// addOneIntent must fail on a bad gist before touching the store (nil store
-// proves the fail-before-write ordering: a write attempt would panic).
+// addOneIntent must fail on an empty gist before touching the store (nil store
+// proves the fail-before-write ordering: a write attempt would panic). An
+// over-long or multi-line summary is folded into detail by foldHintGist (the
+// full brief is preserved) instead of failing the tool call — see
+// TestAddIntentAutoSplitsLongSummaryIntoDetail.
 func TestAddOneIntentRejectsBadGistBeforeWrite(t *testing.T) {
 	ts := &ToolSet{}
-	for name, summary := range map[string]string{
-		"empty":     "",
-		"too long":  strings.Repeat("a", 281),
-		"multiline": "line one\nline two",
-	} {
-		if _, err := ts.addOneIntent(intentItem{Summary: summary}); err == nil {
-			t.Errorf("%s: addOneIntent accepted a bad gist", name)
-		} else if !strings.Contains(err.Error(), "summary") {
-			t.Errorf("%s: error must name the field: %v", name, err)
-		}
+	if _, err := ts.addOneIntent(intentItem{Summary: ""}); err == nil {
+		t.Errorf("empty: addOneIntent accepted an empty gist")
+	} else if !strings.Contains(err.Error(), "summary") {
+		t.Errorf("empty: error must name the field: %v", err)
+	}
+	if g, d := foldHintGist(strings.Repeat("a", 281), ""); len([]rune(g)) > gistMaxRunes || len(d) < 281 {
+		t.Fatalf("foldHintGist must fold an over-long summary into detail: gist=%d runes detail=%d", len([]rune(g)), len(d))
 	}
 }
 

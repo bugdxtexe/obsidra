@@ -230,13 +230,34 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 		}
 		bodies = append(bodies, bb)
 	}
+	// A report cites the negative control (baseline) and supporting exchanges next
+	// to the proof. Every bound exchange is evidence the triager may quote, so the
+	// quote search covers all bindings — only the POE/negative-control gates stay
+	// restricted to proof/verification roles. (Task 113 finding 346: a verbatim
+	// baseline body quote was rejected as "quote not found in bound evidence"
+	// because only proof-role bodies were searched.)
+	quoteBodies := bodies
+	if len(tr.Bindings) > len(proofs) {
+		quoteBodies = make([]boundBody, 0, len(tr.Bindings))
+		quoteBodies = append(quoteBodies, bodies...)
+		for _, b := range tr.Bindings {
+			if b.Role == "proof" || b.Role == "verification" {
+				continue
+			}
+			bb, rerr := readBoundResponse(store, b.Snapshot)
+			if rerr != nil {
+				continue // an unreadable extra exchange simply cannot match
+			}
+			quoteBodies = append(quoteBodies, bb)
+		}
+	}
 	for _, q := range checked {
 		nq := normalizeEvidenceText(q)
 		// OOB callbacks may stand in for a missing response quote only on a
 		// blind claim, and only for callbacks bound to this finding by a cited
 		// token or its intent start. For an ordinary finding an unrelated task
 		// callback must never satisfy the quote requirement.
-		if nq != "" && (quoteInBodies(nq, bodies) || (blindClaim && oobHitMatchesQuote(nq, oobHits))) {
+		if nq != "" && (quoteInBodies(nq, quoteBodies) || (blindClaim && oobHitMatchesQuote(nq, oobHits))) {
 			continue
 		}
 		for _, bb := range bodies {

@@ -331,3 +331,26 @@ func TestVerificationAccessControlRequiresBaseline(t *testing.T) {
 		t.Fatalf("IDOR with baseline: err=%v %q", isErr, msg)
 	}
 }
+
+// TestVerificationQuoteFromBaselineBodyCounts: a quote copied verbatim from a
+// bound baseline (negative control) exchange is bound evidence and must satisfy
+// the quote check. Regression for task 113 finding 346: the triager quoted the
+// baseline body {"applied":[...repairs...],"receipt":null} (binding 2697,
+// role baseline) and got "quote not found in bound evidence" because only
+// proof/verification-role bodies were searched.
+func TestVerificationQuoteFromBaselineBodyCounts(t *testing.T) {
+	s, f, req := verificationFixture(t, "proof")
+	seedServerEvidenceFlow(t, s, "b", []byte("HTTP/1.1 200 OK\n\nbaseline only token: bq-7788-x\n"))
+	base := fmt.Sprintf("/api/exploration/findings/%d/traffic", f.FindingID)
+	if w := req("POST", base, `{"traffic_refs":[{"traffic_id":"b","role":"baseline"}]}`); w.Code != 200 {
+		t.Fatalf("bind baseline: %d %s", w.Code, w.Body)
+	}
+	msg, isErr := updateReport(t, s, f.NodeID, `,"evidence_quotes":["baseline only token: bq-7788-x"]`)
+	if isErr || !strings.Contains(msg, "verification: verified (POE L4)") {
+		t.Fatalf("baseline-body quote must verify: err=%v %q", isErr, msg)
+	}
+	status, poe, note, _ := storedVerification(t, s, f.FindingID)
+	if status != db.VerificationVerified || poe != 4 || note != "" {
+		t.Fatalf("stored: status=%s poe=%d note=%q", status, poe, note)
+	}
+}

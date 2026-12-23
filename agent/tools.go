@@ -685,10 +685,12 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	parentsOf := map[int64][]int64{}
 	yieldsOf := map[int64][]int64{}
 	factFrom := map[int64]int64{}
+	derivedFrom := map[int64]bool{} // node used as the source of a derived node (e.g. a lead fact a intent was derived from)
 	for _, e := range edges {
 		switch e.Rel {
 		case db.RelDerivedFrom, db.RelSpawns: // upstream: derived_from (fact/finding/intent→intent) or spawns (origin fact→goal, legacy begin→intent)
 			parentsOf[e.To] = append(parentsOf[e.To], e.From)
+			derivedFrom[e.From] = true
 		case db.RelYields: // intent --yields--> fact/finding
 			yieldsOf[e.From] = append(yieldsOf[e.From], e.To)
 			factFrom[e.To] = e.From
@@ -1164,6 +1166,14 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		recentFacts = append(recentFacts, m)
 	}
 	out["recent_facts"] = recentFacts
+	// leads: recorded handoff leads ("Handoff lead: ...", "Leads for the Planner:
+	// ...", "Lead: ...") that no intent has been derived from yet. They are the
+	// workers' own next-test / anomaly notes — work or explicitly dismiss them
+	// before starting another class sweep. A lead leaves this block once an
+	// intent is derived from its fact (parent_ids=[fact_id]).
+	if leads := leadFacts(factNodes, derivedFrom); len(leads) > 0 {
+		out["leads"] = leads
+	}
 	// recent_done_intents: the newest window of non-folded finished intents (≤N; recentDone is already ordered by id descending).
 	// For older ones see the done_intents_total count + node_detail(id).
 	const recentDoneCap = 12
@@ -1874,15 +1884,35 @@ func (t *ToolSet) listFacts() actool.CoreTool {
 				return actool.Result{}, err
 			}
 			out := make([]map[string]any, 0, len(f))
+			skippedDrift := 0
 			for _, n := range f {
+				// Legacy rows: auto "State drift detected" snapshots are not facts the
+				// planner should page through (the live state_drift block stays in
+				// graph_overview.http_traffic). Hidden unless explicitly searched.
+				if a.Q == "" && factIsStateDrift(n) {
+					skippedDrift++
+					continue
+				}
 				out = append(out, compactFact(n))
 			}
-			res := map[string]any{"facts": out, "total": total, "has_more": hasMore}
+			res := map[string]any{"facts": out, "total": total - skippedDrift, "has_more": hasMore}
 			if hasMore && len(f) > 0 {
 				res["next_before"] = f[len(f)-1].ID // pass it back to get the next page (older)
 			}
 			return jsonResult(res)
 		})
+}
+
+// factIsStateDrift reports whether a fact is an auto-recorded state-drift
+// snapshot (payload subtype state_drift) rather than a recorded conclusion.
+func factIsStateDrift(n *db.Node) bool {
+	if n == nil || len(n.Payload) == 0 {
+		return false
+	}
+	var p struct {
+		Subtype string `json:"subtype"`
+	}
+	return json.Unmarshal(n.Payload, &p) == nil && p.Subtype == FactSubtypeStateDrift
 }
 
 // factSummaryMax caps a fact summary in list_facts output. Facts carry one-line
@@ -1951,6 +1981,52 @@ func validateGist(field, s string) error {
 	return nil
 }
 
+// competingHypothesisIDsFor returns up to 5 real hypothesis ids that compete
+// with the intent's own hypothesis: other hypotheses on the same question_key
+// when one is known, else the task's other live (proposed/queued/testing)
+// hypotheses. Used to fill competing_hypothesis_ids when the caller left it
+// empty although alternatives exist, instead of refusing the whole add_intent.
+func (t *ToolSet) competingHypothesisIDsFor(expMap map[string]any, linkedID int64) []int64 {
+	if t == nil || t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
+		return nil
+	}
+	hs, err := t.ts.DB().TaskHypotheses(context.Background(), t.taskID, 100)
+	if err != nil {
+		return nil
+	}
+	qk, _ := expMap["question_key"].(string)
+	qk = strings.TrimSpace(qk)
+	if qk == "" && linkedID > 0 {
+		for _, h := range hs {
+			if h.ID == linkedID {
+				qk = strings.TrimSpace(h.QuestionKey)
+				break
+			}
+		}
+	}
+	var same, live []int64
+	for _, h := range hs {
+		if h.ID == linkedID {
+			continue
+		}
+		if qk != "" && strings.TrimSpace(h.QuestionKey) == qk {
+			same = append(same, h.ID)
+		}
+		switch h.State {
+		case "proposed", "queued", "testing":
+			live = append(live, h.ID)
+		}
+	}
+	pick := same
+	if len(pick) == 0 {
+		pick = live
+	}
+	if len(pick) > 5 {
+		pick = pick[:5]
+	}
+	return pick
+}
+
 // intentItem is one exploration direction of add_intent, in batch or single form.
 type intentItem struct {
 	Summary   string            `json:"summary"`
@@ -1961,16 +2037,19 @@ type intentItem struct {
 	// Optional expected-value inputs. The store scores every intent from these (or from the
 	// class prior when omitted) and orders the frontier by the score, so the cheap
 	// high-payout direction is claimed first.
-	VulnClass                string  `json:"vuln_class"`
-	PayoutUSD                float64 `json:"expected_payout_usd"`
-	Likelihood               float64 `json:"likelihood"`
-	CostUnits                float64 `json:"cost_units"`
-	Grounded                 bool    `json:"grounded"`
-	EscalationFindingID      int64   `json:"escalation_finding_id"`
-	EscalationHypothesis     string  `json:"escalation_hypothesis"`
-	ExpectedImpact           string  `json:"expected_impact"`
-	Tier                     string  `json:"tier"`
-	ContinuationCheckpointID int64   `json:"continuation_checkpoint_id"`
+	VulnClass           string  `json:"vuln_class"`
+	PayoutUSD           float64 `json:"expected_payout_usd"`
+	Likelihood          float64 `json:"likelihood"`
+	CostUnits           float64 `json:"cost_units"`
+	Grounded            bool    `json:"grounded"`
+	EscalationFindingID int64   `json:"escalation_finding_id"`
+	// FollowUpFindingID ties a dispatch to an open triage_feedback entry (the
+	// triager's suggested next test): the feedback disposition becomes "acted".
+	FollowUpFindingID        int64  `json:"follow_up_finding_id"`
+	EscalationHypothesis     string `json:"escalation_hypothesis"`
+	ExpectedImpact           string `json:"expected_impact"`
+	Tier                     string `json:"tier"`
+	ContinuationCheckpointID int64  `json:"continuation_checkpoint_id"`
 	// Hypothesis linkage: a closed hypothesis blocks variants of itself unless both
 	// new_evidence and reopen_reason are supplied, which reopens it. Variants are
 	// matched by shared coordinates (hypotheses.id, canonical route or input), not text.
@@ -2012,8 +2091,11 @@ func normalizeIntentKind(raw string) (string, error) {
 // existing fact/finding node (it cannot hang off another intent/goal/hint). A brand-new top-level direction leaves parent_ids empty and falls back to the origin fact.
 // This way "every intent links to a fact node and is discovery-driven rather than invented" is enforced from the creation path.
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
-	// 3-layer contract (P3): reject a bad gist before any other work so a
-	// violation never leaves a partial write behind.
+	// 3-layer contract (P3): a summary over the gist cap is not rejected — the
+	// overflow moves into detail instead, so a verbose planner call does not burn
+	// a round-trip (task 113: 10 add_intent results failed on "summary is N
+	// runes: gist must be ≤280 runes"). The full original text is preserved.
+	it.Summary, it.Detail = foldHintGist(it.Summary, it.Detail)
 	if err := validateGist("summary", it.Summary); err != nil {
 		return 0, err
 	}
@@ -2097,6 +2179,9 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		}
 	}
 	payload := map[string]any{"summary": it.Summary}
+	if it.FollowUpFindingID > 0 {
+		payload["follow_up_finding_id"] = it.FollowUpFindingID
+	}
 	if strings.TrimSpace(it.Detail) != "" {
 		payload["detail"] = it.Detail // full detail lives here; overviews render summary only (P3)
 	}
@@ -2192,6 +2277,20 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 				alternativesExist = true
 			}
 		}
+		// Competing hypotheses: when alternatives exist (same question_key or a
+		// linked hypothesis) but the caller left competing_hypothesis_ids empty,
+		// fill it with the other hypotheses on the same question_key (or the
+		// task's other live hypotheses) instead of refusing the whole batch.
+		// The ids are real ledger rows, nothing is invented.
+		if alternativesExist && t.ts != nil && t.ts.DB() != nil && t.taskID > 0 {
+			if expMap, ok := payload["experiment"].(map[string]any); ok {
+				if existing, _ := expMap["competing_hypothesis_ids"].([]any); len(existing) == 0 {
+					if ids := t.competingHypothesisIDsFor(expMap, pid(it.HypothesisID)); len(ids) > 0 {
+						expMap["competing_hypothesis_ids"] = ids
+					}
+				}
+			}
+		}
 		plannerPath := t.worker == "planner"
 		if _, perr := db.PrepareIntentExperimentPayload(payload, plannerPath, alternativesExist); perr != nil {
 			return 0, perr
@@ -2213,6 +2312,10 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {
 		return 0, err
+	}
+	// Acting on a triage_feedback entry: the dispatched intent closes the lead.
+	if it.FollowUpFindingID > 0 {
+		_ = t.markTriageFeedbackDisposition(it.FollowUpFindingID, "acted", "", id)
 	}
 	// upstream lineage: link each (validated) fact/finding parent → this intent, so
 	// "multiple facts combine into one new intent" is expressible.
@@ -2258,6 +2361,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"parent_ids":                 map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Upstream anchor ids (optional; 0/1/several): which [confirmed facts/findings] this direction was synthesized from. **Only existing fact/finding node ids; not intents/goals/hints** - an intent must anchor on confirmed knowledge, discovery-driven rather than invented. Pass several when several facts jointly produce one new intent; for a brand-new top-level recon direction leave it empty (it is attached to the task's origin fact automatically)."},
 			"priority":                   intp("Priority 0-10, default 5"),
 			"escalation_finding_id":      map[string]any{"type": "integer", "description": "escalation intent only: standalone finding id from escalation_candidates"},
+			"follow_up_finding_id":       map[string]any{"type": "integer", "description": "optional: standalone finding id from graph_overview.triage_feedback when this intent acts on that feedback (the suggested next test); marks the feedback disposition=acted"},
 			"escalation_hypothesis":      str("escalation intent only: the concrete chain hypothesis to prove"),
 			"expected_impact":            str("escalation intent only: expected impact after the chain, e.g. account takeover / mass data / RCE"),
 			"tier":                       map[string]any{"type": "string", "enum": []string{"scout", "standard", "chain_lead", "alt_vendor", "candidate_prereq"}, "description": "optional execution tier: scout (4m fast read-only host/foothold profiling), standard (default), chain_lead (35m extended context + sub-probe offload for multi-stage chains), alt_vendor (alternate model family for doubtful-negative re-checks), candidate_prereq (focused prerequisite-first hunt for a needs_evidence finding)"},
@@ -3952,7 +4056,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.knowledgeLookup(),
 	}
 	if !t.coverageDisabled {
-		tools = append(tools, t.recordCoverage())
+		tools = append(tools, t.recordCoverage(), t.markClassesInapplicable())
 	}
 	// Cross-task memory, evidence-gated expiring learnings, and out-of-band proof.
 	tools = append(tools, t.huntMemoryTools()...)
