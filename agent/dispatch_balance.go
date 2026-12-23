@@ -169,8 +169,14 @@ func (t *ToolSet) plannerDispatchGuard(class string, escalationFindingID int64, 
 	if !ok {
 		return nil
 	}
-	if st := matrixStatus(m, key); st != "" && st != "pending" {
-		return fmt.Errorf("coverage-first guard: class %q is already covered (coverage_matrix status %q) and %d canonical classes are still pending (%s); dispatch a pending class instead — record not_applicable for classes that cannot apply to this target",
+	// Only a class that is covered with NO finding behind it is closed: pending
+	// classes are the queue, follow_up classes are owed work, and a covered class
+	// with a reported finding is a live lead. Those stay eligible, bounded by the
+	// per-class cap below. (Blocking follow_up was the bug: xxe with a
+	// needs_follow_up entry was refused as "already covered" on task 113.)
+	st, reported := matrixStatusAndReported(m, key)
+	if st == "covered" && reported == 0 {
+		return fmt.Errorf("coverage-first guard: class %q is already covered with no finding (coverage_matrix status %q) and %d canonical classes are still pending (%s); dispatch a pending class instead — record not_applicable for classes that cannot apply to this target",
 			key, st, len(m.Pending), strings.Join(classSample(m.Pending, 12), ", "))
 	}
 	if ids := s.byCanon[key]; len(ids) >= maxActiveIntentsPerClass {
@@ -185,11 +191,11 @@ func (t *ToolSet) plannerDispatchGuard(class string, escalationFindingID int64, 
 	return nil
 }
 
-func matrixStatus(m *db.CoverageMatrix, key string) string {
+func matrixStatusAndReported(m *db.CoverageMatrix, key string) (status string, reported int) {
 	for _, c := range m.Classes {
 		if c.Key == key {
-			return c.Status
+			return c.Status, c.Reported
 		}
 	}
-	return ""
+	return "", 0
 }

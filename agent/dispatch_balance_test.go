@@ -147,3 +147,37 @@ func TestPlannerPromptHasAntiTunnelGuidance(t *testing.T) {
 		t.Fatal("planner prompt still contains the old depth-before-coverage instruction")
 	}
 }
+
+// TestPlannerDispatchGuardAllowsFollowUpAndFoundClasses: a class with a
+// needs_follow_up coverage entry (status follow_up) or with a reported finding
+// is live work, not "already covered"; only a covered class with no finding is
+// refused while pending classes remain. Regression for task 113 where xxe
+// (status follow_up) was refused as covered.
+func TestPlannerDispatchGuardAllowsFollowUpAndFoundClasses(t *testing.T) {
+	ts, _, _ := discoveryToolSet(t)
+	ctx := context.Background()
+	rec := func(risk, outcome, evidence string) {
+		raw, _ := json.Marshal(map[string]any{"surface": "https://api.lab.local/api/v1/items", "risk_area": risk, "outcome": outcome, "evidence": evidence})
+		res, err := ts.recordCoverage().Call(ctx, raw, nil)
+		if err != nil || res.IsError {
+			t.Fatalf("record_coverage %s/%s: %v %s", risk, outcome, err, res.Flatten())
+		}
+	}
+	rec("xxe", "needs_follow_up", "")
+	rec("workflow", "reported", "cross-tenant write observed")
+	rec("ssrf", "no_issue_found", "403 on metadata URL")
+
+	// follow_up class: allowed, up to the per-class cap.
+	if out, isErr := addIntentOutcome(t, ts, map[string]any{"summary": "XXE follow-up: ATTLIST external entity on the bundle XML parser", "vuln_class": "xxe"}); isErr {
+		t.Fatalf("follow_up class must stay eligible: %s", out)
+	}
+	// covered class with a reported finding: allowed (live lead).
+	if out, isErr := addIntentOutcome(t, ts, map[string]any{"summary": "Business-logic follow-up on the signed bundle import path", "vuln_class": "workflow"}); isErr {
+		t.Fatalf("covered class with a reported finding must stay eligible: %s", out)
+	}
+	// covered class with no finding: still refused.
+	out, isErr := addIntentOutcome(t, ts, map[string]any{"summary": "SSRF sweep on webhook fields", "vuln_class": "ssrf"})
+	if !isErr || !strings.Contains(out, "covered with no finding") {
+		t.Fatalf("covered-without-finding class must be refused, got isErr=%v: %s", isErr, out)
+	}
+}
