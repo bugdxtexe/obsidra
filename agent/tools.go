@@ -652,6 +652,11 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			"unmapped_risk_areas": m.Unmapped,
 		}
 	}
+	// Portfolio balance: where the open/running intents are pointed versus the
+	// pending coverage classes; warns when the pool converges on one class.
+	if bal := t.dispatchBalance(); bal != nil {
+		out["dispatch_balance"] = bal
+	}
 	// hints: strategic hints the human/main agent attached to the graph through add_hint; folded in so the
 	// planner reads them every round when generating intents (otherwise they are written but never read).
 	hints, _ := t.ts.ListByKind(db.KindHint, 50)
@@ -2152,10 +2157,11 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if ref := strings.TrimSpace(it.ModelRef); ref != "" {
 		payload["model_ref"] = ref
 	}
-	if k, kerr := normalizeIntentKind(it.Kind); kerr != nil {
+	intentKind, kerr := normalizeIntentKind(it.Kind)
+	if kerr != nil {
 		return 0, kerr
-	} else if k != "" {
-		payload["kind"] = k
+	} else if intentKind != "" {
+		payload["kind"] = intentKind
 	}
 	if len(it.Experiment) > 0 && string(it.Experiment) != "null" {
 		var expMap map[string]any
@@ -2191,6 +2197,12 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 				return 0, fmt.Errorf("duplicate of active intent #%d (%s on the same asset_ids is already open or running); wait for it to settle or target a distinct asset/class", dupID, class)
 			}
 		}
+	}
+	// Anti-tunnel caps (planner only): one active escalation per finding, at most
+	// two escalation intents in total, and while the coverage matrix still lists
+	// pending classes no new intent on an already-covered class / crowded class.
+	if gerr := t.plannerDispatchGuard(class, it.EscalationFindingID, intentKind); gerr != nil {
+		return 0, gerr
 	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {

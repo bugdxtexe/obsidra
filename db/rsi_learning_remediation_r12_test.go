@@ -488,7 +488,7 @@ func TestLearningR12SchemaV73MigrationAllowsWorkerBlindspotSource(t *testing.T) 
 	if _, err := d.ExecContext(ctx, `ALTER TABLE rsi_blindspots ADD CONSTRAINT rsi_blindspots_source_check CHECK (source IN ('dreamer','reviewer','planner','conflict','edge','operator'))`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version=73`); err != nil {
+	if _, err := d.ExecContext(ctx, `DELETE FROM schema_migrations WHERE version > 72`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := d.ExecContext(ctx, `INSERT INTO schema_migrations(version,checksum) VALUES(72,'')`); err != nil {
@@ -500,8 +500,8 @@ func TestLearningR12SchemaV73MigrationAllowsWorkerBlindspotSource(t *testing.T) 
 	// Reopen the same database: migration must rerun schema.sql and replace the CHECK.
 	d2 := openScratchDB(t, "_r12_l13_upgrade_it")
 	var stored int
-	if err := d2.QueryRowContext(ctx, `SELECT COALESCE(max(version),0) FROM schema_migrations`).Scan(&stored); err != nil || stored != 73 {
-		t.Fatalf("schema version after reopen = %d err=%v, want 73", stored, err)
+	if err := d2.QueryRowContext(ctx, `SELECT COALESCE(max(version),0) FROM schema_migrations`).Scan(&stored); err != nil || stored != schemaVersion {
+		t.Fatalf("schema version after reopen = %d err=%v, want %d", stored, err, schemaVersion)
 	}
 	if _, _, err := d2.UpsertBlindspot(ctx, BlindspotInput{Source: BlindspotSourceWorker, Category: BlindspotCategoryGap, Summary: "migrated worker blindspot"}); err != nil {
 		t.Fatalf("worker blindspot rejected after v72->v73 migration: %v", err)

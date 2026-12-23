@@ -665,6 +665,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.reseedGoalsPrompt()             // goals prompt gains the "extract operating constraints" step -> append a new default version on old DBs (one-shot)
 	s.reseedGoalsPromptNoDefaultCap() // goals prompt: no invented 12-intent cap + explicit goal_mode (one-shot, marker-gated)
 	s.reseedPromptsDeCTF()            // de-CTF wording: stale seeded planner/goals/auto prompts + triager lead-to-finding paragraph (one-shot, marker-gated)
+	s.reseedPlannerPromptAntiTunnel() // planner prompt: coverage-first, anti-tunnel dispatch rules (one-shot, marker-gated)
 	s.removeCTFFlagGapTools()         // remove the CTF-only flag-gap ledger tools from existing DBs (one-shot)
 	s.reseedMainAgentPrompt()         // mainagent prompt gains "after goals are met, add_intent asks whether to register a goal" (one-shot)
 	s.reseedPlannerPrompt()           // planner prompt: 3-layer gist contract (single-line ≤280-rune summary/hint, detail via node_detail) (one-shot)
@@ -1034,6 +1035,43 @@ func (s *Server) reseedPlannerPrompt() {
 		return
 	}
 	log.Printf("[prompts] appended a new default version of the planner prompt (3-layer gist contract + hunter behaviours: ideation pointer, scoring/kill, cohort repeats, one-shot)")
+}
+
+// reseedPlannerPromptAntiTunnel resets the persisted planner prompt template to
+// the embedded default when it still carries the old depth-before-coverage
+// wording (which pushed the planner to tunnel on the first lead). Marker-gated
+// and operator-edit safe: a customized prompt that dropped the old wording is
+// preserved. One-shot via a settings flag; fresh DBs already seed the latest.
+func (s *Server) reseedPlannerPromptAntiTunnel() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "planner_prompt_anti_tunnel_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+	a, err := s.m.pg.GetAgentByKey("planner")
+	if err != nil || a == nil {
+		return
+	}
+	tmpl := agent.BuiltinPromptSeeds()["planner"]
+	if tmpl == "" {
+		return
+	}
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil || cur == tmpl {
+		return
+	}
+	if !strings.Contains(cur, "**Depth before coverage**") || strings.Contains(cur, "Coverage first; depth in a bounded pass") {
+		log.Printf("[prompts] planner prompt is customized or already anti-tunnel; preserving it")
+		return
+	}
+	if _, err := s.m.pg.ResetPromptToDefault(a.ID, tmpl); err != nil {
+		log.Printf("[prompts] failed to reseed planner prompt to the anti-tunnel default: %v", err)
+		return
+	}
+	log.Printf("[prompts] appended a new default version of the planner prompt (coverage-first anti-tunnel dispatch, one-shot)")
 }
 
 // reseedWorkerPrompt refreshes the worker prompt to the [current code default] -- in the default body the record_fact section dropped the whole sentence

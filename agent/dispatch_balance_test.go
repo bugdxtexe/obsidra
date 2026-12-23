@@ -1,0 +1,149 @@
+package agent
+
+import (
+	"context"
+	"encoding/json"
+	"strings"
+	"testing"
+)
+
+// addIntentOutcome calls add_intent and returns (flattened text, isError).
+func addIntentOutcome(t *testing.T, ts *ToolSet, payload map[string]any) (string, bool) {
+	t.Helper()
+	if _, ok := payload["experiment"]; !ok {
+		payload["experiment"] = map[string]any{
+			"expected_outcome": "observable target behavior changes", "value_estimate_usd": 1000.0,
+			"uncertainty_rationale": "test fixture", "falsifiers": []any{"control holds"},
+			"competing_hypothesis_ids": []any{},
+		}
+	}
+	raw, _ := json.Marshal(payload)
+	res, err := ts.addIntent().Call(context.Background(), raw, nil)
+	if err != nil {
+		t.Fatalf("add_intent transport error: %v", err)
+	}
+	return res.Flatten(), res.IsError
+}
+
+// TestPlannerDispatchGuardCapsEscalations: one active escalation per finding and
+// at most maxActiveEscalationIntents in total; a third escalation is refused.
+func TestPlannerDispatchGuardCapsEscalations(t *testing.T) {
+	ts, _, _ := discoveryToolSet(t)
+	esc := func(fid int, tag string) map[string]any {
+		return map[string]any{
+			"summary":               "Escalate finding " + tag + " through a new capability to takeover",
+			"vuln_class":            "path-traversal",
+			"escalation_finding_id": fid,
+			"escalation_hypothesis": "new capability yields higher impact",
+			"expected_impact":       "account takeover",
+		}
+	}
+	if out, isErr := addIntentOutcome(t, ts, esc(9001, "A")); isErr {
+		t.Fatalf("first escalation refused: %s", out)
+	}
+	if out, isErr := addIntentOutcome(t, ts, esc(9002, "B")); isErr {
+		t.Fatalf("second escalation refused: %s", out)
+	}
+	out, isErr := addIntentOutcome(t, ts, esc(9003, "C"))
+	if !isErr || !strings.Contains(out, "escalation intents open/running") {
+		t.Fatalf("third escalation must hit the total cap, got isErr=%v: %s", isErr, out)
+	}
+	// A second escalation for a finding that already has an active one is refused
+	// on the per-finding rule (checked before the total cap).
+	out, isErr = addIntentOutcome(t, ts, esc(9001, "A2"))
+	if !isErr || !strings.Contains(out, "already has an active escalation intent") {
+		t.Fatalf("duplicate escalation for the same finding must be refused, got isErr=%v: %s", isErr, out)
+	}
+}
+
+// TestPlannerDispatchGuardCoverageFirst: while the coverage matrix has pending
+// classes, a planner intent on an already-covered class is refused and the error
+// names the pending list; a pending class is accepted, up to the per-class cap.
+func TestPlannerDispatchGuardCoverageFirst(t *testing.T) {
+	ts, _, _ := discoveryToolSet(t)
+	ctx := context.Background()
+	res, err := ts.recordCoverage().Call(ctx, json.RawMessage(`{"surface":"https://api.lab.local/api/v1/items","risk_area":"idor","outcome":"no_issue_found","evidence":"cross-tenant GET returned 403"}`), nil)
+	if err != nil || res.IsError {
+		t.Fatalf("record_coverage setup failed: %v %s", err, res.Flatten())
+	}
+	out, isErr := addIntentOutcome(t, ts, map[string]any{
+		"summary": "Another IDOR sweep on the items API object routes", "vuln_class": "idor",
+	})
+	if !isErr || !strings.Contains(out, "coverage-first guard") {
+		t.Fatalf("covered class must be refused while classes are pending, got isErr=%v: %s", isErr, out)
+	}
+	// A pending class is accepted.
+	if out, isErr := addIntentOutcome(t, ts, map[string]any{
+		"summary": "SSRF probe on the webhook URL field of integrations", "vuln_class": "ssrf",
+	}); isErr {
+		t.Fatalf("pending class must be accepted: %s", out)
+	}
+	if out, isErr := addIntentOutcome(t, ts, map[string]any{
+		"summary": "SSRF probe on the avatar image-fetch URL field", "vuln_class": "ssrf",
+	}); isErr {
+		t.Fatalf("second pending-class intent must be accepted: %s", out)
+	}
+	out, isErr = addIntentOutcome(t, ts, map[string]any{
+		"summary": "SSRF probe on the import-from-URL field of exports", "vuln_class": "ssrf",
+	})
+	if !isErr || !strings.Contains(out, "concentration guard") {
+		t.Fatalf("third active intent on one pending class must hit the class cap, got isErr=%v: %s", isErr, out)
+	}
+}
+
+// TestDispatchBalanceWarnsOnConvergence: two of three active intents on one class
+// with pending coverage classes produces the CONVERGENCE warning.
+func TestDispatchBalanceWarnsOnConvergence(t *testing.T) {
+	ts, _, _ := discoveryToolSet(t)
+	for i, summary := range []string{
+		"SSRF probe on the webhook URL field of integrations",
+		"SSRF probe on the avatar image-fetch URL field",
+	} {
+		if out, isErr := addIntentOutcome(t, ts, map[string]any{"summary": summary, "vuln_class": "ssrf"}); isErr {
+			t.Fatalf("ssrf intent %d refused: %s", i, out)
+		}
+	}
+	if out, isErr := addIntentOutcome(t, ts, map[string]any{
+		"summary": "IDOR matrix sweep over record and document routes", "vuln_class": "idor",
+	}); isErr {
+		t.Fatalf("idor intent refused: %s", out)
+	}
+	bal := ts.dispatchBalance()
+	if bal == nil {
+		t.Fatal("dispatchBalance returned nil for a task-bound ToolSet")
+	}
+	if bal["active_total"] != 3 {
+		t.Fatalf("active_total = %v, want 3", bal["active_total"])
+	}
+	if bal["top_class"] != "ssrf" || bal["top_class_count"] != 2 {
+		t.Fatalf("top class = %v/%v, want ssrf/2", bal["top_class"], bal["top_class_count"])
+	}
+	warn, _ := bal["warning"].(string)
+	if !strings.Contains(warn, "CONVERGENCE") {
+		t.Fatalf("expected CONVERGENCE warning, got %q", warn)
+	}
+	if bal["pending_classes"] != 47 {
+		t.Fatalf("pending_classes = %v, want 47", bal["pending_classes"])
+	}
+}
+
+// TestPlannerPromptHasAntiTunnelGuidance locks the code-owned planner prompt to
+// the coverage-first / anti-tunnel rules (and away from the old
+// depth-before-coverage wording that drove the r2 tunnel).
+func TestPlannerPromptHasAntiTunnelGuidance(t *testing.T) {
+	p := plannerSystem("Find exploitable bugs on target", "/tmp/data", "/tmp/work")
+	for _, want := range []string{
+		"Coverage first; depth in a bounded pass (anti-tunnel)",
+		"do not converge (dispatch_balance)",
+		"Focus balance (anti-tunnel)",
+		"One active escalation per finding",
+		"dispatch_balance",
+	} {
+		if !strings.Contains(p, want) {
+			t.Fatalf("planner prompt missing %q", want)
+		}
+	}
+	if strings.Contains(p, "**Depth before coverage**") {
+		t.Fatal("planner prompt still contains the old depth-before-coverage instruction")
+	}
+}
