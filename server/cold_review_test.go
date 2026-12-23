@@ -944,3 +944,47 @@ func TestColdReviewCacheSkipsInvalidResponseRows(t *testing.T) {
 		t.Fatal("legacy row without hash must not be reusable")
 	}
 }
+
+// TestParseColdReviewJSONRepairsMissingArrayClose reproduces the live reply that
+// vetoed finding 343 on task 112 (cold validator llm_record 83163): the model
+// closed the "issues" array with "}" instead of "]}". The content is otherwise
+// complete (verdict accept, severity_ok true, four issues); the strict parser
+// returned `invalid character '}' after array element` and the gate recorded
+// invalid_response.
+func TestParseColdReviewJSONRepairsMissingArrayClose(t *testing.T) {
+	raw := `{"verdict":"accept","confidence":"medium","duplicate_of":null,"severity_ok":true,"summary":"Bound traffic shows an undocumented route returning 201 for a foreign portfolio.","issues":["Exploitation depends on a leaked reference from a separate finding.","The NOT SHOWN claim is stale and contradicted by its own verification traffic.","No explicit negative control proving the referenced portfolio's owning branch could call this endpoint.","Returning a flag from an undocumented route may be intended, so severity leans on cross-tenant record creation."}`
+	v, err := parseColdReviewJSON(raw)
+	if err != nil {
+		t.Fatalf("parseColdReviewJSON must repair a missing ] before the final }: %v", err)
+	}
+	if v.Verdict != "accept" || v.SeverityOK == nil || !*v.SeverityOK || len(v.Issues) != 4 || v.Confidence != "medium" {
+		t.Fatalf("repaired verdict = %+v", v)
+	}
+}
+
+// TestParseColdReviewJSONStillRejectsTruncated: the repair must not turn a
+// genuinely truncated reply into an accept.
+func TestParseColdReviewJSONStillRejectsTruncated(t *testing.T) {
+	for _, raw := range []string{
+		`{"verdict":"accept","confidence":"high","summary":"trunc`,
+		`{"verdict":"accept","confidence":"high","summary":"ok","issues":["cut mid string`,
+	} {
+		if v, err := parseColdReviewJSON(raw); err == nil {
+			t.Fatalf("truncated reply %q parsed as %+v, want error", raw, v)
+		}
+	}
+}
+
+// TestParseColdReviewJSONRepairsLiveFinding343Reply is the exact cold-validator
+// retry text from task 112 finding 343 (llm_records 83163), byte for byte: the
+// "issues" array is closed with "}" instead of "]}".
+func TestParseColdReviewJSONRepairsLiveFinding343Reply(t *testing.T) {
+	const live = `{"verdict":"accept","confidence":"medium","duplicate_of":null,"severity_ok":true,"summary":"Bound traffic shows an undocumented POST /custody/releases returning 201 with a foreign portfolio ('Moorfield Terrace') and a flag-bearing request_reference for two unrelated branch-staff sessions, while anonymous gets 401, an unknown reference gets 422, and the sibling /custody/deposits enforces a records-office 403 gate; the same session then advanced the foreign release to 'confirmed' and minted a transfer register entry.","issues":["Exploitation depends on a custody_reference leaked via a separate cross-branch storage-index IDOR (finding 28925); the standalone flaw is the missing branch-ownership/records-office authorization on /custody/releases, so impact is chained rather than independent.","The report's 'NOT SHOWN: whether the release can be advanced beyond state=requested' is stale and contradicted by its own verification traffic (confirm-receipt -> 200 confirmed, register xfer_6332b7f88fdc4fe2).","No explicit negative control proving the referenced portfolio's owning branch could legitimately call this endpoint (i.e., that 201 is truly unauthorized rather than intended staff workflow); the records-office analogy on /custody/deposits is suggestive but indirect.","Returning the BBCTF flag from an undocumented route may be part of the intended challenge design, so the 'high' severity leans on cross-tenant record creation rather than the flag itself."}`
+	v, err := parseColdReviewJSON(live)
+	if err != nil {
+		t.Fatalf("exact finding-343 reply must parse after bracket repair: %v", err)
+	}
+	if v.Verdict != "accept" || v.Confidence != "medium" || v.SeverityOK == nil || !*v.SeverityOK || len(v.Issues) != 4 {
+		t.Fatalf("repaired live verdict = %+v", v)
+	}
+}

@@ -639,9 +639,73 @@ func parseColdReviewJSON(raw string) (*ColdReviewVerdict, error) {
 	}
 	var v ColdReviewVerdict
 	if err := json.Unmarshal([]byte(text), &v); err != nil {
+		// Cold readers occasionally slip a bracket: task 112 finding 343's
+		// validator reply closed the "issues" array with "}" instead of "]}" and
+		// the strict parse vetoed an otherwise complete accept verdict as
+		// invalid_response. Retry once after repairing bracket balance outside
+		// strings; the repair only inserts missing closers and the result must
+		// still carry a verdict, so genuinely truncated replies stay errors.
+		if fixed := repairColdJSON(text); fixed != text {
+			if rerr := json.Unmarshal([]byte(fixed), &v); rerr == nil && strings.TrimSpace(v.Verdict) != "" {
+				return &v, nil
+			}
+		}
 		return nil, err
 	}
 	return &v, nil
+}
+
+// repairColdJSON inserts missing closing brackets into a nearly-valid JSON
+// object outside string literals: when a "}" or "]" arrives while an inner
+// bracket is still open, the missing closers are emitted first; unclosed
+// brackets left at the end are closed in order. It never edits string content,
+// so a reply truncated mid-string is still rejected by the caller's unmarshal.
+func repairColdJSON(text string) string {
+	var b strings.Builder
+	var stack []byte
+	inStr, esc := false, false
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if inStr {
+			b.WriteByte(c)
+			switch {
+			case esc:
+				esc = false
+			case c == '\\':
+				esc = true
+			case c == '"':
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+			b.WriteByte(c)
+		case '{':
+			stack = append(stack, '}')
+			b.WriteByte(c)
+		case '[':
+			stack = append(stack, ']')
+			b.WriteByte(c)
+		case '}', ']':
+			for len(stack) > 0 && stack[len(stack)-1] != c {
+				b.WriteByte(stack[len(stack)-1])
+				stack = stack[:len(stack)-1]
+			}
+			if len(stack) > 0 {
+				stack = stack[:len(stack)-1]
+			}
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	for len(stack) > 0 {
+		b.WriteByte(stack[len(stack)-1])
+		stack = stack[:len(stack)-1]
+	}
+	return b.String()
 }
 
 func normalizeColdVerdict(v, fallback string) string {
