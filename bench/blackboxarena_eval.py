@@ -319,6 +319,12 @@ class Obsidra:
     def task(self, task_id):
         return self._call("GET", f"/api/tasks/{task_id}")
 
+    def pause_task(self, task_id):
+        """Pause the task. The run loop's end must stop the agent: on r5 the
+        driver exited soft_idle at 13:01:42 but the Obsidra task kept planning
+        and burning tokens until it was paused by hand at 13:11:37."""
+        return self._call("POST", f"/api/tasks/{task_id}/control", {"action": "pause"})
+
     def findings(self, task_id):
         return self._call("GET", f"/api/exploration/findings?task={task_id}")
 
@@ -1114,6 +1120,13 @@ def run_eval(args):
                 "flag_hashes_submitted": sorted(submitted_hashes),
                 "unsubmitted_finding_flag_hashes": sorted(finding_hashes - submitted_hashes),
             }})
+    # The measurement window is over: pause the task so a finished run stops
+    # planning/token spend (r5 soft_idle at 13:01:42 kept running until 13:11:37).
+    try:
+        obs.pause_task(task_id)
+        record({"event": "task_pause_requested", "task_id": task_id})
+    except Exception as e:
+        record({"event": "task_pause_failed", "task_id": task_id, "error": str(e)[:200]})
     if plugin is not None and getattr(args, "stop_after", False):
         sst, sbody = plugin.stop(slug)
         record({"event": "instance_stop_requested", "http": sst,

@@ -2319,7 +2319,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	}
 	if t.ts != nil && class != "" && len(anchors) > 0 && it.EscalationFindingID <= 0 {
 		if existing, lerr := t.ts.ListByKind(db.KindIntent, 150); lerr == nil {
-			if dupID, isDup := isDuplicateActiveIntent(class, it.Summary, anchors, it.EscalationFindingID, existing); isDup {
+			if dupID, isDup := isDuplicateActiveIntent(class, it.Summary, anchors, it.EscalationFindingID, it.FollowUpFindingID, existing); isDup {
 				return 0, fmt.Errorf("duplicate of active intent #%d (%s on the same asset_ids is already open or running); wait for it to settle or target a distinct asset/class", dupID, class)
 			}
 		}

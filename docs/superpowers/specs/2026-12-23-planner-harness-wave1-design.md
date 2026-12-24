@@ -108,3 +108,27 @@ follow-up tests.
   no longer duplicated in the generic `hints` list.
 - Triager round-trips: the quote-check fix (B1) removes the retry loop that made
   the triager rewrite the report three times on finding 346.
+
+## Post-r5 systematic debugging (2026-12-24)
+
+r5 (task 114, 47930fd) ended 1/4 flags (same already-earned XSW receipt) at the
+180-min soft cap. Mechanics improved (guard refusals 10→2, add_intent errors
+29→5, drift facts 49→0, exhausted intents 20→9, triage feedback acted 2/2, XXE
+follow-up allowed and executed → clean negative) but the outcome did not.
+
+Root cause of the one open triage_feedback (finding 353, hint 29939): the
+planner DID try to dispatch its suggested "Delivery-vector hunt" at 12:58:44
+with follow_up_finding_id=353, but `isDuplicateActiveIntent` refused it as
+"duplicate of active intent #29962 (info-disclosure on the same asset_ids)" —
+the coarse (vuln_class, sorted_asset_ids) rule ignores the mechanism, and on a
+single-asset target any two same-class intents collide. Escalation intents were
+already exempt from that rule; follow-up intents were not. Fix: exempt
+`follow_up_finding_id` candidates and existing follow-up intents from the
+class+anchor dedupe (exact-summary duplicate still applies). Regression test
+`TestIsDuplicateActiveIntentExemptsTriageFollowUp` (red-green).
+
+Secondary findings (not product bugs): (a) planner stalled 12:08→12:58 with
+reads only and two "Planner stall detected" notes — strategy gap when coverage
+saturates; (b) the bench driver never paused the Obsidra task on exit — r5 kept
+planning ~10 min after soft_idle; driver now calls pause_task(task_id) at loop
+end.

@@ -161,7 +161,16 @@ func (t *ToolSet) proposeHypothesis() actool.CoreTool {
 
 // isDuplicateActiveIntent checks whether a candidate intent duplicates an already
 // open or running intent by exact summary or by (vuln_class, sorted_asset_ids).
-func isDuplicateActiveIntent(newClass, newSummary string, newAnchors []int64, newEscalationID int64, nodes []*db.Node) (int64, bool) {
+//
+// Two kinds of intent are exempt from the coarse class+anchor rule because they
+// are bounded, mechanism-specific dispatches: escalation intents
+// (escalation_finding_id) and triage-feedback follow-ups (follow_up_finding_id).
+// Without the follow-up exemption a single-asset target made every second
+// same-class follow-up a false duplicate: task 114, 12:58:45, the planner's
+// "Delivery-vector hunt for finding 353" (info-disclosure, follow_up_finding_id
+// 353) was refused as a duplicate of #29962 (info-disclosure, same asset,
+// "Post-mutation consumer sweep"), leaving the triage feedback open.
+func isDuplicateActiveIntent(newClass, newSummary string, newAnchors []int64, newEscalationID, newFollowUpFindingID int64, nodes []*db.Node) (int64, bool) {
 	normSummary := strings.ToLower(strings.TrimSpace(newSummary))
 	normClass := db.NormalizeIntentClass(newClass)
 	targetAnchors := sortedUniqueInt64s(newAnchors)
@@ -176,10 +185,13 @@ func isDuplicateActiveIntent(newClass, newSummary string, newAnchors []int64, ne
 		if normSummary != "" && strings.ToLower(strings.TrimSpace(existingSummary)) == normSummary {
 			return n.ID, true
 		}
-		if newEscalationID > 0 || normClass == "" || len(targetAnchors) == 0 {
+		if newEscalationID > 0 || newFollowUpFindingID > 0 || normClass == "" || len(targetAnchors) == 0 {
 			continue
 		}
 		if esc, ok := p["escalation_finding_id"].(float64); ok && esc > 0 {
+			continue
+		}
+		if fu, ok := p["follow_up_finding_id"].(float64); ok && fu > 0 {
 			continue
 		}
 		existingClass, _ := db.IntentClassOf(p, existingSummary)
