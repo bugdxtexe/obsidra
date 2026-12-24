@@ -233,9 +233,9 @@ func (s *Server) assessFindingVerification(ctx context.Context, findingID int64,
 	// A report cites the negative control (baseline) and supporting exchanges next
 	// to the proof. Every bound exchange is evidence the triager may quote, so the
 	// quote search covers all bindings — only the POE/negative-control gates stay
-	// restricted to proof/verification roles. (Task 113 finding 346: a verbatim
-	// baseline body quote was rejected as "quote not found in bound evidence"
-	// because only proof-role bodies were searched.)
+	// restricted to proof/verification roles. (A verbatim baseline body quote
+	// was rejected as "quote not found in bound evidence" because only
+	// proof-role bodies were searched.)
 	quoteBodies := bodies
 	if len(tr.Bindings) > len(proofs) {
 		quoteBodies = make([]boundBody, 0, len(tr.Bindings))

@@ -131,7 +131,7 @@ func (t *ToolSet) recordCoverage() actool.CoreTool {
 // pending class, so leaving impossible target-scope classes (dns-takeover for a
 // single host, cloud-storage with no cloud refs, cswsh with no WebSocket
 // endpoint, auth-aware-infra with no admin surface) pending kept steering the
-// planner onto them (task 113: 11 not_applicable entries, most retired late).
+// planner onto them instead of real pending work.
 func (t *ToolSet) markClassesInapplicable() actool.CoreTool {
 	return t.writeExpTool("mark_classes_inapplicable",
 		"Retire canonical coverage classes that cannot apply to this target in ONE call: records outcome=not_applicable for each class (surface = class label, reason = your justification). Use it right after the opening scope triage for target-scope classes that do not exist here (e.g. dns-takeover on a single-host web target, cloud-storage with no cloud references, cswsh with no WebSocket endpoint, auth-aware-infra with no admin/debug surface). Only classes you can justify as inapplicable — never for classes you merely did not test. coverage_matrix.pending then lists real work only.",

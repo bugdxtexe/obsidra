@@ -272,9 +272,9 @@ func (s *Server) listTaskEscalations(w http.ResponseWriter, r *http.Request) {
 
 // toolReopenEscalationCandidate lets the planner re-open a dismissed
 // escalation candidate when a materially new mechanism/hypothesis appears: a
-// dismissal is not a permanent lock on the finding (task 113 finding 346 was
-// dismissed at 14:16 and never became a candidate again, leaving the accepted
-// finding with no path to a bounded deepening attempt).
+// dismissal is not a permanent lock on the finding (a dismissed candidate
+// otherwise never becomes a candidate again, leaving the accepted finding with
+// no path to a bounded deepening attempt).
 func (s *Server) toolReopenEscalationCandidate() actool.CoreTool {
 	return wrTool("reopen_escalation_candidate",
 		"Re-open a dismissed escalation candidate on an accepted finding when a materially NEW mechanism or hypothesis appears. Records the new hypothesis and sets the escalation back to candidate, so the planner can dispatch one bounded escalation intent (escalation_finding_id=<finding_id>). Refused when the finding is already escalated or the hypothesis is unchanged from the dismissed one.",

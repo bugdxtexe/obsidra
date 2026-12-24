@@ -733,9 +733,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 	}
 	out["running_intents"] = compactIntents(running, parentsOf, yieldsOf)
-	// A7: elapsed_min on each running intent is the planner's steering signal.
+	// elapsed_min on each running intent is the planner's steering signal.
 	// Without a clock the planner never steered or cut a worker (4 steer_work
-	// calls in 2h47m on task 113; 20/40 intents ended run_time_exhausted).
+	// calls in a 2h47m run; 20/40 intents ended run_time_exhausted).
 	if ri, ok := out["running_intents"].([]map[string]any); ok && len(ri) > 0 {
 		now := time.Now()
 		byID := make(map[int64]*db.Node, len(running))
@@ -747,9 +747,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			if n := byID[id]; n != nil && !n.CreatedAt.IsZero() {
 				elapsed := int(now.Sub(n.CreatedAt).Minutes())
 				m["elapsed_min"] = elapsed
-				// A worker run is tier-capped at ~4–35 minutes (r5: completed−claimed
-				// was 4–36 min). An intent still running well past that is stuck or
-				// being retried: steer it to bank and close, or read its trace.
+				// A worker run is tier-capped at ~4–35 minutes (measured 4–36 min
+				// completed−claimed). An intent still running well past that is stuck
+				// or being retried: steer it to bank and close, or read its trace.
 				if elapsed >= 40 {
 					m["overdue"] = true
 				}
@@ -1052,8 +1052,8 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// The next round must dispatch ONE bounded intent on the best remaining lead
 	// (open triage_feedback, graph_overview.leads, an open hypothesis, an
 	// escalation candidate, a gate named by a fact) or close the goal — not
-	// re-read the same ledger. r5 (task 114) spent 50 minutes in this state
-	// (12:08→12:58, two "Planner stall detected" notes) before dispatching again.
+	// re-read the same ledger. A stalled frontier spent 50 minutes in this state
+	// (two "Planner stall detected" notes) before dispatching again.
 	if frontierOpen == 0 {
 		if m := t.coverageMatrixForTask(); m != nil && len(m.Pending) == 0 {
 			out["saturation"] = map[string]any{
@@ -2138,8 +2138,8 @@ func normalizeIntentKind(raw string) (string, error) {
 func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	// 3-layer contract (P3): a summary over the gist cap is not rejected — the
 	// overflow moves into detail instead, so a verbose planner call does not burn
-	// a round-trip (task 113: 10 add_intent results failed on "summary is N
-	// runes: gist must be ≤280 runes"). The full original text is preserved.
+	// a round-trip on "summary is N runes: gist must be ≤280 runes". The full
+	// original text is preserved.
 	it.Summary, it.Detail = foldHintGist(it.Summary, it.Detail)
 	if err := validateGist("summary", it.Summary); err != nil {
 		return 0, err

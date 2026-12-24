@@ -166,10 +166,9 @@ func (t *ToolSet) proposeHypothesis() actool.CoreTool {
 // are bounded, mechanism-specific dispatches: escalation intents
 // (escalation_finding_id) and triage-feedback follow-ups (follow_up_finding_id).
 // Without the follow-up exemption a single-asset target made every second
-// same-class follow-up a false duplicate: task 114, 12:58:45, the planner's
-// "Delivery-vector hunt for finding 353" (info-disclosure, follow_up_finding_id
-// 353) was refused as a duplicate of #29962 (info-disclosure, same asset,
-// "Post-mutation consumer sweep"), leaving the triage feedback open.
+// same-class follow-up a false duplicate: a triage-feedback follow-up intent
+// (same class, same single asset) was refused as a duplicate of another
+// same-class intent in the same batch, leaving the triage feedback open.
 func isDuplicateActiveIntent(newClass, newSummary string, newAnchors []int64, newEscalationID, newFollowUpFindingID int64, nodes []*db.Node) (int64, bool) {
 	normSummary := strings.ToLower(strings.TrimSpace(newSummary))
 	normClass := db.NormalizeIntentClass(newClass)

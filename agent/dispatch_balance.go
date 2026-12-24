@@ -173,7 +173,7 @@ func (t *ToolSet) plannerDispatchGuard(class string, escalationFindingID int64, 
 	// classes are the queue, follow_up classes are owed work, and a covered class
 	// with a reported finding is a live lead. Those stay eligible, bounded by the
 	// per-class cap below. (Blocking follow_up was the bug: xxe with a
-	// needs_follow_up entry was refused as "already covered" on task 113.)
+	// needs_follow_up entry was refused as "already covered" on a live run.)
 	st, reported := matrixStatusAndReported(m, key)
 	if st == "covered" && reported == 0 {
 		return fmt.Errorf("coverage-first guard: class %q is already covered with no finding (coverage_matrix status %q) and %d canonical classes are still pending (%s); dispatch a pending class instead — record not_applicable for classes that cannot apply to this target",

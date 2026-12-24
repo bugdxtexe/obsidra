@@ -639,9 +639,9 @@ func parseColdReviewJSON(raw string) (*ColdReviewVerdict, error) {
 	}
 	var v ColdReviewVerdict
 	if err := json.Unmarshal([]byte(text), &v); err != nil {
-		// Cold readers occasionally slip a bracket: task 112 finding 343's
-		// validator reply closed the "issues" array with "}" instead of "]}" and
-		// the strict parse vetoed an otherwise complete accept verdict as
+		// Cold readers occasionally slip a bracket: a validator reply closed
+		// the "issues" array with "}" instead of "]}" and the strict parse
+		// vetoed an otherwise complete accept verdict as
 		// invalid_response. Retry once after repairing bracket balance outside
 		// strings; the repair only inserts missing closers and the result must
 		// still carry a verdict, so genuinely truncated replies stay errors.

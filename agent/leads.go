@@ -12,8 +12,8 @@ import (
 // the fact is the source of a derived node, e.g. an intent's parent_ids).
 // Workers record these as facts whose summary starts with "Handoff lead:",
 // "Leads for the Planner:" or "Lead:" — the planner was reading them as
-// ordinary facts among hundreds and never dispatched the family-support
-// anomaly lead on task 113. Newest first, capped at 8.
+// ordinary facts among hundreds and never dispatched a recorded anomaly lead.
+// Newest first, capped at 8.
 func leadFacts(facts []*db.Node, derivedFrom map[int64]bool) []map[string]any {
 	var out []map[string]any
 	for _, n := range facts {

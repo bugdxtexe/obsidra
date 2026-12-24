@@ -14,8 +14,8 @@ import (
 // entry without dispatching an intent, recording why. Together with the
 // follow_up_finding_id argument of add_intent (which marks a feedback entry
 // "acted"), this makes each triager suggestion a lead the planner has to
-// dispose of: on task 113 the planner read the triage feedback and then
-// dispatched none of the suggested next tests.
+// dispose of: a planner otherwise reads the triage feedback and dispatches
+// none of the suggested next tests.
 func (s *Server) toolDismissTriageFeedback() actool.CoreTool {
 	return wrTool("dismiss_triage_feedback",
 		"Close an open triage_feedback entry without dispatching an intent: record why the triager's suggested next test is not worth a bounded intent (already covered by a fact, out of scope, self-only, ...). Sets the feedback disposition to dismissed. Every open entry in graph_overview.triage_feedback must be resolved: either dispatch an intent with follow_up_finding_id=<finding_id> (marks it acted) or call this tool.",
