@@ -748,7 +748,7 @@ func plannerStallNote(hasActive, goalsOpen bool, intentsCreated int, goalMet boo
 	if goalMet || hasActive || !goalsOpen || intentsCreated > 0 {
 		return ""
 	}
-	return PlannerStallMarker + " frontier is empty, goals are still open, and this round created no intent - the task makes no progress until a new direction is dispatched or the goals are closed exhausted"
+	return PlannerStallMarker + " frontier is empty, goals are still open, and this round created no intent - the task makes no progress until a new direction is dispatched or the goals are closed exhausted. Next round: dispatch ONE bounded intent on the best remaining lead (open triage_feedback, graph_overview.leads, an open hypothesis, an escalation candidate, or a gate named by a fact) or record why none is left and close the goal; do not re-read the same ledger"
 }
 
 // Plan runs one planning round. emit, if non-nil, receives the planner's execution

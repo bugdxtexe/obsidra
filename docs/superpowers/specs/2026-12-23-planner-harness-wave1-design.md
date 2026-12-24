@@ -132,3 +132,16 @@ reads only and two "Planner stall detected" notes — strategy gap when coverage
 saturates; (b) the bench driver never paused the Obsidra task on exit — r5 kept
 planning ~10 min after soft_idle; driver now calls pause_task(task_id) at loop
 end.
+
+## Wave 3 — saturation playbook and overdue steering (2026-12-24)
+
+From the r5 stall (12:08→12:58, no intents, two "Planner stall detected" notes):
+- `graph_overview.saturation` when frontier_open == 0 and coverage_matrix.pending
+  is empty: states there is no queued or uncovered class work left and what to do
+  next (one bounded intent on the best remaining lead — open triage_feedback,
+  leads, open hypothesis, escalation candidate, fact-named gate — or record why
+  none is left and close the goal). Clears once an intent is open.
+- `running_intents[*].overdue = true` when elapsed_min >= 40 (r5 worker runs
+  measured 4–36 min): a stuck/retrying worker the planner should steer or trace.
+- Guidance "Saturation playbook." and updated "Pacing and steering." bullet;
+  `plannerStallNote` now carries the next-round directive.

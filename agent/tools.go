@@ -745,7 +745,14 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		for _, m := range ri {
 			id, _ := m["id"].(int64)
 			if n := byID[id]; n != nil && !n.CreatedAt.IsZero() {
-				m["elapsed_min"] = int(now.Sub(n.CreatedAt).Minutes())
+				elapsed := int(now.Sub(n.CreatedAt).Minutes())
+				m["elapsed_min"] = elapsed
+				// A worker run is tier-capped at ~4–35 minutes (r5: completed−claimed
+				// was 4–36 min). An intent still running well past that is stuck or
+				// being retried: steer it to bank and close, or read its trace.
+				if elapsed >= 40 {
+					m["overdue"] = true
+				}
 			}
 		}
 	}
@@ -1035,10 +1042,27 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		out["done_intents_total"] = dt
 	}
 	// frontier_open: the real total of open intents (open_intents is only the truncated view of the top N by priority).
+	frontierOpen := len(fr)
 	if fo, err := t.ts.CountOpenIntents(); err == nil {
-		out["frontier_open"] = fo
-	} else {
-		out["frontier_open"] = len(fr)
+		frontierOpen = fo
+	}
+	out["frontier_open"] = frontierOpen
+	// saturation: nothing queued and nothing uncovered — no intent is open and
+	// every canonical coverage class is covered/not_applicable/follow_up-resolved.
+	// The next round must dispatch ONE bounded intent on the best remaining lead
+	// (open triage_feedback, graph_overview.leads, an open hypothesis, an
+	// escalation candidate, a gate named by a fact) or close the goal — not
+	// re-read the same ledger. r5 (task 114) spent 50 minutes in this state
+	// (12:08→12:58, two "Planner stall detected" notes) before dispatching again.
+	if frontierOpen == 0 {
+		if m := t.coverageMatrixForTask(); m != nil && len(m.Pending) == 0 {
+			out["saturation"] = map[string]any{
+				"frontier_open":   0,
+				"pending_classes": 0,
+				"follow_up":       m.FollowUp,
+				"next":            "No queued or uncovered class work is left. One read-only round is enough: dispatch ONE bounded intent on the best remaining lead (triage_feedback disposition=open, graph_overview.leads, an open hypothesis, an escalation candidate, or a gate/consumer named by a fact) — or, if no lead is worth an intent, record why in a fact and close the goal (goal_met). Do not re-read the same ledger round after round.",
+			}
+		}
 	}
 	// findings (confirmed vulns) and facts (worker exploration results) are
 	// now distinct node kinds. recent_facts surfaces fact summaries (esp.
