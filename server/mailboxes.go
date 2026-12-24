@@ -893,6 +893,7 @@ func (s *Server) seedObsidraMailTool() {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return
 	}
+	s.seedMailProfileFromTestEmail()
 	tool := s.toolObsidraMail()
 	schema, _ := json.Marshal(tool.InputSchema())
 	agents := json.RawMessage(`["auto","worker","planner","triager","pentest","mobile_pentest"]`)
@@ -906,5 +907,59 @@ func (s *Server) seedObsidraMailTool() {
 			_ = s.m.pg.AddAgentToToolBinding(k, []string{obsidraMailToolName})
 		}
 		_ = s.m.pg.SetSetting(flag, "true")
+	}
+}
+
+// seedMailProfileFromTestEmail bridges the two email configuration stores. The
+// operator may have configured the test-email IMAP inbox (used by
+// obsidra_test_account to read verification mail) while obsidra_mail reads only
+// mail_profiles_v1 and therefore reported configured=false. When
+// mail_profiles_v1 has never been written, seed one enabled MailProfile from
+// the test-email IMAP settings so the same mailbox is usable through
+// obsidra_mail too. The key's existence is the one-shot marker: once written
+// (even as [] after the operator deleted the profile) nothing is seeded again.
+func (s *Server) seedMailProfileFromTestEmail() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	if _, ok, err := s.m.pg.GetSetting(settingMailProfiles); err != nil || ok {
+		return
+	}
+	read := func(key string) string {
+		v, _, _ := s.m.pg.GetSetting(key)
+		return strings.TrimSpace(v)
+	}
+	host := read(settingTestEmailIMAPHost)
+	user := read(settingTestEmailIMAPUser)
+	pass := read(settingTestEmailIMAPPassword)
+	if host == "" || user == "" || pass == "" {
+		return
+	}
+	if _, err := mail.ParseAddress(user); err != nil {
+		return
+	}
+	port := 993
+	if n, err := strconv.Atoi(read(settingTestEmailIMAPPort)); err == nil && n > 0 && n < 65536 {
+		port = n
+	}
+	tls := !strings.EqualFold(read(settingTestEmailIMAPTLS), "false") && read(settingTestEmailIMAPTLS) != "0"
+	p := MailProfile{
+		Name:         "Test-email IMAP mailbox",
+		Kind:         "personal",
+		Email:        user,
+		PlusAliases:  true,
+		Enabled:      true,
+		IMAPHost:     host,
+		IMAPPort:     port,
+		IMAPUser:     user,
+		IMAPPassword: pass,
+		IMAPTLS:      tls,
+		Notes:        "Seeded from the test-email IMAP settings so obsidra_mail can use the same inbox; edit or delete it in Settings \u2192 Mailboxes.",
+	}
+	if err := normalizeMailProfile(&p); err != nil {
+		return
+	}
+	if err := s.saveMailProfiles([]MailProfile{p}); err != nil {
+		log.Printf("[mail] seed profile from test-email settings failed: %v", err)
 	}
 }
