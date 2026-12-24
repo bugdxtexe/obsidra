@@ -89,7 +89,7 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 		"Set the triager verdict for a finding. accepted requires a non-empty detailed report (write it with update_finding_report first); duplicate requires duplicate_of (same vulnclass always allowed; different vulnclass needs a shared asset/endpoint or >=2 overlapping root-cause mechanism tokens); never merge unrelated findings.",
 		objSchema(map[string]any{
 			"finding_id":            map[string]any{"type": "integer", "description": "standalone finding record id"},
-			"status":                map[string]any{"type": "string", "enum": []string{"accepted", "quarantined", "needs_evidence", "needs_review", "duplicate"}},
+			"status":                map[string]any{"type": "string", "enum": []string{"accepted", "primitive", "quarantined", "needs_evidence", "needs_review", "duplicate"}, "description": "primitive = proven effect kept alive as a chain input, not yet reportable; it is excluded from deliverables and queued as an escalation candidate"},
 			"reason":                strParam("why this verdict"),
 			"missing_evidence":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "concrete missing proof items for needs_evidence (also routes CANDIDATE prerequisite-first hunts)"},
 			"duplicate_of":          map[string]any{"type": "integer", "description": "canonical finding id for duplicate"},
@@ -244,6 +244,8 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 				status = db.FindingConfirmed
 			case "quarantined":
 				status = db.FindingQuarantined
+			case "primitive":
+				status = db.FindingPrimitive
 			case "needs_evidence":
 				status = db.FindingNeedsEvidence
 				// The checklist is stored in its own column (missing_evidence) instead of
@@ -326,6 +328,19 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			}
 			if a.Status == "quarantined" {
 				s.notifyTaskQuarantined(ctx, f, reason, a.MissingEvidence, a.SuggestedNextTest)
+			}
+			if a.Status == "primitive" {
+				hypothesis := strings.TrimSpace(a.EscalationHypothesis)
+				if hypothesis == "" {
+					hypothesis = "Escalate this proven primitive into a higher-impact chain (cross-tenant data, privilege, entitlement, financial or ATO)."
+				}
+				if existing, _ := s.m.pg.GetFindingEscalation(f.ID); existing == nil || existing.Status == db.EscalationNotEscalatable {
+					_ = s.m.pg.UpsertFindingEscalation(&db.FindingEscalation{
+						FindingID: f.ID, Status: db.EscalationCandidateStatus, Hypothesis: hypothesis,
+						FromSeverity: f.Severity, Model: "triager", Result: "proven primitive kept alive for depth/escalation",
+					})
+				}
+				s.notifyTaskPrimitive(ctx, f, reason, a.MissingEvidence, a.SuggestedNextTest)
 			}
 			if a.Status == "accepted" {
 				s.notifyTaskFindingAccepted(ctx, f, a.EscalationHypothesis)
@@ -476,6 +491,8 @@ func buildTriageFeedbackHint(f *db.DBFinding, verdict, reason string, missing []
 	var b strings.Builder
 	if verdict == db.FindingQuarantined {
 		fmt.Fprintf(&b, "Triager quarantined finding #%d [%s] (%s): the claim is closed as not reportable.", f.ID, f.VulnClass, title)
+	} else if verdict == db.FindingPrimitive {
+		fmt.Fprintf(&b, "Triager kept finding #%d [%s] (%s) as a proven primitive: not yet reportable, but alive as a chain input.", f.ID, f.VulnClass, title)
 	} else {
 		fmt.Fprintf(&b, "Triager marked finding #%d [%s] (%s) as needs_evidence.", f.ID, f.VulnClass, title)
 	}
@@ -503,6 +520,8 @@ func buildTriageFeedbackHint(f *db.DBFinding, verdict, reason string, missing []
 		} else {
 			b.WriteString(" Do not re-dispatch the same claim unless a materially new mechanism or evidence source appears.")
 		}
+	} else if verdict == db.FindingPrimitive {
+		fmt.Fprintf(&b, " Keep this primitive alive: dispatch a chain_lead escalation/continuation intent with escalation_finding_id=%d (or a materially new chain hypothesis) to bind higher impact; do not discard it because it is self-only or low today.", f.ID)
 	} else {
 		fmt.Fprintf(&b, " Dispatch a focused CANDIDATE prerequisite-first worker (tier=\"candidate_prereq\") to resolve this exact prerequisite/control first before any report polishing, bind it with bind_finding_traffic(finding_id=%d), or record a clean disproof listing every source checked.", f.ID)
 	}
@@ -690,6 +709,12 @@ func (s *Server) notifyTaskQuarantined(ctx context.Context, f *db.DBFinding, rea
 	s.notifyTaskTriageFeedback(ctx, f, db.FindingQuarantined, reason, missing, suggestedNextTest)
 }
 
+// notifyTaskPrimitive keeps a proven but not-yet-reportable effect alive as a
+// chain input instead of letting the report gate close the exploration thread.
+func (s *Server) notifyTaskPrimitive(ctx context.Context, f *db.DBFinding, reason string, missing []string, suggestedNextTest string) {
+	s.notifyTaskTriageFeedback(ctx, f, db.FindingPrimitive, reason, missing, suggestedNextTest)
+}
+
 // notifyTaskTriageFeedback writes the deduplicated triage-feedback hint into the
 // owning task's graph (kind=hint, payload triage_feedback=true, verdict,
 // missing_evidence, suggested_next_test, reason) and wakes the planner.
@@ -707,6 +732,8 @@ func (s *Server) notifyTaskTriageFeedback(ctx context.Context, f *db.DBFinding, 
 	dedup := fmt.Sprintf("triage_needs_evidence|f%d|ev%d", f.ID, f.EvidenceVersion)
 	if verdict == db.FindingQuarantined {
 		dedup = fmt.Sprintf("triage_quarantined|f%d|ev%d", f.ID, f.EvidenceVersion)
+	} else if verdict == db.FindingPrimitive {
+		dedup = fmt.Sprintf("triage_primitive|f%d|ev%d", f.ID, f.EvidenceVersion)
 	}
 	var existing int
 	// XC-12: a failed dedup scan reads as "not existing" and can duplicate

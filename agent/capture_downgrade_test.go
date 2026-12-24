@@ -37,7 +37,7 @@ func TestReportFindingCaptureOffDowngradesHTTP(t *testing.T) {
 		if captureFn != nil {
 			ts.SetCaptureEnabled(captureFn)
 		}
-		body := `{"vulnclass":"` + class + `","severity":"high","summary":"reflected xss","evidence":"curl output"}`
+		body := `{"vulnclass":"` + class + `","severity":"high","summary":"reflected xss","evidence":"curl output","conditions":"fixture state","controls":"fixture baseline","observed":"reflected payload","inference":"client-side execution","unknowns":"browser execution not tested"}`
 		res, err := ts.addFinding().Call(context.Background(), json.RawMessage(body), nil)
 		if err != nil {
 			t.Fatal(err)

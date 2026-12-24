@@ -276,8 +276,11 @@ func TierBudget(tier IntentTier, defaultRunTimeout time.Duration, modelWindow in
 		return 4 * time.Minute, win, llmpool.PreferenceFast
 	case TierChainLead:
 		dur := defaultRunTimeout
-		if dur <= 0 || dur < 35*time.Minute {
-			dur = 35 * time.Minute // AG-11: zero clamps UP to the tier default, not unlimited
+		if dur <= 0 || dur < 60*time.Minute {
+			dur = 60 * time.Minute // AG-11: zero clamps UP to the tier default, not unlimited
+		}
+		if dur > 90*time.Minute {
+			dur = 90 * time.Minute
 		}
 		win := 128_000
 		if modelWindow > 0 && modelWindow < win {
@@ -314,7 +317,7 @@ func tierGuidanceBlock(tier IntentTier) string {
 			"You are a fast, bounded 4-minute scout. Do NOT run deep exploitation or heavy fuzzing. Your only job is to profile the surface quickly: identify tech stack, WAF/CDN, authentication scheme (JWT/cookies/SSO/OAuth), API style (REST/GraphQL/gRPC), JS bundle entrypoints, and highest-value custom routes. Persist newly discovered endpoints with `insert_assets` and one compact structured profile via `record_fact`, then stop."
 	case TierChainLead:
 		return "\n\n### Execution tier: CHAIN LEAD (extended budget + sub-probe offload)\n" +
-			"You own a high-value multi-stage exploit chain with an extended wall-clock budget and wider reasoning window. Keep your main context clean: use `spawn_subprobe` (max 2 concurrent, 3–4 minute bounded fast probes) for noisy chores (JS bundle mining, endpoint/param fuzzing, WAF bypass sweeps, single-request checks) so raw command dumps do not trigger compaction before Hop 3–4. Bank every proven rung immediately via `record_fact` / `record_capability` citing exact `traffic_get` IDs."
+			"You own a high-value multi-stage exploit chain with a 60–90 minute wall-clock budget and wider reasoning window. Keep your main context clean: use `spawn_subprobe` (max 2 concurrent, 3–4 minute bounded fast probes) for noisy chores (JS bundle mining, endpoint/param fuzzing, WAF bypass sweeps, single-request checks) so raw command dumps do not trigger compaction before Hop 3–4. Bank every proven rung immediately via `record_fact` / `record_capability` citing exact `traffic_get` IDs. Before finishing, or if the budget is about to expire, call `record_chain_checkpoint` with proven_rungs, traffic_ids, live_state, next_hop and ruled_out; every capped run must leave a written conclusion (a checkpoint or a clean negative record_fact)."
 	case TierAltVendor:
 		return "\n\n### Execution tier: ALT-VENDOR SECOND OPINION\n" +
 			"You are running on an alternate model family to independently re-check a prior negative or stalled direction. Do not rubber-stamp the earlier conclusion: verify the exact assumption that failed (edge vs backend 403, missing header/content-type, alternate HTTP method, different role/tenant) with a fresh paired control request."

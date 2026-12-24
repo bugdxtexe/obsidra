@@ -1257,7 +1257,8 @@ const triagerToolCallMessage = "A vulnerability was just registered by report_fi
 	"Deduplicate only when the endpoint AND vulnclass AND root cause match; never merge across different endpoints. " +
 	"Verification must stay BOUNDED: a few targeted requests, and record the verdict with set_finding_triage before any long verification sweep - if the evidence is not proven by then, use needs_evidence instead of keeping the finding pending. " +
 	"Write the submission-ready report with update_finding_report(finding_id=finding_node_id, report, evidence_version=<version read>), then call " +
-	"set_finding_triage(finding_id, status, reason, missing_evidence, duplicate_of) with status accepted/quarantined/needs_evidence/needs_review/duplicate. " +
+	"set_finding_triage(finding_id, status, reason, missing_evidence, duplicate_of) with status accepted/primitive/quarantined/needs_evidence/needs_review/duplicate. " +
+	"A proven effect that is self-only, low-impact or not yet reportable must be status=primitive (kept alive as a chain input and escalation candidate), not quarantined; quarantine only a false positive, intended behavior, or a claim that is not a real effect. " +
 	"Never accept without a non-empty report. Never use keyword matching to quarantine."
 
 // seedTriagerAgent seeds the LLM triage reviewer (custom, editable) and moves the

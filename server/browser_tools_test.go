@@ -820,7 +820,7 @@ func TestBrowserSessionInputValidationWithoutTaskContext(t *testing.T) {
 
 // --- Test 2: catalog shape (mirrors recon_run / js_pipeline) -----------------
 
-func TestBrowserSessionToolVisibleAndUnboundByDefault(t *testing.T) {
+func TestBrowserSessionToolVisibleAndBoundToPlannerAndWorkerByDefault(t *testing.T) {
 	skipBrowserSessionDB(t)
 	manager, err := NewManager(t.TempDir(), "")
 	if err != nil {
@@ -844,7 +844,11 @@ func TestBrowserSessionToolVisibleAndUnboundByDefault(t *testing.T) {
 	if err != nil || row == nil {
 		t.Fatalf("browser_session was not seeded into the discoverable catalog: row=%+v err=%v", row, err)
 	}
-	if !row.System || !row.Enabled || row.Deferred || len(row.Agents) != 0 {
+	bound := map[string]bool{}
+	for _, a := range row.Agents {
+		bound[a] = true
+	}
+	if !row.System || !row.Enabled || row.Deferred || len(row.Agents) != 2 || !bound["planner"] || !bound["worker"] {
 		t.Fatalf("browser_session default catalog binding = %+v", row)
 	}
 	tools, deferred := server.hostTools()
@@ -854,9 +858,14 @@ func TestBrowserSessionToolVisibleAndUnboundByDefault(t *testing.T) {
 	if agents, ok := deferred[browserSessionToolName]; ok {
 		t.Fatalf("browser_session must not be deferred: %v", agents)
 	}
-	for _, agentKey := range []string{"mainagent", "planner", "worker", "auto", "pentest"} {
+	for _, agentKey := range []string{"mainagent", "auto", "pentest"} {
 		if got := coreToolNamed(agent.ToolResolve(t.Context(), agentKey, tools), browserSessionToolName); got != nil {
-			t.Errorf("zero-default browser_session resolved for %s", agentKey)
+			t.Errorf("browser_session leaked to %s", agentKey)
+		}
+	}
+	for _, agentKey := range []string{"planner", "worker"} {
+		if got := coreToolNamed(agent.ToolResolve(t.Context(), agentKey, tools), browserSessionToolName); got == nil {
+			t.Errorf("default browser_session did not resolve for %s", agentKey)
 		}
 	}
 	updatedAgents, _ := json.Marshal([]string{"worker"})

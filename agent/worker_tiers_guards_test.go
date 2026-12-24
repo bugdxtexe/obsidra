@@ -65,8 +65,8 @@ func TestResolveIntentTierChainCuesBeforeScoutCues(t *testing.T) {
 // TierBudget: a zero default clamps UP to the tier's own default duration
 // instead of meaning "unlimited" for extended tiers.
 func TestTierBudgetZeroDefaultClampsToTierDuration(t *testing.T) {
-	if dur, _, _ := TierBudget(TierChainLead, 0, 200_000); dur != 35*time.Minute {
-		t.Fatalf("chain_lead zero default = %v want 35m", dur)
+	if dur, _, _ := TierBudget(TierChainLead, 0, 200_000); dur != 60*time.Minute {
+		t.Fatalf("chain_lead zero default = %v want 60m", dur)
 	}
 	if dur, _, _ := TierBudget(TierCandidatePrereq, 0, 200_000); dur != 25*time.Minute {
 		t.Fatalf("candidate_prereq zero default = %v want 25m", dur)

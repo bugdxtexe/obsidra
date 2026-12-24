@@ -129,8 +129,10 @@ func TestReportFindingWaitsForTriagerInsteadOfQuarantining(t *testing.T) {
 	defer func() { agent.TriageAgentEnabled = false }()
 	result := workflowCall(t, ctx, workflowTool(t, tools, "report_finding"), map[string]any{
 		"vulnclass": "info-disclosure", "severity": "high", "name": "Triage gate fixture",
-		"summary":  "username enumeration of existing users would normally be quarantined by the legacy keyword gate",
-		"evidence": "GET /fixture returns 200; request and response captured",
+		"summary":    "username enumeration of existing users would normally be quarantined by the legacy keyword gate",
+		"evidence":   "GET /fixture returns 200; request and response captured",
+		"conditions": "fixture target state and accounts", "controls": "fixture baseline and negative control",
+		"observed": "fixture raw observation", "inference": "fixture security inference", "unknowns": "fixture remaining unknowns",
 	}, false)
 	var recorded struct {
 		FindingID string `json:"finding_id"`

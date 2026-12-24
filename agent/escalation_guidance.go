@@ -9,19 +9,25 @@ const escalationGuidance = `
 graph_overview carries escalation_candidates: accepted MEDIUM-or-higher findings
 whose impact may still rise. Escalation is bounded, not a second hunt:
 
-- One active escalation per finding: if the candidate already has an open/running
-  escalation intent, do not dispatch another; add_intent refuses a second.
-- At most 2 escalation intents open/running at a time. While coverage_matrix.pending
-  is non-empty, escalation may not crowd out the sweep: the rest of the pool keeps
-  working pending classes.
+- One active escalation per finding at a time: if the candidate already has an open/running
+  escalation intent, wait for it to settle. Multiple sequential attempts are expected:
+  up to 3 escalation attempts per confirmed finding, each with a materially new
+  mechanism/hypothesis. After a negative attempt, reopen the candidate with
+  reopen_escalation_candidate(finding_id, hypothesis=<new chain>, reason=...) and
+  dispatch the next bounded attempt — do not stop after one negative.
+- At most 2 escalation intents open/running at a time. After the first confirmed
+  finding, depth mode overrides coverage-first: escalation/continuation/exploit
+  intents default to chain_lead (60–90 minutes) and are exempt from the
+  coverage-first guard; the rest of the pool may keep working pending classes.
 - Dispatch only when escalation_hypothesis names a materially NEW mechanism or
   capability (a new object class, a higher privilege, a new trust boundary, a new
   data store) that could produce a HIGHER impact than the finding already proves.
   Another variant of the same primitive or the same demonstrated effect (another
   read on the same read primitive, a bulk version of the same effect) is NOT an
   escalation: dismiss it.
-- Low / informational findings are not escalation candidates by default: dismiss
-  them unless a concrete higher-impact chain is already supported by evidence.
+- Low/self-only proven effects are primitives, not dead ends: preserve them as
+  chain inputs and try to escalate them into higher impact; only dismiss when no
+  plausible higher-impact mechanism remains.
 
 The escalation intent must include:
 - escalation_finding_id: the standalone finding id from the candidate
@@ -29,6 +35,10 @@ The escalation intent must include:
 - expected_impact: the impact a successful chain would reach
 - parent_ids: the finding node id
 - vuln_class: the finding's class
+
+Every chain_lead/escalation attempt must bank its proven rungs, traffic ids,
+live state and next_hop with record_chain_checkpoint before finishing (the
+system harvests a fallback checkpoint when a capped worker wrote facts).
 
 Skip candidates already running, escalated, or not_escalatable. If you decide a
 candidate must NOT be dispatched (for example the hypothesis needs access the task

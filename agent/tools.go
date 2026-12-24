@@ -1188,10 +1188,29 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// counts, oldest unresolved age, stuck high/critical findings) and the
 	// exploration's stall-block / tool-error totals. Errors degrade silently:
 	// the blocks are simply absent, matching other overview sections.
+	confirmedFindings := 0
+	primitiveFindings := 0
 	if fh, herr := t.ts.FindingHealthDigest(); herr == nil && len(fh.Counts) > 0 {
 		out["finding_health"] = fh
 		// Deliverable findings only: the number goal acceptance checks care about.
-		out["confirmed_findings_total"] = fh.Counts["confirmed"]
+		confirmedFindings = fh.Counts["confirmed"]
+		primitiveFindings = fh.Counts[db.FindingPrimitive]
+		out["confirmed_findings_total"] = confirmedFindings
+	}
+	depthMode := map[string]any{
+		"active":             confirmedFindings+primitiveFindings > 0,
+		"confirmed_findings": confirmedFindings,
+		"primitives":         primitiveFindings,
+	}
+	if confirmedFindings+primitiveFindings > 0 {
+		depthMode["required_tier"] = "chain_lead"
+		depthMode["budget_minutes"] = "60-90"
+		depthMode["max_escalation_attempts"] = 3
+		depthMode["policy"] = "post-finding depth: escalate confirmed findings/primitives into higher impact; chain checkpoints required; do not default back to breadth sweeps"
+	}
+	out["depth_mode"] = depthMode
+	if bm := browserModeData(t); bm != nil {
+		out["browser_mode"] = bm
 	}
 	if stallBlocks, topTools, stallByWorker, derr := t.ts.ActivityDigest(); derr == nil && (stallBlocks > 0 || len(topTools) > 0) {
 		out["activity_health"] = map[string]any{
@@ -2240,6 +2259,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		}
 	}
 	payload := map[string]any{"summary": it.Summary}
+	applyDepthIntentTier(&it)
 	if it.FollowUpFindingID > 0 {
 		payload["follow_up_finding_id"] = it.FollowUpFindingID
 	}
@@ -2425,7 +2445,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"follow_up_finding_id":       map[string]any{"type": "integer", "description": "optional: standalone finding id from graph_overview.triage_feedback when this intent acts on that feedback (the suggested next test); marks the feedback disposition=acted"},
 			"escalation_hypothesis":      str("escalation intent only: the concrete chain hypothesis to prove"),
 			"expected_impact":            str("escalation intent only: expected impact after the chain, e.g. account takeover / mass data / RCE"),
-			"tier":                       map[string]any{"type": "string", "enum": []string{"scout", "standard", "chain_lead", "alt_vendor", "candidate_prereq"}, "description": "optional execution tier: scout (4m fast read-only host/foothold profiling), standard (default), chain_lead (35m extended context + sub-probe offload for multi-stage chains), alt_vendor (alternate model family for doubtful-negative re-checks), candidate_prereq (focused prerequisite-first hunt for a needs_evidence finding)"},
+			"tier":                       map[string]any{"type": "string", "enum": []string{"scout", "standard", "chain_lead", "alt_vendor", "candidate_prereq"}, "description": "optional execution tier: scout (4m fast read-only host/foothold profiling), standard (default), chain_lead (60–90m extended context + sub-probe offload for multi-stage chains; default for escalation_finding_id, continuation_checkpoint_id, follow_up_finding_id and kind=exploit intents), alt_vendor (alternate model family for doubtful-negative re-checks), candidate_prereq (focused prerequisite-first hunt for a needs_evidence finding)"},
 			"continuation_checkpoint_id": map[string]any{"type": "integer", "description": "optional node id of a prior ChainCheckpoint fact so a continuation worker resumes directly at the next hop"},
 			"hypothesis_id":              idp("optional: the hypotheses.id (from upsert_hypothesis/propose_hypothesis) this direction is a variant of. A direction whose hypothesis is CLOSED (refuted/blocked) is refused unless both new_evidence and reopen_reason are given (which reopens it)."),
 			"route_id":                   intp("optional canonical_routes.id this intent exercises; combined with vuln_class it ties the intent to the hypothesis guard and the tested-classes backlog."),
@@ -2728,6 +2748,19 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			if issue := openHuntProofIssueForMode(reqs.Text, reqs.SuccessCriteria, reqs.GoalMode, cov, t.coverageDisabled, a.Exhausted, activeIntents); issue != "" {
 				return actool.Errorf("goal not proven: " + issue), nil
 			}
+			// Exhaustion is an area/negative proof, never proof of a finite
+			// deliverable. A finite goal closes only on positive evidence matching
+			// its success criteria; otherwise it stays open and the task reports
+			// incomplete at deadline.
+			if a.Exhausted {
+				mode := NormalizeGoalMode(reqs.GoalMode)
+				if mode == "" && strings.TrimSpace(reqs.SuccessCriteria) != "" {
+					mode = InferGoalMode(reqs.Text, reqs.SuccessCriteria)
+				}
+				if mode == GoalModeFinite {
+					return actool.Errorf("goal not proven: a finite goal cannot be closed by exhaustion — prove its success criteria with positive evidence, or leave it open and report incomplete_at_deadline"), nil
+				}
+			}
 			// An achievement goal (no vulnclass) is closed by a positive evidence fact, so
 			// the fact has to be POSITIVE: a fact saying the target stopped, the
 			// budget ran out, or the goal is unreachable must never close it. The goal stays
@@ -2890,7 +2923,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"force_new":        map[string]any{"type": "boolean", "description": "Optional: set true to register this finding even if it fingerprint-matches an existing finding (distinct bug on the same endpoint/class that dedup would wrongly suppress). Default false: exact class+method+endpoint duplicates are not re-registered."},
 		"traffic_refs": map[string]any{"type": "array", "description": "Optional; for HTTP/HTTPS vulnerabilities, first search and verify one by one that the request/response really supports the conclusion, then fill in the real IDs in reproduction order. For non-HTTP vulnerabilities such as TCP, or when nothing was captured or no exact record is found, omit it or pass [] - reporting is not blocked; you may explain why in evidence and supply other verifiable evidence. Do not guess IDs, do not infer a link from host name/timestamp, and do not re-probe merely to fill in traffic. Roles: baseline normal control / proof vulnerability demonstration / verification supplementary verification / supporting auxiliary evidence.",
 			"items": obj(map[string]any{"traffic_id": str("real traffic ID returned by traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("how this traffic supports the vulnerability conclusion")}, "traffic_id")},
-	}, "severity", "summary", "description", "impact", "remediation"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+	}, "severity", "summary", "description", "impact", "remediation", "conditions", "controls", "observed", "inference", "unknowns"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass      string            `json:"vulnclass"`
 			VulnClassAlias string            `json:"vuln_class"`
@@ -2920,6 +2953,20 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		if strings.TrimSpace(a.VulnClass) == "" {
 			return actool.Errorf("missing required property \"vulnclass\" (or \"vuln_class\")"), nil
+		}
+		missingClaim := []string{}
+		for _, f := range []struct {
+			name, value string
+		}{
+			{"conditions", a.Conditions}, {"controls", a.Controls}, {"observed", a.Observed},
+			{"inference", a.Inference}, {"unknowns", a.Unknowns},
+		} {
+			if strings.TrimSpace(f.value) == "" {
+				missingClaim = append(missingClaim, f.name)
+			}
+		}
+		if len(missingClaim) > 0 {
+			return actool.Errorf("report_finding requires structured claim fields: " + strings.Join(missingClaim, ", ") + " (conditions, controls, observed, inference, unknowns — separate what was observed from what is inferred and what remains unknown)"), nil
 		}
 		if t.ts == nil {
 			return actool.Errorf("report_finding needs task context; in a platform conversation, hand the vulnerability off to the matching task through add_task_hint, carrying the existing traffic_refs in the hint, and let the task Agent register it. An already registered vulnerability can be bound later with bind_finding_traffic."), nil

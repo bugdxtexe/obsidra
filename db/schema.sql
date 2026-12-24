@@ -2986,7 +2986,7 @@ UPDATE findings SET duplicate_of=NULL
 WHERE duplicate_of IS NOT NULL AND NOT EXISTS (SELECT 1 FROM findings p WHERE p.id = findings.duplicate_of);
 ALTER TABLE findings DROP CONSTRAINT IF EXISTS ck_findings_status;
 ALTER TABLE findings ADD CONSTRAINT ck_findings_status
-    CHECK (status IN ('pending','in_progress','confirmed','resolved','fixed','false_positive','ignored','duplicate','risk_accepted','needs_evidence','needs_review','quarantined'));
+    CHECK (status IN ('pending','in_progress','confirmed','resolved','fixed','false_positive','ignored','duplicate','risk_accepted','needs_evidence','needs_review','quarantined','primitive'));
 ALTER TABLE findings DROP CONSTRAINT IF EXISTS ck_findings_severity;
 ALTER TABLE findings ADD CONSTRAINT ck_findings_severity
     CHECK (severity IN ('','critical','high','medium','low','informational','info'));

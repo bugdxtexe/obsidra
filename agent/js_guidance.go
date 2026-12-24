@@ -5,8 +5,14 @@ package agent
 // pipeline exports and analyzes them.
 const jsGuidance = `
 
+**Browser / JS / UI first-class surface**: for SPA-like targets, open browser_session
+(action=open then navigate; use screenshot/har/audit_identity) to load real pages,
+follow redirects and exercise UI-only flows; test hidden APIs, client-side auth guards,
+DOM XSS/postMessage and OAuth/SSO redirect flows. Browser network calls and UI state
+are first-class evidence, not an optional extra after curl.
+
 **JS pipeline & reverse-engineering workbench**: after crawling or capturing a page,
-discover js_pipeline with SearchExtraTools (query "js_pipeline") and call it with
+call js_pipeline with
 source=traffic (or source=run for files saved locally). It exports external .js,
 inline <script>/__NEXT_DATA__/modulepreload blocks, classifies first-party vs
 vendor/WAF noise, unpacks source maps & Webpack/Vite chunks, mines endpoints,

@@ -16,6 +16,9 @@ const (
 	// maxActiveIntentsPerClass caps concurrent intents on one vulnerability class
 	// while the canonical coverage matrix still has pending classes.
 	maxActiveIntentsPerClass = 2
+	// maxEscalationAttemptsPerFinding allows sequential depth attempts after a
+	// negative result, each with a materially new hypothesis.
+	maxEscalationAttemptsPerFinding = 3
 )
 
 // activeIntentSnapshot is the minimal view of the open/running intents used by
@@ -151,14 +154,29 @@ func (t *ToolSet) plannerDispatchGuard(class string, escalationFindingID int64, 
 	}
 	if escalationFindingID > 0 {
 		if id, ok := s.escByFinding[escalationFindingID]; ok {
-			return fmt.Errorf("finding #%d already has an active escalation intent #%d; one bounded escalation per finding — wait for it to settle, or dismiss the candidate with dismiss_escalation_candidate", escalationFindingID, id)
+			return fmt.Errorf("finding #%d already has an active escalation intent #%d; wait for it to settle, then reopen with a new hypothesis for another attempt", escalationFindingID, id)
 		}
 		if s.escTotal >= maxActiveEscalationIntents {
-			return fmt.Errorf("already %d escalation intents open/running (cap %d); dispatch a pending coverage class instead", s.escTotal, maxActiveEscalationIntents)
+			return fmt.Errorf("already %d escalation intents open/running (cap %d); wait for one to settle", s.escTotal, maxActiveEscalationIntents)
+		}
+		if nodes, err := t.ts.ListByKind(db.KindIntent, 500); err == nil {
+			attempts := 0
+			for _, n := range nodes {
+				if n == nil || n.Kind != db.KindIntent {
+					continue
+				}
+				var p map[string]any
+				if json.Unmarshal(n.Payload, &p) == nil && payloadInt64(p["escalation_finding_id"]) == escalationFindingID {
+					attempts++
+				}
+			}
+			if attempts >= maxEscalationAttemptsPerFinding {
+				return fmt.Errorf("finding #%d already has %d escalation attempts (cap %d); record the remaining depth gap as a fact and move to a different mechanism", escalationFindingID, attempts, maxEscalationAttemptsPerFinding)
+			}
 		}
 		return nil
 	}
-	if kind == "recon" {
+	if kind == "recon" || kind == "exploit" {
 		return nil
 	}
 	m := t.coverageMatrixForTask()

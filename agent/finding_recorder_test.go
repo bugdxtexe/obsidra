@@ -32,7 +32,7 @@ func TestReportFindingOptionalTrafficWithoutCapture(t *testing.T) {
 	notices := 0
 	ts.notifyFinding = func(int64, string) { notices++ }
 	for _, refs := range []string{"", `,"traffic_refs":[]`, `,"traffic_refs":null`} {
-		res, err := ts.addFinding().Call(t.Context(), json.RawMessage(`{"vulnclass":"TCP","severity":"low","summary":"verified TCP fixture","evidence":"command output proves the finding"`+refs+`}`), nil)
+		res, err := ts.addFinding().Call(t.Context(), json.RawMessage(`{"vulnclass":"TCP","severity":"low","summary":"verified TCP fixture","evidence":"command output proves the finding","conditions":"fixture service state","controls":"fixture baseline","observed":"command output proves the effect","inference":"fixture TCP weakness","unknowns":"other ports untested"`+refs+`}`), nil)
 		if err != nil || !strings.HasPrefix(res.Flatten(), "finding recorded: ") {
 			t.Fatalf("optional traffic rejected: %v %s", err, res.Flatten())
 		}
@@ -76,14 +76,14 @@ func TestReportFindingAtomicContract(t *testing.T) {
 		return res.Flatten()
 	}
 	ts.SetFindingRecorder(failingFindingRecorder{})
-	if got := call(`{"vulnclass":"TEST","summary":"fail","severity":"low","traffic_refs":[{"traffic_id":"x"}]}`); !strings.Contains(got, "persistence failed") {
+	if got := call(`{"vulnclass":"TEST","summary":"fail","severity":"low","conditions":"c","controls":"b","observed":"o","inference":"i","unknowns":"u","traffic_refs":[{"traffic_id":"x"}]}`); !strings.Contains(got, "persistence failed") {
 		t.Fatal(got)
 	}
 	if notices != 0 || ts.writes.Findings != 0 {
 		t.Fatal("notified before commit")
 	}
 	ts.SetFindingRecorder(nil)
-	got := call(`{"vulnclass":"TEST","summary":"legacy report","severity":"low"}`)
+	got := call(`{"vulnclass":"TEST","summary":"legacy report","severity":"low","conditions":"c","controls":"b","observed":"o","inference":"i","unknowns":"u"}`)
 	lines := strings.SplitN(got, "\n", 2)
 	if len(lines) != 2 {
 		t.Fatal(got)
@@ -99,7 +99,7 @@ func TestReportFindingAtomicContract(t *testing.T) {
 	if err != nil || f == nil || f.NodeID == nil || *f.NodeID != out.NodeID {
 		t.Fatalf("wrong finding/node mapping: %+v %v", f, err)
 	}
-	if got = call(`{"vulnclass":"TEST","summary":"no storage","severity":"low","traffic_refs":[{"traffic_id":"x"}]}`); !strings.Contains(got, "not recorded") {
+	if got = call(`{"vulnclass":"TEST","summary":"no storage","severity":"low","conditions":"c","controls":"b","observed":"o","inference":"i","unknowns":"u","traffic_refs":[{"traffic_id":"x"}]}`); !strings.Contains(got, "not recorded") {
 		t.Fatal(got)
 	}
 	if notices != 1 {
@@ -138,7 +138,7 @@ func TestReportFindingPersistsEvidenceHintWhenBindingOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	body := fmt.Sprintf(`{"vulnclass":"IDOR","severity":"high","summary":"hint provenance off","evidence":"command output proves the finding","evidence_hint_id":%d,"traffic_refs":[{"traffic_id":"exchange-1","role":"proof"}]}`, hintID)
+	body := fmt.Sprintf(`{"vulnclass":"IDOR","severity":"high","summary":"hint provenance off","evidence":"command output proves the finding","conditions":"fixture accounts","controls":"fixture baseline","observed":"command output","inference":"cross-account effect","unknowns":"other objects untested","evidence_hint_id":%d,"traffic_refs":[{"traffic_id":"exchange-1","role":"proof"}]}`, hintID)
 	res, err := ts.addFinding().Call(t.Context(), json.RawMessage(body), nil)
 	if err != nil || !strings.HasPrefix(res.Flatten(), "finding recorded: ") {
 		t.Fatalf("report_finding with evidence_hint_id failed: %v %s", err, res.Flatten())
@@ -175,7 +175,7 @@ func TestReportFindingPersistsEvidenceHintWhenBindingOff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	bad := fmt.Sprintf(`{"vulnclass":"IDOR","severity":"low","summary":"foreign hint","evidence":"x","evidence_hint_id":%d}`, foreign)
+	bad := fmt.Sprintf(`{"vulnclass":"IDOR","severity":"low","summary":"foreign hint","evidence":"x","conditions":"c","controls":"b","observed":"o","inference":"i","unknowns":"u","evidence_hint_id":%d}`, foreign)
 	badRes, err := ts.addFinding().Call(t.Context(), json.RawMessage(bad), nil)
 	// addFinding turns validation errors into an actool.Errorf result.
 	if (err == nil || err.Error() == "") && !strings.Contains(badRes.Flatten(), "not a hint node") {

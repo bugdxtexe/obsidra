@@ -38,10 +38,13 @@ func TestResolveIntentTierAndBudget(t *testing.T) {
 		t.Fatalf("scout budget = (%v, %d, %v), want (4m, <=32000, fast)", scoutDur, scoutWin, scoutPref)
 	}
 
-	// Chain lead gets >=35m cap + >=128K window (bounded by model window).
+	// Chain lead gets a 60-90m cap + >=128K window (bounded by model window).
 	leadDur, leadWin, leadPref := TierBudget(TierChainLead, 20*time.Minute, 200_000)
-	if leadDur < 35*time.Minute || leadWin < 128_000 || leadPref != llmpool.PreferenceDefault {
-		t.Fatalf("chain_lead budget = (%v, %d, %v), want (>=35m, >=128000, default)", leadDur, leadWin, leadPref)
+	if leadDur != 60*time.Minute || leadWin < 128_000 || leadPref != llmpool.PreferenceDefault {
+		t.Fatalf("chain_lead budget = (%v, %d, %v), want (60m, >=128000, default)", leadDur, leadWin, leadPref)
+	}
+	if capped, _, _ := TierBudget(TierChainLead, 120*time.Minute, 200_000); capped != 90*time.Minute {
+		t.Fatalf("chain_lead long default = %v, want 90m cap", capped)
 	}
 
 	// Alt vendor requests cross-vendor preference.

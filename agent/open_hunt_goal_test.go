@@ -223,6 +223,27 @@ func TestProveGoalHonorsStructuredGoalMode(t *testing.T) {
 			t.Fatalf("finite goal was not marked met: %+v", g)
 		}
 	})
+
+	t.Run("finite goal cannot be closed by exhaustion", func(t *testing.T) {
+		ts.coverageDisabled = true
+		goalID, err := store.AddNode(db.KindGoal, map[string]any{
+			"text": "Capture all four required proof values", "goal_mode": "finite",
+			"success_criteria": "all four values captured and reported",
+		}, 0, "open", "system", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, isErr := call(map[string]any{
+			"goal_id": goalID, "evidence_id": factID, "reason": "Exhaustion close at endgame: coverage complete",
+			"exhausted": true,
+		})
+		if !isErr || !strings.Contains(msg, "finite goal cannot be closed by exhaustion") {
+			t.Fatalf("finite goal must refuse exhaustion proof, got isErr=%v: %s", isErr, msg)
+		}
+		if g, _ := store.GetNode(goalID); g == nil || g.State == "met" {
+			t.Fatalf("finite goal was marked met by exhaustion: %+v", g)
+		}
+	})
 }
 
 // TestGoalModeInferenceAndNormalization covers the legacy wording fallback and

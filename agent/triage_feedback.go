@@ -47,7 +47,7 @@ func (t *ToolSet) triageFeedbackEntries(hints []*db.Node) []map[string]any {
 				continue
 			}
 			// Only surface feedback that still matches the finding's live state.
-			if f.Status != db.FindingNeedsEvidence && f.Status != db.FindingQuarantined {
+			if f.Status != db.FindingNeedsEvidence && f.Status != db.FindingQuarantined && f.Status != db.FindingPrimitive {
 				continue
 			}
 			if verdict != "" && !strings.EqualFold(verdict, f.Status) {

@@ -618,15 +618,13 @@ func browserSessionError(action, message string) actool.Result {
 	return result
 }
 
-// seedBrowserTools keeps browser_session visible with no default agent
-// (opting an agent in grants it a browser).
+// seedBrowserTools keeps browser_session visible and bound to planner/worker
+// by default so SPA/browser/JS flows can be exercised without a manual opt-in.
 func (s *Server) seedBrowserTools() {
 	if s == nil || s.m == nil || s.m.PG() == nil {
 		return
 	}
-	// browser_session ships unbound by design: opting an agent in grants it a
-	// browser, so each deployment decides which agents get one.
-	agents := json.RawMessage(`[]`)
+	agents := json.RawMessage(`["planner","worker"]`)
 	for _, tool := range s.browserTools() {
 		schema, _ := json.Marshal(tool.InputSchema())
 		if err := s.m.PG().SeedTool(tool.Name(), tool.Description(), schema, agents); err != nil {

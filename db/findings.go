@@ -75,6 +75,10 @@ const (
 	// recorded, never deleted, so the observation is not lost and an operator can release
 	// it, but it stays out of the deliverable and out of push notifications.
 	FindingQuarantined = "quarantined"
+	// FindingPrimitive is a proven effect that is not yet reportable on its own.
+	// It stays alive as a chain input for depth/escalation and is excluded from
+	// the deliverable allowlist until promoted to confirmed with impact bound.
+	FindingPrimitive = "primitive"
 )
 
 // DeliverableFindingStatus reports whether a finding in this triage state belongs in the
@@ -95,7 +99,7 @@ func ValidFindingStatus(s string) bool {
 	switch s {
 	case FindingPending, FindingInProgress, FindingConfirmed, FindingResolved, FindingFixed,
 		FindingFalsePositive, FindingIgnored, FindingDuplicate, FindingRiskAccepted, FindingQuarantined,
-		FindingNeedsEvidence, FindingNeedsReview:
+		FindingNeedsEvidence, FindingNeedsReview, FindingPrimitive:
 		return true
 	}
 	return false

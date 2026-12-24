@@ -133,10 +133,11 @@ func TestDispatchBalanceWarnsOnConvergence(t *testing.T) {
 func TestPlannerPromptHasAntiTunnelGuidance(t *testing.T) {
 	p := plannerSystem("Find exploitable bugs on target", "/tmp/data", "/tmp/work")
 	for _, want := range []string{
-		"Coverage first; depth in a bounded pass (anti-tunnel)",
-		"do not converge (dispatch_balance)",
-		"Focus balance (anti-tunnel)",
-		"One active escalation per finding",
+		"Coverage first until the first confirmed finding; then depth mode",
+		"do not converge on one class",
+		"Focus balance:",
+		"depth mode overrides",
+		"up to 3 sequential attempts",
 		"dispatch_balance",
 	} {
 		if !strings.Contains(p, want) {

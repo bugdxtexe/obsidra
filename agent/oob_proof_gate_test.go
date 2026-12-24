@@ -69,7 +69,19 @@ func newFindingGateFixture(t *testing.T, withCollaborator bool) *findingGateFixt
 // the first line marked it quarantined.
 func (f *findingGateFixture) reportFindingFiles(t *testing.T, payload map[string]any) (map[string]any, bool) {
 	t.Helper()
-	raw, _ := json.Marshal(payload)
+	full := map[string]any{}
+	for k, v := range payload {
+		full[k] = v
+	}
+	for k, v := range map[string]string{
+		"conditions": "fixture target state and accounts", "controls": "fixture baseline and negative control",
+		"observed": "fixture raw observation", "inference": "fixture security inference", "unknowns": "fixture remaining unknowns",
+	} {
+		if _, ok := full[k]; !ok {
+			full[k] = v
+		}
+	}
+	raw, _ := json.Marshal(full)
 	res, err := f.ts.addFinding().Call(context.Background(), raw, nil)
 	if err != nil {
 		t.Fatalf("report_finding: %v", err)
