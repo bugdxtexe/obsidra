@@ -81,3 +81,30 @@ new class sweep.
 
 Post-finding depth guidance, planner steering / worker budget nudges, context
 size reduction beyond drift noise, triager round-trip cost.
+
+## Wave 2 (continued in the same pass: "continue all A, B")
+
+### A2 — after a finding: depth on the primitive, not a new sweep
+Planner guidance bullet "After a finding." (agent/bug_bounty_harness.go): treat the
+confirmed primitive as a platform (what it writes, which gates/objects/consumers
+read it, which sibling routes share the parser or auth path) and dispatch bounded
+follow-ups on those consumers before any new class sweep; name the mechanism each
+follow-up tests.
+
+### A7 / B5 — pacing and steering
+- `graph_overview.running_intents[*].elapsed_min` (minutes since the intent was
+  created) — the planner's steering signal.
+- Planner guidance "Pacing and steering.": a worker running most of its budget with
+  no new fact gets `steer_work` (single next step, or bank + close); when a hotter
+  lead appears, steer the longest-running low-yield workers to close.
+- Worker budget block (agent/worker.go): at ~70% of the wall clock stop starting
+  new probes, bank every confirmed fact/capability/hypothesis and write the
+  conclusion — a run that hits the deadline without a written conclusion loses its
+  work.
+
+### A8 — context weight
+- State-drift facts removed (B4) — 20% of facts on task 113.
+- Triage-feedback hints are rendered once (structured `triage_feedback` block),
+  no longer duplicated in the generic `hints` list.
+- Triager round-trips: the quote-check fix (B1) removes the retry loop that made
+  the triager rewrite the report three times on finding 346.

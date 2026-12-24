@@ -626,7 +626,7 @@ func workerBudgetBlock(d time.Duration) string {
 	if minutes == 1 {
 		unit = "minute"
 	}
-	return fmt.Sprintf("\n\n### Run budget\n\nThis run has about %d %s of wall clock (a task deadline can shorten it). A tool still running when that budget ends is killed and reports \"tool execution interrupted\", then the run gets a short write-back phase with Bash removed. Keep every Bash command short: the foreground Bash timeout is 2 minutes, so launch longer scans in the background and read them with TaskOutput or Read instead of blocking. Write each fact or asset as soon as it is confirmed - the write-back phase cannot start new probes.", minutes, unit)
+	return fmt.Sprintf("\n\n### Run budget\n\nThis run has about %d %s of wall clock (a task deadline can shorten it). A tool still running when that budget ends is killed and reports \"tool execution interrupted\", then the run gets a short write-back phase with Bash removed. Keep every Bash command short: the foreground Bash timeout is 2 minutes, so launch longer scans in the background and read them with TaskOutput or Read instead of blocking. Write each fact or asset as soon as it is confirmed - the write-back phase cannot start new probes. At about 70%% of the wall clock stop starting new probes: bank every confirmed fact/capability/hypothesis (record_fact / record_capability / propose_hypothesis), write your conclusion, and use the rest only to close out - a run that hits the deadline without a written conclusion loses its work.", minutes, unit)
 }
 
 // cmdOutDir is the SDK large-tool-output spill dir under an agent's run dir.

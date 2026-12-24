@@ -664,6 +664,11 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	for _, h := range hints {
 		var p map[string]any
 		_ = json.Unmarshal(h.Payload, &p)
+		// Triage feedback hints are rendered once, in the structured
+		// triage_feedback block below — do not repeat the same long text here.
+		if fb, _ := p["triage_feedback"].(bool); fb {
+			continue
+		}
 		hint := map[string]any{"id": h.ID, "state": h.State, "text": p["text"]}
 		if findingTrafficBindingEnabled() && p["traffic_refs"] != nil {
 			hint["traffic_refs"] = p["traffic_refs"]
@@ -728,6 +733,22 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		}
 	}
 	out["running_intents"] = compactIntents(running, parentsOf, yieldsOf)
+	// A7: elapsed_min on each running intent is the planner's steering signal.
+	// Without a clock the planner never steered or cut a worker (4 steer_work
+	// calls in 2h47m on task 113; 20/40 intents ended run_time_exhausted).
+	if ri, ok := out["running_intents"].([]map[string]any); ok && len(ri) > 0 {
+		now := time.Now()
+		byID := make(map[int64]*db.Node, len(running))
+		for _, n := range running {
+			byID[n.ID] = n
+		}
+		for _, m := range ri {
+			id, _ := m["id"].(int64)
+			if n := byID[id]; n != nil && !n.CreatedAt.IsZero() {
+				m["elapsed_min"] = int(now.Sub(n.CreatedAt).Minutes())
+			}
+		}
+	}
 	// Paused and stopped intents used to be invisible to the planner: it could
 	// not tell them from never-tried directions and would reissue duplicates or
 	// be forced into the hard floor while paused work existed. Surface bounded
