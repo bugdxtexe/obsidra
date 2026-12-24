@@ -275,14 +275,20 @@ func (t *ToolSet) coverageMatrixForTask() *db.CoverageMatrix {
 // coverageMatrixTool reads the canonical risk-class coverage matrix.
 func (t *ToolSet) coverageMatrixTool() actool.CoreTool {
 	return t.readExpTool("coverage_matrix",
-		"Read the canonical risk-class coverage matrix for this task: every class the sweep must account for (endpoint-scoped classes and target-scoped rows), its status (pending | follow_up | covered) and outcome counts, plus pending / follow_up class lists and any recorded risk_area outside the canonical list. "+
+		"Read the compact canonical coverage matrix for this task: pending / follow_up / covered class counts and keys, recorded surface-cell counts (cells_total, cells_covered, cells_follow_up, cells_claimed), and the top pending canonical cells. "+
 			"Work the pending classes across eligible surfaces first and record each verdict with record_coverage (no_issue_found needs evidence; ruled_out / not_applicable need a reason; a dead verdict with controlled evidence counts as coverage). "+
-			"For a class that cannot apply to this target, record not_applicable on the target surface with the reason. Coverage first: finish the matrix before the chain/escalation pass.",
-		obj(map[string]any{}),
+			"For a class that cannot apply to this target, record not_applicable on the target surface with the reason. Coverage first: finish the matrix before the chain/escalation pass. Pass include_details=true only when you need the full class rows and surface cells.",
+		obj(map[string]any{
+			"include_details": map[string]any{"type": "boolean", "description": "include the full class rows and recorded surface cells (default false: compact summary)"},
+		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.coverageDisabled {
 				return actool.Errorf("the coverage feature is off for this task"), nil
 			}
+			var a struct {
+				IncludeDetails bool `json:"include_details"`
+			}
+			_ = json.Unmarshal(in, &a)
 			m := t.coverageMatrixForTask()
 			if m == nil {
 				return actool.Errorf("no coverage ledger is available for this task"), nil
@@ -293,7 +299,18 @@ func (t *ToolSet) coverageMatrixTool() actool.CoreTool {
 				"pending":             m.Pending,
 				"follow_up":           m.FollowUp,
 				"unmapped_risk_areas": m.Unmapped,
-				"classes":             m.Classes,
+				"cells_total":         m.CellsTotal,
+				"cells_covered":       m.CellsCovered,
+				"cells_follow_up":     m.CellsFollowUp,
+				"cells_claimed":       m.CellsClaimed,
+				"note":                "Compact summary. pending_cells are ranked untested canonical cells; pass include_details=true or use coverage_audit for full class rows and recorded surface cells.",
+			}
+			if items, _, _, err := t.coverageWorklistItems(ctx, 5); err == nil {
+				out["pending_cells"] = items
+			}
+			if a.IncludeDetails {
+				out["classes"] = m.Classes
+				out["cells"] = m.Cells
 			}
 			raw, _ := json.Marshal(out)
 			return actool.Text(string(raw)), nil
@@ -329,13 +346,27 @@ func (t *ToolSet) coverageAuditTool() actool.CoreTool {
 				"pending":                 m.Pending,
 				"follow_up":               m.FollowUp,
 				"unmapped_risk_areas":     m.Unmapped,
+				"cells_total":             m.CellsTotal,
+				"cells_covered":           m.CellsCovered,
+				"cells_follow_up":         m.CellsFollowUp,
+				"cells_claimed":           m.CellsClaimed,
 				"ledger_gaps":             gaps,
 				"unexamined_goal_classes": l.Unexamined,
 				"findings_by_class":       l.FindingsByClass,
 				"completeness":            l.Completeness,
 				"entries":                 len(l.Entries),
-				"note":                    "Closeout: pending classes were not tested and are not clean. Record what was not reached as needs_follow_up, then write this audit as a fact before wrapping up.",
+				"note":                    "Closeout: pending classes and claimed cells were not verified and are not clean. Record what was not reached as needs_follow_up, then write this audit as a fact before wrapping up.",
 			}
+			claimed := make([]db.CoverageCellStatus, 0, 10)
+			for _, c := range m.Cells {
+				if c.Status == "claimed" || c.Status == "follow_up" {
+					claimed = append(claimed, c)
+					if len(claimed) == 10 {
+						break
+					}
+				}
+			}
+			out["claimed_or_follow_up_cells"] = claimed
 			raw, _ := json.Marshal(out)
 			return actool.Text(string(raw)), nil
 		})

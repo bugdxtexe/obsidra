@@ -148,7 +148,21 @@ type CoverageClassStatus struct {
 	RuledOut      int    `json:"ruled_out"`
 	NotApplicable int    `json:"not_applicable"`
 	NeedsFollowUp int    `json:"needs_follow_up"`
-	Status        string `json:"status"` // pending | follow_up | covered
+	Claimed       int    `json:"claimed,omitempty"` // terminal entries missing required evidence/reason
+	Status        string `json:"status"`            // pending | follow_up | covered
+}
+
+// CoverageCellStatus is one recorded (surface, canonical class) cell. The
+// class-only view hides which endpoint was tested; a cell makes the claim
+// inspectable. Status:
+//   - covered: at least one terminal entry with its required evidence/reason
+//   - follow_up: needs_follow_up or an unverified terminal entry ("claimed")
+//   - claimed: only terminal entries missing the evidence/reason they require
+type CoverageCellStatus struct {
+	Surface string `json:"surface"`
+	Class   string `json:"class"`
+	Status  string `json:"status"`
+	Entries int    `json:"entries"`
 }
 
 // CoverageMatrix is the class x verdict view built from the coverage ledger.
@@ -157,6 +171,14 @@ type CoverageMatrix struct {
 	Pending  []string              `json:"pending"`
 	FollowUp []string              `json:"follow_up"`
 	Covered  []string              `json:"covered"`
+	Cells    []CoverageCellStatus  `json:"cells,omitempty"`
+	// CellsTotal counts distinct recorded (surface, class) cells. It is not a
+	// denominator of all eligible surfaces — the canonical worklist/saturation
+	// gate supplies that — but it makes the surface granularity explicit.
+	CellsTotal    int `json:"cells_total"`
+	CellsCovered  int `json:"cells_covered"`
+	CellsFollowUp int `json:"cells_follow_up"`
+	CellsClaimed  int `json:"cells_claimed"`
 	// Unmapped lists recorded risk_area names that are not canonical classes.
 	Unmapped []string `json:"unmapped_risk_areas"`
 }
@@ -173,6 +195,7 @@ func BuildCoverageMatrix(entries []CoverageEntry) *CoverageMatrix {
 		Pending:  []string{},
 		FollowUp: []string{},
 		Covered:  []string{},
+		Cells:    []CoverageCellStatus{},
 		Unmapped: []string{},
 	}
 	idx := make(map[string]int, len(CanonicalCoverageClasses))
@@ -181,6 +204,15 @@ func BuildCoverageMatrix(entries []CoverageEntry) *CoverageMatrix {
 		m.Classes = append(m.Classes, CoverageClassStatus{Key: c.Key, Label: c.Label, Scope: c.Scope, Tier: c.Tier, Demoted: c.Demoted})
 	}
 	unmapped := map[string]bool{}
+	type cellAgg struct {
+		surface  string
+		class    string
+		entries  int
+		covered  bool
+		followUp bool
+		claimed  bool
+	}
+	cells := map[string]*cellAgg{}
 	for _, e := range entries {
 		key, ok := CanonicalCoverageClass(e.RiskArea)
 		if !ok {
@@ -196,12 +228,52 @@ func BuildCoverageMatrix(entries []CoverageEntry) *CoverageMatrix {
 			st.Reported++
 		case OutcomeNoIssueFound:
 			st.NoIssue++
+			if strings.TrimSpace(e.Evidence) == "" {
+				st.Claimed++
+			}
 		case OutcomeRuledOut:
 			st.RuledOut++
+			if strings.TrimSpace(e.Reason) == "" {
+				st.Claimed++
+			}
 		case OutcomeNotApplicable:
 			st.NotApplicable++
+			if strings.TrimSpace(e.Reason) == "" {
+				st.Claimed++
+			}
 		case OutcomeNeedsFollowUp:
 			st.NeedsFollowUp++
+		}
+		surface := strings.TrimSpace(e.Surface)
+		if surface == "" {
+			surface = "(unspecified)"
+		}
+		cellKey := strings.ToLower(strings.Join(strings.Fields(surface), " ")) + "\x00" + key
+		ca := cells[cellKey]
+		if ca == nil {
+			ca = &cellAgg{surface: surface, class: key}
+			cells[cellKey] = ca
+		}
+		ca.entries++
+		switch e.Outcome {
+		case OutcomeReported:
+			ca.covered = true
+		case OutcomeNoIssueFound:
+			if strings.TrimSpace(e.Evidence) != "" {
+				ca.covered = true
+			} else {
+				ca.claimed = true
+			}
+		case OutcomeRuledOut, OutcomeNotApplicable:
+			if strings.TrimSpace(e.Reason) != "" {
+				ca.covered = true
+			} else {
+				ca.claimed = true
+			}
+		case OutcomeNeedsFollowUp:
+			ca.followUp = true
+		default:
+			ca.claimed = true
 		}
 	}
 	for i := range m.Classes {
@@ -210,7 +282,7 @@ func BuildCoverageMatrix(entries []CoverageEntry) *CoverageMatrix {
 		case st.Entries == 0:
 			st.Status = "pending"
 			m.Pending = append(m.Pending, st.Key)
-		case st.NeedsFollowUp > 0:
+		case st.NeedsFollowUp > 0 || st.Claimed > 0:
 			st.Status = "follow_up"
 			m.FollowUp = append(m.FollowUp, st.Key)
 		default:
@@ -218,6 +290,28 @@ func BuildCoverageMatrix(entries []CoverageEntry) *CoverageMatrix {
 			m.Covered = append(m.Covered, st.Key)
 		}
 	}
+	for _, ca := range cells {
+		cs := CoverageCellStatus{Surface: ca.surface, Class: ca.class, Entries: ca.entries}
+		switch {
+		case ca.followUp:
+			cs.Status = "follow_up"
+			m.CellsFollowUp++
+		case ca.covered:
+			cs.Status = "covered"
+			m.CellsCovered++
+		default:
+			cs.Status = "claimed"
+			m.CellsClaimed++
+		}
+		m.Cells = append(m.Cells, cs)
+	}
+	sort.Slice(m.Cells, func(i, j int) bool {
+		if m.Cells[i].Surface != m.Cells[j].Surface {
+			return m.Cells[i].Surface < m.Cells[j].Surface
+		}
+		return m.Cells[i].Class < m.Cells[j].Class
+	})
+	m.CellsTotal = len(m.Cells)
 	for u := range unmapped {
 		m.Unmapped = append(m.Unmapped, u)
 	}

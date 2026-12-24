@@ -46,8 +46,8 @@ func TestTrimOverviewForRenderCapsBudgetsAndPreservesInput(t *testing.T) {
 	if len(b) > overviewRenderBudgetBytes+4096 {
 		t.Fatalf("trimmed overview still %d bytes, budget %d (+marker slack)", len(b), overviewRenderBudgetBytes)
 	}
-	if got := len(trimmed["hints"].([]map[string]any)); got != 12 {
-		t.Fatalf("hints capped at %d, want 12", got)
+	if got := len(trimmed["hints"].([]map[string]any)); got != 8 {
+		t.Fatalf("hints capped at %d, want 8", got)
 	}
 	if txt := trimmed["hints"].([]map[string]any)[0]["text"].(string); len([]rune(txt)) > 401 {
 		t.Fatalf("hint text not clipped: %d runes", len([]rune(txt)))

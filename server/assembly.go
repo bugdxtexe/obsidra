@@ -240,6 +240,33 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				}
 			}
 		}
+		// Per-role context diet: withhold the schemas of rare tools that are
+		// bound to this agent. The names are advertised in the deferred block
+		// and the tools stay callable through SearchExtraTools/ExecuteExtraTool;
+		// ToolResolve still enforces enabled + per-agent binding below.
+		if rows, rerr := pg.ListTools(); rerr == nil {
+			if wanted := deferredToolsForAgent(a.Key); len(wanted) > 0 {
+				byKey := make(map[string]*db.Tool, len(rows))
+				for _, row := range rows {
+					byKey[row.Key] = row
+				}
+				for _, key := range wanted {
+					if globalSet[key] {
+						continue
+					}
+					row, ok := byKey[key]
+					if !ok || !row.Enabled || !contains(row.Agents, a.Key) {
+						continue
+					}
+					allNames = append(allNames, key)
+					globalNames = append(globalNames, key)
+					globalSet[key] = true
+					if unlock != nil {
+						unlock.Add(key)
+					}
+				}
+			}
+		}
 
 		cleanup := func() {
 			for _, c := range closers {

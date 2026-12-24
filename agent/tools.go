@@ -650,6 +650,10 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			"pending":             m.Pending,
 			"follow_up":           m.FollowUp,
 			"unmapped_risk_areas": m.Unmapped,
+			"cells_total":         m.CellsTotal,
+			"cells_covered":       m.CellsCovered,
+			"cells_follow_up":     m.CellsFollowUp,
+			"cells_claimed":       m.CellsClaimed,
 		}
 	}
 	// Portfolio balance: where the open/running intents are pointed versus the
@@ -1055,12 +1059,21 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// re-read the same ledger. A stalled frontier spent 50 minutes in this state
 	// (two "Planner stall detected" notes) before dispatching again.
 	if frontierOpen == 0 {
-		if m := t.coverageMatrixForTask(); m != nil && len(m.Pending) == 0 {
-			out["saturation"] = map[string]any{
-				"frontier_open":   0,
-				"pending_classes": 0,
-				"follow_up":       m.FollowUp,
-				"next":            "No queued or uncovered class work is left. One read-only round is enough: dispatch ONE bounded intent on the best remaining lead (triage_feedback disposition=open, graph_overview.leads, an open hypothesis, an escalation candidate, or a gate/consumer named by a fact) — or, if no lead is worth an intent, record why in a fact and close the goal (goal_met). Do not re-read the same ledger round after round.",
+		if m := t.coverageMatrixForTask(); m != nil && len(m.Pending) == 0 && len(m.FollowUp) == 0 && m.CellsClaimed == 0 {
+			// The class matrix is not the denominator. A canonical route/input
+			// worklist can still have untested cells after every class has a
+			// terminal entry; fail closed if the worklist cannot be read.
+			pendingWorklist := 1
+			if items, _, _, werr := t.coverageWorklistItems(context.Background(), 1); werr == nil {
+				pendingWorklist = len(items)
+			}
+			if pendingWorklist == 0 {
+				out["saturation"] = map[string]any{
+					"frontier_open":   0,
+					"pending_classes": 0,
+					"follow_up":       m.FollowUp,
+					"next":            "No queued or uncovered class work is left. One read-only round is enough: dispatch ONE bounded intent on the best remaining lead (triage_feedback disposition=open, graph_overview.leads, an open hypothesis, an escalation candidate, or a gate/consumer named by a fact) — or, if no lead is worth an intent, record why in a fact and close the goal (goal_met). Do not re-read the same ledger round after round.",
+				}
 			}
 		}
 	}

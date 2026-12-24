@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 
@@ -260,28 +261,45 @@ func (t *ToolSet) coverageWorklist() actool.CoreTool {
 			if limit > 50 {
 				limit = 50
 			}
-			if t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
-				return actool.Errorf("coverage_worklist needs a task-bound exploration store and task id"), nil
-			}
-			routes, inputs, _, err := t.ts.DB().ListTaskCanonicalSurface(ctx, t.taskID, 400)
+			items, routesTotal, inputsTotal, err := t.coverageWorklistItems(ctx, limit)
 			if err != nil {
-				return actool.Errorf("coverage_worklist surface read failed: " + err.Error()), nil
+				return actool.Errorf(err.Error()), nil
 			}
-			intents, err := t.ts.ListByKind(db.KindIntent, 500)
-			if err != nil {
-				return actool.Errorf("coverage_worklist intent read failed: " + err.Error()), nil
-			}
-			dispatched, byHost := dispatchedClassesForWorklistDB(ctx, t.ts.DB(), intents)
-			items := BuildCoverageWorklist(routes, inputs, dispatched, byHost, limit)
 			return jsonResult(map[string]any{
 				"items":        items,
 				"items_shown":  len(items),
-				"routes_total": len(routes),
-				"inputs_total": len(inputs),
+				"routes_total": routesTotal,
+				"inputs_total": inputsTotal,
 				"note": "Ranked uncovered cells. Dispatch top items as intents; authz_sweep_plan holds the " +
 					"principal x route x method x object cells for a mandatory authorization sweep. An empty " +
 					"list with routes_total==0 means run API-first bootstrap discovery first.",
 			})
 		},
 	)
+}
+
+// coverageWorklistItems is the shared deterministic backlog read used by the
+// coverage_worklist tool, coverage_matrix's compact pending-cell summary, and
+// the saturation gate. A non-empty list means real route/input work remains,
+// regardless of what the class-level coverage matrix says.
+func (t *ToolSet) coverageWorklistItems(ctx context.Context, limit int) (items []CoverageWorkItem, routesTotal, inputsTotal int, err error) {
+	if limit <= 0 {
+		limit = 12
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	if t == nil || t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
+		return nil, 0, 0, fmt.Errorf("coverage_worklist needs a task-bound exploration store and task id")
+	}
+	routes, inputs, _, err := t.ts.DB().ListTaskCanonicalSurface(ctx, t.taskID, 400)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("coverage_worklist surface read failed: %w", err)
+	}
+	intents, err := t.ts.ListByKind(db.KindIntent, 500)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("coverage_worklist intent read failed: %w", err)
+	}
+	dispatched, byHost := dispatchedClassesForWorklistDB(ctx, t.ts.DB(), intents)
+	return BuildCoverageWorklist(routes, inputs, dispatched, byHost, limit), len(routes), len(inputs), nil
 }

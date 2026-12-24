@@ -108,3 +108,51 @@ func TestBuildCoverageMatrixEmptyIsAllPending(t *testing.T) {
 		t.Fatalf("unmapped = %v", m.Unmapped)
 	}
 }
+
+// The class-level matrix used to collapse every surface into one row: one
+// no_issue_found entry for idor on one endpoint marked the whole idor class
+// covered. Cells preserve the surface and an unverified terminal entry is
+// "claimed", not "covered".
+func TestBuildCoverageMatrixCellsPreserveSurfaceAndClaimedStatus(t *testing.T) {
+	entries := []CoverageEntry{
+		{Surface: "GET /api/items", RiskArea: "idor", Outcome: OutcomeNoIssueFound, Evidence: "fact 1"},
+		{Surface: "GET /api/orders", RiskArea: "idor", Outcome: OutcomeNoIssueFound, Evidence: ""},
+		{Surface: "GET /api/items", RiskArea: "ssrf", Outcome: OutcomeNoIssueFound, Evidence: "traffic-2"},
+	}
+	m := BuildCoverageMatrix(entries)
+	if m.CellsTotal != 3 || m.CellsCovered != 2 || m.CellsClaimed != 1 || m.CellsFollowUp != 0 {
+		t.Fatalf("cell counts = total:%d covered:%d claimed:%d follow_up:%d, want 3/2/1/0",
+			m.CellsTotal, m.CellsCovered, m.CellsClaimed, m.CellsFollowUp)
+	}
+	got := map[string]string{}
+	for _, c := range m.Cells {
+		got[c.Surface+"|"+c.Class] = c.Status
+	}
+	if got["GET /api/items|idor"] != "covered" {
+		t.Errorf("verified cell = %q, want covered", got["GET /api/items|idor"])
+	}
+	if got["GET /api/orders|idor"] != "claimed" {
+		t.Errorf("unverified cell = %q, want claimed", got["GET /api/orders|idor"])
+	}
+	if got["GET /api/items|ssrf"] != "covered" {
+		t.Errorf("ssrf cell = %q, want covered", got["GET /api/items|ssrf"])
+	}
+	byKey := map[string]CoverageClassStatus{}
+	for _, c := range m.Classes {
+		byKey[c.Key] = c
+	}
+	if byKey["idor"].Status != "follow_up" {
+		t.Fatalf("idor class with one claimed cell = %q, want follow_up", byKey["idor"].Status)
+	}
+}
+
+func TestBuildCoverageMatrixCellsDistinguishSurfaces(t *testing.T) {
+	entries := []CoverageEntry{
+		{Surface: "GET /api/items", RiskArea: "idor", Outcome: OutcomeNoIssueFound, Evidence: "fact 1"},
+		{Surface: "GET /api/orders", RiskArea: "idor", Outcome: OutcomeRuledOut, Reason: "route is public read-only"},
+	}
+	m := BuildCoverageMatrix(entries)
+	if m.CellsTotal != 2 || m.CellsCovered != 2 || len(m.Cells) != 2 {
+		t.Fatalf("cells = %d (total %d, covered %d), want two distinct covered cells", len(m.Cells), m.CellsTotal, m.CellsCovered)
+	}
+}

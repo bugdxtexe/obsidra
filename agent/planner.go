@@ -478,14 +478,14 @@ func renderGraphOverview(data map[string]any) string {
 // cost eclipsing exploration cost. The graph_overview TOOL keeps the full
 // data; only this prefetched render is trimmed, and every cut is named in
 // _overview_trimmed so the planner can fetch details on demand.
-const overviewRenderBudgetBytes = 64000
+const overviewRenderBudgetBytes = 16000
 
 var overviewListCaps = map[string]int{
-	"hints": 12, "open_intents": 20, "running_intents": 20,
-	"recent_done_intents": 10, "open_hypotheses": 15, "closed_hypotheses": 10,
-	"capabilities_held": 15, "recent_facts": 20, "finding_list": 10,
-	"escalation_candidates": 10, "surface_verdicts": 20,
-	"seeded_principals": 10, "our_identities": 10, "goals": 20,
+	"hints": 8, "open_intents": 8, "running_intents": 8,
+	"recent_done_intents": 6, "open_hypotheses": 8, "closed_hypotheses": 4,
+	"capabilities_held": 6, "recent_facts": 8, "finding_list": 6,
+	"escalation_candidates": 5, "surface_verdicts": 10,
+	"seeded_principals": 5, "our_identities": 5, "goals": 8,
 }
 
 // overviewDropOrder is the order sections are sacrificed when caps alone do
@@ -853,6 +853,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeferredTools:            def.Deferred,
 		UnlockSet:                def.Unlock,
 		PermissionMode:           permission.ModeBypass,
+		Hooks:                    newPlannerReadBudgetHooks(),
 		EnableWebFetch:           true, // go through the recording proxy for a trail; load the proxy CA to verify the HTTPS certs re-signed by the MITM
 		WebFetchProxy:            p.proxyAddr,
 		WebFetchURLPolicy:        netguard.Policy, // refuse private ranges and cloud metadata before fetching
