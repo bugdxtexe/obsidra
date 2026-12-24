@@ -498,61 +498,7 @@ func RecommendUntestedClassesForSurfaceDispatched(routes []db.CanonicalRoute, in
 		}
 	}
 
-	matchedRoutes := map[string][]db.CanonicalRoute{}
-	recordMatch := func(class string, r db.CanonicalRoute) {
-		matchedRoutes[class] = append(matchedRoutes[class], r)
-	}
-
-	for _, r := range routes {
-		seg := segmentTokens(r.PathTemplate)
-		host := segmentTokens(r.Authority)
-		m := db.CanonicalMethodLabel(r.Method)
-		ct := segmentTokens(r.ContentType)
-		mutating := m == "POST" || m == "PUT" || m == "PATCH"
-
-		if segmentMatch(seg, "oauth", "authorize", "callback", "sso", "oidc") || segmentMatch(host, "auth") {
-			recordMatch("oauth-oidc", r)
-		}
-		if segmentMatch(seg, "graphql") || segmentMatch(ct, "graphql") {
-			recordMatch("graphql", r)
-		}
-		if mutating && segmentMatch(seg, "transfer", "redeem", "coupon", "billing", "credit", "checkout", "invite", "enrol", "claim", "order") {
-			recordMatch("race-condition", r)
-		}
-		if mutating && segmentMatch(seg, "profile", "account", "user", "member", "org", "team", "settings") {
-			recordMatch("mass-assignment", r)
-		}
-		if segmentMatch(seg, "upload", "import", "avatar", "attachment") || segmentMatch(ct, "multipart") {
-			recordMatch("file-upload", r)
-		}
-		if segmentMatch(host, "cdn", "cloudfront", "vercel", "fastly") || segmentMatch(seg, "static", "assets") {
-			recordMatch("cache-poisoning", r)
-		}
-		if segmentMatch(seg, "redirect", "return", "next", "login") {
-			recordMatch("open-redirect", r)
-		}
-		if strings.Contains(r.PathTemplate, "{") || segmentMatch(seg, "users", "orders", "orgs", "projects", "tenants", "invoices", "stores") {
-			recordMatch("idor", r)
-		}
-		if segmentMatch(seg, "billing", "payment", "checkout", "subscription", "plan", "quota", "credit", "refund", "price") {
-			recordMatch("payment-bypass", r)
-		}
-		if segmentMatch(seg, "webhook", "fetch", "proxy", "import", "export", "pdf", "render", "preview") {
-			recordMatch("ssrf", r)
-		}
-		if segmentMatch(seg, "saml", "assertion") {
-			recordMatch("saml", r)
-		}
-		if segmentMatch(seg, "ws", "socket") {
-			recordMatch("websocket", r)
-		}
-		if segmentMatch(seg, "ai", "assistant", "copilot", "sidekick", "chat", "llm", "completions", "agent") {
-			recordMatch("prompt-injection", r)
-		}
-		if segmentMatch(seg, "search", "filter", "query", "report", "sort") {
-			recordMatch("sqli", r)
-		}
-	}
+	matchedRoutes := matchedRoutesByClass(routes)
 
 	inputHasClass := func(in db.CanonicalInput, class string) bool {
 		for _, tc := range in.TestedClasses {
@@ -648,4 +594,64 @@ func RecommendUntestedClassesForSurfaceDispatched(routes []db.CanonicalRoute, in
 		}
 	}
 	return recs
+}
+
+// matchedRoutesByClass is the route-signal matcher shared by the coverage
+// worklist and the precomputed eligible route x class denominator.
+func matchedRoutesByClass(routes []db.CanonicalRoute) map[string][]db.CanonicalRoute {
+	matchedRoutes := map[string][]db.CanonicalRoute{}
+	recordMatch := func(class string, r db.CanonicalRoute) {
+		matchedRoutes[class] = append(matchedRoutes[class], r)
+	}
+	for _, r := range routes {
+		seg := segmentTokens(r.PathTemplate)
+		host := segmentTokens(r.Authority)
+		m := db.CanonicalMethodLabel(r.Method)
+		ct := segmentTokens(r.ContentType)
+		mutating := m == "POST" || m == "PUT" || m == "PATCH"
+
+		if segmentMatch(seg, "oauth", "authorize", "callback", "sso", "oidc") || segmentMatch(host, "auth") {
+			recordMatch("oauth-oidc", r)
+		}
+		if segmentMatch(seg, "graphql") || segmentMatch(ct, "graphql") {
+			recordMatch("graphql", r)
+		}
+		if mutating && segmentMatch(seg, "transfer", "redeem", "coupon", "billing", "credit", "checkout", "invite", "enrol", "claim", "order") {
+			recordMatch("race-condition", r)
+		}
+		if mutating && segmentMatch(seg, "profile", "account", "user", "member", "org", "team", "settings") {
+			recordMatch("mass-assignment", r)
+		}
+		if segmentMatch(seg, "upload", "import", "avatar", "attachment") || segmentMatch(ct, "multipart") {
+			recordMatch("file-upload", r)
+		}
+		if segmentMatch(host, "cdn", "cloudfront", "vercel", "fastly") || segmentMatch(seg, "static", "assets") {
+			recordMatch("cache-poisoning", r)
+		}
+		if segmentMatch(seg, "redirect", "return", "next", "login") {
+			recordMatch("open-redirect", r)
+		}
+		if strings.Contains(r.PathTemplate, "{") || segmentMatch(seg, "users", "orders", "orgs", "projects", "tenants", "invoices", "stores") {
+			recordMatch("idor", r)
+		}
+		if segmentMatch(seg, "billing", "payment", "checkout", "subscription", "plan", "quota", "credit", "refund", "price") {
+			recordMatch("payment-bypass", r)
+		}
+		if segmentMatch(seg, "webhook", "fetch", "proxy", "import", "export", "pdf", "render", "preview") {
+			recordMatch("ssrf", r)
+		}
+		if segmentMatch(seg, "saml", "assertion") {
+			recordMatch("saml", r)
+		}
+		if segmentMatch(seg, "ws", "socket") {
+			recordMatch("websocket", r)
+		}
+		if segmentMatch(seg, "ai", "assistant", "copilot", "sidekick", "chat", "llm", "completions", "agent") {
+			recordMatch("prompt-injection", r)
+		}
+		if segmentMatch(seg, "search", "filter", "query", "report", "sort") {
+			recordMatch("sqli", r)
+		}
+	}
+	return matchedRoutes
 }

@@ -303,3 +303,79 @@ func (t *ToolSet) coverageWorklistItems(ctx context.Context, limit int) (items [
 	dispatched, byHost := dispatchedClassesForWorklistDB(ctx, t.ts.DB(), intents)
 	return BuildCoverageWorklist(routes, inputs, dispatched, byHost, limit), len(routes), len(inputs), nil
 }
+
+// recClassToCoverageClass maps the route-signal recommendation vocabulary onto
+// the canonical coverage matrix vocabulary. Recommendations without a
+// canonical row are intentionally skipped rather than inventing a cell.
+var recClassToCoverageClass = map[string]string{
+	"idor":              "idor",
+	"payment-bypass":    "entitlement",
+	"ssrf":              "ssrf",
+	"oauth-oidc":        "oauth",
+	"saml":              "oauth",
+	"race-condition":    "race",
+	"graphql":           "graphql-authz",
+	"mass-assignment":   "massassign",
+	"sqli":              "injection",
+	"cache-poisoning":   "cache",
+	"file-upload":       "upload",
+	"open-redirect":     "redirect",
+	"request-smuggling": "header-inj",
+}
+
+func routeCoverageSurface(r db.CanonicalRoute) string {
+	return db.CanonicalMethodLabel(r.Method) + " " + r.Authority + r.PathTemplate
+}
+
+// eligibleCoverageCells builds the precomputed denominator: canonical routes x
+// the endpoint-scoped classes their signals make applicable, plus object-ID
+// input cells and the target-scoped canonical classes.
+func eligibleCoverageCells(routes []db.CanonicalRoute, inputs []db.CanonicalInput) []db.CoverageCell {
+	seen := map[string]bool{}
+	var out []db.CoverageCell
+	add := func(surface, class string) {
+		if surface == "" || class == "" {
+			return
+		}
+		key := strings.ToLower(surface) + "\x00" + class
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, db.CoverageCell{Surface: surface, Class: class})
+	}
+	matched := matchedRoutesByClass(routes)
+	for recClass, rs := range matched {
+		class := recClassToCoverageClass[recClass]
+		if class == "" {
+			continue
+		}
+		for _, r := range rs {
+			add(routeCoverageSurface(r), class)
+		}
+	}
+	routeByID := make(map[int64]db.CanonicalRoute, len(routes))
+	for _, r := range routes {
+		routeByID[r.ID] = r
+	}
+	for _, in := range inputs {
+		if !in.IsObjectID || in.RouteID <= 0 {
+			continue
+		}
+		if r, ok := routeByID[in.RouteID]; ok {
+			add(routeCoverageSurface(r), "idor")
+		}
+	}
+	for _, c := range db.CanonicalCoverageClasses {
+		if c.Scope == "target" {
+			add("target", c.Key)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Surface != out[j].Surface {
+			return out[i].Surface < out[j].Surface
+		}
+		return out[i].Class < out[j].Class
+	})
+	return out
+}

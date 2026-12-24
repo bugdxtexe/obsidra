@@ -409,6 +409,10 @@ type RecordFindingInput struct {
 	// Submit-ready sections, captured at filing time. Empty stays empty: an absent
 	// impact section is honest, an invented one is not.
 	Description, Impact, Remediation string
+	// Structured claim boundary: conditions under which the effect was observed,
+	// controls/baseline evidence, the raw observation, the inference drawn from
+	// it, and what remains unknown. Stored on the finding node as "claim".
+	Conditions, Controls, Observed, Inference, Unknowns string
 	// Status overrides the default 'pending' when the recorder decided the finding is
 	// not collectable. AcceptanceReason documents that decision for the operator.
 	Status           string
@@ -466,6 +470,18 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 		if v != "" {
 			payloadFields[k] = v
 		}
+	}
+	claim := map[string]any{}
+	for k, v := range map[string]string{
+		"conditions": in.Conditions, "controls": in.Controls, "observed": in.Observed,
+		"inference": in.Inference, "unknowns": in.Unknowns,
+	} {
+		if strings.TrimSpace(v) != "" {
+			claim[k] = v
+		}
+	}
+	if len(claim) > 0 {
+		payloadFields["claim"] = claim
 	}
 	payload, _ := json.Marshal(payloadFields)
 	out := &RecordedFinding{}

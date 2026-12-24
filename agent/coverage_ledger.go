@@ -269,7 +269,11 @@ func (t *ToolSet) coverageMatrixForTask() *db.CoverageMatrix {
 	if err != nil || l == nil {
 		return nil
 	}
-	return db.BuildCoverageMatrix(l.Entries)
+	m := db.BuildCoverageMatrix(l.Entries)
+	if routes, inputs, _, err := t.ts.DB().ListTaskCanonicalSurface(context.Background(), t.taskID, 400); err == nil {
+		m.ApplyEligibleCells(eligibleCoverageCells(routes, inputs))
+	}
+	return m
 }
 
 // coverageMatrixTool reads the canonical risk-class coverage matrix.
@@ -303,6 +307,9 @@ func (t *ToolSet) coverageMatrixTool() actool.CoreTool {
 				"cells_covered":       m.CellsCovered,
 				"cells_follow_up":     m.CellsFollowUp,
 				"cells_claimed":       m.CellsClaimed,
+				"eligible_total":      m.EligibleTotal,
+				"eligible_covered":    m.EligibleCovered,
+				"eligible_pending":    m.EligiblePending,
 				"note":                "Compact summary. pending_cells are ranked untested canonical cells; pass include_details=true or use coverage_audit for full class rows and recorded surface cells.",
 			}
 			if items, _, _, err := t.coverageWorklistItems(ctx, 5); err == nil {
@@ -311,6 +318,7 @@ func (t *ToolSet) coverageMatrixTool() actool.CoreTool {
 			if a.IncludeDetails {
 				out["classes"] = m.Classes
 				out["cells"] = m.Cells
+				out["eligible_pending_cells"] = m.EligiblePendingCells
 			}
 			raw, _ := json.Marshal(out)
 			return actool.Text(string(raw)), nil
@@ -350,6 +358,9 @@ func (t *ToolSet) coverageAuditTool() actool.CoreTool {
 				"cells_covered":           m.CellsCovered,
 				"cells_follow_up":         m.CellsFollowUp,
 				"cells_claimed":           m.CellsClaimed,
+				"eligible_total":          m.EligibleTotal,
+				"eligible_covered":        m.EligibleCovered,
+				"eligible_pending":        m.EligiblePending,
 				"ledger_gaps":             gaps,
 				"unexamined_goal_classes": l.Unexamined,
 				"findings_by_class":       l.FindingsByClass,
@@ -367,6 +378,11 @@ func (t *ToolSet) coverageAuditTool() actool.CoreTool {
 				}
 			}
 			out["claimed_or_follow_up_cells"] = claimed
+			pendingEligible := m.EligiblePendingCells
+			if len(pendingEligible) > 10 {
+				pendingEligible = pendingEligible[:10]
+			}
+			out["eligible_pending_cells"] = pendingEligible
 			raw, _ := json.Marshal(out)
 			return actool.Text(string(raw)), nil
 		})

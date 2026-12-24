@@ -269,3 +269,46 @@ VALUES (NULL, $1, 'xss', 'Stored XSS via merchant name at POST /api/v1/merchants
 		t.Fatalf("second backfill = %d, %v; want 0, nil", again, err)
 	}
 }
+
+// Structured claims keep observed facts, inference, conditions and unknowns
+// separate from the prose report so cold review/triage can inspect the claim
+// boundary instead of parsing free text.
+func TestRecordFindingStoresStructuredClaim(t *testing.T) {
+	_, ctx, st := titleTestDB(t)
+	recorded, err := st.RecordFinding(ctx, RecordFindingInput{
+		ExplorationID: st.ID(), VulnClass: "idor", Name: "IDOR at GET /api/orders/{id}",
+		Severity: "high", Summary: "Account B reads account A's order", Evidence: "GET /api/orders/42 -> 200",
+		Worker:     "work#1",
+		Conditions: "target epoch 3; accounts A and B in different tenants; GET only",
+		Controls:   "owner baseline traffic t1; anonymous request refused 403",
+		Observed:   "account B received account A's order JSON",
+		Inference:  "object-level authorization is missing on GET /api/orders/{id}",
+		Unknowns:   "other verbs and nested routes not tested",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	node, err := st.GetNode(recorded.NodeID)
+	if err != nil || node == nil {
+		t.Fatalf("GetNode: %v", err)
+	}
+	var payload struct {
+		Claim struct {
+			Conditions string `json:"conditions"`
+			Controls   string `json:"controls"`
+			Observed   string `json:"observed"`
+			Inference  string `json:"inference"`
+			Unknowns   string `json:"unknowns"`
+		} `json:"claim"`
+	}
+	if err := json.Unmarshal(node.Payload, &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Claim.Conditions != "target epoch 3; accounts A and B in different tenants; GET only" ||
+		payload.Claim.Controls != "owner baseline traffic t1; anonymous request refused 403" ||
+		payload.Claim.Observed != "account B received account A's order JSON" ||
+		payload.Claim.Inference != "object-level authorization is missing on GET /api/orders/{id}" ||
+		payload.Claim.Unknowns != "other verbs and nested routes not tested" {
+		t.Fatalf("structured claim not persisted intact: %+v", payload.Claim)
+	}
+}

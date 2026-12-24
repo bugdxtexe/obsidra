@@ -37,6 +37,7 @@ Evaluate ONLY the supplied report and its bound raw evidence:
 2. Impact & Severity: does the claimed severity match real security impact?
 3. Scope & Validity: real vulnerability (not a decoy, soft-404, missing negative control, self-only, or non-security bug)?
 4. Self-duplicate check: compare with existing findings on the same task; same root cause on the same surface -> verdict "duplicate" + duplicate_of.
+5. Structured claim check: compare the packet's conditions, controls, observed, inference and unknowns fields. If observed evidence does not support the inference, or conditions/controls are missing or overstated, use "needs_evidence" or "reject" rather than accepting the prose.
 
 Return ONLY valid JSON:
 {"verdict":"accept|reject|needs_evidence|duplicate","confidence":"high|medium|low","duplicate_of":null,"severity_ok":true,"summary":"1-2 sentences from the raw evidence","issues":["specific missing proof or overclaim"]}`
@@ -54,6 +55,7 @@ Adversarial engineering scrutiny only:
 1. Could the observed response be intended behavior, a public non-sensitive resource, a decoy/honeypot, or self-only impact?
 2. Is a negative-control baseline missing so an unauthorized principal never actually gained access or effect?
 3. Does the bound evidence actually break a server-side security boundary?
+4. Structured claim check: inspect conditions, controls, observed, inference and unknowns; flag an unsupported inference or missing/overstated control or condition in objections.
 
 Be fair: if the raw evidence genuinely breaks a boundary with a clear control comparison, return verdict="accept".
 Return ONLY valid JSON:
@@ -761,6 +763,14 @@ func (s *Server) buildColdReviewPacket(ctx context.Context, f *db.DBFinding) str
 	if evidence := strings.TrimSpace(f.Evidence); evidence != "" {
 		fmt.Fprintf(&b, "\nPoC Evidence:\n%s\n", clipColdText(redact(evidence), 5000))
 	}
+	if claim := s.structuredFindingClaim(ctx, f); len(claim) > 0 {
+		b.WriteString("\nStructured claim (conditions -> controls -> observed -> inference -> unknowns):\n")
+		for _, k := range []string{"conditions", "controls", "observed", "inference", "unknowns"} {
+			if v, _ := claim[k].(string); strings.TrimSpace(v) != "" {
+				fmt.Fprintf(&b, "- %s: %s\n", k, clipColdText(redact(v), 1500))
+			}
+		}
+	}
 
 	tr, err := s.m.pg.GetFindingTraffic(ctx, f.ID)
 	if err != nil || tr == nil || len(tr.Bindings) == 0 {
@@ -821,6 +831,29 @@ func (s *Server) buildColdReviewPacket(ctx context.Context, f *db.DBFinding) str
 			omittedTotal, omitted["proof"], omitted["verification"], omitted["baseline"], omitted["supporting"])
 	}
 	return b.String()
+}
+
+// structuredFindingClaim reads the optional claim boundary stored on the
+// finding node by report_finding. Older findings have no claim object; nil is
+// normal and leaves the packet unchanged.
+func (s *Server) structuredFindingClaim(ctx context.Context, f *db.DBFinding) map[string]any {
+	if s == nil || s.m == nil || s.m.pg == nil || f == nil || f.TaskID == nil || f.NodeID == nil {
+		return nil
+	}
+	task, err := s.m.pg.GetTask(*f.TaskID)
+	if err != nil || task == nil {
+		return nil
+	}
+	node, err := s.m.pg.Exploration(task.ExplorationID).GetNode(*f.NodeID)
+	if err != nil || node == nil {
+		return nil
+	}
+	var payload map[string]any
+	if json.Unmarshal(node.Payload, &payload) != nil {
+		return nil
+	}
+	claim, _ := payload["claim"].(map[string]any)
+	return claim
 }
 
 // coldPacketMaxBindings bounds the cold packet so a large evidence set cannot

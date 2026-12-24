@@ -156,3 +156,40 @@ func TestBuildCoverageMatrixCellsDistinguishSurfaces(t *testing.T) {
 		t.Fatalf("cells = %d (total %d, covered %d), want two distinct covered cells", len(m.Cells), m.CellsTotal, m.CellsCovered)
 	}
 }
+
+func TestCoverageMatrixEligibleCellsDenominator(t *testing.T) {
+	m := BuildCoverageMatrix([]CoverageEntry{
+		// Target-scoped class recorded under a prose label; it must still satisfy
+		// the target-scoped eligible cell (the class applies to the whole target).
+		{Surface: "class: DNS takeover", RiskArea: "dns-takeover", Outcome: OutcomeNotApplicable, Reason: "single-host web target"},
+		{Surface: "GET api.example.com /api/items/{id}", RiskArea: "idor", Outcome: OutcomeNoIssueFound, Evidence: "fact 1"},
+	})
+	m.ApplyEligibleCells([]CoverageCell{
+		{Surface: "target", Class: "dns-takeover"},
+		{Surface: "GET api.example.com /api/items/{id}", Class: "idor"},
+		{Surface: "GET api.example.com /api/orders/{id}", Class: "idor"},
+		{Surface: "POST api.example.com /api/orders", Class: "ssrf"},
+	})
+	if m.EligibleTotal != 4 || m.EligibleCovered != 2 || m.EligiblePending != 2 {
+		t.Fatalf("eligible counts = total:%d covered:%d pending:%d, want 4/2/2",
+			m.EligibleTotal, m.EligibleCovered, m.EligiblePending)
+	}
+	if len(m.EligiblePendingCells) != 2 {
+		t.Fatalf("eligible pending cells = %+v, want 2", m.EligiblePendingCells)
+	}
+}
+
+func TestCoverageMatrixEligibleCellsRouteSurfaceMatching(t *testing.T) {
+	m := BuildCoverageMatrix([]CoverageEntry{
+		// Concrete prose surface from a worker: method + concrete path, not the
+		// canonical template label. It should satisfy the template's eligible cell.
+		{Surface: "GET /api/items/123 returned 403 for account B", RiskArea: "idor", Outcome: OutcomeNoIssueFound, Evidence: "fact 1"},
+	})
+	m.ApplyEligibleCells([]CoverageCell{
+		{Surface: "GET api.example.com /api/items/{id}", Class: "idor"},
+	})
+	if m.EligibleTotal != 1 || m.EligibleCovered != 1 || m.EligiblePending != 0 {
+		t.Fatalf("concrete-surface coverage did not satisfy template cell: total:%d covered:%d pending:%d",
+			m.EligibleTotal, m.EligibleCovered, m.EligiblePending)
+	}
+}

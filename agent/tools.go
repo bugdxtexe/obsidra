@@ -654,6 +654,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			"cells_covered":       m.CellsCovered,
 			"cells_follow_up":     m.CellsFollowUp,
 			"cells_claimed":       m.CellsClaimed,
+			"eligible_total":      m.EligibleTotal,
+			"eligible_covered":    m.EligibleCovered,
+			"eligible_pending":    m.EligiblePending,
 		}
 	}
 	// Portfolio balance: where the open/running intents are pointed versus the
@@ -1059,7 +1062,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// re-read the same ledger. A stalled frontier spent 50 minutes in this state
 	// (two "Planner stall detected" notes) before dispatching again.
 	if frontierOpen == 0 {
-		if m := t.coverageMatrixForTask(); m != nil && len(m.Pending) == 0 && len(m.FollowUp) == 0 && m.CellsClaimed == 0 {
+		if m := t.coverageMatrixForTask(); m != nil && len(m.Pending) == 0 && len(m.FollowUp) == 0 && m.CellsClaimed == 0 && m.EligiblePending == 0 {
 			// The class matrix is not the denominator. A canonical route/input
 			// worklist can still have untested cells after every class has a
 			// terminal entry; fail closed if the worklist cannot be read.
@@ -2878,6 +2881,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"description":      str("Root cause in deliverable prose: what the feature does and why the flaw exists. No tool names, no narration of how you found it"),
 		"impact":           str("Verified impact in deliverable prose: what an attacker gains, quantified (whose data, how many records, which privilege). Must be demonstrated, not theoretical"),
 		"remediation":      str("Actionable fix at parameter or code level, one or two concrete steps"),
+		"conditions":       str("Structured claim: target epoch/revision, accounts/roles/principals, and configuration/conditions under which the effect was observed"),
+		"controls":         str("Structured claim: baseline/negative-control evidence (e.g. owner baseline traffic id and refused control) and how it differs from the proof"),
+		"observed":         str("Structured claim: the raw observation/effect actually seen, separated from inference"),
+		"inference":        str("Structured claim: the security conclusion drawn from the observation (what is broken and why)"),
+		"unknowns":         str("Structured claim: what the proof does NOT establish, untested conditions/variants, and open questions"),
 		"evidence_hint_id": idp("Optional: the ID of the hint node in this task that corresponds to this vulnerability; its structured traffic_refs are carried automatically. Cannot reference an inherited hint or another vulnerability's hint"),
 		"force_new":        map[string]any{"type": "boolean", "description": "Optional: set true to register this finding even if it fingerprint-matches an existing finding (distinct bug on the same endpoint/class that dedup would wrongly suppress). Default false: exact class+method+endpoint duplicates are not re-registered."},
 		"traffic_refs": map[string]any{"type": "array", "description": "Optional; for HTTP/HTTPS vulnerabilities, first search and verify one by one that the request/response really supports the conclusion, then fill in the real IDs in reproduction order. For non-HTTP vulnerabilities such as TCP, or when nothing was captured or no exact record is found, omit it or pass [] - reporting is not blocked; you may explain why in evidence and supply other verifiable evidence. Do not guess IDs, do not infer a link from host name/timestamp, and do not re-probe merely to fill in traffic. Roles: baseline normal control / proof vulnerability demonstration / verification supplementary verification / supporting auxiliary evidence.",
@@ -2893,6 +2901,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			Description    string            `json:"description"`
 			Impact         string            `json:"impact"`
 			Remediation    string            `json:"remediation"`
+			Conditions     string            `json:"conditions"`
+			Controls       string            `json:"controls"`
+			Observed       string            `json:"observed"`
+			Inference      string            `json:"inference"`
+			Unknowns       string            `json:"unknowns"`
 			IntentID       json.RawMessage   `json:"intent_id"`
 			AssetIDs       []json.RawMessage `json:"asset_ids"`
 			TrafficRefs    []db.TrafficRef   `json:"traffic_refs"`
@@ -2970,7 +2983,9 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			}
 		}
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs),
-			Description: a.Description, Impact: a.Impact, Remediation: a.Remediation, EvidenceHintNodeID: hintID}
+			Description: a.Description, Impact: a.Impact, Remediation: a.Remediation,
+			Conditions: a.Conditions, Controls: a.Controls, Observed: a.Observed, Inference: a.Inference, Unknowns: a.Unknowns,
+			EvidenceHintNodeID: hintID}
 		// Deterministic duplicate suppression runs BEFORE any write: a reworded
 		// re-verification of the same class on the same endpoint and parameter is a
 		// duplicate, and registering it again buries the canonical finding on the board.
@@ -4105,6 +4120,8 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.coverageWorklist(), t.authzSweepPlan(),
 		// canonical class matrix + closeout audit: pending classes, follow-ups, gaps.
 		t.coverageMatrixTool(), t.coverageAuditTool(),
+		// unified research thread index (read model over existing ledgers).
+		t.threadIndex(), t.threadDetail(),
 		// threat-model + assumption ledgers: the target model (actors, assets, boundaries,
 		// flows, trigger conditions) and explicit beliefs that stay needs_source
 		// instead of being killed on a failed guess.

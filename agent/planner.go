@@ -804,7 +804,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		handoff, _ = ts.PlannerHandoff()
 		overview = tsx.graphOverviewData()
 	}
-	situational := renderTriggers(ts, triggers) + renderGraphOverview(overview) + renderPlannerHandoff(handoff)
+	situational := renderTriggers(ts, triggers) + renderThreadIndex(tsx.threadIndexData()) + renderGraphOverview(overview) + renderPlannerHandoff(handoff)
 	// Task-level deadline / endgame mode (injected through ctx, see taskclock.go). In the endgame round, the task-timeout
 	// planner wrap-up prompt is concatenated into this round's user input as [this round's operating instruction] (along with situational), so it only makes the final
 	// goal judgment and produces no new intents.

@@ -165,6 +165,12 @@ type CoverageCellStatus struct {
 	Entries int    `json:"entries"`
 }
 
+// CoverageCell is one eligible (surface, canonical class) denominator cell.
+type CoverageCell struct {
+	Surface string `json:"surface"`
+	Class   string `json:"class"`
+}
+
 // CoverageMatrix is the class x verdict view built from the coverage ledger.
 type CoverageMatrix struct {
 	Classes  []CoverageClassStatus `json:"classes"`
@@ -179,6 +185,14 @@ type CoverageMatrix struct {
 	CellsCovered  int `json:"cells_covered"`
 	CellsFollowUp int `json:"cells_follow_up"`
 	CellsClaimed  int `json:"cells_claimed"`
+	// Eligible* are the precomputed route x applicable-class denominator (plus
+	// target-scoped classes). A cell counts as covered only when a verified
+	// terminal entry for that class matches its surface; claimed/follow-up cells
+	// and missing cells stay pending.
+	EligibleTotal        int                  `json:"eligible_total"`
+	EligibleCovered      int                  `json:"eligible_covered"`
+	EligiblePending      int                  `json:"eligible_pending"`
+	EligiblePendingCells []CoverageCellStatus `json:"eligible_pending_cells,omitempty"`
 	// Unmapped lists recorded risk_area names that are not canonical classes.
 	Unmapped []string `json:"unmapped_risk_areas"`
 }
@@ -317,6 +331,136 @@ func BuildCoverageMatrix(entries []CoverageEntry) *CoverageMatrix {
 	}
 	sort.Strings(m.Unmapped)
 	return m
+}
+
+// ApplyEligibleCells compares the precomputed eligible (route x class) cells
+// against the recorded coverage cells. Endpoint cells match their route label
+// exactly or by a method + path-prefix comparison (workers often write concrete
+// paths in prose); target-scoped classes are satisfied by any verified terminal
+// entry for that class, since they apply to the target as a whole.
+func (m *CoverageMatrix) ApplyEligibleCells(eligible []CoverageCell) {
+	if m == nil {
+		return
+	}
+	targetScoped := map[string]bool{}
+	for _, c := range CanonicalCoverageClasses {
+		if c.Scope == "target" {
+			targetScoped[c.Key] = true
+		}
+	}
+	byKey := map[string]CoverageCellStatus{}
+	byClass := map[string][]CoverageCellStatus{}
+	for _, c := range m.Cells {
+		k := coverageCellKey(c.Surface, c.Class)
+		byKey[k] = c
+		byClass[c.Class] = append(byClass[c.Class], c)
+	}
+	seen := map[string]bool{}
+	m.EligibleTotal, m.EligibleCovered, m.EligiblePending = 0, 0, 0
+	m.EligiblePendingCells = nil
+	for _, e := range eligible {
+		e.Surface = strings.TrimSpace(e.Surface)
+		e.Class = strings.TrimSpace(e.Class)
+		if e.Surface == "" || e.Class == "" {
+			continue
+		}
+		key := coverageCellKey(e.Surface, e.Class)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		m.EligibleTotal++
+		status := ""
+		if c, ok := byKey[key]; ok {
+			status = c.Status
+		} else if targetScoped[e.Class] {
+			status = coverageClassCellStatus(byClass[e.Class], "")
+		} else {
+			status = coverageClassCellStatus(byClass[e.Class], e.Surface)
+		}
+		if status == "" {
+			status = "pending"
+		}
+		if status == "covered" {
+			m.EligibleCovered++
+			continue
+		}
+		m.EligiblePending++
+		m.EligiblePendingCells = append(m.EligiblePendingCells, CoverageCellStatus{Surface: e.Surface, Class: e.Class, Status: status})
+	}
+	sort.Slice(m.EligiblePendingCells, func(i, j int) bool {
+		if m.EligiblePendingCells[i].Surface != m.EligiblePendingCells[j].Surface {
+			return m.EligiblePendingCells[i].Surface < m.EligiblePendingCells[j].Surface
+		}
+		return m.EligiblePendingCells[i].Class < m.EligiblePendingCells[j].Class
+	})
+}
+
+func coverageCellKey(surface, class string) string {
+	return strings.ToLower(strings.Join(strings.Fields(surface), " ")) + "\x00" + class
+}
+
+// coverageClassCellStatus picks the status of recorded cells of one class. When
+// routeSurface is non-empty, only cells whose surface covers that route count.
+func coverageClassCellStatus(cells []CoverageCellStatus, routeSurface string) string {
+	status := ""
+	for _, c := range cells {
+		if routeSurface != "" && !coverageSurfaceCoversRoute(c.Surface, routeSurface) {
+			continue
+		}
+		switch c.Status {
+		case "covered":
+			return "covered"
+		case "follow_up":
+			if status == "" {
+				status = "follow_up"
+			}
+		case "claimed":
+			if status == "" {
+				status = "claimed"
+			}
+		}
+	}
+	return status
+}
+
+// coverageSurfaceCoversRoute matches a recorded free-form surface (often a
+// concrete request/prose line) to an eligible route label such as
+// "GET api.example.com /api/items/{id}".
+func coverageSurfaceCoversRoute(recorded, eligible string) bool {
+	r := strings.ToLower(strings.Join(strings.Fields(recorded), " "))
+	e := strings.ToLower(strings.Join(strings.Fields(eligible), " "))
+	if r == "" || e == "" {
+		return false
+	}
+	if r == e {
+		return true
+	}
+	fields := strings.Fields(e)
+	if len(fields) < 2 {
+		return false
+	}
+	method := fields[0]
+	// Eligible labels are "METHOD authority/path" (authority and path joined
+	// without a space), while workers often write "METHOD authority /path" or
+	// a concrete URL. Extract the path from the first slash after the method.
+	rest := strings.TrimSpace(strings.TrimPrefix(e, method))
+	path := fields[len(fields)-1]
+	if i := strings.Index(rest, "/"); i >= 0 {
+		path = rest[i:]
+	}
+	prefix := path
+	if i := strings.Index(prefix, "{"); i > 0 {
+		prefix = strings.TrimRight(prefix[:i], "/")
+	}
+	if prefix == "" {
+		return false
+	}
+	hasMethod := strings.HasPrefix(r, method+" ") || strings.Contains(r, " "+method+" ")
+	if !hasMethod {
+		return false
+	}
+	return strings.Contains(r, prefix)
 }
 
 // CoverageClassCount returns how many canonical classes the matrix defines.

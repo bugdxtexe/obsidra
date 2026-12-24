@@ -481,6 +481,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// untested principal x route x method x object authorization cells.
 		t.coverageWorklist(), t.authzSweepPlan(),
 		t.coverageMatrixTool(), t.coverageAuditTool(),
+		// unified research thread index (read model over existing ledgers).
+		t.threadIndex(), t.threadDetail(),
 		// threat-model + assumption ledgers: workers see them in graph_overview and
 		// update the row/claim their intent proved or refuted.
 		t.threatModelLedger(), t.recordThreatModel(), t.assumptionLedger(), t.recordAssumption(),
