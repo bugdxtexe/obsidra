@@ -49,16 +49,9 @@ func jsonResult(v any) (actool.Result, error) {
 // Like the traffic tools they are seeded into the tools table and bound per agent (visible only when bound to an orchestration agent).
 
 func defaultDeferredSystemToolNames() []string {
-	return []string{
-		reconRunToolName,
-		wideScopeTriageToolName,
-		jsPipelineToolName,
-		jsDeepAnalyzeToolName,
-		jsDepConfCheckToolName,
-		serviceIntelToolName,
-		programIntelToolName,
-		browserSessionToolName,
-	}
+	// Existing built-in tools are always visible to their bound agents; only
+	// custom/MCP/skill-gated tools use the deferred path.
+	return nil
 }
 
 // hostTools is the runtime host-tool provider fed to ToolAugment: traffic tools
@@ -1618,10 +1611,8 @@ func (s *Server) seedWorkerReadbackRebind() {
 	_ = s.m.pg.SetSetting(flag, "true")
 }
 
-// seedProgramIntel keeps program_intel discoverable and deferred, bound to both
-// the planner (choosing a target) and the worker (checking payout/scope while it
-// executes), so task runs resolve it through the deferred tool path and its
-// schema stays withheld from the prompt. Mirrors seedServiceIntel.
+// seedProgramIntel keeps program_intel visible and bound to both the planner
+// (choosing a target) and the worker (checking payout/scope while it executes).
 func (s *Server) seedProgramIntel() {
 	if s == nil || s.m == nil || s.m.PG() == nil {
 		return
@@ -1632,8 +1623,8 @@ func (s *Server) seedProgramIntel() {
 		if err := s.m.PG().SeedTool(tool.Name(), tool.Description(), schema, agents); err != nil {
 			continue
 		}
-		if _, err := s.m.PG().Exec(`UPDATE tools SET deferred=true WHERE key=$1 AND system=true`, tool.Name()); err != nil {
-			log.Printf("[tools] %s: deferred=true update: %v", tool.Name(), err)
+		if _, err := s.m.PG().Exec(`UPDATE tools SET deferred=false WHERE key=$1 AND system=true`, tool.Name()); err != nil {
+			log.Printf("[tools] %s: deferred=false update: %v", tool.Name(), err)
 		}
 	}
 	const flag = "program_intel_binding_v1"

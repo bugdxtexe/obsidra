@@ -618,8 +618,8 @@ func browserSessionError(action, message string) actool.Result {
 	return result
 }
 
-// seedBrowserTools keeps browser_session discoverable and deferred with no
-// default agent, exactly like the recon and JavaScript pipeline tools.
+// seedBrowserTools keeps browser_session visible with no default agent
+// (opting an agent in grants it a browser).
 func (s *Server) seedBrowserTools() {
 	if s == nil || s.m == nil || s.m.PG() == nil {
 		return
@@ -632,8 +632,8 @@ func (s *Server) seedBrowserTools() {
 		if err := s.m.PG().SeedTool(tool.Name(), tool.Description(), schema, agents); err != nil {
 			continue
 		}
-		if _, err := s.m.PG().Exec(`UPDATE tools SET deferred=true WHERE key=$1 AND system=true`, tool.Name()); err != nil {
-			log.Printf("[browser] defer %s failed: %v", tool.Name(), err)
+		if _, err := s.m.PG().Exec(`UPDATE tools SET deferred=false WHERE key=$1 AND system=true`, tool.Name()); err != nil {
+			log.Printf("[browser] clear deferral for %s failed: %v", tool.Name(), err)
 		}
 	}
 	s.reconcileStaleBrowserLeasesOnStartup()

@@ -55,21 +55,21 @@ func coreToolNamed(tools []actool.CoreTool, name string) actool.CoreTool {
 	return nil
 }
 
-func TestReconRunToolDiscoverableDeferredAndBoundToWorker(t *testing.T) {
+func TestReconRunToolVisibleAndBoundToWorker(t *testing.T) {
 	fixture := newReconToolFixture(t)
 	row, err := fixture.server.m.PG().GetTool("recon_run")
 	if err != nil || row == nil {
 		t.Fatalf("recon_run was not seeded into the discoverable catalog: row=%+v err=%v", row, err)
 	}
-	if !row.System || !row.Enabled || !row.Deferred || !reflect.DeepEqual(row.Agents, []string{"worker"}) {
+	if !row.System || !row.Enabled || row.Deferred || !reflect.DeepEqual(row.Agents, []string{"worker"}) {
 		t.Fatalf("recon_run default catalog binding = %+v", row)
 	}
 	tools, deferred := fixture.server.hostTools()
 	if coreToolNamed(tools, "recon_run") == nil {
 		t.Fatal("recon_run is absent from the production host-tool path")
 	}
-	if agents, ok := deferred["recon_run"]; !ok || !reflect.DeepEqual(agents, []string{"worker"}) {
-		t.Fatalf("default deferred binding = %v, present=%v", agents, ok)
+	if agents, ok := deferred["recon_run"]; ok {
+		t.Fatalf("recon_run must not be deferred: %v", agents)
 	}
 	if got := coreToolNamed(agent.ToolResolve(t.Context(), "worker", tools), "recon_run"); got == nil {
 		t.Fatal("default recon_run did not resolve for worker")
@@ -84,8 +84,8 @@ func TestReconRunToolDiscoverableDeferredAndBoundToWorker(t *testing.T) {
 		t.Fatalf("enable recon_run through the production tool update: %v", err)
 	}
 	tools, deferred = fixture.server.hostTools()
-	if !reflect.DeepEqual(deferred["recon_run"], []string{"worker"}) {
-		t.Fatalf("enabled deferred bindings = %v, want [worker]", deferred["recon_run"])
+	if agents, ok := deferred["recon_run"]; ok {
+		t.Fatalf("enabled recon_run must not be deferred: %v", agents)
 	}
 	if got := coreToolNamed(agent.ToolResolve(t.Context(), "worker", tools), "recon_run"); got == nil {
 		t.Fatal("enabled recon_run did not resolve through production ToolResolve")

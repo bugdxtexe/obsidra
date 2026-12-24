@@ -132,10 +132,9 @@ func (f *programIntelFixture) seedProgram() programIntelSeed {
 	return programIntelSeed{id: id, handle: handle, urlIdentifier: urlIdentifier, lastChangeAt: changed}
 }
 
-// TestProgramIntelSeededDeferredAndBoundToPlannerAndWorker verifies the catalog
-// wiring: the tool is seeded deferred and bound to both planner and worker, and
-// the deferred path advertises it only to those agents.
-func TestProgramIntelSeededDeferredAndBoundToPlannerAndWorker(t *testing.T) {
+// TestProgramIntelSeededVisibleAndBoundToPlannerAndWorker verifies the catalog
+// wiring: the tool is seeded visible and bound to both planner and worker.
+func TestProgramIntelSeededVisibleAndBoundToPlannerAndWorker(t *testing.T) {
 	f := newProgramIntelFixture(t)
 	oldResolve := agent.CurrentToolResolve()
 	wireTools(f.pg, nil)
@@ -150,8 +149,8 @@ func TestProgramIntelSeededDeferredAndBoundToPlannerAndWorker(t *testing.T) {
 	if err != nil || row == nil {
 		t.Fatalf("program_intel was not seeded into the discoverable catalog: row=%+v err=%v", row, err)
 	}
-	if !row.System || !row.Enabled || !row.Deferred {
-		t.Fatalf("program_intel catalog row = %+v, want a discoverable deferred system tool", row)
+	if !row.System || !row.Enabled || row.Deferred {
+		t.Fatalf("program_intel catalog row = %+v, want a visible system tool", row)
 	}
 	agents := append([]string(nil), row.Agents...)
 	sort.Strings(agents)
@@ -166,8 +165,8 @@ func TestProgramIntelSeededDeferredAndBoundToPlannerAndWorker(t *testing.T) {
 	if coreToolNamed(tools, programIntelToolName) == nil {
 		t.Fatal("program_intel is absent from the production host-tool path")
 	}
-	if deferredAgents, ok := deferred[programIntelToolName]; !ok || len(deferredAgents) != 2 {
-		t.Fatalf("program_intel deferred binding = %v, present=%v", deferredAgents, ok)
+	if deferredAgents, ok := deferred[programIntelToolName]; ok {
+		t.Fatalf("program_intel must not be deferred: %v", deferredAgents)
 	}
 	for _, agentKey := range []string{"planner", "worker"} {
 		if coreToolNamed(agent.ToolResolve(context.Background(), agentKey, tools), programIntelToolName) == nil {

@@ -673,7 +673,7 @@ func TestIntegrationJSPipelineCatalog(t *testing.T) {
 	if err != nil || row == nil {
 		t.Fatalf("js_pipeline was not seeded into the discoverable catalog: row=%+v err=%v", row, err)
 	}
-	if !row.System || !row.Enabled || !row.Deferred || !reflect.DeepEqual(row.Agents, []string{"worker"}) {
+	if !row.System || !row.Enabled || row.Deferred || !reflect.DeepEqual(row.Agents, []string{"worker"}) {
 		t.Fatalf("js_pipeline default catalog binding = %+v", row)
 	}
 	tools, deferred := fixture.server.hostTools()
@@ -683,8 +683,8 @@ func TestIntegrationJSPipelineCatalog(t *testing.T) {
 	if coreToolNamed(tools, reconRunToolName) == nil {
 		t.Fatal("recon_run was displaced from the production host-tool path")
 	}
-	if agents, ok := deferred[jsPipelineToolName]; !ok || !reflect.DeepEqual(agents, []string{"worker"}) {
-		t.Fatalf("default deferred binding = %v, present=%v", agents, ok)
+	if agents, ok := deferred[jsPipelineToolName]; ok {
+		t.Fatalf("js_pipeline must not be deferred: %v", agents)
 	}
 	if got := coreToolNamed(agent.ToolResolve(t.Context(), "worker", tools), jsPipelineToolName); got == nil {
 		t.Fatal("default js_pipeline did not resolve for worker")
@@ -704,8 +704,8 @@ func TestIntegrationJSPipelineCatalog(t *testing.T) {
 		t.Fatalf("enable js_pipeline through the production tool update: %v", err)
 	}
 	tools, deferred = fixture.server.hostTools()
-	if !reflect.DeepEqual(deferred[jsPipelineToolName], []string{"worker"}) {
-		t.Fatalf("enabled deferred bindings = %v, want [worker]", deferred[jsPipelineToolName])
+	if agents, ok := deferred[jsPipelineToolName]; ok {
+		t.Fatalf("enabled js_pipeline must not be deferred: %v", agents)
 	}
 	if got := coreToolNamed(agent.ToolResolve(t.Context(), "worker", tools), jsPipelineToolName); got == nil {
 		t.Fatal("enabled js_pipeline did not resolve through production ToolResolve")

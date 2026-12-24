@@ -56,21 +56,9 @@ func TestStartOOBDNSConcurrentNoRaceOrLeak(t *testing.T) {
 	}
 }
 
-func TestDeferredSystemToolNamesIncludeJSDeepAndDepConf(t *testing.T) {
-	names := defaultDeferredSystemToolNames()
-	want := map[string]bool{
-		jsDeepAnalyzeToolName:  false,
-		jsDepConfCheckToolName: false,
-	}
-	for _, n := range names {
-		if _, ok := want[n]; ok {
-			want[n] = true
-		}
-	}
-	for k, found := range want {
-		if !found {
-			t.Fatalf("defaultDeferredSystemToolNames() missing %q (got %v)", k, names)
-		}
+func TestNoBuiltInSystemToolsDeferredByDefault(t *testing.T) {
+	if names := defaultDeferredSystemToolNames(); len(names) != 0 {
+		t.Fatalf("built-in system tools must not be deferred by default, got %v", names)
 	}
 }
 

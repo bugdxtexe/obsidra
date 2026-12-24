@@ -820,7 +820,7 @@ func TestBrowserSessionInputValidationWithoutTaskContext(t *testing.T) {
 
 // --- Test 2: catalog shape (mirrors recon_run / js_pipeline) -----------------
 
-func TestBrowserSessionToolDiscoverableDeferredAndUnboundByDefault(t *testing.T) {
+func TestBrowserSessionToolVisibleAndUnboundByDefault(t *testing.T) {
 	skipBrowserSessionDB(t)
 	manager, err := NewManager(t.TempDir(), "")
 	if err != nil {
@@ -844,15 +844,15 @@ func TestBrowserSessionToolDiscoverableDeferredAndUnboundByDefault(t *testing.T)
 	if err != nil || row == nil {
 		t.Fatalf("browser_session was not seeded into the discoverable catalog: row=%+v err=%v", row, err)
 	}
-	if !row.System || !row.Enabled || !row.Deferred || len(row.Agents) != 0 {
+	if !row.System || !row.Enabled || row.Deferred || len(row.Agents) != 0 {
 		t.Fatalf("browser_session default catalog binding = %+v", row)
 	}
 	tools, deferred := server.hostTools()
 	if coreToolNamed(tools, browserSessionToolName) == nil {
 		t.Fatal("browser_session is absent from the production host-tool path")
 	}
-	if agents, ok := deferred[browserSessionToolName]; !ok || len(agents) != 0 {
-		t.Fatalf("default deferred binding = %v, present=%v", agents, ok)
+	if agents, ok := deferred[browserSessionToolName]; ok {
+		t.Fatalf("browser_session must not be deferred: %v", agents)
 	}
 	for _, agentKey := range []string{"mainagent", "planner", "worker", "auto", "pentest"} {
 		if got := coreToolNamed(agent.ToolResolve(t.Context(), agentKey, tools), browserSessionToolName); got != nil {
@@ -864,8 +864,8 @@ func TestBrowserSessionToolDiscoverableDeferredAndUnboundByDefault(t *testing.T)
 		t.Fatalf("enable browser_session through the production tool update: %v", err)
 	}
 	tools, deferred = server.hostTools()
-	if got := deferred[browserSessionToolName]; len(got) != 1 || got[0] != "worker" {
-		t.Fatalf("enabled deferred bindings = %v, want [worker]", got)
+	if agents, ok := deferred[browserSessionToolName]; ok {
+		t.Fatalf("enabled browser_session must not be deferred: %v", agents)
 	}
 	if got := coreToolNamed(agent.ToolResolve(t.Context(), "worker", tools), browserSessionToolName); got == nil {
 		t.Fatal("enabled browser_session did not resolve through production ToolResolve")
