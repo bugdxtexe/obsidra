@@ -32,6 +32,7 @@ var plannerReadToolNames = map[string]bool{
 	"canonical_surface_matrix": true, "coverage_worklist": true, "authz_sweep_plan": true,
 	"coverage_matrix": true, "coverage_audit": true, "threat_model": true,
 	"assumption_ledger": true, "hunt_memory": true, "kb_search": true, "kb_show": true,
+	"app_memory":       true,
 	"knowledge_lookup": true, "get_finding_traffic": true, "get_finding_retest_context": true,
 	"Read": true, "LS": true, "Grep": true, "Glob": true,
 }

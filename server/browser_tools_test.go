@@ -676,13 +676,22 @@ func (f *browserE2EFixture) trafficExchangeCount(t *testing.T, urlSubstring stri
 // carries the off-scope redirect Location.
 func (f *browserE2EFixture) trafficCapturedOffscopeLocation(t *testing.T) bool {
 	t.Helper()
-	var count int
-	if err := f.manager.Traffic().DB().QueryRow(
-		`SELECT count(*) FROM exchange_bodies WHERE resp_head LIKE '%' || ? || '%'`,
-		"Location: http://"+f.offscopeHostPort()).Scan(&count); err != nil {
-		t.Fatalf("search captured response heads: %v", err)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		var count int
+		if err := f.manager.Traffic().DB().QueryRow(
+			`SELECT count(*) FROM exchange_bodies WHERE resp_head LIKE '%' || ? || '%'`,
+			"Location: http://"+f.offscopeHostPort()).Scan(&count); err != nil {
+			t.Fatalf("search captured response heads: %v", err)
+		}
+		if count > 0 {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
-	return count > 0
 }
 
 func (f *browserE2EFixture) latestPendingID(t *testing.T, toolName string) int64 {

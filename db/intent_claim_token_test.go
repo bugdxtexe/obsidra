@@ -12,8 +12,8 @@ import (
 // in schema.sql (CREATE TABLE + idempotent ALTER for pre-existing tables),
 // and schemaVersion was bumped 53 -> 54 (later bumped to 55 by the dreamer port).
 func TestSchemaV54UnclaimTokenContract(t *testing.T) {
-	if schemaVersion != 76 {
-		t.Fatalf("schemaVersion = %d, want 76 (see db/migrate.go for the version history; current version adds findings.status primitive)", schemaVersion)
+	if schemaVersion != 77 {
+		t.Fatalf("schemaVersion = %d, want 77 (see db/migrate.go for the version history; current version adds app_research_states)", schemaVersion)
 	}
 	for _, s := range []string{
 		"unclaim_token  TEXT",

@@ -645,18 +645,20 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// across the task's coverage ledger (full matrix via coverage_matrix).
 	if m := t.coverageMatrixForTask(); m != nil {
 		out["coverage_matrix"] = map[string]any{
-			"classes_total":       len(m.Classes),
-			"covered":             len(m.Covered),
-			"pending":             m.Pending,
-			"follow_up":           m.FollowUp,
-			"unmapped_risk_areas": m.Unmapped,
-			"cells_total":         m.CellsTotal,
-			"cells_covered":       m.CellsCovered,
-			"cells_follow_up":     m.CellsFollowUp,
-			"cells_claimed":       m.CellsClaimed,
-			"eligible_total":      m.EligibleTotal,
-			"eligible_covered":    m.EligibleCovered,
-			"eligible_pending":    m.EligiblePending,
+			"classes_total":        len(m.Classes),
+			"covered":              len(m.Covered),
+			"pending":              m.Pending,
+			"follow_up":            m.FollowUp,
+			"unmapped_risk_areas":  m.Unmapped,
+			"cells_total":          m.CellsTotal,
+			"cells_covered":        m.CellsCovered,
+			"cells_follow_up":      m.CellsFollowUp,
+			"cells_claimed":        m.CellsClaimed,
+			"eligible_total":       m.EligibleTotal,
+			"eligible_covered":     m.EligibleCovered,
+			"eligible_pending":     m.EligiblePending,
+			"surface_basis":        "discovered canonical routes/inputs + signal-matched classes; unknown routes/chains/state are outside this denominator",
+			"not_global_assurance": true,
 		}
 	}
 	// Portfolio balance: where the open/running intents are pointed versus the
@@ -1072,10 +1074,12 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			}
 			if pendingWorklist == 0 {
 				out["saturation"] = map[string]any{
-					"frontier_open":   0,
-					"pending_classes": 0,
-					"follow_up":       m.FollowUp,
-					"next":            "No queued or uncovered class work is left. One read-only round is enough: dispatch ONE bounded intent on the best remaining lead (triage_feedback disposition=open, graph_overview.leads, an open hypothesis, an escalation candidate, or a gate/consumer named by a fact) — or, if no lead is worth an intent, record why in a fact and close the goal (goal_met). Do not re-read the same ledger round after round.",
+					"frontier_open":        0,
+					"pending_classes":      0,
+					"follow_up":            m.FollowUp,
+					"unknown_surface_risk": true,
+					"surface_basis":        "discovered routes/inputs only — saturation is not global assurance",
+					"next":                 "No queued/uncovered work on the discovered map. Dispatch depth/escalation on the best lead, or extend discovery with browser_session/js_pipeline/map_surface and app_research_state prior routes. Only an open-ended hunt with genuinely no unexplored direction may close exhausted=true; a finite goal never closes by exhaustion. Do not re-read the same ledger round after round.",
 				}
 			}
 		}
@@ -1211,6 +1215,12 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	out["depth_mode"] = depthMode
 	if bm := browserModeData(t); bm != nil {
 		out["browser_mode"] = bm
+	}
+	if am := t.appResearchStateBlock(); am != nil {
+		out["app_research_state"] = am
+	}
+	if rr := t.requestRateData(); rr != nil {
+		out["request_rate"] = rr
 	}
 	if stallBlocks, topTools, stallByWorker, derr := t.ts.ActivityDigest(); derr == nil && (stallBlocks > 0 || len(topTools) > 0) {
 		out["activity_health"] = map[string]any{
@@ -4169,6 +4179,8 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.coverageMatrixTool(), t.coverageAuditTool(),
 		// unified research thread index (read model over existing ledgers).
 		t.threadIndex(), t.threadDetail(),
+		// program/app-family memory carried across runs (never hostname-keyed).
+		t.appMemory(),
 		// threat-model + assumption ledgers: the target model (actors, assets, boundaries,
 		// flows, trigger conditions) and explicit beliefs that stay needs_source
 		// instead of being killed on a failed guess.

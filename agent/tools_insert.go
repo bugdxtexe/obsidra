@@ -483,6 +483,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		t.coverageMatrixTool(), t.coverageAuditTool(),
 		// unified research thread index (read model over existing ledgers).
 		t.threadIndex(), t.threadDetail(),
+		// program/app-family memory carried across runs (never hostname-keyed).
+		t.appMemory(),
 		// threat-model + assumption ledgers: workers see them in graph_overview and
 		// update the row/claim their intent proved or refuted.
 		t.threatModelLedger(), t.recordThreatModel(), t.assumptionLedger(), t.recordAssumption(),

@@ -1056,12 +1056,14 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		if ts != nil {
 			harvestStrandedRunDirArtifacts(ts, intent.ID, runDir)
 			harvestFallbackChainCheckpoint(ts, intent.ID, roundText, tsx.Writes())
+			harvestCapConclusion(ts, intent.ID, roundText, reason, tsx.Writes())
 		}
 		return reason, tsx.Writes(), ErrPollLoopDetected
 	}
 	if ts != nil && (reason == harness.ReasonTimeout || reason == harness.ReasonMaxTurns) {
 		harvestStrandedRunDirArtifacts(ts, intent.ID, runDir)
 		harvestFallbackChainCheckpoint(ts, intent.ID, roundText, tsx.Writes())
+		harvestCapConclusion(ts, intent.ID, roundText, reason, tsx.Writes())
 	}
 	return reason, tsx.Writes(), err
 }

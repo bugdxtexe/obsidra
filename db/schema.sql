@@ -2500,6 +2500,17 @@ CREATE INDEX IF NOT EXISTS idx_hunt_memory_host ON hunt_memory(scope_host, updat
 ALTER TABLE hunt_memory ADD COLUMN IF NOT EXISTS technique_cluster TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_hunt_memory_cluster ON hunt_memory(scope_host, technique_cluster, updated_at DESC);
 
+-- Program/app-family research state carried across tasks/runs. Keyed by a
+-- generic program identity plus app fingerprint (never a randomized hostname),
+-- with a target_revision guard so stale state is revalidated.
+CREATE TABLE IF NOT EXISTS app_research_states (
+    app_key      TEXT PRIMARY KEY,
+    state        JSONB NOT NULL DEFAULT '{}'::jsonb,
+    last_task_id BIGINT REFERENCES tasks(id) ON DELETE SET NULL,
+    updated_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_app_research_states_updated ON app_research_states(updated_at DESC);
+
 -- One row per exploration: the cross-process single-writer marker for goal seeding.
 CREATE TABLE IF NOT EXISTS goal_seeding (
     exploration_id BIGINT PRIMARY KEY,

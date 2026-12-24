@@ -39,7 +39,7 @@ func TestGraphOverviewSaturationWhenFrontierEmptyAndCoverageComplete(t *testing.
 		t.Fatal(err)
 	}
 	text := out.Flatten()
-	if !strings.Contains(text, `"saturation"`) || !strings.Contains(text, "No queued or uncovered class work is left") || !strings.Contains(text, "dispatch ONE bounded intent on the best remaining lead") {
+	if !strings.Contains(text, `"saturation"`) || !strings.Contains(text, "No queued/uncovered work on the discovered map") || !strings.Contains(text, "Dispatch depth/escalation on the best lead") {
 		t.Fatalf("graph_overview.saturation missing or wrong: %s", text[:min(1200, len(text))])
 	}
 	// A new intent fills the frontier: saturation disappears.

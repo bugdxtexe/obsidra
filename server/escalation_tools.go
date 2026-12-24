@@ -12,6 +12,24 @@ import (
 	"obsidra/db"
 )
 
+// escalationCheckpointIssue enforces the chain-checkpoint requirement on a
+// proposed/confirmed escalated result. Standalone legacy findings with no task
+// cannot be scoped to an exploration, so the check only applies to task-bound
+// findings.
+func (s *Server) escalationCheckpointIssue(f *db.DBFinding) string {
+	if s == nil || s.m == nil || s.m.pg == nil || f == nil || f.TaskID == nil || *f.TaskID <= 0 {
+		return ""
+	}
+	var n int
+	if err := s.m.pg.QueryRow(`SELECT count(*) FROM exploration_nodes n JOIN tasks t ON t.exploration_id=n.exploration_id WHERE t.id=$1 AND n.kind='fact' AND n.payload->>'subtype'='chain_checkpoint'`, *f.TaskID).Scan(&n); err != nil {
+		return "escalated requires a verifiable chain checkpoint, but the checkpoint lookup failed: " + err.Error()
+	}
+	if n == 0 {
+		return "escalated requires a chain checkpoint: call record_chain_checkpoint(proven_rungs, traffic_ids, live_state, next_hop, ruled_out) before proposing escalation"
+	}
+	return ""
+}
+
 // toolUpdateFindingEscalation records the outcome of one escalation intent and
 // updates the canonical finding only when the worker proves a higher impact for
 // the same root cause.
@@ -53,6 +71,9 @@ func (s *Server) toolUpdateFindingEscalation() actool.CoreTool {
 				}
 				if a.Severity != "" && !db.ValidSeverity(a.Severity) {
 					return actool.Errorf("invalid severity: " + a.Severity), nil
+				}
+				if issue := s.escalationCheckpointIssue(f); issue != "" {
+					return actool.Errorf(issue), nil
 				}
 			}
 			existing, _ := s.m.pg.GetFindingEscalation(f.ID)
@@ -193,6 +214,9 @@ func (s *Server) toolConfirmFindingEscalation() actool.CoreTool {
 				}
 				if severity != "" && !db.ValidSeverity(severity) {
 					return actool.Errorf("invalid severity: " + severity), nil
+				}
+				if issue := s.escalationCheckpointIssue(f); issue != "" {
+					return actool.Errorf(issue), nil
 				}
 				if f.NodeID != nil {
 					if _, err := s.m.pg.SetFindingReportByNodeID(*f.NodeID, report); err != nil {

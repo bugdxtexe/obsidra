@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 
+	"obsidra-sdk/harness"
 	actool "obsidra-sdk/tool"
 	"obsidra/db"
 )
@@ -330,6 +331,26 @@ func harvestFallbackChainCheckpoint(ts *db.ExplorationStore, intentID int64, rou
 		"auto":       true,
 	}
 	id, err := ts.AddNode(db.KindFact, payload, 6, "confirmed", "system", nil)
+	if err != nil {
+		return 0
+	}
+	_ = ts.Link(intentID, db.RelYields, id)
+	return id
+}
+
+// harvestCapConclusion guarantees a written conclusion on every capped run that
+// left neither a text summary nor persisted facts. A fallback checkpoint covers
+// the facts case; this covers the empty-cap case with an explicit incomplete
+// conclusion so the next planner round never sees a silent dead intent.
+func harvestCapConclusion(ts *db.ExplorationStore, intentID int64, roundText string, reason harness.TerminalReason, wrote WriteCounts) int64 {
+	if ts == nil || intentID <= 0 || strings.TrimSpace(roundText) != "" || wrote.Total() > 0 {
+		return 0
+	}
+	summary := fmt.Sprintf("Run ended by %s without a written conclusion and without persisted facts; treat this intent as incomplete, inspect its trace, and re-dispatch a narrower step if still worth pursuing.", string(reason))
+	id, err := ts.AddNode(db.KindFact, map[string]any{
+		"summary": summary, "subtype": "cap_conclusion", "confidence": "observed",
+		"terminal_reason": string(reason),
+	}, 4, "confirmed", "system", nil)
 	if err != nil {
 		return 0
 	}

@@ -38,6 +38,7 @@ func TestAcceptedFindingBecomesEscalationCandidate(t *testing.T) {
 func TestUpdateFindingEscalationRecordsProposalOnly(t *testing.T) {
 	s, f, _ := trafficEvidenceServer(t)
 	ctx := context.Background()
+	seedEscalationCheckpoint(t, s, f.FindingID)
 	if err := s.m.pg.UpsertFindingEscalation(&db.FindingEscalation{
 		FindingID: f.FindingID, Status: db.EscalationCandidateStatus,
 		Hypothesis: "chain to admin", FromSeverity: "low",
@@ -70,6 +71,7 @@ func TestUpdateFindingEscalationRecordsProposalOnly(t *testing.T) {
 func TestTriagerConfirmsEscalation(t *testing.T) {
 	s, f, _ := trafficEvidenceServer(t)
 	ctx := context.Background()
+	seedEscalationCheckpoint(t, s, f.FindingID)
 	if err := s.m.pg.UpsertFindingEscalation(&db.FindingEscalation{
 		FindingID: f.FindingID, Status: db.EscalationCandidateStatus,
 		Hypothesis: "chain to admin", FromSeverity: "low",
@@ -87,6 +89,25 @@ func TestTriagerConfirmsEscalation(t *testing.T) {
 	e, err := s.m.pg.GetFindingEscalation(f.FindingID)
 	if err != nil || e == nil || e.Status != db.EscalationEscalated || e.Model != "triager" {
 		t.Fatalf("confirmation = %+v err=%v", e, err)
+	}
+}
+
+// seedEscalationCheckpoint satisfies the hard chain-checkpoint gate on escalated
+// proposals/confirmations for task-bound findings.
+func seedEscalationCheckpoint(t *testing.T, s *Server, findingID int64) {
+	t.Helper()
+	var taskID, expID int64
+	if err := s.m.pg.QueryRow(`SELECT task_id FROM findings WHERE id=$1`, findingID).Scan(&taskID); err != nil {
+		t.Fatalf("finding task id: %v", err)
+	}
+	if err := s.m.pg.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil {
+		t.Fatalf("task exploration id: %v", err)
+	}
+	if _, err := s.m.pg.Exploration(expID).AddNode(db.KindFact, map[string]any{
+		"subtype": "chain_checkpoint", "summary": "rung 1 checkpoint: verified primitive, next hop prepared",
+		"current_rung": 1, "confidence": "observed",
+	}, 0, "confirmed", "worker", nil); err != nil {
+		t.Fatalf("seed chain checkpoint: %v", err)
 	}
 }
 
