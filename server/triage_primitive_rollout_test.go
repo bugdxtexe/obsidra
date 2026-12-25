@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -94,8 +95,8 @@ func TestPrimitiveTriageRolloutRefreshesSchemaTriggerAndPrompt(t *testing.T) {
 	if !hasPrimitive {
 		t.Fatalf("refreshed set_finding_triage enum lacks primitive: %v", rstatus["enum"])
 	}
-	if v, _, _ := pg.GetSetting("tool_schema_version"); v != "20" {
-		t.Fatalf("tool_schema_version = %q, want 20", v)
+	if v, _, _ := pg.GetSetting("tool_schema_version"); v != strconv.Itoa(toolSchemaRefreshVersion) {
+		t.Fatalf("tool_schema_version = %q, want %d", v, toolSchemaRefreshVersion)
 	}
 
 	curPrompt, err := pg.CurrentPrompt(tri.ID)
