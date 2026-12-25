@@ -31,6 +31,26 @@ func TestGraphOverviewSaturationWhenFrontierEmptyAndCoverageComplete(t *testing.
 	if err != nil || res.IsError {
 		t.Fatalf("mark_classes_inapplicable failed: %v %s", err, res.Flatten())
 	}
+	if out, err := ts.graphOverview().Call(ctx, json.RawMessage(`{}`), nil); err != nil || strings.Contains(out.Flatten(), `"saturation"`) || !strings.Contains(out.Flatten(), `"unknown_surface_pending":true`) {
+		t.Fatalf("saturation must stay blocked while unknown surface is pending: err=%v out=%s", err, out.Flatten()[:min(800, len(out.Flatten()))])
+	}
+	// A complete discovery artifact is required before saturation can be
+	// declared; otherwise undiscovered routes/chains remain outside the map.
+	disc, err := ts.recordCoverage().Call(ctx, json.RawMessage(`{
+		"surface": "https://api.test/",
+		"risk_area": "route_discovery",
+		"outcome": "no_issue_found",
+		"discovery_artifact": {
+			"wordlist_run": {"wordlist": "fixture.txt", "entries_tested": 500, "tool_output_refs": ["fixture-sweep"]},
+			"nested_paths": ["/api/orders/{id}"],
+			"parameters_tested": ["id"],
+			"method_matrix": ["GET", "POST"],
+			"static_docs_js_reviewed": ["/openapi.json"]
+		}
+	}`), nil)
+	if err != nil || disc.IsError {
+		t.Fatalf("complete discovery artifact rejected: %v %s", err, disc.Flatten())
+	}
 	if m := ts.coverageMatrixForTask(); m == nil || len(m.Pending) != 0 {
 		t.Fatalf("fixture: expected zero pending classes, got %d", len(m.Pending))
 	}

@@ -1760,6 +1760,7 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	if m.onTaskTerminal != nil {
 		m.onTaskTerminal(id)
 	}
+	m.snapshotAppResearchState(n)
 	return true, nil
 }
 
@@ -1793,6 +1794,9 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 	m.mu.Unlock()
 	if pgdb.IsTerminal(status) && m.onTaskTerminal != nil {
 		m.onTaskTerminal(id)
+	}
+	if pgdb.IsTerminal(status) {
+		m.snapshotAppResearchState(n)
 	}
 	return nil
 }

@@ -411,3 +411,33 @@ func (t *ToolSet) captureAppResearchState(ctx context.Context) db.AppResearchSta
 	out.TargetRevision = currentTargetRevision(t)
 	return out
 }
+
+// CaptureAppResearchStateForTask is the deterministic end-of-task snapshot
+// entry point used by the server when a task reaches a terminal status. It
+// derives the program/app-family key, snapshots the task's routes/coverage/
+// primitives/failed escalations/frontier, and merges them into durable state.
+func CaptureAppResearchStateForTask(ctx context.Context, d *db.DB, taskID int64) error {
+	if d == nil || taskID <= 0 {
+		return nil
+	}
+	task, err := d.GetTask(taskID)
+	if err != nil || task == nil {
+		return err
+	}
+	ts := NewToolSet(d.Exploration(task.ExplorationID), "system")
+	ts.SetTaskID(taskID)
+	ts.SetAssetStore(d.Assets(), d.Companies())
+	ident := appFamilyIdentity(ts)
+	if ident.AppKey == "" {
+		return nil
+	}
+	snap := ts.captureAppResearchState(ctx)
+	snap.AppKey = ident.AppKey
+	snap.ProgramIdentity = ident.ProgramIdentity
+	snap.AppFingerprint = ident.AppFingerprint
+	snap.LastTaskID = taskID
+	if snap.TargetRevision == "" {
+		snap.TargetRevision = currentTargetRevision(ts)
+	}
+	return d.UpsertAppResearchState(ctx, &snap)
+}

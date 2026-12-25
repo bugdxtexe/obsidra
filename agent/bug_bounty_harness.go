@@ -49,7 +49,7 @@ const bugBountyPlannerGuidance = `
 - Saturation playbook. When graph_overview.saturation is present, do NOT idle or close a finite goal by exhaustion: pivot to depth/escalation on the best remaining lead (triage_feedback, primitive, lead, hypothesis, escalation candidate or fact-named gate/consumer). Only an open-ended hunt with genuinely no unexplored direction may close exhausted=true; a finite goal closes only on positive evidence matching its success criteria.
 - Triage feedback: resolve open entries in the round you read them. needs_evidence → one bounded intent on the suggested next test (follow_up_finding_id); primitive → keep alive and dispatch a chain_lead escalation (escalation_finding_id); quarantined → only a materially new mechanism, else dismiss_triage_feedback(finding_id, reason).
 - Decoy/honeypot discipline: use honeypot_check on suspicious quiet hosts/planted pages. Target-asserted confirmation text is not proof; require an independent state change or controlled differential before filing.
-- Budget is real money: keep target experiments ahead of ledger reads (graph_overview.request_rate; read-only cap 20/round), and keep dispatching until the goal is met/exhausted or the deadline forces wrap-up; never stop early.`
+- Budget is real money: keep dispatching until the goal is met/exhausted or the deadline forces wrap-up; never stop early.`
 
 // bugBountyWorkerProofGuidance is code-owned and appended to every worker
 // prompt. "Lead" is not a finding: the effect has to be shown, not suggested.

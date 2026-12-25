@@ -42,3 +42,21 @@ func TestAppMemoryCaptureAndKeyStability(t *testing.T) {
 		t.Fatalf("graph_overview app_research_state = %+v", block)
 	}
 }
+
+func TestCaptureAppResearchStateForTaskAutomaticSnapshot(t *testing.T) {
+	ts, d, taskID := discoveryToolSet(t)
+	ident := appFamilyIdentity(ts)
+	if ident.AppKey == "" {
+		t.Fatal("fixture app key missing")
+	}
+	if err := CaptureAppResearchStateForTask(context.Background(), d, taskID); err != nil {
+		t.Fatal(err)
+	}
+	st, err := d.GetAppResearchState(context.Background(), ident.AppKey)
+	if err != nil || st == nil {
+		t.Fatalf("automatic snapshot not persisted: %+v err=%v", st, err)
+	}
+	if st.LastTaskID != taskID || st.ProgramIdentity != ident.ProgramIdentity || st.AppFingerprint != ident.AppFingerprint {
+		t.Fatalf("automatic snapshot identity = %+v", st)
+	}
+}

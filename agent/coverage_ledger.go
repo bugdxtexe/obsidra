@@ -273,6 +273,14 @@ func (t *ToolSet) coverageMatrixForTask() *db.CoverageMatrix {
 	if routes, inputs, _, err := t.ts.DB().ListTaskCanonicalSurface(context.Background(), t.taskID, 400); err == nil {
 		m.ApplyEligibleCells(eligibleCoverageCells(routes, inputs))
 	}
+	discoveryComplete := false
+	for _, e := range l.Entries {
+		if isRouteDiscoveryRiskArea(e.RiskArea) && (e.Outcome == db.OutcomeNoIssueFound || e.Outcome == db.OutcomeRuledOut) && strings.TrimSpace(e.Evidence) != "" {
+			discoveryComplete = true
+			break
+		}
+	}
+	m.ApplyDiscoveryCompleteness(discoveryComplete)
 	return m
 }
 
@@ -298,19 +306,21 @@ func (t *ToolSet) coverageMatrixTool() actool.CoreTool {
 				return actool.Errorf("no coverage ledger is available for this task"), nil
 			}
 			out := map[string]any{
-				"classes_total":       len(m.Classes),
-				"covered":             len(m.Covered),
-				"pending":             m.Pending,
-				"follow_up":           m.FollowUp,
-				"unmapped_risk_areas": m.Unmapped,
-				"cells_total":         m.CellsTotal,
-				"cells_covered":       m.CellsCovered,
-				"cells_follow_up":     m.CellsFollowUp,
-				"cells_claimed":       m.CellsClaimed,
-				"eligible_total":      m.EligibleTotal,
-				"eligible_covered":    m.EligibleCovered,
-				"eligible_pending":    m.EligiblePending,
-				"note":                "Compact summary. pending_cells are ranked untested canonical cells; pass include_details=true or use coverage_audit for full class rows and recorded surface cells.",
+				"classes_total":           len(m.Classes),
+				"covered":                 len(m.Covered),
+				"pending":                 m.Pending,
+				"follow_up":               m.FollowUp,
+				"unmapped_risk_areas":     m.Unmapped,
+				"cells_total":             m.CellsTotal,
+				"cells_covered":           m.CellsCovered,
+				"cells_follow_up":         m.CellsFollowUp,
+				"cells_claimed":           m.CellsClaimed,
+				"eligible_total":          m.EligibleTotal,
+				"eligible_covered":        m.EligibleCovered,
+				"eligible_pending":        m.EligiblePending,
+				"discovery_complete":      m.DiscoveryComplete,
+				"unknown_surface_pending": m.UnknownSurfacePending,
+				"note":                    "Compact summary. pending_cells are ranked untested canonical cells; pass include_details=true or use coverage_audit for full class rows and recorded surface cells.",
 			}
 			if items, _, _, err := t.coverageWorklistItems(ctx, 5); err == nil {
 				out["pending_cells"] = items
@@ -361,6 +371,8 @@ func (t *ToolSet) coverageAuditTool() actool.CoreTool {
 				"eligible_total":          m.EligibleTotal,
 				"eligible_covered":        m.EligibleCovered,
 				"eligible_pending":        m.EligiblePending,
+				"discovery_complete":      m.DiscoveryComplete,
+				"unknown_surface_pending": m.UnknownSurfacePending,
 				"ledger_gaps":             gaps,
 				"unexamined_goal_classes": l.Unexamined,
 				"findings_by_class":       l.FindingsByClass,

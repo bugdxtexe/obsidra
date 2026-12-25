@@ -193,8 +193,30 @@ type CoverageMatrix struct {
 	EligibleCovered      int                  `json:"eligible_covered"`
 	EligiblePending      int                  `json:"eligible_pending"`
 	EligiblePendingCells []CoverageCellStatus `json:"eligible_pending_cells,omitempty"`
+	// UnknownSurfacePending is true until a complete route/JS discovery
+	// artifact is recorded. The eligible denominator can only enumerate
+	// discovered routes/inputs; this bucket prevents saturation from treating
+	// the discovered map as global assurance.
+	DiscoveryComplete     bool   `json:"discovery_complete"`
+	UnknownSurfacePending bool   `json:"unknown_surface_pending"`
+	UnknownSurfaceReason  string `json:"unknown_surface_reason,omitempty"`
 	// Unmapped lists recorded risk_area names that are not canonical classes.
 	Unmapped []string `json:"unmapped_risk_areas"`
+}
+
+// ApplyDiscoveryCompleteness records whether the task has a complete discovery
+// artifact covering route/JS surface discovery.
+func (m *CoverageMatrix) ApplyDiscoveryCompleteness(complete bool) {
+	if m == nil {
+		return
+	}
+	m.DiscoveryComplete = complete
+	m.UnknownSurfacePending = !complete
+	if complete {
+		m.UnknownSurfaceReason = ""
+	} else {
+		m.UnknownSurfaceReason = "No complete route/JS discovery artifact is recorded: routes, chains and state not yet discovered are outside the canonical denominator. Record route_discovery coverage with all 5 discovery checks (wordlist_run, nested_paths, parameters_tested, method_matrix, static_docs_js_reviewed) before treating coverage as saturated."
+	}
 }
 
 // BuildCoverageMatrix maps ledger entries onto the canonical class list.
