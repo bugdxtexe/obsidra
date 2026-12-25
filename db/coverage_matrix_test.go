@@ -1,6 +1,10 @@
 package db
 
-import "testing"
+import (
+	"errors"
+	"strings"
+	"testing"
+)
 
 func TestCanonicalCoverageClassMapping(t *testing.T) {
 	cases := []struct {
@@ -244,5 +248,21 @@ func TestCoverageMatrixMixedCellPrecedence(t *testing.T) {
 		if c.Status != "follow_up" && c.Status != "claimed" {
 			t.Fatalf("eligible pending cell status = %q, want follow_up/claimed", c.Status)
 		}
+	}
+}
+
+func TestCoverageMatrixCanonicalSurfaceTruncation(t *testing.T) {
+	var m CoverageMatrix
+	m.ApplyCanonicalSurfaceCompleteness(401, 400, nil)
+	if !m.CanonicalSurfaceTruncated || m.CanonicalRoutesTotal != 401 || m.CanonicalRoutesReturned != 400 {
+		t.Fatalf("truncated surface not recorded: %+v", m)
+	}
+	m.ApplyCanonicalSurfaceCompleteness(401, 401, nil)
+	if m.CanonicalSurfaceTruncated {
+		t.Fatalf("complete surface marked truncated: %+v", m)
+	}
+	m.ApplyCanonicalSurfaceCompleteness(0, 0, errors.New("lookup down"))
+	if !m.CanonicalSurfaceTruncated || !strings.Contains(m.CanonicalSurfaceReason, "lookup failed") {
+		t.Fatalf("count failure must fail closed: %+v", m)
 	}
 }

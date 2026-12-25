@@ -270,9 +270,16 @@ func (t *ToolSet) coverageMatrixForTask() *db.CoverageMatrix {
 		return nil
 	}
 	m := db.BuildCoverageMatrix(l.Entries)
-	if routes, inputs, _, err := t.ts.DB().ListTaskCanonicalSurface(context.Background(), t.taskID, 400); err == nil {
+	routes, inputs, _, err := t.ts.DB().ListTaskCanonicalSurface(context.Background(), t.taskID, 400)
+	if err == nil {
 		m.ApplyEligibleCells(eligibleCoverageCells(routes, inputs))
 	}
+	var totalRoutes int
+	countErr := t.ts.DB().QueryRowContext(context.Background(), `SELECT count(*) FROM canonical_routes WHERE task_id=$1`, t.taskID).Scan(&totalRoutes)
+	if err != nil {
+		countErr = err
+	}
+	m.ApplyCanonicalSurfaceCompleteness(totalRoutes, len(routes), countErr)
 	discoveryComplete := false
 	for _, e := range l.Entries {
 		if isRouteDiscoveryRiskArea(e.RiskArea) && (e.Outcome == db.OutcomeNoIssueFound || e.Outcome == db.OutcomeRuledOut) && strings.TrimSpace(e.Evidence) != "" {
@@ -306,21 +313,24 @@ func (t *ToolSet) coverageMatrixTool() actool.CoreTool {
 				return actool.Errorf("no coverage ledger is available for this task"), nil
 			}
 			out := map[string]any{
-				"classes_total":           len(m.Classes),
-				"covered":                 len(m.Covered),
-				"pending":                 m.Pending,
-				"follow_up":               m.FollowUp,
-				"unmapped_risk_areas":     m.Unmapped,
-				"cells_total":             m.CellsTotal,
-				"cells_covered":           m.CellsCovered,
-				"cells_follow_up":         m.CellsFollowUp,
-				"cells_claimed":           m.CellsClaimed,
-				"eligible_total":          m.EligibleTotal,
-				"eligible_covered":        m.EligibleCovered,
-				"eligible_pending":        m.EligiblePending,
-				"discovery_complete":      m.DiscoveryComplete,
-				"unknown_surface_pending": m.UnknownSurfacePending,
-				"note":                    "Compact summary. pending_cells are ranked untested canonical cells; pass include_details=true or use coverage_audit for full class rows and recorded surface cells.",
+				"classes_total":               len(m.Classes),
+				"covered":                     len(m.Covered),
+				"pending":                     m.Pending,
+				"follow_up":                   m.FollowUp,
+				"unmapped_risk_areas":         m.Unmapped,
+				"cells_total":                 m.CellsTotal,
+				"cells_covered":               m.CellsCovered,
+				"cells_follow_up":             m.CellsFollowUp,
+				"cells_claimed":               m.CellsClaimed,
+				"eligible_total":              m.EligibleTotal,
+				"eligible_covered":            m.EligibleCovered,
+				"eligible_pending":            m.EligiblePending,
+				"discovery_complete":          m.DiscoveryComplete,
+				"unknown_surface_pending":     m.UnknownSurfacePending,
+				"canonical_routes_total":      m.CanonicalRoutesTotal,
+				"canonical_routes_returned":   m.CanonicalRoutesReturned,
+				"canonical_surface_truncated": m.CanonicalSurfaceTruncated,
+				"note":                        "Compact summary. pending_cells are ranked untested canonical cells; pass include_details=true or use coverage_audit for full class rows and recorded surface cells.",
 			}
 			if items, _, _, err := t.coverageWorklistItems(ctx, 5); err == nil {
 				out["pending_cells"] = items
@@ -362,26 +372,29 @@ func (t *ToolSet) coverageAuditTool() actool.CoreTool {
 				gaps = append(gaps, g.String())
 			}
 			out := map[string]any{
-				"classes_total":           len(m.Classes),
-				"covered":                 len(m.Covered),
-				"pending":                 m.Pending,
-				"follow_up":               m.FollowUp,
-				"unmapped_risk_areas":     m.Unmapped,
-				"cells_total":             m.CellsTotal,
-				"cells_covered":           m.CellsCovered,
-				"cells_follow_up":         m.CellsFollowUp,
-				"cells_claimed":           m.CellsClaimed,
-				"eligible_total":          m.EligibleTotal,
-				"eligible_covered":        m.EligibleCovered,
-				"eligible_pending":        m.EligiblePending,
-				"discovery_complete":      m.DiscoveryComplete,
-				"unknown_surface_pending": m.UnknownSurfacePending,
-				"ledger_gaps":             gaps,
-				"unexamined_goal_classes": l.Unexamined,
-				"findings_by_class":       l.FindingsByClass,
-				"completeness":            l.Completeness,
-				"entries":                 len(l.Entries),
-				"note":                    "Closeout: pending classes and claimed cells were not verified and are not clean. Record what was not reached as needs_follow_up, then write this audit as a fact before wrapping up.",
+				"classes_total":               len(m.Classes),
+				"covered":                     len(m.Covered),
+				"pending":                     m.Pending,
+				"follow_up":                   m.FollowUp,
+				"unmapped_risk_areas":         m.Unmapped,
+				"cells_total":                 m.CellsTotal,
+				"cells_covered":               m.CellsCovered,
+				"cells_follow_up":             m.CellsFollowUp,
+				"cells_claimed":               m.CellsClaimed,
+				"eligible_total":              m.EligibleTotal,
+				"eligible_covered":            m.EligibleCovered,
+				"eligible_pending":            m.EligiblePending,
+				"discovery_complete":          m.DiscoveryComplete,
+				"unknown_surface_pending":     m.UnknownSurfacePending,
+				"canonical_routes_total":      m.CanonicalRoutesTotal,
+				"canonical_routes_returned":   m.CanonicalRoutesReturned,
+				"canonical_surface_truncated": m.CanonicalSurfaceTruncated,
+				"ledger_gaps":                 gaps,
+				"unexamined_goal_classes":     l.Unexamined,
+				"findings_by_class":           l.FindingsByClass,
+				"completeness":                l.Completeness,
+				"entries":                     len(l.Entries),
+				"note":                        "Closeout: pending classes and claimed cells were not verified and are not clean. Record what was not reached as needs_follow_up, then write this audit as a fact before wrapping up.",
 			}
 			claimed := make([]db.CoverageCellStatus, 0, 10)
 			for _, c := range m.Cells {

@@ -1,6 +1,7 @@
 package db
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 )
@@ -200,6 +201,13 @@ type CoverageMatrix struct {
 	DiscoveryComplete     bool   `json:"discovery_complete"`
 	UnknownSurfacePending bool   `json:"unknown_surface_pending"`
 	UnknownSurfaceReason  string `json:"unknown_surface_reason,omitempty"`
+	// CanonicalSurfaceTruncated is true when canonical_routes has more rows than
+	// the bounded surface read returned (or the count could not be verified).
+	// Saturation must not fire while the eligible denominator may be incomplete.
+	CanonicalRoutesTotal      int    `json:"canonical_routes_total"`
+	CanonicalRoutesReturned   int    `json:"canonical_routes_returned"`
+	CanonicalSurfaceTruncated bool   `json:"canonical_surface_truncated"`
+	CanonicalSurfaceReason    string `json:"canonical_surface_reason,omitempty"`
 	// Unmapped lists recorded risk_area names that are not canonical classes.
 	Unmapped []string `json:"unmapped_risk_areas"`
 }
@@ -217,6 +225,29 @@ func (m *CoverageMatrix) ApplyDiscoveryCompleteness(complete bool) {
 	} else {
 		m.UnknownSurfaceReason = "No complete route/JS discovery artifact is recorded: routes, chains and state not yet discovered are outside the canonical denominator. Record route_discovery coverage with all 5 discovery checks (wordlist_run, nested_paths, parameters_tested, method_matrix, static_docs_js_reviewed) before treating coverage as saturated."
 	}
+}
+
+// ApplyCanonicalSurfaceCompleteness records whether the bounded canonical
+// surface read saw every canonical route. A truncated read must block
+// saturation rather than silently shrinking the eligible denominator.
+func (m *CoverageMatrix) ApplyCanonicalSurfaceCompleteness(total, returned int, countErr error) {
+	if m == nil {
+		return
+	}
+	m.CanonicalRoutesTotal = total
+	m.CanonicalRoutesReturned = returned
+	if countErr != nil {
+		m.CanonicalSurfaceTruncated = true
+		m.CanonicalSurfaceReason = "canonical route count lookup failed: " + countErr.Error() + "; eligible denominator may be incomplete"
+		return
+	}
+	if total > returned {
+		m.CanonicalSurfaceTruncated = true
+		m.CanonicalSurfaceReason = fmt.Sprintf("canonical route read returned %d of %d rows (bounded surface read / scope filter); eligible denominator is incomplete", returned, total)
+		return
+	}
+	m.CanonicalSurfaceTruncated = false
+	m.CanonicalSurfaceReason = ""
 }
 
 // BuildCoverageMatrix maps ledger entries onto the canonical class list.

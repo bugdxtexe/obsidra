@@ -31,14 +31,38 @@ type activeIntentSnapshot struct {
 	escTotal     int
 }
 
+// allIntentNodes pages through every intent instead of relying on a fixed
+// newest-N window. Guards and checkpoint boards must not silently lose active
+// work once a task has produced more intents than the page size.
+func (t *ToolSet) allIntentNodes() []*db.Node {
+	return t.allNodesOfKind(db.KindIntent)
+}
+
+func (t *ToolSet) allNodesOfKind(kind string) []*db.Node {
+	if t == nil || t.ts == nil {
+		return nil
+	}
+	var out []*db.Node
+	var before int64
+	for {
+		page, more, err := t.ts.ListByKindPage(kind, before, 500)
+		if err != nil || len(page) == 0 {
+			break
+		}
+		out = append(out, page...)
+		if !more {
+			break
+		}
+		before = page[len(page)-1].ID
+	}
+	return out
+}
+
 func (t *ToolSet) activeIntentSnapshot() *activeIntentSnapshot {
 	if t == nil || t.ts == nil {
 		return nil
 	}
-	nodes, err := t.ts.ListByKind(db.KindIntent, 200)
-	if err != nil {
-		return nil
-	}
+	nodes := t.allIntentNodes()
 	s := &activeIntentSnapshot{
 		byClass:      map[string]int{},
 		byCanon:      map[string][]int64{},

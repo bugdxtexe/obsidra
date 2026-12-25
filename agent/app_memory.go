@@ -395,7 +395,7 @@ func (t *ToolSet) captureAppResearchState(ctx context.Context) db.AppResearchSta
 			}
 		}
 	}
-	if findings, err := t.ts.ListByKind(db.KindFinding, 200); err == nil {
+	if findings := t.allNodesOfKind(db.KindFinding); len(findings) > 0 {
 		for _, n := range findings {
 			if n == nil {
 				continue
@@ -428,7 +428,7 @@ func (t *ToolSet) captureAppResearchState(ctx context.Context) db.AppResearchSta
 		rows.Close()
 	}
 	out.Frontier = []string{}
-	if intents, err := t.ts.ListByKind(db.KindIntent, 300); err == nil {
+	if intents := t.allIntentNodes(); len(intents) > 0 {
 		for _, n := range intents {
 			if n == nil || (n.State != "open" && n.State != "running") {
 				continue

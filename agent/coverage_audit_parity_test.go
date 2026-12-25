@@ -3,6 +3,8 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -31,5 +33,22 @@ func TestCoverageAuditMatchesCoverageMatrix(t *testing.T) {
 	}
 	if a["unknown_surface_pending"] != true || a["discovery_complete"] != false {
 		t.Fatalf("fresh task should have pending unknown surface: %+v", a)
+	}
+}
+
+func TestCoverageMatrixFlagsTruncatedCanonicalSurface(t *testing.T) {
+	ts, d, taskID := discoveryToolSet(t)
+	for i := 0; i < 401; i++ {
+		if _, err := d.Exec(`INSERT INTO canonical_routes(task_id, authority, method, path_template) VALUES($1,'api.test','GET',$2)`, taskID, fmt.Sprintf("/api/r%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := ts.coverageMatrixForTask()
+	if m == nil || !m.CanonicalSurfaceTruncated || m.CanonicalRoutesTotal != 401 {
+		t.Fatalf("coverage matrix did not report truncated canonical surface: %+v", m)
+	}
+	out, err := ts.graphOverview().Call(context.Background(), json.RawMessage(`{}`), nil)
+	if err != nil || out.IsError || !strings.Contains(out.Flatten(), `"canonical_surface_truncated":true`) {
+		t.Fatalf("graph_overview missing canonical truncation signal: err=%v out=%s", err, out.Flatten()[:min(800, len(out.Flatten()))])
 	}
 }

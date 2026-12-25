@@ -645,22 +645,25 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// across the task's coverage ledger (full matrix via coverage_matrix).
 	if m := t.coverageMatrixForTask(); m != nil {
 		out["coverage_matrix"] = map[string]any{
-			"classes_total":           len(m.Classes),
-			"covered":                 len(m.Covered),
-			"pending":                 m.Pending,
-			"follow_up":               m.FollowUp,
-			"unmapped_risk_areas":     m.Unmapped,
-			"cells_total":             m.CellsTotal,
-			"cells_covered":           m.CellsCovered,
-			"cells_follow_up":         m.CellsFollowUp,
-			"cells_claimed":           m.CellsClaimed,
-			"eligible_total":          m.EligibleTotal,
-			"eligible_covered":        m.EligibleCovered,
-			"eligible_pending":        m.EligiblePending,
-			"discovery_complete":      m.DiscoveryComplete,
-			"unknown_surface_pending": m.UnknownSurfacePending,
-			"surface_basis":           "discovered canonical routes/inputs + signal-matched classes; unknown routes/chains/state are outside this denominator",
-			"not_global_assurance":    true,
+			"classes_total":               len(m.Classes),
+			"covered":                     len(m.Covered),
+			"pending":                     m.Pending,
+			"follow_up":                   m.FollowUp,
+			"unmapped_risk_areas":         m.Unmapped,
+			"cells_total":                 m.CellsTotal,
+			"cells_covered":               m.CellsCovered,
+			"cells_follow_up":             m.CellsFollowUp,
+			"cells_claimed":               m.CellsClaimed,
+			"eligible_total":              m.EligibleTotal,
+			"eligible_covered":            m.EligibleCovered,
+			"eligible_pending":            m.EligiblePending,
+			"discovery_complete":          m.DiscoveryComplete,
+			"unknown_surface_pending":     m.UnknownSurfacePending,
+			"canonical_routes_total":      m.CanonicalRoutesTotal,
+			"canonical_routes_returned":   m.CanonicalRoutesReturned,
+			"canonical_surface_truncated": m.CanonicalSurfaceTruncated,
+			"surface_basis":               "discovered canonical routes/inputs + signal-matched classes; unknown routes/chains/state are outside this denominator",
+			"not_global_assurance":        true,
 		}
 	}
 	// Portfolio balance: where the open/running intents are pointed versus the
@@ -730,7 +733,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	const openIntentsCap = 30
 	fr, _ := t.ts.Frontier(openIntentsCap) // priority DESC, id ASC - the top N by priority; the real total is in frontier_open
 	out["open_intents"] = compactIntents(fr, parentsOf, yieldsOf)
-	all, _ := t.ts.ListByKind(db.KindIntent, 300)
+	all := t.allIntentNodes()
 	var running, recentDone []*db.Node
 	for _, n := range all {
 		switch n.State {
@@ -1066,7 +1069,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// re-read the same ledger. A stalled frontier spent 50 minutes in this state
 	// (two "Planner stall detected" notes) before dispatching again.
 	if frontierOpen == 0 {
-		if m := t.coverageMatrixForTask(); m != nil && len(m.Pending) == 0 && len(m.FollowUp) == 0 && m.CellsClaimed == 0 && m.EligiblePending == 0 && !m.UnknownSurfacePending {
+		if m := t.coverageMatrixForTask(); m != nil && len(m.Pending) == 0 && len(m.FollowUp) == 0 && m.CellsClaimed == 0 && m.EligiblePending == 0 && !m.UnknownSurfacePending && !m.CanonicalSurfaceTruncated {
 			// The class matrix is not the denominator. A canonical route/input
 			// worklist can still have untested cells after every class has a
 			// terminal entry; fail closed if the worklist cannot be read.

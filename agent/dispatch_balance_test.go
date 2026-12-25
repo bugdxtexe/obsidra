@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -106,6 +107,19 @@ func TestPlannerDispatchGuardExploitRequiresDepth(t *testing.T) {
 	}
 	if err := ts.plannerDispatchGuard("idor", 0, 0, "recon"); err != nil {
 		t.Fatalf("recon must be exempt: %v", err)
+	}
+}
+
+func TestActiveIntentSnapshotDoesNotDropBeyond200(t *testing.T) {
+	ts, _, _ := discoveryToolSet(t)
+	for i := 0; i < 205; i++ {
+		if _, err := ts.ts.AddIntent(map[string]any{"summary": fmt.Sprintf("active direction %d", i), "vuln_class": "idor"}, 10, nil, "planner"); err != nil {
+			t.Fatalf("add intent %d: %v", i, err)
+		}
+	}
+	s := ts.activeIntentSnapshot()
+	if s == nil || s.total != 205 {
+		t.Fatalf("active snapshot total = %v, want 205 (no 200-intent truncation)", s)
 	}
 }
 
