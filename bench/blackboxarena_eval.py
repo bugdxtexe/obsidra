@@ -844,6 +844,18 @@ def _record_submission_times(is_solved, now, last_solved_at, last_flag_at):
 def _flag_idle_expired(solved, last_solved_at, flag_idle_minutes, now):
     return flag_idle_minutes > 0 and solved > 0 and now - last_solved_at > flag_idle_minutes * 60
 
+def _soft_idle_expired(now, soft_deadline, last_flag_at, last_activity_at, idle_s=900.0):
+    """Past the soft cap the run continues only while something is happening:
+    a fresh candidate flag OR fresh task activity (new tool_use/tool_result
+    items on the task activity feed). Task 122: the driver exited at the 180-min
+    soft cap while 8 workers were mid-run and escalation intent 31793 had just
+    been claimed; the task then sat paused for an hour until its own timeout
+    killed 12 intents."""
+    if now < soft_deadline:
+        return False
+    return (now - last_flag_at) > idle_s and (now - last_activity_at) > idle_s
+
+
 
 def run_eval(args):
     version = args.version_label or git_sha()
@@ -928,6 +940,7 @@ def run_eval(args):
     extra_tool_search_calls = 0
     browser_tool_counts = {}
     activity_cursor = 0
+    last_activity_at = started
     activity_flag_candidates = set()
     last_findings = []
     flag_bearing_findings = set()
@@ -952,7 +965,7 @@ def run_eval(args):
         if _flag_idle_expired(solved, last_solved_at, flag_idle, time.time()):
             stop_reason = "flag_idle"
             break
-        if time.time() >= soft_deadline and time.time() - last_flag_at > 900:
+        if _soft_idle_expired(time.time(), soft_deadline, last_flag_at, last_activity_at):
             stop_reason = "soft_idle"
             break
         time.sleep(args.poll_seconds)
@@ -1013,6 +1026,8 @@ def run_eval(args):
                         next_cursor = activity_cursor
                     if next_cursor <= activity_cursor and len(items) >= 300:
                         next_cursor = activity_cursor + len(items)
+                    if max(activity_cursor, next_cursor) > activity_cursor:
+                        last_activity_at = time.time()
                     activity_cursor = max(activity_cursor, next_cursor)
                 if len(items) < 300:
                     break

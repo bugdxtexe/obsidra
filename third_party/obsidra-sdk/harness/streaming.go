@@ -156,6 +156,13 @@ func (e *streamExec) pending() bool {
 	return false
 }
 
+// interruptedToolMsg is the synthetic tool_result for a call cut off by the run's
+// wall-clock budget (or a parent cancel). It says the call may already have taken
+// effect: a write tool interrupted at the deadline can already have committed
+// (task 122: add_intent cut at the planner's 8-minute round timeout created its
+// intents, the planner retried the same batch and got "duplicate of active intent").
+const interruptedToolMsg = "tool execution interrupted (the call may already have taken effect; check state before retrying)"
+
 // finish drains to completion. It returns (consumerStopped, aborted): on context
 // cancellation it synthesizes interrupted results for unfinished tools.
 func (e *streamExec) finish() (consumerStopped, aborted bool) {
@@ -168,7 +175,7 @@ func (e *streamExec) finish() (consumerStopped, aborted bool) {
 		// synthesize interrupted results and report aborted; the turn loop then decides
 		// (parent-cancel → abort, budget-only → wrap-up) via ctx vs toolCtx.
 		if e.l.toolCtx.Err() != nil {
-			return !e.drainSynthetic("tool execution interrupted"), true
+			return !e.drainSynthetic(interruptedToolMsg), true
 		}
 		if !e.pending() {
 			if !e.drain() {
@@ -222,7 +229,7 @@ func (e *streamExec) results() []llm.ContentBlock {
 		if t.status == stCompleted || t.status == stYielded {
 			out[i] = t.result
 		} else {
-			out[i] = llm.ToolResultText(t.block.ID, "tool execution interrupted", true)
+			out[i] = llm.ToolResultText(t.block.ID, interruptedToolMsg, true)
 		}
 	}
 	return out

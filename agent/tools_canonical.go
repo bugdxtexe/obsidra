@@ -159,6 +159,32 @@ func (t *ToolSet) proposeHypothesis() actool.CoreTool {
 	)
 }
 
+// activeIntentByExactSummary returns the id of an open/running intent whose
+// summary is identical (case/space-normalised) to newSummary. It is the
+// idempotent-retry path of add_intent: a round timeout can interrupt the tool
+// after the rows were created, and the planner's retry sends the same batch
+// again. Exact-summary matches return the existing id instead of a duplicate
+// error; a different mechanism on the same class+assets is still refused by
+// isDuplicateActiveIntent.
+func activeIntentByExactSummary(newSummary string, nodes []*db.Node) (int64, bool) {
+	norm := strings.ToLower(strings.TrimSpace(newSummary))
+	if norm == "" {
+		return 0, false
+	}
+	for _, n := range nodes {
+		if n == nil || n.Kind != db.KindIntent || (n.State != "open" && n.State != "running") {
+			continue
+		}
+		var p map[string]any
+		_ = json.Unmarshal(n.Payload, &p)
+		existing, _ := p["summary"].(string)
+		if strings.ToLower(strings.TrimSpace(existing)) == norm {
+			return n.ID, true
+		}
+	}
+	return 0, false
+}
+
 // isDuplicateActiveIntent checks whether a candidate intent duplicates an already
 // open or running intent by exact summary or by (vuln_class, sorted_asset_ids).
 //

@@ -94,7 +94,7 @@ func TestCheckClosedHypothesisGuardEndToEnd(t *testing.T) {
 		t.Fatalf("validation must not reopen the hypothesis (side effect at check time), got %+v", h)
 	}
 	// Committing the intent through addOneIntent performs the reopen.
-	intentID, err := ts.addOneIntent(intentItem{
+	intentID, _, err := ts.addOneIntent(intentItem{
 		Summary:      "Retry cross-tenant invoice read with tenant header variant",
 		VulnClass:    "idor",
 		RouteID:      json.RawMessage(strconv.FormatInt(routeID, 10)),

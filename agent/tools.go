@@ -2213,14 +2213,14 @@ func normalizeIntentKind(raw string) (string, error) {
 // Constraint: an intent can only anchor on confirmed knowledge - every parent_id must be an
 // existing fact/finding node (it cannot hang off another intent/goal/hint). A brand-new top-level direction leaves parent_ids empty and falls back to the origin fact.
 // This way "every intent links to a fact node and is discovery-driven rather than invented" is enforced from the creation path.
-func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
+func (t *ToolSet) addOneIntent(it intentItem) (int64, bool, error) {
 	// 3-layer contract (P3): a summary over the gist cap is not rejected — the
 	// overflow moves into detail instead, so a verbose planner call does not burn
 	// a round-trip on "summary is N runes: gist must be ≤280 runes". The full
 	// original text is preserved.
 	it.Summary, it.Detail = foldHintGist(it.Summary, it.Detail)
 	if err := validateGist("summary", it.Summary); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	// AG-7: validate the closed-hypothesis guard without side effects. The
 	// reopen (if any) is committed below only after the intent node exists,
@@ -2228,17 +2228,17 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	// duplicate) leaves the hypothesis untouched.
 	reopenTarget, err := t.closedHypothesisReopenTarget(pid(it.HypothesisID), pid(it.RouteID), pid(it.InputID), it.VulnClass, it.NewEvidence, it.ReopenReason)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	// Validate the anchors first (before creating the node, so a bad anchor does not leave an orphan intent).
 	parents := pidList(it.ParentIDs)
 	for _, pidv := range parents {
 		n, err := t.ts.GetNodeWithSources(pidv)
 		if err != nil || n == nil {
-			return 0, fmt.Errorf("parent_id %d does not exist in this task or a directly linked task: parent_ids must be ids of existing [fact/finding] nodes; for a brand-new top-level direction leave parent_ids empty", pidv)
+			return 0, false, fmt.Errorf("parent_id %d does not exist in this task or a directly linked task: parent_ids must be ids of existing [fact/finding] nodes; for a brand-new top-level direction leave parent_ids empty", pidv)
 		}
 		if n.Kind != db.KindFact && n.Kind != db.KindFinding {
-			return 0, fmt.Errorf("parent_id %d is a %q node and cannot anchor an intent: an intent can only anchor on confirmed [fact/finding] nodes, not on intents/goals/hints; for a brand-new top-level direction leave parent_ids empty", pidv, n.Kind)
+			return 0, false, fmt.Errorf("parent_id %d is a %q node and cannot anchor an intent: an intent can only anchor on confirmed [fact/finding] nodes, not on intents/goals/hints; for a brand-new top-level direction leave parent_ids empty", pidv, n.Kind)
 		}
 	}
 	priority := it.Priority
@@ -2250,7 +2250,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if t.as != nil && len(anchors) > 0 {
 		hits, err := t.as.CheckAssetsIntercept(t.taskID, anchors)
 		if err != nil {
-			return 0, fmt.Errorf("asset interception check failed: %w", err)
+			return 0, false, fmt.Errorf("asset interception check failed: %w", err)
 		}
 		if len(hits) > 0 {
 			var b strings.Builder
@@ -2258,7 +2258,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			for _, h := range hits {
 				fmt.Fprintf(&b, "\n - %s", h.Describe())
 			}
-			return 0, fmt.Errorf("%s", b.String())
+			return 0, false, fmt.Errorf("%s", b.String())
 		}
 	}
 	// Anchor authorization: the worker does not re-check asset_ids before probing, so
@@ -2269,7 +2269,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if t.as != nil && len(anchors) > 0 {
 		assets, err := t.as.GetByIDs(anchors)
 		if err != nil {
-			return 0, fmt.Errorf("asset lookup for asset_ids failed: %w", err)
+			return 0, false, fmt.Errorf("asset lookup for asset_ids failed: %w", err)
 		}
 		byID := make(map[int64]*db.Asset, len(assets))
 		for _, a := range assets {
@@ -2288,17 +2288,17 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 			}
 			allowed, err := t.as.TaskAllowsHostAuthorized(t.taskID, host)
 			if err != nil {
-				return 0, fmt.Errorf("scope check for asset_id %d (%s) failed: %w", id, host, err)
+				return 0, false, fmt.Errorf("scope check for asset_id %d (%s) failed: %w", id, host, err)
 			}
 			if !allowed {
 				foreign = append(foreign, fmt.Sprintf("%d (%s)", id, host))
 			}
 		}
 		if len(missing) > 0 {
-			return 0, fmt.Errorf("asset_ids [%s] do not exist: use ids returned by list_assets/list_untested_assets/insert_assets for THIS task", strings.Join(missing, ", "))
+			return 0, false, fmt.Errorf("asset_ids [%s] do not exist: use ids returned by list_assets/list_untested_assets/insert_assets for THIS task", strings.Join(missing, ", "))
 		}
 		if len(foreign) > 0 {
-			return 0, fmt.Errorf("asset_ids [%s] are outside this task's authorized scope and cannot be targeted: if the host is genuinely in scope, declare it first with add_task_scope (kind=root_domain/subdomain/ip/cidr); otherwise drop these ids and target this task's own assets", strings.Join(foreign, ", "))
+			return 0, false, fmt.Errorf("asset_ids [%s] are outside this task's authorized scope and cannot be targeted: if the host is genuinely in scope, declare it first with add_task_scope (kind=root_domain/subdomain/ip/cidr); otherwise drop these ids and target this task's own assets", strings.Join(foreign, ", "))
 		}
 	}
 	payload := map[string]any{"summary": it.Summary}
@@ -2370,7 +2370,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	}
 	intentKind, kerr := normalizeIntentKind(it.Kind)
 	if kerr != nil {
-		return 0, kerr
+		return 0, false, kerr
 	}
 	it.Kind = intentKind
 	if intentKind != "" {
@@ -2383,7 +2383,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if len(it.Experiment) > 0 && string(it.Experiment) != "null" {
 		var expMap map[string]any
 		if err := json.Unmarshal(it.Experiment, &expMap); err != nil {
-			return 0, fmt.Errorf("experiment must be a JSON object: %v", err)
+			return 0, false, fmt.Errorf("experiment must be a JSON object: %v", err)
 		}
 		payload["experiment"] = expMap
 	}
@@ -2419,13 +2419,24 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		}
 		plannerPath := t.worker == "planner"
 		if _, perr := db.PrepareIntentExperimentPayload(payload, plannerPath, alternativesExist); perr != nil {
-			return 0, perr
+			return 0, false, perr
 		}
 	}
-	if t.ts != nil && class != "" && len(anchors) > 0 && it.EscalationFindingID <= 0 {
+	if t.ts != nil {
 		if existing, lerr := t.ts.ListByKind(db.KindIntent, 150); lerr == nil {
-			if dupID, isDup := isDuplicateActiveIntent(class, it.Summary, anchors, it.EscalationFindingID, it.FollowUpFindingID, existing); isDup {
-				return 0, fmt.Errorf("duplicate of active intent #%d (%s on the same asset_ids is already open or running); wait for it to settle or target a distinct asset/class", dupID, class)
+			// Idempotent retry: an interrupted add_intent (the planner round timeout
+			// cuts the tool call) leaves the rows created but the result lost; the
+			// planner retries the same batch. The identical summary returns the
+			// existing id instead of a duplicate error (r7: 4 interrupted calls, ~10
+			// duplicate refusals, one round reported "all four refused" while two had
+			// been created).
+			if sameID, ok := activeIntentByExactSummary(it.Summary, existing); ok {
+				return sameID, true, nil
+			}
+			if class != "" && len(anchors) > 0 && it.EscalationFindingID <= 0 {
+				if dupID, isDup := isDuplicateActiveIntent(class, it.Summary, anchors, it.EscalationFindingID, it.FollowUpFindingID, existing); isDup {
+					return 0, false, fmt.Errorf("duplicate of active intent #%d (%s on the same asset_ids is already open or running); wait for it to settle or target a distinct asset/class", dupID, class)
+				}
 			}
 		}
 	}
@@ -2433,11 +2444,11 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	// two escalation intents in total, and while the coverage matrix still lists
 	// pending classes no new intent on an already-covered class / crowded class.
 	if gerr := t.plannerDispatchGuard(class, it.EscalationFindingID, it.FollowUpFindingID, intentKind); gerr != nil {
-		return 0, gerr
+		return 0, false, gerr
 	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	// Acting on a triage_feedback entry: the dispatched intent closes the lead.
 	if it.FollowUpFindingID > 0 {
@@ -2462,10 +2473,10 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	// retry safe, while the hypothesis simply stays closed for upsert.)
 	if reopenTarget != nil && t.ts.DB() != nil {
 		if _, rerr := t.ts.DB().ReopenHypothesisForTask(context.Background(), t.taskID, reopenTarget.ID, it.NewEvidence, it.ReopenReason); rerr != nil {
-			return id, fmt.Errorf("intent created but reopening hypothesis #%d failed: %w", reopenTarget.ID, rerr)
+			return id, false, fmt.Errorf("intent created but reopening hypothesis #%d failed: %w", reopenTarget.ID, rerr)
 		}
 	}
-	return id, nil
+	return id, false, nil
 }
 
 func (t *ToolSet) addIntent() actool.CoreTool {
@@ -2514,14 +2525,20 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 
 			ids := make([]int64, len(items))
 			errs := map[string]string{}
+			alreadyActive := map[string]int64{}
 			createdAny := false
 			for i, it := range items {
-				id, err := t.addOneIntent(it)
+				id, dedup, err := t.addOneIntent(it)
 				if err != nil {
 					errs[strconv.Itoa(i)] = err.Error()
 					continue
 				}
 				ids[i] = id
+				if dedup {
+					// idempotent retry of an already-created intent: not a new dispatch
+					alreadyActive[strconv.Itoa(i)] = id
+					continue
+				}
 				createdAny = true
 				t.intentsCreated++
 			}
@@ -2538,9 +2555,15 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 				if e, bad := errs["0"]; bad {
 					return actool.Errorf(e), nil
 				}
+				if _, ok := alreadyActive["0"]; ok {
+					return actool.Text(fmt.Sprintf("intent already active: %d", ids[0])), nil
+				}
 				return actool.Text(fmt.Sprintf("intent created: %d", ids[0])), nil
 			}
 			out := map[string]any{"ids": ids}
+			if len(alreadyActive) > 0 {
+				out["already_active"] = alreadyActive
+			}
 			if len(errs) > 0 {
 				out["errors"] = errs
 			}

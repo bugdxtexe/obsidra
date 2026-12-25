@@ -740,6 +740,25 @@ class FlagIdleClockTest(unittest.TestCase):
         self.assertFalse(ev._flag_idle_expired(1, last_solved_at, 0, 999))
 
 
+class SoftIdleClockTest(unittest.TestCase):
+    """Task 122: the driver exited soft_idle at the 180-min soft cap while 8
+    workers were mid-run and escalation intent 31793 had just been claimed; the
+    task then sat paused for an hour until its own timeout killed 12 intents.
+    Fresh task activity (new activity-feed items) must count as progress."""
+
+    def test_soft_idle_expired(self):
+        # before the soft cap: never idle
+        self.assertFalse(ev._soft_idle_expired(100, 200, 0, 0))
+        # past the soft cap with no fresh flag AND no fresh activity: idle
+        self.assertTrue(ev._soft_idle_expired(1000, 200, 0, 0))
+        # past the soft cap, flag stale, but workers are still producing activity
+        self.assertFalse(ev._soft_idle_expired(1000, 200, 0, 950))
+        # fresh flag keeps the run alive even with quiet activity
+        self.assertFalse(ev._soft_idle_expired(1000, 200, 950, 0))
+        # exactly at the threshold is not yet idle
+        self.assertFalse(ev._soft_idle_expired(1000, 200, 0, 100))
+
+
 class ActivityFlagCandidateTest(unittest.TestCase):
     """A flag a worker proved but never promoted into a finding must still be
     submitted: it can live only in the activity feed (thinking/tool output)."""

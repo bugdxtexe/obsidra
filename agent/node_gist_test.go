@@ -53,7 +53,7 @@ func TestValidateGistTable(t *testing.T) {
 // TestAddIntentAutoSplitsLongSummaryIntoDetail.
 func TestAddOneIntentRejectsBadGistBeforeWrite(t *testing.T) {
 	ts := &ToolSet{}
-	if _, err := ts.addOneIntent(intentItem{Summary: ""}); err == nil {
+	if _, _, err := ts.addOneIntent(intentItem{Summary: ""}); err == nil {
 		t.Errorf("empty: addOneIntent accepted an empty gist")
 	} else if !strings.Contains(err.Error(), "summary") {
 		t.Errorf("empty: error must name the field: %v", err)

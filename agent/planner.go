@@ -859,7 +859,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeferredTools:            def.Deferred,
 		UnlockSet:                def.Unlock,
 		PermissionMode:           permission.ModeBypass,
-		Hooks:                    newPlannerReadBudgetHooks(),
+		Hooks:                    newPlannerTriageNoticeHooks(newPlannerReadBudgetHooks(), tsx, time.Now()),
 		EnableWebFetch:           true, // go through the recording proxy for a trail; load the proxy CA to verify the HTTPS certs re-signed by the MITM
 		WebFetchProxy:            p.proxyAddr,
 		WebFetchURLPolicy:        netguard.Policy, // refuse private ranges and cloud metadata before fetching

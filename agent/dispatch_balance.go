@@ -225,7 +225,7 @@ func (t *ToolSet) plannerDispatchGuard(class string, escalationFindingID, follow
 	// needs_follow_up entry was refused as "already covered" on a live run.)
 	st, reported := matrixStatusAndReported(m, key)
 	if st == "covered" && reported == 0 {
-		return fmt.Errorf("coverage-first guard: class %q is already covered with no finding (coverage_matrix status %q) and %d canonical classes are still pending (%s); dispatch a pending class instead — record not_applicable for classes that cannot apply to this target",
+		return fmt.Errorf("coverage-first guard: class %q is already covered with no finding (coverage_matrix status %q) and %d canonical classes are still pending (%s); dispatch a pending class instead — record not_applicable for classes that cannot apply to this target. Retrying this class as kind=matrix/recon will be refused again; if it is a genuinely new angle on a covered class, dispatch it as kind=exploit (exempt once a confirmed/primitive finding exists) or as a follow-up on a finding (follow_up_finding_id)",
 			key, st, len(m.Pending), strings.Join(classSample(m.Pending, 12), ", "))
 	}
 	if ids := s.byCanon[key]; len(ids) >= maxActiveIntentsPerClass {

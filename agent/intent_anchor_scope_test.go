@@ -47,7 +47,7 @@ func TestAddIntentRejectsForeignAssetIDs(t *testing.T) {
 		b, _ := json.Marshal(id)
 		return []json.RawMessage{b}
 	}
-	if _, err := tools.addOneIntent(intentItem{
+	if _, _, err := tools.addOneIntent(intentItem{
 		Summary:    "probe the foreign asset copied from another task",
 		AssetIDs:   raws(foreignID),
 		Experiment: defaultExperimentRaw(),
@@ -68,7 +68,7 @@ func TestAddIntentRejectsForeignAssetIDs(t *testing.T) {
 	}
 
 	// The task's own asset is still accepted, so the guard is not a blanket denial.
-	intentID, err := tools.addOneIntent(intentItem{
+	intentID, _, err := tools.addOneIntent(intentItem{
 		Summary:    "test the asset this task actually owns",
 		AssetIDs:   raws(ownID),
 		Experiment: defaultExperimentRaw(),
