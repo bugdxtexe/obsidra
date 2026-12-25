@@ -261,7 +261,7 @@ func (t *ToolSet) coverageWorklist() actool.CoreTool {
 			if limit > 50 {
 				limit = 50
 			}
-			items, routesTotal, inputsTotal, err := t.coverageWorklistItems(ctx, limit)
+			items, routesTotal, inputsTotal, surfaceTruncated, err := t.coverageWorklistItems(ctx, limit)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -274,13 +274,9 @@ func (t *ToolSet) coverageWorklist() actool.CoreTool {
 					"principal x route x method x object cells for a mandatory authorization sweep. An empty " +
 					"list with routes_total==0 means run API-first bootstrap discovery first.",
 			}
-			var allRoutes int
-			if cerr := t.ts.DB().QueryRowContext(ctx, `SELECT count(*) FROM canonical_routes WHERE task_id=$1`, t.taskID).Scan(&allRoutes); cerr != nil || allRoutes > routesTotal {
-				out["surface_truncated"] = true
-				out["routes_total_all"] = allRoutes
-				out["surface_note"] = "canonical route read is bounded or the count lookup failed; this worklist does not cover every route"
-			} else {
-				out["surface_truncated"] = false
+			out["surface_truncated"] = surfaceTruncated
+			if surfaceTruncated {
+				out["surface_note"] = "canonical route read was incomplete; this worklist does not cover every route"
 			}
 			return jsonResult(out)
 		},
@@ -291,7 +287,7 @@ func (t *ToolSet) coverageWorklist() actool.CoreTool {
 // coverage_worklist tool, coverage_matrix's compact pending-cell summary, and
 // the saturation gate. A non-empty list means real route/input work remains,
 // regardless of what the class-level coverage matrix says.
-func (t *ToolSet) coverageWorklistItems(ctx context.Context, limit int) (items []CoverageWorkItem, routesTotal, inputsTotal int, err error) {
+func (t *ToolSet) coverageWorklistItems(ctx context.Context, limit int) (items []CoverageWorkItem, routesTotal, inputsTotal int, surfaceTruncated bool, err error) {
 	if limit <= 0 {
 		limit = 12
 	}
@@ -299,15 +295,19 @@ func (t *ToolSet) coverageWorklistItems(ctx context.Context, limit int) (items [
 		limit = 50
 	}
 	if t == nil || t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
-		return nil, 0, 0, fmt.Errorf("coverage_worklist needs a task-bound exploration store and task id")
+		return nil, 0, 0, false, fmt.Errorf("coverage_worklist needs a task-bound exploration store and task id")
 	}
-	routes, inputs, _, err := t.ts.DB().ListTaskCanonicalSurface(ctx, t.taskID, 400)
+	routes, inputs, examined, err := t.ts.DB().ListTaskCanonicalSurfaceAll(ctx, t.taskID)
 	if err != nil {
-		return nil, 0, 0, fmt.Errorf("coverage_worklist surface read failed: %w", err)
+		return nil, 0, 0, true, fmt.Errorf("coverage_worklist surface read failed: %w", err)
+	}
+	var rawTotal int
+	if cerr := t.ts.DB().QueryRowContext(ctx, `SELECT count(*) FROM canonical_routes WHERE task_id=$1`, t.taskID).Scan(&rawTotal); cerr != nil || rawTotal > examined {
+		surfaceTruncated = true
 	}
 	intents := t.allIntentNodes()
 	dispatched, byHost := dispatchedClassesForWorklistDB(ctx, t.ts.DB(), intents)
-	return BuildCoverageWorklist(routes, inputs, dispatched, byHost, limit), len(routes), len(inputs), nil
+	return BuildCoverageWorklist(routes, inputs, dispatched, byHost, limit), len(routes), len(inputs), surfaceTruncated, nil
 }
 
 // recClassToCoverageClass maps the route-signal recommendation vocabulary onto

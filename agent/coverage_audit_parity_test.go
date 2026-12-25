@@ -38,17 +38,24 @@ func TestCoverageAuditMatchesCoverageMatrix(t *testing.T) {
 
 func TestCoverageMatrixFlagsTruncatedCanonicalSurface(t *testing.T) {
 	ts, d, taskID := discoveryToolSet(t)
+	if res, err := ts.addTaskScope().Call(context.Background(), json.RawMessage(`{"kind":"root_domain","value":"api.test","reason":"large target surface"}`), nil); err != nil || res.IsError {
+		t.Fatalf("authorize large target host: %v %s", err, res.Flatten())
+	}
 	for i := 0; i < 401; i++ {
 		if _, err := d.Exec(`INSERT INTO canonical_routes(task_id, authority, method, path_template) VALUES($1,'api.test','GET',$2)`, taskID, fmt.Sprintf("/api/r%d", i)); err != nil {
 			t.Fatal(err)
 		}
 	}
 	m := ts.coverageMatrixForTask()
-	if m == nil || !m.CanonicalSurfaceTruncated || m.CanonicalRoutesTotal != 401 {
-		t.Fatalf("coverage matrix did not report truncated canonical surface: %+v", m)
+	if m == nil || m.CanonicalSurfaceTruncated || m.CanonicalRoutesTotal != 401 || m.CanonicalRoutesReturned != 401 {
+		t.Fatalf("large target surface was not fully paginated: %+v", m)
 	}
 	out, err := ts.graphOverview().Call(context.Background(), json.RawMessage(`{}`), nil)
-	if err != nil || out.IsError || !strings.Contains(out.Flatten(), `"canonical_surface_truncated":true`) {
-		t.Fatalf("graph_overview missing canonical truncation signal: err=%v out=%s", err, out.Flatten()[:min(800, len(out.Flatten()))])
+	if err != nil || out.IsError || !strings.Contains(out.Flatten(), `"canonical_routes_total":401`) {
+		t.Fatalf("graph_overview missing large-target surface counts: err=%v out=%s", err, out.Flatten()[:min(800, len(out.Flatten()))])
+	}
+	work, err := ts.coverageWorklist().Call(context.Background(), json.RawMessage(`{"limit":5}`), nil)
+	if err != nil || work.IsError || !strings.Contains(work.Flatten(), `"surface_truncated":false`) || !strings.Contains(work.Flatten(), `"routes_total":401`) {
+		t.Fatalf("coverage_worklist did not cover all 401 routes: err=%v out=%s", err, work.Flatten()[:min(800, len(work.Flatten()))])
 	}
 }

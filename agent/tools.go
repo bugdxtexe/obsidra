@@ -1083,7 +1083,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 			// worklist can still have untested cells after every class has a
 			// terminal entry; fail closed if the worklist cannot be read.
 			pendingWorklist := 1
-			if items, _, _, werr := t.coverageWorklistItems(context.Background(), 1); werr == nil {
+			if items, _, _, _, werr := t.coverageWorklistItems(context.Background(), 1); werr == nil {
 				pendingWorklist = len(items)
 			}
 			if pendingWorklist == 0 {

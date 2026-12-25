@@ -1122,6 +1122,109 @@ FROM hypotheses WHERE task_id = $1 ORDER BY confidence DESC, id DESC LIMIT $2`, 
 	return routes, inputs, hypotheses, nil
 }
 
+// ListTaskCanonicalSurfaceAll returns every authorized canonical route and its
+// inputs for a task, paging through canonical_routes by primary-key id instead
+// of stopping at a fixed limit. examined is the number of raw route rows read
+// (before the task-scope filter), so callers can distinguish a complete read
+// from a failed/partial one without treating out-of-scope routes as dropped
+// denominator work.
+func (d *DB) ListTaskCanonicalSurfaceAll(ctx context.Context, taskID int64) (routes []CanonicalRoute, inputs []CanonicalInput, examined int, err error) {
+	if d == nil || taskID <= 0 {
+		return nil, nil, 0, nil
+	}
+	const pageSize = 500
+	as := d.Assets()
+	hostAllowed := map[string]bool{}
+	var afterID int64
+	for {
+		rows, qerr := d.QueryContext(ctx, `
+SELECT id, task_id, asset_id, authority, method, path_template, content_type, auth_scheme, seen_count, first_seen_at, last_seen_at
+FROM canonical_routes WHERE task_id=$1 AND id > $2 ORDER BY id ASC LIMIT $3`, taskID, afterID, pageSize)
+		if qerr != nil {
+			return routes, inputs, examined, qerr
+		}
+		page := make([]CanonicalRoute, 0, pageSize)
+		for rows.Next() {
+			var r CanonicalRoute
+			if serr := rows.Scan(&r.ID, &r.TaskID, &r.AssetID, &r.Authority, &r.Method, &r.PathTemplate, &r.ContentType, &r.AuthScheme, &r.SeenCount, &r.FirstSeenAt, &r.LastSeenAt); serr != nil {
+				rows.Close()
+				return routes, inputs, examined, serr
+			}
+			page = append(page, r)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			rows.Close()
+			return routes, inputs, examined, rerr
+		}
+		rows.Close()
+		if len(page) == 0 {
+			break
+		}
+		examined += len(page)
+		afterID = page[len(page)-1].ID
+
+		var allowedIDs []int64
+		for _, r := range page {
+			if as != nil {
+				h := stripHostPort(r.Authority)
+				ok, seen := hostAllowed[h]
+				if !seen {
+					var aerr error
+					ok, aerr = as.TaskAllowsHostAuthorized(taskID, h)
+					if !scopeDecisionAllows(ok, aerr) {
+						if aerr != nil {
+							log.Printf("[canonical] task %d: excluded %s from surface: scope lookup failed: %v", taskID, h, aerr)
+						}
+						ok = false
+					}
+					hostAllowed[h] = ok
+				}
+				if !ok {
+					continue
+				}
+			}
+			routes = append(routes, r)
+			allowedIDs = append(allowedIDs, r.ID)
+		}
+		if len(allowedIDs) == 0 {
+			if len(page) < pageSize {
+				break
+			}
+			continue
+		}
+		idParts := make([]string, len(allowedIDs))
+		for i, id := range allowedIDs {
+			idParts[i] = strconv.FormatInt(id, 10)
+		}
+		idArray := "{" + strings.Join(idParts, ",") + "}"
+		iRows, ierr := d.QueryContext(ctx, `
+SELECT id, task_id, route_id, location, param_name, inferred_type, is_object_id, is_state_token, tested_classes, first_seen_at, last_seen_at
+FROM canonical_inputs
+WHERE task_id = $1 AND route_id = ANY($2::bigint[])
+ORDER BY (COALESCE(array_length(tested_classes, 1), 0) = 0) DESC, is_object_id DESC, id DESC`, taskID, idArray)
+		if ierr != nil {
+			return routes, inputs, examined, ierr
+		}
+		for iRows.Next() {
+			var in CanonicalInput
+			if serr := iRows.Scan(&in.ID, &in.TaskID, &in.RouteID, &in.Location, &in.ParamName, &in.InferredType, &in.IsObjectID, &in.IsStateToken, (*stringArray)(&in.TestedClasses), &in.FirstSeenAt, &in.LastSeenAt); serr != nil {
+				iRows.Close()
+				return routes, inputs, examined, serr
+			}
+			inputs = append(inputs, in)
+		}
+		if rerr := iRows.Err(); rerr != nil {
+			iRows.Close()
+			return routes, inputs, examined, rerr
+		}
+		iRows.Close()
+		if len(page) < pageSize {
+			break
+		}
+	}
+	return routes, inputs, examined, nil
+}
+
 // SyncReconObservationsToCanonical promotes a task's recon_observations (including
 // archive and JS endpoints whose HTTP verb was not statically proven) into
 // canonical_routes and canonical_inputs so they enter the structured denominator.

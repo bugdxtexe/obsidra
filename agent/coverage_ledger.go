@@ -270,7 +270,7 @@ func (t *ToolSet) coverageMatrixForTask() *db.CoverageMatrix {
 		return nil
 	}
 	m := db.BuildCoverageMatrix(l.Entries)
-	routes, inputs, _, err := t.ts.DB().ListTaskCanonicalSurface(context.Background(), t.taskID, 400)
+	routes, inputs, examined, err := t.ts.DB().ListTaskCanonicalSurfaceAll(context.Background(), t.taskID)
 	if err == nil {
 		m.ApplyEligibleCells(eligibleCoverageCells(routes, inputs))
 	}
@@ -279,7 +279,7 @@ func (t *ToolSet) coverageMatrixForTask() *db.CoverageMatrix {
 	if err != nil {
 		countErr = err
 	}
-	m.ApplyCanonicalSurfaceCompleteness(totalRoutes, len(routes), countErr)
+	m.ApplyCanonicalSurfaceCompleteness(totalRoutes, examined, countErr)
 	discoveryComplete := false
 	for _, e := range l.Entries {
 		if isRouteDiscoveryRiskArea(e.RiskArea) && (e.Outcome == db.OutcomeNoIssueFound || e.Outcome == db.OutcomeRuledOut) && strings.TrimSpace(e.Evidence) != "" {
@@ -332,7 +332,7 @@ func (t *ToolSet) coverageMatrixTool() actool.CoreTool {
 				"canonical_surface_truncated": m.CanonicalSurfaceTruncated,
 				"note":                        "Compact summary. pending_cells are ranked untested canonical cells; pass include_details=true or use coverage_audit for full class rows and recorded surface cells.",
 			}
-			if items, _, _, err := t.coverageWorklistItems(ctx, 5); err == nil {
+			if items, _, _, _, err := t.coverageWorklistItems(ctx, 5); err == nil {
 				out["pending_cells"] = items
 			}
 			if a.IncludeDetails {
