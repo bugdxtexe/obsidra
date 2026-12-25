@@ -109,3 +109,46 @@ func TestSetGoalsSchemaRefreshIncludesGoalModeAndNoDefaultCap(t *testing.T) {
 		t.Fatalf("refreshed budget_max_intents description is stale: %q", desc)
 	}
 }
+
+// An upgraded database must receive report_finding's structured-claim schema;
+// otherwise the handler refuses missing fields while the model's visible tool
+// schema never advertises them, producing a report loop.
+func TestReportFindingSchemaRefreshIncludesStructuredClaims(t *testing.T) {
+	s, _, _ := trafficEvidenceServer(t)
+	pg := s.m.pg
+	row, err := pg.GetTool("report_finding")
+	if err != nil || row == nil {
+		t.Fatalf("tool row: %v", err)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(row.Schema, &schema); err != nil {
+		t.Fatal(err)
+	}
+	props, _ := schema["properties"].(map[string]any)
+	for _, key := range []string{"conditions", "controls", "observed", "inference", "unknowns"} {
+		delete(props, key)
+	}
+	raw, _ := json.Marshal(schema)
+	agents, _ := json.Marshal(row.Agents)
+	if err := pg.UpdateTool(row.Key, row.Description, raw, agents, row.Enabled); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.Exec(`DELETE FROM settings WHERE key='tool_schema_version'`); err != nil {
+		t.Fatal(err)
+	}
+	s.refreshBuiltinToolSchemas()
+	row, err = pg.GetTool("report_finding")
+	if err != nil || row == nil {
+		t.Fatalf("reload tool: %v", err)
+	}
+	var refreshed map[string]any
+	if err := json.Unmarshal(row.Schema, &refreshed); err != nil {
+		t.Fatal(err)
+	}
+	refreshedProps, _ := refreshed["properties"].(map[string]any)
+	for _, key := range []string{"conditions", "controls", "observed", "inference", "unknowns"} {
+		if _, ok := refreshedProps[key]; !ok {
+			t.Fatalf("refreshed report_finding schema missing %s: %s", key, row.Schema)
+		}
+	}
+}

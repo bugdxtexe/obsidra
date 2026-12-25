@@ -704,7 +704,7 @@ func (s *Server) seedOrchestrationTools() {
 // silently skipped the refresh, which is what made the schema-drift test fail for weeks
 // while looking "pre-existing". Bump toolSchemaRefreshVersion on every code-default
 // schema/description change.
-const toolSchemaRefreshVersion = 20 // 20: set_finding_triage status enum gains primitive + check_submission_readiness gains optional readiness inputs; 19: planner gains reopen_escalation_candidate + dismiss_triage_feedback; 18: set_finding_triage gains suggested_next_test + structured CVSS v3.1 fields
+const toolSchemaRefreshVersion = 21 // 21: report_finding gains the required structured claim fields (conditions/controls/observed/inference/unknowns) on existing DBs; 20: set_finding_triage status enum gains primitive + check_submission_readiness gains optional readiness inputs; 19: planner gains reopen_escalation_candidate + dismiss_triage_feedback; 18: set_finding_triage gains suggested_next_test + structured CVSS v3.1 fields
 
 // bump this when the schema/descriptions below change.
 func (s *Server) refreshBuiltinToolSchemas() {
@@ -737,7 +737,7 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	//     closed-hypothesis guard, and upsert_hypothesis gained vuln_class/route_id/
 	//     input_id/terminal_cause. Old seeded schemas would hide the parameters from the
 	//     model, leaving the guard with no inputs.
-	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true, "add_intent": true, "upsert_hypothesis": true, "obsidra_test_account": true, "set_goals": true,
+	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true, "add_intent": true, "upsert_hypothesis": true, "obsidra_test_account": true, "set_goals": true, "report_finding": true,
 		// v17: add_intent gained model_ref/kind and upsert_hypothesis gained
 		// terminal_cause needs_source (6315b46), and the threat-model /
 		// assumption ledger descriptions were made target-agnostic (94fea01).
