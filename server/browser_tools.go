@@ -14,6 +14,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"os"
 	"os/exec"
@@ -1457,16 +1458,24 @@ func (s *Server) browserSessionFetchResolved(ctx context.Context, gate browser.N
 // decides), then applies an approved form fill if one was authorized.
 func (s *Server) browserSessionPerformNavigation(ctx context.Context, row browserLeaseRow, stack *browserSessionStack, gate browser.NavigationGate, target *url.URL, client *http.Client, fill map[string]string) (actool.Result, error) {
 	const action = "navigate"
-	fetch, refusal, err := s.browserSessionFetchResolved(ctx, gate, target, client, false)
+	session, err := stack.openSession(ctx, row.id, browserSessionLeaseOwner)
+	if err != nil {
+		return browserSessionOpenError(err), nil
+	}
+	// Mirror the engine's authenticated cookie jar in the preflight client.
+	// A cookie-dependent redirect that only the browser sees must be gated
+	// BEFORE the engine starts navigating; the post-navigation check remains
+	// as the final backstop for JS/meta redirects.
+	preflightClient := client
+	if state, stateErr := session.StorageState(ctx); stateErr == nil && len(state) > 0 {
+		preflightClient = browserPreflightClientWithCookies(client, state)
+	}
+	fetch, refusal, err := s.browserSessionFetchResolved(ctx, gate, target, preflightClient, false)
 	if refusal != nil {
 		return *refusal, nil
 	}
 	if err != nil {
 		return browserSessionError(action, err.Error()), nil
-	}
-	session, err := stack.openSession(ctx, row.id, browserSessionLeaseOwner)
-	if err != nil {
-		return browserSessionOpenError(err), nil
 	}
 	// Load the originally authorized URL in the engine, not the unauthenticated
 	// preflight's final URL. The preflight HTTP client has no browser cookies,
@@ -1533,6 +1542,40 @@ func (s *Server) browserSessionPerformNavigation(ctx context.Context, row browse
 		body["resumed_from"] = 0
 	}
 	return browserSessionJSON(body, false)
+}
+
+// browserPreflightClientWithCookies clones a no-redirect preflight client and
+// loads cookies exported from the engine's storage state into its jar.
+func browserPreflightClientWithCookies(base *http.Client, state []byte) *http.Client {
+	if base == nil || len(state) == 0 {
+		return base
+	}
+	cookies, err := browser.StorageStateHTTPCookies(state)
+	if err != nil || len(cookies) == 0 {
+		return base
+	}
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return base
+	}
+	for _, c := range cookies {
+		host := strings.TrimPrefix(strings.TrimSpace(c.Domain), ".")
+		if host == "" {
+			continue
+		}
+		scheme := "http"
+		if c.Secure {
+			scheme = "https"
+		}
+		u := &url.URL{Scheme: scheme, Host: host, Path: c.Path}
+		if u.Path == "" {
+			u.Path = "/"
+		}
+		jar.SetCookies(u, []*http.Cookie{c})
+	}
+	clone := *base
+	clone.Jar = jar
+	return &clone
 }
 
 // browserSessionPerformDownload fetches the authorized download through the

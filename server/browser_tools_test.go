@@ -459,7 +459,28 @@ func (s *e2eEngineSession) Screenshot(ctx context.Context, opts browser.Screensh
 func (s *e2eEngineSession) StorageState(ctx context.Context) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return append([]byte(nil), s.storage...), nil
+	var parsed map[string]any
+	if err := json.Unmarshal(s.storage, &parsed); err != nil {
+		return append([]byte(nil), s.storage...), nil
+	}
+	cookies, _ := parsed["cookies"].([]any)
+	// A real browser's storage state exports the live cookie jar, not only
+	// cookies present at session creation.
+	if s.jar != nil {
+		for _, host := range []string{"fixture.localhost", "offscope.localhost", "cdn.localhost"} {
+			for _, c := range s.jar.Cookies(&neturl.URL{Scheme: "http", Host: host, Path: "/"}) {
+				cookies = append(cookies, map[string]any{
+					"name": c.Name, "value": c.Value, "domain": host, "path": "/",
+				})
+			}
+		}
+	}
+	parsed["cookies"] = cookies
+	out, err := json.Marshal(parsed)
+	if err != nil {
+		return append([]byte(nil), s.storage...), nil
+	}
+	return out, nil
 }
 
 func (s *e2eEngineSession) SetStorageState(ctx context.Context, state []byte) error {
@@ -1684,11 +1705,15 @@ func TestBrowserEngineFinalRedirectIsGateChecked(t *testing.T) {
 	if err := session.setCookie(target, "e2e_auth", "1"); err != nil {
 		t.Fatalf("set engine cookie: %v", err)
 	}
+	before := atomic.LoadInt64(&fixture.offscopeHits)
 	out, text, isErr := fixture.call(t, fmt.Sprintf(`{"action":"navigate","lease_id":%d,"url":%q}`, open.LeaseID, target))
 	if !isErr {
 		t.Fatalf("engine redirect to an out-of-scope host must be refused: %s", text)
 	}
 	if out.Status != "refused" || out.Outcome != browser.OutcomeRedirectOutOfScope || out.Host != "offscope.localhost" {
 		t.Fatalf("engine redirect refusal = %s", text)
+	}
+	if got := atomic.LoadInt64(&fixture.offscopeHits); got != before {
+		t.Fatalf("authenticated engine redirect reached the off-scope target before the gate: hits %d -> %d", before, got)
 	}
 }

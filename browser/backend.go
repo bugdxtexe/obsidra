@@ -14,8 +14,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"obsidra/db"
 	"obsidra/mcphttp"
@@ -221,6 +223,38 @@ func parseStorageState(state []byte) (*storageState, error) {
 		}
 	}
 	return &parsed, nil
+}
+
+// StorageStateHTTPCookies projects a Playwright storage-state payload into
+// net/http cookies so the server's preflight client can mirror the browser's
+// authenticated cookie jar. Unsupported/missing fields are ignored; malformed
+// state returns the same typed invalid error as parseStorageState.
+func StorageStateHTTPCookies(state []byte) ([]*http.Cookie, error) {
+	parsed, err := parseStorageState(state)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*http.Cookie, 0, len(parsed.Cookies))
+	for _, raw := range parsed.Cookies {
+		name, _ := raw["name"].(string)
+		value, _ := raw["value"].(string)
+		if strings.TrimSpace(name) == "" {
+			continue
+		}
+		c := &http.Cookie{Name: name, Value: value}
+		c.Domain, _ = raw["domain"].(string)
+		c.Path, _ = raw["path"].(string)
+		if c.Path == "" {
+			c.Path = "/"
+		}
+		c.Secure, _ = raw["secure"].(bool)
+		c.HttpOnly, _ = raw["httpOnly"].(bool)
+		if exp, ok := raw["expires"].(float64); ok && exp > 0 {
+			c.Expires = time.Unix(int64(exp), 0)
+		}
+		out = append(out, c)
+	}
+	return out, nil
 }
 
 // storageStateFromParts assembles the interchange shape from exported
