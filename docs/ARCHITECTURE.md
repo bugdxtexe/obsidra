@@ -37,7 +37,7 @@ flowchart TB
   end
 
   subgraph Data["Persistent Storage"]
-    PG[("PostgreSQL (Schema v77)\nAsset Graph · Exploration Graph · Canonical Surface\nAuth Matrix · Scope Exclusions · Findings & Escalations")]
+    PG[("PostgreSQL (Schema v78)\nAsset Graph · Exploration Graph · Canonical Surface\nAuth Matrix · Scope Exclusions · Findings & Escalations")]
     TSQ[("Traffic SQLite + Content-Addressed Blobs\nFull Raw HTTP Exchanges & FTS5")]
   end
 

@@ -381,7 +381,7 @@ flowchart TB
     TR["triager & retester: proof gate + re-openable escalations"]
     MA["mainagent: human-in-the-loop chat"]
   end
-  subgraph DB["PostgreSQL (Schema v77)"]
+  subgraph DB["PostgreSQL (Schema v78)"]
     AGRAPH["asset graph: companies · assets · task_scope · task_scope_exclusion"]
     CGRAPH["canonical & auth: canonical_routes · canonical_inputs · test_principals · observed_objects · auth_matrix_cells"]
     EGRAPH["exploration graph: goals · intents · facts · capabilities · findings · finding_escalations"]

@@ -97,12 +97,12 @@ passthrough added (or the UI settings) to take effect under Docker.
 ## Verified end-to-end
 
 Snapshot from a working local install; counts below are current-tree expectations at
-schema v77. Re-measure on your own instance — data-dependent counts vary:
+schema v78. Re-measure on your own instance — data-dependent counts vary:
 
 | Check | Command | Expected |
 |---|---|---|
 | Console up | `curl -s localhost:8787/api/health` | `{"ok":true,...}` |
-| Schema migrated | `docker exec obsidra-postgres-1 psql -U obsidra -d obsidra -tAc "select count(*) from information_schema.tables where table_schema='public'"` | 142 tables on a fresh DB at schema v77: 139 `CREATE TABLE` statements in `db/schema.sql`, plus `schema_migrations` (`db/migrate.go`), `llm_usage` (`db/llm_usage.go`) and `llm_records` (`db/commands.go`) |
+| Schema migrated | `docker exec obsidra-postgres-1 psql -U obsidra -d obsidra -tAc "select count(*) from information_schema.tables where table_schema='public'"` | 142 tables on a fresh DB at schema v78: 139 `CREATE TABLE` statements in `db/schema.sql`, plus `schema_migrations` (`db/migrate.go`), `llm_usage` (`db/llm_usage.go`) and `llm_records` (`db/commands.go`) |
 | Skills visible | `... -tAc "select count(distinct skill_name) from agent_skill_visibility"` | 166 on a fresh DB: `seedDefaultSkillVisibility` (`server/skill_enablement.go`) enables every on-disk library skill for `worker`, `auto` and `pentest` once; there are 166 `SKILL.md` files under `skills/` |
 | Agents seeded | `... -tAc "select count(*) from agents"` | 6 |
 | Model calls landing | `... -tAc "select count(*) from llm_usage where ts > now() - interval '5 minutes'"` | non-zero while a task runs |
