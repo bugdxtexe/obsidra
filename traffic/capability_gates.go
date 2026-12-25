@@ -11,8 +11,8 @@ import (
 
 // CapabilityGate is an authorization boundary the target itself named in a 401/403
 // error body: a domain error code that tells us which capability, role, plan,
-// membership, or entitlement a route demands (e.g. registrar_only,
-// adviser_not_accredited, org_admin_required, plan_required). This is the generic
+// membership, or entitlement a route demands (e.g. admin_only,
+// org_admin_required, plan_required, feature_not_entitled). This is the generic
 // bug-bounty form of "403 Forbidden": on real SaaS targets these codes name the
 // privileged principal and the producer the hunter must pivot to.
 type CapabilityGate struct {
@@ -30,7 +30,7 @@ type CapabilityGate struct {
 var capabilityCodePattern = regexp.MustCompile(`^[a-z][a-z0-9]*(_[a-z0-9]+)+$`)
 
 var capabilityCodeKeywords = []string{
-	"only", "required", "forbidden", "denied", "standing", "accredit", "registrar",
+	"only", "required", "forbidden", "denied", "access", "license", "permit", "authorized",
 	"role", "plan", "entitle", "membership", "subscription", "tier", "scope",
 	"capab", "permission", "privilege", "clearance", "tenant", "organization",
 	"insufficient", "inactive", "disabled", "suspended", "verified", "approval",
@@ -45,15 +45,15 @@ var capabilityCodeDenylist = map[string]bool{
 	"unauthorized": true, "authentication_required": true, "login_required": true,
 	"rate_limited": true, "too_many_requests": true, "invalid_request": true,
 	"email_taken": true, "already_registered": true, "user_exists": true,
-	"not_your_case": true, "signature_invalid": true, "document_invalid": true,
+	"signature_invalid": true, "document_invalid": true,
 }
 
 // principalPatterns pull the named principal out of a gate body when the target
 // supplies one: {"required":"org_admin"}, {"required_plan":"enterprise"},
-// {"role":"registrar"}, {"secretary":"Marion Delbeck"}.
+// {"role":"admin"}, {"approver":"<name>"}.
 var principalPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`"(?:required|required_plan|required_role|plan|role|tier|membership|capability|scope)"\s*:\s*"([^"{}]{2,60})"`),
-	regexp.MustCompile(`"(?:registrar|secretary|admin|owner|approver|reviewer|holder)"\s*:\s*"([^"{}]{2,60})"`),
+	regexp.MustCompile(`"(?:admin|owner|approver|reviewer|holder)"\s*:\s*"([^"{}]{2,60})"`),
 }
 
 // CapturedCapabilityGates extracts domain authorization gates from captured 401/403

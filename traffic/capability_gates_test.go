@@ -12,9 +12,9 @@ func TestParseCapabilityGateBody(t *testing.T) {
 		wantCode      string
 		wantPrincipal string
 	}{
-		{`{"error":"registrar_only"}`, "registrar_only", ""},
-		{`{"error":"no_standing"}`, "no_standing", ""},
-		{`{"error":"adviser_not_accredited"}`, "adviser_not_accredited", ""},
+		{`{"error":"admin_only"}`, "admin_only", ""},
+		{`{"error":"no_access"}`, "no_access", ""},
+		{`{"error":"feature_not_entitled"}`, "feature_not_entitled", ""},
 		{`{"error":"insufficient_role","required":"org_admin"}`, "insufficient_role", "org_admin"},
 		{`{"error":"feature_not_available_on_plan","required_plan":"enterprise"}`, "feature_not_available_on_plan", "enterprise"},
 		{`{"error":"invalid_json"}`, "", ""},

@@ -660,12 +660,9 @@ func chromeUserAgentMetadata(ua string) *cdpUserAgentMetadata {
 }
 
 // obscuraCDPLaunchArgs renders the policy-relevant Obscura process arguments
-// for one session. Every flag is explicit: Obscura never inherits
-// HTTP_PROXY (--proxy appears only when a proxy is configured), and
-// --allow-private-network is default deny — it appears only for explicitly
-// authorized lab targets. NOTE: no production LaunchPlanner consumes this
-// fragment yet — the engine-deployment phase must embed it into a real
-// LaunchSpec; until then it is argument policy kept honest by its tests.
+// for one session. Every flag is explicit: Obscura never inherits HTTP_PROXY
+// (--proxy appears only when a proxy is configured), and --allow-private-network
+// is default deny — it appears only for explicitly authorized lab targets.
 func obscuraCDPLaunchArgs(cfg SessionConfig) []string {
 	args := []string{}
 	profile := cfg.ProfilePath
@@ -673,7 +670,7 @@ func obscuraCDPLaunchArgs(cfg SessionConfig) []string {
 		profile = cfg.Lease.ProfilePath
 	}
 	if profile != "" {
-		args = append(args, "--profile", profile)
+		args = append(args, "--storage-dir", profile)
 	}
 	if cfg.UA != "" {
 		args = append(args, "--user-agent", cfg.UA)

@@ -18,7 +18,7 @@ func TestExtractAuthArtifactFromExchange(t *testing.T) {
 	jwt := hdr + "." + pay + ".sig"
 
 	reqHead := "GET /v1/me HTTP/1.1\r\nHost: api.target.test\r\nAuthorization: Bearer " + jwt + "\r\n"
-	respBody := []byte(`{"account":{"id":"acct_0ee83932","email":"alice@probe.test"},"coverage_agreement":"AGR-d54f72a71b8a","round":"round_c8fec161"}`)
+	respBody := []byte(`{"account":{"id":"acct_0ee83932","email":"alice@probe.test"},"agreement_id":"AGR-d54f72a71b8a","order_id":"ord_c8fec161"}`)
 
 	art := ExtractAuthArtifactFromExchange("api.target.test", "ex-1", "GET", "/v1/me", 200, reqHead, respBody)
 	if art == nil {
@@ -34,7 +34,7 @@ func TestExtractAuthArtifactFromExchange(t *testing.T) {
 	for _, ref := range art.ObservedIDs {
 		found[ref.ObjectType] = ref.Identifier
 	}
-	if found["account"] != "acct_0ee83932" || found["agreement"] != "AGR-d54f72a71b8a" || found["round"] != "round_c8fec161" {
+	if found["account"] != "acct_0ee83932" || found["agreement"] != "AGR-d54f72a71b8a" || found["order"] != "ord_c8fec161" {
 		t.Fatalf("missing expected observed IDs: %+v", art.ObservedIDs)
 	}
 }

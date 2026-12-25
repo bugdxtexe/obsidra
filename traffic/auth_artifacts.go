@@ -13,7 +13,7 @@ import (
 )
 
 // ObservedIDRef is one domain object identifier observed in a 200/201 JSON response
-// (e.g. account_id, order_id, coverage_agreement, round, external_reference).
+// (e.g. account_id, order_id, agreement_id, reference).
 type ObservedIDRef struct {
 	ObjectType string `json:"object_type"`
 	Identifier string `json:"identifier"`
@@ -43,29 +43,49 @@ var (
 
 // observedIDKeys are JSON key names that carry reusable domain object identifiers.
 var observedIDKeys = map[string]string{
-	"id":                 "object",
-	"uid":                "object",
-	"uuid":               "object",
-	"user_id":            "user",
-	"account_id":         "account",
-	"org_id":             "org",
-	"organization_id":    "org",
-	"tenant_id":          "tenant",
-	"team_id":            "team",
-	"project_id":         "project",
-	"order_id":           "order",
-	"invoice_id":         "invoice",
-	"case_id":            "case",
-	"document_id":        "document",
-	"file_id":            "file",
-	"agreement":          "agreement",
-	"coverage_agreement": "agreement",
-	"settlement":         "settlement",
-	"round":              "round",
-	"dispatch_id":        "dispatch",
-	"external_reference": "reference",
-	"dispatch_reference": "dispatch_reference",
-	"reference":          "reference",
+	"id":              "object",
+	"uid":             "object",
+	"uuid":            "object",
+	"user_id":         "user",
+	"account_id":      "account",
+	"org_id":          "org",
+	"organization_id": "org",
+	"tenant_id":       "tenant",
+	"team_id":         "team",
+	"project_id":      "project",
+	"order_id":        "order",
+	"invoice_id":      "invoice",
+	"case_id":         "case",
+	"document_id":     "document",
+	"file_id":         "file",
+	"agreement":       "agreement",
+	"reference":       "reference",
+}
+
+// observedIDType resolves a JSON key to an object type without hardcoding
+// target-specific vocabulary. Known generic keys win; otherwise common
+// identifier suffixes (_id, _ref/_reference, _agreement, _number, _key) classify
+// the value generically.
+func observedIDType(lowK string) (string, bool) {
+	if objType, ok := observedIDKeys[lowK]; ok {
+		return objType, true
+	}
+	for _, suffix := range []string{"_agreement", "_reference", "_ref", "_number", "_key", "_id"} {
+		if strings.HasSuffix(lowK, suffix) && len(lowK) > len(suffix) {
+			base := strings.TrimSuffix(lowK, suffix)
+			if base == "" {
+				return "object", true
+			}
+			if suffix == "_agreement" {
+				return "agreement", true
+			}
+			if suffix == "_reference" || suffix == "_ref" {
+				return "reference", true
+			}
+			return base, true
+		}
+	}
+	return "", false
 }
 
 func shortHash(v string) string {
@@ -197,10 +217,8 @@ func inferRoleFromURLOrCred(urlTpl, scheme string) string {
 	switch {
 	case strings.Contains(low, "admin"):
 		return "admin"
-	case strings.Contains(low, "dispatch"):
-		return "dispatcher"
-	case strings.Contains(low, "handset") || strings.Contains(low, "device"):
-		return "handset"
+	case strings.Contains(low, "device"):
+		return "device"
 	case scheme != "":
 		return "member"
 	default:
@@ -227,7 +245,7 @@ func walkObservedJSON(v any, parentKey string, depth int, out *[]ObservedIDRef, 
 				if *role == "" && (lowK == "role" || lowK == "credential_type" || lowK == "account_type") && len(s) <= 40 {
 					*role = strings.ToLower(s)
 				}
-				if objType, ok := observedIDKeys[lowK]; ok {
+				if objType, ok := observedIDType(lowK); ok {
 					// Avoid noisy generic boolean/short values or URLs.
 					if len(s) < 3 || strings.HasPrefix(s, "http://") || strings.HasPrefix(s, "https://") || strings.ContainsAny(s, " \t\n") {
 						continue
@@ -242,7 +260,7 @@ func walkObservedJSON(v any, parentKey string, depth int, out *[]ObservedIDRef, 
 					}
 				}
 			} else if f, ok := val.(float64); ok && f >= 1 && f == float64(int64(f)) {
-				if objType, ok := observedIDKeys[lowK]; ok && lowK != "id" || (lowK == "id" && parentKey != "") {
+				if objType, ok := observedIDType(lowK); ok && (objType != "object" || parentKey != "") {
 					if objType == "object" && parentKey != "" {
 						objType = strings.ToLower(parentKey)
 					}

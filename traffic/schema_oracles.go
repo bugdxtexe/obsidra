@@ -10,8 +10,8 @@ import (
 )
 
 // SchemaOracle is a server-side schema signal harvested from an error response:
-// 4xx bodies such as {"error":"field_required","field":"appointment_id"} or
-// {"error":"validation_failed","field":"binding_digest"} tell every sibling worker
+// 4xx bodies such as {"error":"field_required","field":"object_id"} or
+// {"error":"validation_failed","field":"digest_value"} tell every sibling worker
 // exactly which input a route demands — knowledge that otherwise dies inside one
 // worker's transcript.
 type SchemaOracle struct {

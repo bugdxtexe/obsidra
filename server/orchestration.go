@@ -404,6 +404,16 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(fmt.Sprintf("invalid company association: at most %d valid companies", db.MaxTaskCompanyCount)), nil
 			}
+			// A spawned subtask inherits its parent's program/company association
+			// when the caller did not pass one; otherwise app-family memory would
+			// key the subtask by its per-task fallback and never share state.
+			if len(companyIDs) == 0 && a.ParentRef != "" {
+				if pt, ok := s.m.Task(a.ParentRef); ok && len(pt.CompanyIDs) > 0 {
+					if inherited, ierr := db.NormalizeTaskCompanyIDs(pt.CompanyIDs); ierr == nil {
+						companyIDs = inherited
+					}
+				}
+			}
 			// LLM profile resolution: explicit id > inherit parent's pin > active(nil).
 			var pin *int64
 			if id := parseProfileID(a.LLMProfileID); id > 0 {
@@ -421,6 +431,7 @@ func (s *Server) toolSpawnTask() actool.CoreTool {
 				llmIDs = []int64{*pin}
 			}
 			t, err := s.m.CreateTaskWithOptions(a.Description, a.Goal, db.TaskCreateOptions{
+				Name:                 a.Description,
 				SourceTaskIDs:        sourceIDs,
 				CompanyIDs:           companyIDs,
 				LLMProfileIDs:        llmIDs,

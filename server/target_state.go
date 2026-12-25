@@ -442,16 +442,16 @@ func (e *Engine) recordTargetEpoch(t *Task, host, state, detail string) {
 }
 
 // classifyTargetProbe maps one HTTP probe onto a target-state class. It is the pure
-// core of the epoch monitor: a 410 means the instance is gone, a 503 carrying the
-// instance's own "still starting" page means it is restarting (state wiped), and any
-// 2xx/3xx answers means it is serving normally.
+// core of the epoch monitor: a 410 means the instance is gone, a 503 whose body
+// says it is starting/initializing/restarting means it is coming back with state
+// wiped, and any 2xx/3xx answer means it is serving normally.
 func classifyTargetProbe(status int, body string) (state, detail string) {
 	lower := strings.ToLower(body)
 	switch {
 	case status == http.StatusGone:
 		return targetStopped, fmt.Sprintf("HTTP %d (instance stopped)", status)
-	case status == http.StatusServiceUnavailable && strings.Contains(lower, "still starting"):
-		return targetStarting, fmt.Sprintf("HTTP %d with the instance restart page", status)
+	case status == http.StatusServiceUnavailable && targetStartingBody(lower):
+		return targetStarting, fmt.Sprintf("HTTP %d with a target startup/restart page", status)
 	case status == http.StatusServiceUnavailable:
 		return targetUnknown, fmt.Sprintf("HTTP %d", status)
 	case status >= 200 && status < 400:
@@ -459,4 +459,18 @@ func classifyTargetProbe(status int, body string) (state, detail string) {
 	default:
 		return targetUnknown, fmt.Sprintf("HTTP %d", status)
 	}
+}
+
+// targetStartingBody recognizes generic startup/restart language in a 503 body
+// without depending on one platform's exact wording.
+func targetStartingBody(lower string) bool {
+	for _, phrase := range []string{
+		"still starting", "starting up", "is starting", "starting...", "starting",
+		"initializing", "initialising", "restarting", "booting", "provisioning", "waking up",
+	} {
+		if strings.Contains(lower, phrase) {
+			return true
+		}
+	}
+	return false
 }

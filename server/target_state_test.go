@@ -9,9 +9,8 @@ import (
 	"obsidra/db"
 )
 
-// A 503 carrying the instance's own restart page is the observed signature of a state
-// wipe (Tarnblisset 1980 emitted it 242 times); a plain 503 must not be mistaken for it,
-// and a 410 means the instance is gone.
+// A 503 carrying a startup/restart page is the observed signature of a state wipe;
+// a plain 503 must not be mistaken for it, and a 410 means the instance is gone.
 func TestClassifyTargetProbe(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -19,9 +18,10 @@ func TestClassifyTargetProbe(t *testing.T) {
 		body   string
 		want   string
 	}{
-		{"healthy", 200, "<title>Tarnblisset</title>", targetHealthy},
+		{"healthy", 200, "<title>Example</title>", targetHealthy},
 		{"redirect", 302, "", targetHealthy},
 		{"restart page", 503, `<title>Your instance is still starting</title>`, targetStarting},
+		{"generic initializing", 503, `service initializing`, targetStarting},
 		{"plain 503", 503, "upstream unavailable", targetUnknown},
 		{"stopped", 410, "", targetStopped},
 		{"not found", 404, "", targetUnknown},
