@@ -759,6 +759,32 @@ class SoftIdleClockTest(unittest.TestCase):
         self.assertFalse(ev._soft_idle_expired(1000, 200, 0, 100))
 
 
+class PlatformRulesAndHygieneTest(unittest.TestCase):
+    """Facts from the CTF rules page that the harness must respect: platform
+    limits / 429 bodies, the 20-minute idle stop, in-order flags; and the
+    cross-lab flag hygiene (r8 resubmitted two Thornquist flags from r1)."""
+
+    def test_payload_carries_platform_limits(self):
+        p = ev.build_task_payload(args(), [MAIN], "v", lab_hosts=LAB_HOSTS, blurb=BLURB, card=None)
+        desc = p["description"]
+        for want in ("at most 20 requests at once", "2 MB", "600 MB",
+                     "20 minutes without any request", "Too Many Requests",
+                     "max connections reached", "earned in order"):
+            self.assertIn(want, desc, f"description missing platform rule: {want}")
+
+    def test_prior_run_flag_hashes_only_other_labs(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "a.jsonl"), "w") as f:
+                f.write(json.dumps({"event": "flag_solved", "flag_sha": "aaa", "lab_id": 18}) + "\n")
+                f.write(json.dumps({"event": "flag_solved", "flag_sha": "bbb", "lab_id": 17}) + "\n")
+                f.write("not json\n")
+            self.assertEqual(ev.prior_run_flag_hashes(d, 18), {"bbb"})
+            self.assertEqual(ev.prior_run_flag_hashes(d, 17), {"aaa"})
+
+    def test_keepalive_ping_tolerates_dead_target(self):
+        self.assertFalse(ev.keepalive_ping("http://127.0.0.1:1/", timeout=1))
+
+
 class ActivityFlagCandidateTest(unittest.TestCase):
     """A flag a worker proved but never promoted into a finding must still be
     submitted: it can live only in the activity feed (thinking/tool output)."""
