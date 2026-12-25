@@ -97,6 +97,7 @@ type Node struct {
 	DeleteReason  string          `json:"delete_reason,omitempty"` // only non-empty for a soft-deleted intent (state='deleted')
 	Anchors       []int64         `json:"anchors,omitempty"`
 	CreatedAt     time.Time       `json:"created_at"`
+	ClaimedAt     *time.Time      `json:"claimed_at,omitempty"` // when a running intent was claimed (run start); nil while open
 	SourceTaskID  int64           `json:"source_task_id,omitempty"`
 	Inherited     bool            `json:"inherited,omitempty"`
 }
@@ -1165,13 +1166,18 @@ func (u *TokenUsage) add(other TokenUsage) {
 	u.CacheWriteTokens += other.CacheWriteTokens
 }
 
-const nodeCols = `id, kind, payload, priority, state, COALESCE(origin,''), COALESCE(owner,''), COALESCE(blocked_reason,''), COALESCE(delete_reason,''), created_at`
+const nodeCols = `id, kind, payload, priority, state, COALESCE(origin,''), COALESCE(owner,''), COALESCE(blocked_reason,''), COALESCE(delete_reason,''), created_at, claimed_at`
 
 func scanNode(sc interface{ Scan(...any) error }) (*Node, error) {
 	var n Node
 	var payload []byte
-	if err := sc.Scan(&n.ID, &n.Kind, &payload, &n.Priority, &n.State, &n.Origin, &n.Owner, &n.BlockedReason, &n.DeleteReason, &n.CreatedAt); err != nil {
+	var claimed sql.NullTime
+	if err := sc.Scan(&n.ID, &n.Kind, &payload, &n.Priority, &n.State, &n.Origin, &n.Owner, &n.BlockedReason, &n.DeleteReason, &n.CreatedAt, &claimed); err != nil {
 		return nil, err
+	}
+	if claimed.Valid {
+		t := claimed.Time
+		n.ClaimedAt = &t
 	}
 	n.Payload = json.RawMessage(payload)
 	return &n, nil

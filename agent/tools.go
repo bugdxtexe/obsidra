@@ -768,7 +768,22 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		for _, m := range ri {
 			id, _ := m["id"].(int64)
 			if n := byID[id]; n != nil && !n.CreatedAt.IsZero() {
-				elapsed := int(now.Sub(n.CreatedAt).Minutes())
+				// elapsed_min is the worker's RUN time since it was claimed, not the
+				// queue wait: with every worker slot busy an intent can sit open for
+				// an hour before it starts (a worker created 09:17, claimed 10:25, was
+				// killed at 10:31 as ">45m" after only 6 minutes of work). queued_min
+				// carries the wait separately.
+				start := n.CreatedAt
+				if n.ClaimedAt != nil && !n.ClaimedAt.IsZero() {
+					start = *n.ClaimedAt
+					if q := int(n.ClaimedAt.Sub(n.CreatedAt).Minutes()); q > 0 {
+						m["queued_min"] = q
+					}
+				}
+				elapsed := int(now.Sub(start).Minutes())
+				if elapsed < 0 {
+					elapsed = 0
+				}
 				m["elapsed_min"] = elapsed
 				// A worker run is tier-capped at ~4–35 minutes (measured 4–36 min
 				// completed−claimed). An intent still running well past that is stuck
@@ -3793,7 +3808,7 @@ func (t *ToolSet) addHint() actool.CoreTool {
 
 // killWorkTool lets the planner terminate a single running work (by intent id).
 func (t *ToolSet) killWorkTool() actool.CoreTool {
-	return t.writeExpTool("kill_work", "Terminate one running intent (work). Use it to call off a drifting/pointless exploration; the terminated intent is marked stopped and is not claimed again automatically. Use get_worker_output first to see what it is doing before deciding.",
+	return t.writeExpTool("kill_work", "Terminate one running intent (work). Use it to call off a drifting/pointless exploration; the terminated intent is marked stopped and is not claimed again automatically. The worker is first given a short grace (~90s) to write what it has already found as facts (the kill notice is injected like a steer correction), then it is cancelled. Use get_worker_output first to see what it is doing before deciding.",
 		obj(map[string]any{"intent_id": idp("intent id to terminate (= the work handle)")}, "intent_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			if t.killWork == nil {
@@ -3814,7 +3829,7 @@ func (t *ToolSet) killWorkTool() actool.CoreTool {
 			if err := t.killWork(id); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			return actool.Text(fmt.Sprintf("termination signal sent to the work of intent %d", id)), nil
+			return actool.Text(fmt.Sprintf("termination requested for intent %d — the worker is told to write what it found first and is stopped within ~90s", id)), nil
 		})
 }
 

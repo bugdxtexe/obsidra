@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,11 +23,26 @@ func TestPauseCancelsWithNamedCause(t *testing.T) {
 
 func TestKillWorkCancelsOnlyThatWorkWithNamedCause(t *testing.T) {
 	e := NewEngine(nil)
+	e.killGrace = 25 * time.Millisecond // test: short grace so the cancel is observable
 	execCtx := e.execContextFor(context.Background(), "t1")
 	workCtx, workCancel := context.WithCancelCause(execCtx)
 	e.registerWork(42, workCancel)
 	if err := e.KillWork(42); err != nil {
 		t.Fatal(err)
+	}
+	// Graceful kill: the worker is not cancelled immediately — it first gets the
+	// wrap-up notice so it can record_fact what it found.
+	if workCtx.Err() != nil {
+		t.Fatal("kill_work cancelled immediately instead of giving the worker its wrap-up grace")
+	}
+	msg, ok := e.drainSteer(42)
+	if !ok || !strings.Contains(msg, "write down what you have already found") {
+		t.Fatalf("kill_work notice not queued for the worker: ok=%v msg=%q", ok, msg)
+	}
+	select {
+	case <-workCtx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("kill_work never cancelled the work after the grace")
 	}
 	if code, _, _, ok := agent.AbortReason(workCtx); !ok || code != "killed_by_planner" {
 		t.Fatalf("code=%q ok=%v, want killed_by_planner", code, ok)
@@ -35,6 +51,47 @@ func TestKillWorkCancelsOnlyThatWorkWithNamedCause(t *testing.T) {
 		t.Fatal("kill_work cancelled the entire task context")
 	}
 	_, complete := e.detachWork(42)
+	complete(nil)
+}
+
+// A worker that writes its findings and finishes inside the grace is NOT cancelled
+// with killed_by_planner: the pending kill is a no-op once the work detached.
+func TestKillWorkGraceIsNoOpWhenWorkerFinishesAfterReporting(t *testing.T) {
+	e := NewEngine(nil)
+	e.killGrace = 60 * time.Millisecond
+	execCtx := e.execContextFor(context.Background(), "t1")
+	workCtx, workCancel := context.WithCancelCause(execCtx)
+	e.registerWork(43, workCancel)
+	if err := e.KillWork(43); err != nil {
+		t.Fatal(err)
+	}
+	if msg, ok := e.drainSteer(43); !ok || !strings.Contains(msg, "kill_work") {
+		t.Fatalf("notice not delivered: ok=%v msg=%q", ok, msg)
+	}
+	// Worker writes its fact and finishes before the grace expires.
+	_, complete := e.detachWork(43)
+	complete(nil)
+	time.Sleep(150 * time.Millisecond)
+	if code, _, _, ok := agent.AbortReason(workCtx); ok && code == "killed_by_planner" {
+		t.Fatalf("grace timer cancelled a work that already finished: code=%q", code)
+	}
+}
+
+// A second kill_work while the grace is running does not queue a second notice.
+func TestKillWorkSecondCallIsNoOp(t *testing.T) {
+	e := NewEngine(nil)
+	e.killGrace = 200 * time.Millisecond
+	_, cancel := context.WithCancelCause(context.Background())
+	e.registerWork(44, cancel)
+	_ = e.KillWork(44)
+	_ = e.KillWork(44)
+	e.steerMu.Lock()
+	n := len(e.steerBox[44])
+	e.steerMu.Unlock()
+	if n != 1 {
+		t.Fatalf("kill_work queued %d notices, want 1", n)
+	}
+	_, complete := e.detachWork(44)
 	complete(nil)
 }
 

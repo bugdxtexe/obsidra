@@ -167,6 +167,11 @@ type Engine struct {
 	steerMu  sync.Mutex
 	steerBox map[int64][]string
 
+	// killGrace is how long a worker gets to write down what it already found
+	// after kill_work, before its context is cancelled (see KillWork). <=0 uses
+	// defaultKillGrace.
+	killGrace time.Duration
+
 	plannerRound sync.Map // taskID -> *int64, planner round counter (for UI round separators)
 
 	// Task-level timeout (see docs/task-level-timeout-and-settlement.md):
@@ -196,9 +201,10 @@ type taskRuntime struct {
 }
 
 type workExecution struct {
-	cancel context.CancelCauseFunc
-	done   chan error
-	action string // user action: pause | cancel
+	cancel  context.CancelCauseFunc
+	done    chan error
+	action  string // user action: pause | cancel
+	killing bool   // planner called kill_work; wrap-up grace running
 }
 
 // nextPlannerRound returns the next planner round number for a task (1-based).
@@ -939,16 +945,54 @@ func (h steerHooks) Stop(ctx context.Context, messages []llm.Message) (bool, []s
 	return false, []string{emptyTurnNudge}, ""
 }
 
-// KillWork cancels the in-flight work running intentID (planner's kill_work tool).
-// The work's agent-core session honors ctx cancellation and aborts promptly.
+// defaultKillGrace is how long a worker gets to bank what it already found after
+// the planner's kill_work before its context is cancelled. The notice is queued
+// like a steer message: the next tool call is refused and the model reads it, so
+// one record_fact turn is usually enough. 90s covers a slow model turn.
+const defaultKillGrace = 90 * time.Second
+
+// killWorkWrapUpNotice is injected as a live correction when the planner calls
+// kill_work: the worker is asked to write its partial observations down before it
+// is stopped (a worker that ran 16 turns / 6m18s was killed mid-sweep and left no
+// fact behind).
+const killWorkWrapUpNotice = "The Planner is terminating this intent (kill_work). Stop probing now and do not start any new request. Before this intent stops, write down what you have already found or observed as facts with record_fact — partial results, confirmed negatives, endpoints or parameters discovered, and anything a follow-up should know — then end the intent with a short conclusion. Your next tool call is refused with this notice; after you write the facts the run will stop."
+
+// KillWork asks the running work of intentID to stop (planner's kill_work tool).
+// The worker is first given a short grace to report: the wrap-up notice is queued
+// as a live correction (the next tool call is refused and the model reads it), so
+// it can record_fact what it already found. If the work is still running after
+// killGrace its context is cancelled with AbortKilledByPlanner; if it finishes on
+// its own the timer is a no-op. A second call while terminating is a no-op.
 func (e *Engine) KillWork(intentID int64) error {
 	e.workMu.Lock()
 	run := e.work[intentID]
-	e.workMu.Unlock()
 	if run == nil {
+		e.workMu.Unlock()
 		return fmt.Errorf("%w: intent %d has no running work right now (it may have finished or not been claimed)", agent.ErrWorkNotRunning, intentID)
 	}
-	run.cancel(agent.AbortKilledByPlanner)
+	if run.killing {
+		e.workMu.Unlock()
+		return nil
+	}
+	run.killing = true
+	grace := e.killGrace
+	if grace <= 0 {
+		grace = defaultKillGrace
+	}
+	e.workMu.Unlock()
+	e.steerMu.Lock()
+	if len(e.steerBox[intentID]) < maxSteersPerIntent {
+		e.steerBox[intentID] = append(e.steerBox[intentID], killWorkWrapUpNotice)
+	}
+	e.steerMu.Unlock()
+	time.AfterFunc(grace, func() {
+		e.workMu.Lock()
+		same := e.work[intentID] == run
+		e.workMu.Unlock()
+		if same {
+			run.cancel(agent.AbortKilledByPlanner)
+		}
+	})
 	return nil
 }
 

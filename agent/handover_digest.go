@@ -62,7 +62,15 @@ func intentAgeBuckets(nodes []*db.Node, now time.Time, states ...string) [4][]*d
 		if n == nil || !want[n.State] {
 			continue
 		}
-		idx := ageBucketIndex(now.Sub(n.CreatedAt))
+		// Running intents age from the claim (actual run time); open intents age
+		// from creation (queue wait). Counting the queue wait as run time made a
+		// worker that had just started look like a >45m park-and-close candidate
+		// (a worker that waited 68m for a slot, ran 6m, was killed by kill_work).
+		start := n.CreatedAt
+		if n.State == "running" && n.ClaimedAt != nil && !n.ClaimedAt.IsZero() {
+			start = *n.ClaimedAt
+		}
+		idx := ageBucketIndex(now.Sub(start))
 		buckets[idx] = append(buckets[idx], n)
 	}
 	for i := range buckets {
