@@ -74,7 +74,8 @@ type ColdReviewVerdict struct {
 
 // coldInvalidReplyVerdict is recorded when a cold role returned a completed but
 // unparseable reply. It is a hard non-accept verdict, not a provider outage:
-// only transport/provider errors may fail open.
+// acceptance fails closed on it, just as it does when a provider/transport
+// error leaves the role missing.
 const coldInvalidReplyVerdict = "invalid_response"
 
 const (
@@ -88,7 +89,8 @@ func wrapColdPacket(body string) string {
 
 // coldReplyParseError marks a completed model reply that could not be parsed as
 // the required JSON. It must veto acceptance; it is distinct from a
-// provider/transport error, which may fail open.
+// provider/transport error, which also fails closed at the acceptance gate
+// because the resulting missing role is a veto.
 type coldReplyParseError struct {
 	Err error
 }
@@ -216,7 +218,7 @@ func (s *Server) runColdReviewWithProvider(ctx context.Context, findingID int64,
 	// Pass 1: independent validator.
 	if tv, terr := callColdReader(validatorCtx, prov, coldValidatorSystemPrompt, validatorPacket); terr != nil && !isColdReplyParseError(terr) {
 		// Genuine provider/transport error: leave this role nil so the gate can
-		// fail open for a transient outage (unless another role vetoes).
+		// fail closed on the missing validator role (unless another role vetoes).
 		log.Printf("[cold-review] finding %d cold_validator provider error: %v", findingID, terr)
 	} else {
 		rec := db.FindingColdReview{
@@ -257,6 +259,8 @@ func (s *Server) runColdReviewWithProvider(ctx context.Context, findingID int64,
 
 	// Pass 2: component owner is independent of the validator verdict/result.
 	if ov, oerr := callColdReader(ownerCtx, prov, coldComponentOwnerSystemPrompt, ownerPacket); oerr != nil && !isColdReplyParseError(oerr) {
+		// Provider/transport error: leave the role nil; the acceptance gate fails
+		// closed on a missing component-owner verdict.
 		log.Printf("[cold-review] finding %d cold_component_owner provider error: %v", findingID, oerr)
 	} else {
 		rec := db.FindingColdReview{
@@ -580,8 +584,8 @@ func callColdReader(ctx context.Context, prov llm.Provider, systemPrompt, userPr
 	// to suppress reasoning for utility calls; the retry then RAISES the budget
 	// instead of lowering it, and a max_tokens stop reason is recorded as a
 	// truncation rather than a verdict. Provider/transport errors still return
-	// immediately (they may fail open); an unparseable completed reply is a hard
-	// non-accept outcome.
+	// immediately (the acceptance gate fails closed on the missing role they
+	// leave); an unparseable completed reply is a hard non-accept outcome.
 	type attempt struct {
 		maxTokens int
 		thinking  string
@@ -612,7 +616,8 @@ func callColdReader(ctx context.Context, prov llm.Provider, systemPrompt, userPr
 		})
 		cancel()
 		if err != nil {
-			// Provider/transport failure (including timeout/cancel): may fail open.
+			// Provider/transport failure (including timeout/cancel): return it; the
+			// caller's acceptance gate fails closed on the missing role.
 			return nil, err
 		}
 		text := extractLLMMessageText(msg)

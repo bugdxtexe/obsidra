@@ -113,7 +113,7 @@ func TestProveGoalAreaExhaustedAllowsNegativeSummary(t *testing.T) {
 	}
 	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID) })
 	store := d.Exploration(task.ExplorationID)
-	goalID, _ := store.AddNode(db.KindGoal, map[string]any{"text": "Find critical-severity vulnerabilities in the API"}, 0, "open", "system", nil)
+	goalID, _ := store.AddNode(db.KindGoal, map[string]any{"text": "Find as many vulnerabilities as possible in the API", "goal_mode": "open_ended"}, 0, "open", "system", nil)
 	negFact, _ := store.AddNode(db.KindFact, map[string]any{"summary": "Exhausted: every in-scope endpoint was tested across all applicable classes; nothing was found."}, 0, "confirmed", "worker", nil)
 
 	ts := NewToolSet(store, "planner")
@@ -132,5 +132,37 @@ func TestProveGoalAreaExhaustedAllowsNegativeSummary(t *testing.T) {
 	}
 	if g, _ := store.GetNode(goalID); g == nil || g.State != "met" {
 		t.Fatalf("area goal not marked met after exhausted proof: %+v", g)
+	}
+}
+
+func TestProveGoalLegacyFiniteRefusesExhaustion(t *testing.T) {
+	d := testDB(t)
+	t.Cleanup(func() { _ = d.Close() })
+	task, err := d.CreateTask("legacy finite proof", "Find critical vulnerabilities in the API.", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM tasks WHERE id=$1`, task.ID) })
+	store := d.Exploration(task.ExplorationID)
+	// No explicit goal_mode and no success_criteria: legacy finite wording must
+	// still be inferred and refused an exhaustion-only close.
+	goalID, _ := store.AddNode(db.KindGoal, map[string]any{"text": "Find critical vulnerabilities in the API"}, 0, "open", "system", nil)
+	negFact, _ := store.AddNode(db.KindFact, map[string]any{"summary": "Exhausted: every endpoint was tested; nothing was found."}, 0, "confirmed", "worker", nil)
+	ts := NewToolSet(store, "planner")
+	ts.SetTaskID(task.ID)
+	ts.as = d.Assets()
+	in, _ := json.Marshal(map[string]any{
+		"goal_id": goalID, "evidence_id": negFact,
+		"reason": "Exhausted: the entire in-scope surface was tested with no finding.", "exhausted": true,
+	})
+	res, err := ts.proveGoal().Call(context.Background(), in, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || !strings.Contains(res.Flatten(), "finite goal cannot be closed by exhaustion") {
+		t.Fatalf("legacy finite goal must refuse exhaustion, got isErr=%v: %s", res.IsError, res.Flatten())
+	}
+	if g, _ := store.GetNode(goalID); g == nil || g.State == "met" {
+		t.Fatalf("legacy finite goal was marked met by exhaustion: %+v", g)
 	}
 }

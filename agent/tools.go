@@ -596,7 +596,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		var p map[string]any
 		_ = json.Unmarshal(g.Payload, &p)
 		g := map[string]any{"id": g.ID, "state": g.State, "text": p["text"]}
-		for _, k := range []string{"target", "success_criteria", "proof_required", "budget_max_intents", "coverage_min_pct", "goal_mode"} {
+		for _, k := range []string{"target", "success_criteria", "proof_required", "min_severity", "budget_max_intents", "coverage_min_pct", "goal_mode"} {
 			if v, ok := p[k]; ok {
 				g[k] = v
 			}
@@ -1015,7 +1015,7 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	}
 	// our_identities: the accounts/centres this run minted itself. Signup endpoints are
 	// existence oracles; after we register an address, a later email_taken on it proves
-	// nothing about seeded tenants (Tarnblisset 1980 filed a false 'seeded account
+	// nothing about seeded tenants (a historical run filed a false 'seeded account
 	// takeover' finding exactly this way).
 	if t.ts != nil && t.ts.DB() != nil && t.taskID > 0 {
 		rows, err := t.ts.DB().QueryContext(context.Background(),
@@ -2268,7 +2268,6 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 		}
 	}
 	payload := map[string]any{"summary": it.Summary}
-	applyDepthIntentTier(&it)
 	if it.FollowUpFindingID > 0 {
 		payload["follow_up_finding_id"] = it.FollowUpFindingID
 	}
@@ -2320,9 +2319,6 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	if it.ExpectedImpact != "" {
 		payload["expected_impact"] = it.ExpectedImpact
 	}
-	for k, v := range buildCanonicalIntentPayloadFields(it) {
-		payload[k] = v
-	}
 	if it.Likelihood > 0 {
 		payload["likelihood"] = it.Likelihood
 	}
@@ -2341,8 +2337,14 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	intentKind, kerr := normalizeIntentKind(it.Kind)
 	if kerr != nil {
 		return 0, kerr
-	} else if intentKind != "" {
+	}
+	it.Kind = intentKind
+	if intentKind != "" {
 		payload["kind"] = intentKind
+	}
+	applyDepthIntentTier(&it)
+	for k, v := range buildCanonicalIntentPayloadFields(it) {
+		payload[k] = v
 	}
 	if len(it.Experiment) > 0 && string(it.Experiment) != "null" {
 		var expMap map[string]any
@@ -2396,7 +2398,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, error) {
 	// Anti-tunnel caps (planner only): one active escalation per finding, at most
 	// two escalation intents in total, and while the coverage matrix still lists
 	// pending classes no new intent on an already-covered class / crowded class.
-	if gerr := t.plannerDispatchGuard(class, it.EscalationFindingID, intentKind); gerr != nil {
+	if gerr := t.plannerDispatchGuard(class, it.EscalationFindingID, it.FollowUpFindingID, intentKind); gerr != nil {
 		return 0, gerr
 	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")
@@ -2763,7 +2765,7 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			// incomplete at deadline.
 			if a.Exhausted {
 				mode := NormalizeGoalMode(reqs.GoalMode)
-				if mode == "" && strings.TrimSpace(reqs.SuccessCriteria) != "" {
+				if mode == "" {
 					mode = InferGoalMode(reqs.Text, reqs.SuccessCriteria)
 				}
 				if mode == GoalModeFinite {
@@ -2849,7 +2851,7 @@ func (t *ToolSet) proveGoal() actool.CoreTool {
 			// recorded is not marked met, so "done" always has an auditable claim
 			// behind it. The write is detached from the run clock: the settlement
 			// planner round runs with the task's already-expired deadline on ctx, and a
-			// valid proof must still land (Folionook/Gablewrick lost final proofs to
+			// valid proof must still land (historical runs lost final proofs to
 			// "context deadline exceeded").
 			actor := t.worker
 			if actor == "" {
@@ -3465,6 +3467,9 @@ type goalItem struct {
 	SuccessCriteria string `json:"success_criteria"`
 	// ProofRequired names the evidence bar (e.g. "two-account cross-tenant repro").
 	ProofRequired string `json:"proof_required,omitempty"`
+	// MinSeverity is the minimum finding severity that can prove this goal
+	// (low/medium/high/critical). Empty keeps the legacy text-inference bar.
+	MinSeverity string `json:"min_severity,omitempty"`
 	// BudgetMaxIntents caps how many intents may be spent trying to prove this goal.
 	BudgetMaxIntents int `json:"budget_max_intents,omitempty"`
 }
@@ -3483,6 +3488,11 @@ func validateGoalItem(it goalItem) error {
 	}
 	if raw := strings.TrimSpace(it.GoalMode); raw != "" && NormalizeGoalMode(raw) == "" {
 		return fmt.Errorf("goal_mode must be %q (exhaustive hunt: needs exhaustion and no intent cap) or %q (concrete deliverable: proven by its own evidence), got %q", GoalModeOpenEnded, GoalModeFinite, raw)
+	}
+	if sev := strings.ToLower(strings.TrimSpace(it.MinSeverity)); sev != "" {
+		if goalSevRank[sev] == 0 {
+			return fmt.Errorf("min_severity must be low, medium, high or critical, got %q", it.MinSeverity)
+		}
 	}
 	if len(it.Target) > 4 {
 		return fmt.Errorf("a goal is a product area, not a host list: %d targets given; split into area goals (one product family per goal, at most 3 targets, vulnerability classes belong to checks/intents)", len(it.Target))
@@ -3508,6 +3518,9 @@ func (t *ToolSet) addOneGoal(it goalItem) (int64, error) {
 	payload["success_criteria"] = strings.TrimSpace(it.SuccessCriteria)
 	if pr := strings.TrimSpace(it.ProofRequired); pr != "" {
 		payload["proof_required"] = pr
+	}
+	if sev := strings.ToLower(strings.TrimSpace(it.MinSeverity)); sev != "" {
+		payload["min_severity"] = sev
 	}
 	// goal_mode is persisted in canonical form; open_ended hunts never carry a
 	// finite intent cap (the cap would close the hunt before exhaustion).
@@ -3559,6 +3572,7 @@ func (t *ToolSet) setGoals() actool.CoreTool {
 			"target":             map[string]any{"type": "array", "items": str("declared in-scope host or host/path tree"), "description": "Assets this goal is about (optional but strongly recommended)."},
 			"success_criteria":   str("REQUIRED: the observable condition that proves the goal (e.g. 'a verified finding on host X with a reproducible PoC and cross-account impact'). A goal without a criterion will not be accepted."),
 			"proof_required":     str("Optional evidence bar, e.g. 'two-account cross-tenant repro' or 'unauth read of another user's data'."),
+			"min_severity":       map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "critical"}, "description": "Optional minimum finding severity that can prove this goal (low/medium/high/critical); empty keeps legacy text inference."},
 			"budget_max_intents": intp("Optional explicit cap on intents spent trying to prove this goal. Omit by default; never invent a cap for a finite goal. Ignored for open_ended goals."),
 			"coverage_min_pct":   num("Optional: the share (0-100) of in-scope assets that must be tested before this goal can be proven. Set it when the goal is about coverage of a scope, for example a full hunt on one program. Omit it for goals about a single target."),
 		}),

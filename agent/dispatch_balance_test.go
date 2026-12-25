@@ -91,6 +91,24 @@ func TestPlannerDispatchGuardCoverageFirst(t *testing.T) {
 	}
 }
 
+func TestPlannerDispatchGuardExploitRequiresDepth(t *testing.T) {
+	ts, _, _ := discoveryToolSet(t)
+	if res, err := ts.recordCoverage().Call(context.Background(), json.RawMessage(`{"surface":"https://api.test/","risk_area":"idor","outcome":"no_issue_found","evidence":"cross-tenant control returned 403"}`), nil); err != nil || res.IsError {
+		t.Fatalf("seed covered class: %v %s", err, res.Flatten())
+	}
+	// No finding/primitive exists: an exploit-labelled intent must not bypass
+	// the coverage-first guard merely by changing its kind.
+	if err := ts.plannerDispatchGuard("idor", 0, 0, "exploit"); err == nil || !strings.Contains(err.Error(), "coverage-first guard") {
+		t.Fatalf("exploit without depth must hit coverage-first guard, got %v", err)
+	}
+	if err := ts.plannerDispatchGuard("idor", 0, 42, "exploit"); err != nil {
+		t.Fatalf("triage follow-up must be exempt: %v", err)
+	}
+	if err := ts.plannerDispatchGuard("idor", 0, 0, "recon"); err != nil {
+		t.Fatalf("recon must be exempt: %v", err)
+	}
+}
+
 // TestDispatchBalanceWarnsOnConvergence: two of three active intents on one class
 // with pending coverage classes produces the CONVERGENCE warning.
 func TestDispatchBalanceWarnsOnConvergence(t *testing.T) {

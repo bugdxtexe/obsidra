@@ -300,9 +300,14 @@ type Manager struct {
 	// their in-memory mirrors. lifecycleMu makes snapshots race-free, but without
 	// this outer write lock an older request could commit first and publish last.
 	taskStateMu sync.Mutex
-	mu          sync.RWMutex
-	tasks       map[string]*Task
-	active      string
+	// snapshotWG tracks best-effort end-of-task app-memory snapshots so Close
+	// can let them finish before the database is closed.
+	snapshotMu     sync.Mutex
+	snapshotWG     sync.WaitGroup
+	snapshotClosed bool
+	mu             sync.RWMutex
+	tasks          map[string]*Task
+	active         string
 	// onTaskTerminal is invoked after a task wins a terminal transition (done or
 	// timeout), so per-task resources such as cloud-device leases are released
 	// even when the timeout settlement path—not pause/delete—ended the task.
@@ -1072,6 +1077,10 @@ func (m *Manager) Close() error {
 	if browserSessions != nil {
 		browserSessions.shutdown()
 	}
+	m.snapshotMu.Lock()
+	m.snapshotClosed = true
+	m.snapshotMu.Unlock()
+	m.snapshotWG.Wait()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.traffic != nil {
@@ -1760,7 +1769,6 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 	if m.onTaskTerminal != nil {
 		m.onTaskTerminal(id)
 	}
-	m.snapshotAppResearchState(n)
 	return true, nil
 }
 
@@ -1768,7 +1776,12 @@ func (m *Manager) SetTaskStatusGuarded(id, status string) (won bool, err error) 
 // on the in-memory handle so the derived DTO status shows it without a reload.
 func (m *Manager) SetTaskStatus(id, status string) error {
 	m.taskStateMu.Lock()
-	defer m.taskStateMu.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			m.taskStateMu.Unlock()
+		}
+	}()
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
 		return err
@@ -1792,10 +1805,15 @@ func (m *Manager) SetTaskStatus(id, status string) error {
 		})
 	}
 	m.mu.Unlock()
+	m.taskStateMu.Unlock()
+	locked = false
 	if pgdb.IsTerminal(status) && m.onTaskTerminal != nil {
 		m.onTaskTerminal(id)
 	}
 	if pgdb.IsTerminal(status) {
+		// A direct status set (operator/test lifecycle) must not mutate open
+		// intents; engine settlement paths stop leftover intents before taking
+		// their snapshot via finishTerminalAppSnapshot.
 		m.snapshotAppResearchState(n)
 	}
 	return nil

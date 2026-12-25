@@ -68,7 +68,7 @@ type WorkingControl struct {
 var (
 	workingControlNameRE   = regexp.MustCompile(`^[a-z0-9][a-z0-9_.-]{0,79}$`)
 	workingControlFieldRE  = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_.\[\]-]{0,60}$`)
-	workingControlSecretRE = regexp.MustCompile(`(?i)(bbctf\{|flag\{|ctf\{|\b[0-9a-f]{32,}\b|(?:password|passwd|secret|api[_-]?key)\s*[:=]\s*\S|bearer\s+[a-z0-9._-]{8,})`)
+	workingControlSecretRE = regexp.MustCompile(`(?i)(\b[A-Za-z][A-Za-z0-9_]{1,15}\{[^}\s]{8,}\}|\b[0-9a-f]{32,}\b|(?:password|passwd|secret|api[_-]?key)\s*[:=]\s*\S|bearer\s+[a-z0-9._-]{8,})`)
 )
 
 // NormalizeWorkingControlHost validates and canonicalizes a working-control host

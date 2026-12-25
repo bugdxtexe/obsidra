@@ -233,7 +233,7 @@ Use substantive evidence: affected operation, auth boundary, exploit primitive, 
 ## Triage standard
 Apply all of these before accepting:
 - So-What: what does an attacker actually do? Concrete impact (takeover, money, data, execution, admin), not a claimed class.
-- Unpaid / stepping-stone leads must NOT be accepted on their own: standalone username/email existence enumeration (e.g. "email already in use" on signup/reset without account takeover), exposed package.json/source-maps/build manifests without live credentials or an proven exploit sink, version/banner/healthcheck disclosure, or internal docs/Swagger without sensitive data/auth-bypass must be set to needs_evidence (naming the required exploit chain) or quarantined — never accepted as standalone low/info findings.
+- Unpaid / stepping-stone leads must NOT be accepted on their own: standalone username/email existence enumeration (e.g. "email already in use" on signup/reset without account takeover), exposed package.json/source-maps/build manifests without live credentials or an proven exploit sink, version/banner/healthcheck disclosure, or internal docs/Swagger without sensitive data/auth-bypass must be set to primitive (when the mechanic itself is proven and worth chaining), needs_evidence (naming the required exploit chain) or quarantined — never accepted as standalone low/info findings.
 - Primitive proven: the vulnerable mechanic is demonstrated; a missing prerequisite is named explicitly. If one bounded prerequisite is missing (e.g. victim UUID acquisition or credential liveness) and plausible acquisition paths remain untested, route to needs_evidence naming the exact prerequisite and sources to hunt (CANDIDATE prerequisite-first), never accepted.
 - Owned-test-account trap & prerequisite_ledger: owning test accounts A and B is a test harness, NEVER an attacker capability. For cross-tenant/IDOR/victim-targeting findings, verify BOTH (1) broken authorization AND (2) attacker-reachable acquisition of the victim identifier/token/state (reading Account B's UUIDv4 from B's own dashboard proves #1 only, zero evidence for #2). Pass prerequisite_ledger to set_finding_triage; any not_reachable or blocked row blocks accepted. Separate production-realistic attacker delivery from harness-only actions (DevTools/CDP/copied-B values).
 - Evidence: reproducible request/response or equivalent proof, control/negative test, victim/owner marker where applicable. Do not accept a claim the evidence does not show.
@@ -290,5 +290,6 @@ Statuses:
 - needs_evidence: concrete missing proof; list the exact missing items; no report.
 - needs_review: ambiguous/operator decision required; explain.
 - duplicate: same endpoint+class+root cause as duplicate_of; do not write a second report; the canonical remains.
+- primitive: the vulnerable mechanic is proven but the current impact is not yet reportable on its own; record it as a non-deliverable escalation candidate and name the next bounded higher-impact chain.
 
 Never call accepted before the report exists. Never merge across endpoints. Never use a keyword list to quarantine.`

@@ -381,13 +381,18 @@ func (m *Manager) launchAndRestore(ctx context.Context, lease db.BrowserLease) (
 }
 
 // restoreCheckpoint imports the newest readable checkpoint into a freshly
-// launched session. Corrupt or truncated checkpoints are skipped with a
-// warning note and the previous one is used; with no readable checkpoint the
-// session starts fresh, honestly reported as sequence zero. An engine that
-// cannot import storage state while a checkpoint exists fails typed: that
-// case is never silently skipped.
+// launched session. Corrupt, truncated or foreign-provenance checkpoints
+// (LeaseID/TaskID/Engine not matching this lease) are rejected and skipped
+// with a warning note and the previous valid one is used; with no readable
+// checkpoint the session starts fresh, honestly reported as sequence zero.
+// An engine that cannot import storage state while a checkpoint exists fails
+// typed: that case is never silently skipped.
 func (m *Manager) restoreCheckpoint(ctx context.Context, entry *managedSession) (seq int, note string, err error) {
-	seq, state, skipped, err := newestCheckpoint(entry.lease.ArtifactRoot)
+	seq, state, skipped, err := newestCheckpoint(entry.lease.ArtifactRoot, checkpointProvenance{
+		LeaseID: entry.lease.ID,
+		TaskID:  entry.lease.TaskID,
+		Engine:  entry.lease.Engine,
+	})
 	if err != nil {
 		return 0, "", err
 	}
@@ -721,10 +726,32 @@ func nextCheckpointSeq(root string) (int, error) {
 	return next, nil
 }
 
+// checkpointProvenance is the lease identity a checkpoint must match before
+// its storage state may be imported. A checkpoint copied from another lease,
+// task or engine is never restored into this session.
+type checkpointProvenance struct {
+	LeaseID int64
+	TaskID  int64
+	Engine  string
+}
+
 // readCheckpointFile loads and validates one checkpoint: the envelope must
-// decode, carry the current version, match its file name and hold valid
-// storage-state JSON. Anything else is unreadable and skipped by the caller.
-func readCheckpointFile(root string, seq int) (checkpointEnvelope, error) {
+// decode, carry the current version, match its file name, belong to the
+// expected lease/task/engine and hold valid storage-state JSON. Anything else
+// is unreadable and rejected by the caller.
+func readCheckpointFile(root string, seq int, expected ...checkpointProvenance) (checkpointEnvelope, error) {
+	// Production callers always pass exactly one expected provenance; the
+	// variadic shape keeps historical two-argument direct readers compiling.
+	if len(expected) > 1 {
+		return checkpointEnvelope{}, fmt.Errorf("%w: checkpoint %d has ambiguous expected provenance", ErrManagerCheckpoint, seq)
+	}
+	var want checkpointProvenance
+	if len(expected) == 1 {
+		want = expected[0]
+		if want.LeaseID <= 0 || want.TaskID <= 0 || strings.TrimSpace(want.Engine) == "" {
+			return checkpointEnvelope{}, fmt.Errorf("%w: checkpoint %d provenance is incomplete", ErrManagerCheckpoint, seq)
+		}
+	}
 	path := filepath.Join(checkpointDirPath(root), strconv.Itoa(seq)+".json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -742,6 +769,20 @@ func readCheckpointFile(root string, seq int) (checkpointEnvelope, error) {
 		return checkpointEnvelope{}, fmt.Errorf("%w: checkpoint file %d carries sequence %d",
 			ErrManagerCheckpoint, seq, envelope.Seq)
 	}
+	if len(expected) == 1 {
+		if envelope.LeaseID != want.LeaseID {
+			return checkpointEnvelope{}, fmt.Errorf("%w: checkpoint %d belongs to lease %d, not %d",
+				ErrManagerCheckpoint, seq, envelope.LeaseID, want.LeaseID)
+		}
+		if envelope.TaskID != want.TaskID {
+			return checkpointEnvelope{}, fmt.Errorf("%w: checkpoint %d belongs to task %d, not %d",
+				ErrManagerCheckpoint, seq, envelope.TaskID, want.TaskID)
+		}
+		if envelope.Engine != want.Engine {
+			return checkpointEnvelope{}, fmt.Errorf("%w: checkpoint %d belongs to engine %q, not %q",
+				ErrManagerCheckpoint, seq, envelope.Engine, want.Engine)
+		}
+	}
 	if _, err := parseStorageState(envelope.StorageState); err != nil {
 		return checkpointEnvelope{}, fmt.Errorf("%w: checkpoint %d storage state: %v", ErrManagerCheckpoint, seq, err)
 	}
@@ -749,14 +790,15 @@ func readCheckpointFile(root string, seq int) (checkpointEnvelope, error) {
 }
 
 // newestCheckpoint walks the checkpoint sequences from newest to oldest and
-// returns the first readable one, recording the sequences it skipped.
-func newestCheckpoint(root string) (seq int, state []byte, skipped []int, err error) {
+// returns the first readable one whose provenance matches want, recording
+// the sequences it rejected or skipped.
+func newestCheckpoint(root string, expected ...checkpointProvenance) (seq int, state []byte, skipped []int, err error) {
 	seqs, err := checkpointSequences(root)
 	if err != nil {
 		return 0, nil, nil, err
 	}
 	for i := len(seqs) - 1; i >= 0; i-- {
-		envelope, readErr := readCheckpointFile(root, seqs[i])
+		envelope, readErr := readCheckpointFile(root, seqs[i], expected...)
 		if readErr != nil {
 			skipped = append(skipped, seqs[i])
 			continue

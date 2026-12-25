@@ -1,10 +1,10 @@
-# Planner / harness fixes — Wave 1 (from the Tarnblisset r4 review)
+# Planner / harness fixes — Wave 1 (from the r4 hard-lab review)
 
 Date: 2026-12-23. Status: approved in conversation ("go better"); implemented in this wave.
 
 ## Intent and why
 
-Task 113 (Tarnblisset hard lab, 4 flags) ended 1/4 flags — the XSW receipt that was
+Task 113 (a Hard arena lab, 4 flags) ended 1/4 flags — the XSW receipt that was
 already earned — after ~2h47m and ~224M input tokens. The run review split the
 weaknesses into **A. planner/strategy** and **B. harness/worker-facing defects**.
 This wave fixes the deterministic ones (harness bugs + planner mechanics that close

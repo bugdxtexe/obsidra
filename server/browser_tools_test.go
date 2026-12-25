@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
 	"net/http/httptest"
 	neturl "net/url"
 	"os"
@@ -211,6 +212,9 @@ func (e *e2eEngine) Start(ctx context.Context, cfg browser.SessionConfig) (brows
 		proxy:     e.proxy,
 		storage:   []byte(`{"cookies":[{"name":"e2e_state","value":"v1","domain":"fixture.localhost","path":"/"}],"origins":[]}`),
 	}
+	if jar, err := cookiejar.New(nil); err == nil {
+		session.jar = jar
+	}
 	e.sessions = append(e.sessions, session)
 	return session, nil
 }
@@ -241,6 +245,13 @@ type e2eEngineSession struct {
 	imports [][]byte
 	closed  bool
 	storage []byte
+	// currentURL is the page URL after the last top-level navigation, which
+	// the engine reports for location.href like a real browser page.
+	currentURL string
+	// jar carries browser cookies across top-level navigations and
+	// subresource requests, so an authenticated URL behaves differently from
+	// the server's cookie-less preflight client.
+	jar *cookiejar.Jar
 }
 
 func (s *e2eEngineSession) Capabilities() browser.Capabilities {
@@ -253,13 +264,16 @@ func (s *e2eEngineSession) ConfiguredUA() string { return e2eEngineUserAgent }
 // fetches every declared <script src> as a subresource the same way a real
 // engine does.
 func (s *e2eEngineSession) Navigate(ctx context.Context, target string) error {
-	body, contentType, status, err := s.fetch(target)
+	body, contentType, status, finalURL, err := s.fetch(target)
 	if err != nil {
 		return err
 	}
 	if status < 200 || status >= 400 {
 		return fmt.Errorf("e2e engine: page load returned status %d", status)
 	}
+	s.mu.Lock()
+	s.currentURL = finalURL
+	s.mu.Unlock()
 	if strings.HasPrefix(contentType, "text/html") {
 		current, err := neturl.Parse(target)
 		if err != nil {
@@ -270,7 +284,7 @@ func (s *e2eEngineSession) Navigate(ctx context.Context, target string) error {
 			if err != nil {
 				continue
 			}
-			if _, _, _, err := s.fetch(current.ResolveReference(ref).String()); err != nil {
+			if _, _, _, _, err := s.fetch(current.ResolveReference(ref).String()); err != nil {
 				return err
 			}
 		}
@@ -296,31 +310,40 @@ func (s *e2eEngineSession) clientFor(target string) *http.Client {
 		return client
 	}
 	client := &http.Client{
-		Timeout:   20 * time.Second,
-		Transport: &http.Transport{Proxy: http.ProxyURL(s.proxy)},
+		Timeout: 20 * time.Second,
+		// No keep-alives: a cross-host redirect must open a fresh proxy
+		// connection bound to the new target origin (the capture proxy binds
+		// one upstream per connection).
+		Transport: &http.Transport{Proxy: http.ProxyURL(s.proxy), DisableKeepAlives: true},
+		Jar:       s.jar,
 	}
 	s.clients[parsed.Host] = client
 	return client
 }
 
-func (s *e2eEngineSession) fetch(target string) (body []byte, contentType string, status int, err error) {
+func (s *e2eEngineSession) fetch(target string) (body []byte, contentType string, status int, finalURL string, err error) {
 	resp, err := s.clientFor(target).Get(target)
 	if err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, "", err
 	}
 	defer resp.Body.Close()
 	body, err = io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return nil, "", 0, err
+		return nil, "", 0, "", err
 	}
 	s.mu.Lock()
 	s.fetched = append(s.fetched, target)
 	s.mu.Unlock()
-	return body, resp.Header.Get("Content-Type"), resp.StatusCode, nil
+	return body, resp.Header.Get("Content-Type"), resp.StatusCode, resp.Request.URL.String(), nil
 }
 
 func (s *e2eEngineSession) Evaluate(ctx context.Context, expr string) (json.RawMessage, error) {
 	switch {
+	case strings.TrimSpace(expr) == "location.href":
+		s.mu.Lock()
+		current := s.currentURL
+		s.mu.Unlock()
+		return json.Marshal(current)
 	case strings.Contains(expr, "navigator.userAgent"):
 		identity := map[string]any{
 			"userAgent":     e2eEngineUserAgent,
@@ -394,6 +417,18 @@ func (s *e2eEngineSession) importedStates() []string {
 		out = append(out, string(raw))
 	}
 	return out
+}
+
+func (s *e2eEngineSession) setCookie(rawURL, name, value string) error {
+	parsed, err := neturl.Parse(rawURL)
+	if err != nil {
+		return err
+	}
+	if s.jar == nil {
+		return errors.New("e2e engine: cookie jar unavailable")
+	}
+	s.jar.SetCookies(parsed, []*http.Cookie{{Name: name, Value: value, Path: "/"}})
+	return nil
 }
 
 func (s *e2eEngineSession) Screenshot(ctx context.Context, opts browser.ScreenshotOptions) (browser.Artifact, error) {
@@ -568,6 +603,20 @@ func newBrowserE2EFixture(t *testing.T) *browserE2EFixture {
 			http.Redirect(w, r, "http://"+f.cdnHostPort()+"/flow-target", http.StatusFound)
 		case "/redirect-in":
 			http.Redirect(w, r, "/login", http.StatusFound)
+		case "/auth-area":
+			if c, err := r.Cookie("e2e_auth"); err == nil && c.Value == "1" {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte(`<html><body><h1>authenticated area</h1></body></html>`))
+				return
+			}
+			http.Redirect(w, r, "/login", http.StatusFound)
+		case "/auth-redirect-off":
+			if c, err := r.Cookie("e2e_auth"); err == nil && c.Value == "1" {
+				http.Redirect(w, r, f.offscopeURL()+"/lure", http.StatusFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><body>anonymous login page</body></html>`))
 		case "/download":
 			w.Header().Set("Content-Type", "application/octet-stream")
 			w.Header().Set("Content-Disposition", `attachment; filename="payload.bin"`)
@@ -1440,5 +1489,206 @@ func TestBrowserSessionPauseDuringPendingApprovalStaysAwaiting(t *testing.T) {
 	status, text, isErr := fixture.call(t, fmt.Sprintf(`{"action":"status","lease_id":%d}`, open.LeaseID))
 	if isErr || status.Lease == nil || status.Lease.AwaitingOperation != ask.OperationID {
 		t.Fatalf("status during a pending approval = %s", text)
+	}
+}
+
+// --- Audit fixes: pending-approval gate, TTL enforcement, preflight redirect ---
+
+// A real pending ask must block ordinary navigation/screenshot/audit/checkpoint
+// while still letting the exact pending request be re-invoked to poll it.
+func TestPendingApprovalBlocksOrdinaryActionsButAllowsExactPoll(t *testing.T) {
+	skipBrowserSessionDB(t)
+	fixture := newBrowserE2EFixture(t)
+	open, text, isErr := fixture.call(t, `{"action":"open","engine":"e2e-engine"}`)
+	if isErr {
+		t.Fatalf("open = %s", text)
+	}
+	downloadURL := fixture.fixtureURL("/download")
+	ask, text, isErr := fixture.call(t, fmt.Sprintf(`{"action":"navigate","lease_id":%d,"url":%q,"download":true}`, open.LeaseID, downloadURL))
+	if !isErr || ask.Status != "APPROVAL_REQUIRED" || ask.OperationID == "" {
+		t.Fatalf("download ask = %s", text)
+	}
+	before := engineFetchedTotal(fixture.engine)
+
+	// Ordinary actions must not touch the engine while the approval is pending.
+	for _, action := range []struct{ name, input string }{
+		{"plain navigate", fmt.Sprintf(`{"action":"navigate","lease_id":%d,"url":%q}`, open.LeaseID, fixture.fixtureURL("/login"))},
+		{"screenshot", fmt.Sprintf(`{"action":"screenshot","lease_id":%d}`, open.LeaseID)},
+		{"checkpoint", fmt.Sprintf(`{"action":"checkpoint","lease_id":%d}`, open.LeaseID)},
+		{"audit_identity", fmt.Sprintf(`{"action":"audit_identity","lease_id":%d}`, open.LeaseID)},
+		{"har", fmt.Sprintf(`{"action":"har","lease_id":%d,"har":"x"}`, open.LeaseID)},
+	} {
+		_, text, isErr := fixture.call(t, action.input)
+		if !isErr || !strings.Contains(text, "approval is pending") {
+			t.Fatalf("%s while approval pending = (%v, %s), want typed refusal", action.name, isErr, text)
+		}
+	}
+	if got := engineFetchedTotal(fixture.engine); got != before {
+		t.Fatalf("pending approval must block engine traffic (fetches %d -> %d)", before, got)
+	}
+
+	// The exact pending request can be re-invoked to poll; it reports the same
+	// operation and still does not perform.
+	poll, text, isErr := fixture.call(t, fmt.Sprintf(`{"action":"navigate","lease_id":%d,"url":%q,"download":true}`, open.LeaseID, downloadURL))
+	if !isErr || poll.Status != "APPROVAL_REQUIRED" || poll.OperationID != ask.OperationID {
+		t.Fatalf("exact pending poll = (%v, %s), want same APPROVAL_REQUIRED", isErr, text)
+	}
+	if got := engineFetchedTotal(fixture.engine); got != before {
+		t.Fatalf("polling a pending approval must not reach the engine (fetches %d -> %d)", before, got)
+	}
+	if status, awaiting, _ := fixture.leaseRow(t, open.LeaseID); status != "awaiting_approval" || awaiting != ask.OperationID {
+		t.Fatalf("lease while pending = (%s, %s), want awaiting %s", status, awaiting, ask.OperationID)
+	}
+
+	// A different sensitive request while pending is refused too (different
+	// action, and different arguments for the same action).
+	if _, text, isErr = fixture.call(t, fmt.Sprintf(`{"action":"navigate","lease_id":%d,"url":%q,"download":true}`, open.LeaseID, fixture.fixtureURL("/login"))); !isErr {
+		t.Fatalf("different download request while pending must be refused: %s", text)
+	}
+	if _, text, isErr = fixture.call(t, fmt.Sprintf(`{"action":"navigate","lease_id":%d,"url":%q,"fill":{"#a":"b"}}`, open.LeaseID, fixture.fixtureURL("/login"))); !isErr {
+		t.Fatalf("fill request while download approval pending must be refused: %s", text)
+	}
+	if got := engineFetchedTotal(fixture.engine); got != before {
+		t.Fatalf("mismatched pending requests must not reach the engine (fetches %d -> %d)", before, got)
+	}
+
+	// After the human allows, the same request returns the one-use token and
+	// then performs exactly once.
+	pendingID := fixture.latestPendingID(t, "browser_download")
+	if resolved, err := fixture.manager.PG().ResolveIntercept(pendingID, "allowed", "allow", "allowed by pending-gate test"); err != nil || !resolved {
+		t.Fatalf("resolve approval: resolved=%v err=%v", resolved, err)
+	}
+	approved, text, isErr := fixture.call(t, fmt.Sprintf(`{"action":"navigate","lease_id":%d,"url":%q,"download":true}`, open.LeaseID, downloadURL))
+	if isErr || approved.Status != "APPROVED" || approved.Token == "" {
+		t.Fatalf("approved request = (%v, %s)", isErr, text)
+	}
+	performed, text, isErr := fixture.call(t, fmt.Sprintf(`{"action":"navigate","lease_id":%d,"url":%q,"download":true,"token":%q}`, open.LeaseID, downloadURL, approved.Token))
+	if isErr || performed.Download == nil || performed.Download.SHA256 == "" {
+		t.Fatalf("token-backed download = (%v, %s)", isErr, text)
+	}
+}
+
+// A lease whose TTL has passed must not act or be reattached, even before the
+// periodic reaper's next tick; the reaper itself must mark it expired and
+// stop its engine.
+func TestBrowserLeaseTTLIsEnforcedAndReaped(t *testing.T) {
+	skipBrowserSessionDB(t)
+	fixture := newBrowserE2EFixture(t)
+	open, text, isErr := fixture.call(t, `{"action":"open","engine":"e2e-engine"}`)
+	if isErr {
+		t.Fatalf("open = %s", text)
+	}
+	if _, err := fixture.manager.PG().Exec(`UPDATE browser_leases SET expires_at = now() - interval '1 minute' WHERE id=$1`, open.LeaseID); err != nil {
+		t.Fatal(err)
+	}
+	before := engineFetchedTotal(fixture.engine)
+	_, text, isErr = fixture.call(t, fmt.Sprintf(`{"action":"navigate","lease_id":%d,"url":%q}`, open.LeaseID, fixture.fixtureURL("/login")))
+	if !isErr || !strings.Contains(text, "expired") {
+		t.Fatalf("navigation on a TTL-expired lease = (%v, %s), want typed expired refusal", isErr, text)
+	}
+	if got := engineFetchedTotal(fixture.engine); got != before {
+		t.Fatalf("an expired lease must not reach the engine (fetches %d -> %d)", before, got)
+	}
+	if status, _, _ := fixture.leaseRow(t, open.LeaseID); status != "expired" {
+		t.Fatalf("lease status after TTL enforcement = %s, want expired", status)
+	}
+	session := fixture.engine.lastSession()
+	session.mu.Lock()
+	closed := session.closed
+	session.mu.Unlock()
+	if !closed {
+		t.Fatal("the expired lease's engine session was not closed")
+	}
+
+	// Opening again must acquire a fresh lease, not derive the expired one.
+	reopened, text, isErr := fixture.call(t, `{"action":"open","engine":"e2e-engine"}`)
+	if isErr || reopened.LeaseID == open.LeaseID || reopened.Status != "active" {
+		t.Fatalf("open after expiry = (%v, %s), want a fresh active lease", isErr, text)
+	}
+	if _, err := fixture.manager.PG().Exec(`UPDATE browser_leases SET expires_at = now() - interval '1 minute' WHERE id=$1`, reopened.LeaseID); err != nil {
+		t.Fatal(err)
+	}
+	reaped := fixture.server.reapExpiredBrowserLeases()
+	found := false
+	for _, id := range reaped {
+		if id == reopened.LeaseID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("reapExpiredBrowserLeases() = %v, want lease %d", reaped, reopened.LeaseID)
+	}
+	if status, _, _ := fixture.leaseRow(t, reopened.LeaseID); status != "expired" {
+		t.Fatalf("reaped lease status = %s, want expired", status)
+	}
+	session = fixture.engine.lastSession()
+	session.mu.Lock()
+	closed = session.closed
+	session.mu.Unlock()
+	if !closed {
+		t.Fatal("the reaper did not stop the expired lease's engine session")
+	}
+}
+
+// The preflight HTTP client has no browser cookies: an authenticated URL that
+// redirects anonymous requests to /login must still load the authorized URL
+// in the engine (with its cookies), not the preflight's /login final URL.
+func TestBrowserPreflightNavigatesEngineToAuthorizedURL(t *testing.T) {
+	skipBrowserSessionDB(t)
+	fixture := newBrowserE2EFixture(t)
+	open, text, isErr := fixture.call(t, `{"action":"open","engine":"e2e-engine"}`)
+	if isErr {
+		t.Fatalf("open = %s", text)
+	}
+	session := fixture.engine.lastSession()
+	authURL := fixture.fixtureURL("/auth-area")
+	if err := session.setCookie(authURL, "e2e_auth", "1"); err != nil {
+		t.Fatalf("set engine cookie: %v", err)
+	}
+	out, text, isErr := fixture.call(t, fmt.Sprintf(`{"action":"navigate","lease_id":%d,"url":%q}`, open.LeaseID, authURL))
+	if isErr {
+		t.Fatalf("authenticated navigation = %s", text)
+	}
+	if out.FinalURL != authURL || out.Hops != 0 || out.Status != "performed" {
+		t.Fatalf("authenticated navigation = %s, want final_url %s with 0 hops", text, authURL)
+	}
+	session.mu.Lock()
+	fetched := append([]string(nil), session.fetched...)
+	session.mu.Unlock()
+	sawAuth, sawLogin := false, false
+	for _, target := range fetched {
+		if target == authURL {
+			sawAuth = true
+		}
+		if strings.HasSuffix(target, "/login") {
+			sawLogin = true
+		}
+	}
+	if !sawAuth || sawLogin {
+		t.Fatalf("engine fetches = %v, want the authorized URL and not /login", fetched)
+	}
+}
+
+// Even when the engine's authenticated view of a URL redirects to a host the
+// cookie-less preflight never saw, the engine's actual final URL is gate
+// checked before the navigation is reported as performed.
+func TestBrowserEngineFinalRedirectIsGateChecked(t *testing.T) {
+	skipBrowserSessionDB(t)
+	fixture := newBrowserE2EFixture(t)
+	open, text, isErr := fixture.call(t, `{"action":"open","engine":"e2e-engine"}`)
+	if isErr {
+		t.Fatalf("open = %s", text)
+	}
+	session := fixture.engine.lastSession()
+	target := fixture.fixtureURL("/auth-redirect-off")
+	if err := session.setCookie(target, "e2e_auth", "1"); err != nil {
+		t.Fatalf("set engine cookie: %v", err)
+	}
+	out, text, isErr := fixture.call(t, fmt.Sprintf(`{"action":"navigate","lease_id":%d,"url":%q}`, open.LeaseID, target))
+	if !isErr {
+		t.Fatalf("engine redirect to an out-of-scope host must be refused: %s", text)
+	}
+	if out.Status != "refused" || out.Outcome != browser.OutcomeRedirectOutOfScope || out.Host != "offscope.localhost" {
+		t.Fatalf("engine redirect refusal = %s", text)
 	}
 }

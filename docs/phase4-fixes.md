@@ -1,8 +1,11 @@
 # Phase 4 — deterministic fixes and fault-injection tests
 
-Commit `4a0e61f` (pushed; **not deployed** while Tarnbuckle Hard baseline task 81
-is running on the live server). All figures below are raw DB/log reads from
-`research` at 2026-12-15 00:55 UTC unless marked earlier.
+> **Historical record (2026-12-15).** Commit `4a0e61f` was pushed but not deployed
+> while the Hard arena baseline (task 81) was running. Task 81 ended at 03:13:19 UTC
+> on 2026-12-15; the "not deployed" notes below describe that moment only. This is
+> not a current deployment instruction or a statement about live server state. All
+> figures below are raw DB/log reads from `research` at 2026-12-15 00:55 UTC unless
+> marked earlier.
 
 ## 1. Duplicate gate across vulnerability classes
 
@@ -158,4 +161,6 @@ drops: 1 then 6; query secret absent; host/path present);
 - `go test ./server -run 'TestCold|TestSecond|TestInsightSeatLock|TestTriageRecoveryExhaustion|TestValidateDuplicate'` — pass
 - `go vet ./db ./agent ./server ./traffic` — clean
 
-Not deployed; baseline task 81 still runs on live server `d3a7411`.
+At the time of this pass this was not deployed; baseline task 81 was still
+running on live server `d3a7411`. This is historical and does not describe
+current deployment state.

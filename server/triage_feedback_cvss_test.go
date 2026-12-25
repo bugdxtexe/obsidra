@@ -34,7 +34,7 @@ func TestNeedsEvidenceFeedbackCarriesSuggestedNextTest(t *testing.T) {
 		"missing_evidence":    []string{"negative control request"},
 		"suggested_next_test": next,
 	}, false)
-	dedup := fmt.Sprintf("triage_needs_evidence|f%d|ev%d", f.FindingID, finding.EvidenceVersion)
+	dedup := triageFeedbackDedupKey(pg, f.FindingID, finding.EvidenceVersion, db.FindingNeedsEvidence)
 	payload, count := hintByDedupKey(t, pg, expID, dedup)
 	if count != 1 || payload == nil {
 		t.Fatalf("needs_evidence feedback hint rows = %d, want 1", count)
@@ -78,7 +78,7 @@ func TestQuarantinedWritesStructuredFeedbackHint(t *testing.T) {
 		"finding_id": f.FindingID, "status": "quarantined",
 		"reason": "proven effect is self-only", "suggested_next_test": next,
 	}, false)
-	dedup := fmt.Sprintf("triage_quarantined|f%d|ev%d", f.FindingID, finding.EvidenceVersion)
+	dedup := triageFeedbackDedupKey(pg, f.FindingID, finding.EvidenceVersion, db.FindingQuarantined)
 	payload, count := hintByDedupKey(t, pg, expID, dedup)
 	if count != 1 || payload == nil {
 		t.Fatalf("quarantined feedback hint rows = %d, want 1", count)

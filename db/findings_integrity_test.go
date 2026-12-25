@@ -6,7 +6,9 @@ import (
 )
 
 // TestFindingTransitionGateAndEventLog pins the two integrity invariants:
-//  1. a finding cannot become confirmed/fixed without verified evidence and a report;
+//  1. a finding cannot become confirmed without verified evidence and a report
+//     (fixed is an operator/retest lifecycle transition controlled by
+//     retestFixedPromotable, not this result gate);
 //  2. every status/field mutation appends an audit event (the row is a projection, the
 //     events table is the history).
 func TestFindingTransitionGateAndEventLog(t *testing.T) {

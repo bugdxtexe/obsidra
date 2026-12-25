@@ -267,6 +267,7 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 		}
 		log.Printf("[deadline] task %s settlement complete, terminal state=%s", t.ID, status)
 		e.recordSettlementReview(ctx, t.ID)
+		e.m.finishTerminalAppSnapshot(t.ID, "task timeout settlement complete")
 	default:
 		log.Printf("[deadline] task %s was already terminal at settlement, keeping the existing state", t.ID)
 	}

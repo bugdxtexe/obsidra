@@ -80,9 +80,11 @@ func (p *ObscuraCDPLaunchPlanner) LaunchPlan(cfg SessionConfig) LaunchSpec {
 	if cfg.Proxy != nil {
 		args = append(args, "--proxy", cfg.Proxy.String())
 	}
-	if cfg.AllowPrivateNetwork || cfg.Proxy != nil {
-		// The capture proxy lives on the compose network (obsidra:8788), which
-		// Obscura otherwise rejects as a private address before any request.
+	if cfg.AllowPrivateNetwork {
+		// Only an explicit lab authorization permits private-network egress.
+		// A capture-proxy lease is not such an authorization: the proxy is the
+		// engine's configured egress path, and the engine must keep refusing
+		// loopback/RFC1918/link-local targets the page tries to reach.
 		args = append(args, "--allow-private-network")
 	}
 	if cfg.ProfilePath != "" {

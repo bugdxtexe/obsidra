@@ -18,7 +18,7 @@ import (
 func TestParseScreenshotOptionsGETAndPOST(t *testing.T) {
 	r := httptest.NewRequest(http.MethodGet, "/api/traffic/exchange/screenshot?id=ex1&layout=stacked&width_mode=a4&redact=true&redact_mode=opaque&highlight=victim@acme.com,admin", nil)
 	opts := parseScreenshotOptions(r)
-	if opts.Layout != "stacked" || opts.WidthMode != "a4" || opts.Width != 595 || !opts.Redact || opts.RedactMode != "opaque" {
+	if opts.Layout != "stacked" || opts.WidthMode != "a4" || opts.Width != 595 || opts.Redact != true || opts.RedactMode != "opaque" {
 		t.Fatalf("unexpected GET opts: %+v", opts)
 	}
 	if len(opts.HighlightRules) != 2 || opts.HighlightRules[0].Pattern != "victim@acme.com" || opts.HighlightRules[1].Pattern != "admin" {
@@ -42,18 +42,23 @@ func TestParseScreenshotOptionsGETAndPOST(t *testing.T) {
 	// default blur style. The explicit off must win over the style.
 	offBody := `{"redact":false,"redact_mode":"blur"}`
 	or_ := httptest.NewRequest(http.MethodPost, "/api/traffic/exchange/screenshot?id=ex1", bytes.NewBufferString(offBody))
-	if oopts := parseScreenshotOptions(or_); oopts.Redact || oopts.RedactMode != "blur" {
+	if oopts := parseScreenshotOptions(or_); oopts.Redact == true || oopts.RedactMode != "blur" {
 		t.Fatalf("POST redact=false+blur must stay off, got %+v", oopts)
 	}
 	// Explicit GET opt-out without a style encodes as mode off.
 	gr := httptest.NewRequest(http.MethodGet, "/api/traffic/exchange/screenshot?id=ex1&redact=false", nil)
-	if gopts := parseScreenshotOptions(gr); gopts.Redact || gopts.RedactMode != "off" {
+	if gopts := parseScreenshotOptions(gr); gopts.Redact == true || gopts.RedactMode != "off" {
 		t.Fatalf("GET redact=false must encode off, got %+v", gopts)
 	}
 	// Omitted redact (both paths) keeps the GD-16 secure default: on.
 	dr := httptest.NewRequest(http.MethodGet, "/api/traffic/exchange/screenshot?id=ex1", nil)
-	if dopts := parseScreenshotOptions(dr); !dopts.Redact || dopts.RedactMode != "blur" {
+	if dopts := parseScreenshotOptions(dr); dopts.Redact != true || dopts.RedactMode != "blur" {
 		t.Fatalf("omitted redact must default on, got %+v", dopts)
+	}
+	// POST with redact omitted also keeps the secure default.
+	postOmitted := httptest.NewRequest(http.MethodPost, "/api/traffic/exchange/screenshot?id=ex1", bytes.NewBufferString(`{"layout":"side_by_side"}`))
+	if popts := parseScreenshotOptions(postOmitted); popts.Redact != true || popts.RedactMode != "blur" {
+		t.Fatalf("omitted POST redact must default on, got %+v", popts)
 	}
 
 	head, body := splitRawHTTPMessage("GET /v1/me HTTP/1.1\r\nHost: api.test\r\n\r\n{\"id\":1}")

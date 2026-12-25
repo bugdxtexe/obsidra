@@ -353,7 +353,10 @@ func (t *ToolSet) coverageAuditTool() actool.CoreTool {
 			if err != nil || l == nil {
 				return actool.Errorf("reading the coverage ledger: " + err.Error()), nil
 			}
-			m := db.BuildCoverageMatrix(l.Entries)
+			m := t.coverageMatrixForTask()
+			if m == nil {
+				return actool.Errorf("no coverage matrix is available for this task"), nil
+			}
 			gaps := make([]string, 0, len(l.Gaps))
 			for _, g := range l.Gaps {
 				gaps = append(gaps, g.String())

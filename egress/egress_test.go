@@ -278,6 +278,42 @@ func TestDedupeAndCache(t *testing.T) {
 	}
 }
 
+// The URL alone is not the request identity: a Host header override (host
+// header injection / virtual-host probes) selects a different response while
+// URL.String() stays the same. The cache/coalescing key must include req.Host.
+func TestCacheKeyIncludesRequestHost(t *testing.T) {
+	g := New(open)
+	s := newServer(t, 0, func(_ int64, w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "host="+r.Host)
+	})
+	send := func(host string) string {
+		req, err := http.NewRequestWithContext(task("host-key"), "GET", s.URL+"/probe", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		resp, err := (&http.Client{Transport: g.Transport("test", nil)}).Do(req)
+		if err != nil {
+			t.Fatalf("GET Host=%s: %v", host, err)
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(resp.Body)
+		return string(body)
+	}
+	if got := send("a.target.test"); got != "host=a.target.test" {
+		t.Fatalf("first response = %q", got)
+	}
+	if got := send("b.target.test"); got != "host=b.target.test" {
+		t.Fatalf("different Host header reused cached response: %q", got)
+	}
+	if got := send("a.target.test"); got != "host=a.target.test" {
+		t.Fatalf("same Host header cache hit = %q", got)
+	}
+	if s.hits.Load() != 2 {
+		t.Fatalf("hits = %d, want 2 (one per distinct Host, third is a cache hit)", s.hits.Load())
+	}
+}
+
 // A response too large to share reaches its caller in full and frees its
 // slots: with one slot per host, three GETs in a row each complete.
 func TestLargeResponseNotSharedReleasesSlots(t *testing.T) {

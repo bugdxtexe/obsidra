@@ -1,5 +1,11 @@
 # BlackboxArena eval — measuring hunter improvements
 
+> **Arena-only evaluation doc.** This page describes the optional BlackboxArena
+> benchmark harness (`bench/blackboxarena_eval.py`) and its lab fixtures. It is
+> not product behavior, scope guidance, or a list of supported targets; the lab
+> names, IDs and flag format below are benchmark-specific details. Do not
+> hardcode them into product docs, prompts, or default skills.
+
 Purpose: know, on numbers, whether a hunter change made Obsidra **better or
 worse**, instead of arguing from vibes. Driver: `bench/blackboxarena_eval.py`
 (stdlib Python). Platform: https://ctf.blackboxarena.ai/rules (read it —
@@ -88,7 +94,9 @@ python3 bench/blackboxarena_eval.py run \
    human `report`), submits each format-valid flag carried by any finding of
    this instance at most once, counts accepted `correct`/`already_solved`
    responses as solved, and stops at 4 solved / time cap / flagged decoy
-   response. It records browser-tool and finding/submission telemetry.
+   response. The solved count includes `already_solved`; `compare` treats those
+   as non-authoritative evidence (see the comparison rules below). It records
+   browser-tool and finding/submission telemetry.
 5. Results append to `bench/results/blackboxarena-<label>-<ts>.jsonl`
    (raw flags hashed, never stored raw).
 
@@ -154,8 +162,9 @@ and comparison-guard tests.
   report updates are picked up. Duplicate occurrences of one flag yield one
   submission; submitted values are stored as hashes only.
 - **Submission outcomes:** `correct` and successful `already_solved` count as
-  solved with the real response status; rejection/refusal/poison responses are
-  recorded as rejected and can stop the run.
+  solved for the run's solved total, with the real response status; `compare`
+  still refuses `already_solved` events as fresh evidence. Rejection/refusal/poison
+  responses are recorded as rejected and can stop the run.
 - **Browser telemetry:** the driver polls the task activity feed and records
   `browser` (`browser_tool_calls`, `extra_tool_search_calls`, per-tool counts)
   and `findings` (`count`, `flag_bearing_count`, seen/submitted/unsubmitted
@@ -178,11 +187,18 @@ python3 bench/blackboxarena_eval.py compare \
 
 Rules for a valid comparison:
 - Same lab, Start fresh between runs (same seeded flags).
-- **Same lab-state framing:** `compare` checks the `lab_card`/targets metadata
-  in both run files and returns exit code 2 (with a `WARNING: lab-state
-  framing differs...` line) when misleading-note state, note text, target, or
-  scope targets differ between baseline and candidate, or when framing
-  metadata is missing in only one run.
+- **Comparable evidence, not just comparable framing:** `compare` returns exit
+  code 2 when either (a) lab-state framing differs or is unverifiable — a
+  `WARNING: lab-state framing differs...` line for misleading-note state, note
+  text, target or scope-target differences, or `...metadata missing...` when a
+  `task_created` entry lacks a `lab_card` or only one run has the lab entry —
+  or (b) either run contains a
+  `flag_solved` event that is `already_solved`, has an empty response status, or
+  lacks a finding/proof reference (`finding_id` / `proof_ref`). In case (b) it
+  prints a `HISTORICAL EVIDENCE BOUNDARY` warning and the solve-count deltas are
+  arena totals only, not authoritative recall/lift evidence. A valid comparison
+  therefore needs both framing parity and every `flag_solved` event fresh
+  (non-`already_solved`, non-empty status) and finding/proof-bound.
 - Same `--max-minutes`, same Obsidra LLM profile/config; change **one**
   variable (prompt, skill set, model, budget) per experiment.
 - Run labs easiest→hardest within the daily 12h allowance; budget a

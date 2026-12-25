@@ -12,7 +12,7 @@ import (
 // SeededPrincipal is a PRE-EXISTING account on the target, proven by an existence
 // oracle (signup returns 409 email_taken / "already registered") for an identifier
 // that the current run did NOT itself register. This is the generic version of the
-// Tarnblisset finding-1860 lesson: an oracle hit on an address the engine minted is
+// seeded-principal lesson: an oracle hit on an address the engine minted is
 // its own registration and proves nothing; an oracle hit on an address NOT in the
 // identity ledger is a real pre-existing principal — a first-class credential-testing
 // candidate (default credentials, recovery flows, password spraying within RoE).

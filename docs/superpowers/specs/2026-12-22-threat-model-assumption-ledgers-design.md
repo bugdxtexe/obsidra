@@ -4,7 +4,7 @@ Date: 2026-12-22. Status: approved in conversation ("go build").
 
 ## Why
 
-Gablewrick r4 (task 106, 114 min, 22,196 HTTP requests) produced 1/4 flags (the
+A Hard arena lab r4 (task 106, 114 min, 22,196 HTTP requests) produced 1/4 flags (the
 pre-earned one) and 4 findings. Postmortem: the planner ran the lab as a
 surface to enumerate, not a story to understand.
 

@@ -40,4 +40,14 @@ func TestAppResearchStateMergesAcrossTasks(t *testing.T) {
 		len(got.Frontier) != 1 || got.Frontier[0] != "next-2" {
 		t.Fatalf("merged state = %+v", got)
 	}
+	// A whitespace-padded key must update the same row, not wipe its history.
+	if err := d.UpsertAppResearchState(ctx, &AppResearchState{
+		AppKey: " " + key + " ", Notes: []string{"padded key note"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	got, err = d.GetAppResearchState(ctx, key)
+	if err != nil || got == nil || len(got.KnownRoutes) != 2 || len(got.DeadEnds) != 1 || len(got.Notes) != 1 {
+		t.Fatalf("padded-key update wiped state: %+v err=%v", got, err)
+	}
 }

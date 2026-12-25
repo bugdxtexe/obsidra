@@ -340,10 +340,11 @@ func harvestFallbackChainCheckpoint(ts *db.ExplorationStore, intentID int64, rou
 
 // harvestCapConclusion guarantees a written conclusion on every capped run that
 // left neither a text summary nor persisted facts. A fallback checkpoint covers
-// the facts case; this covers the empty-cap case with an explicit incomplete
-// conclusion so the next planner round never sees a silent dead intent.
+// the facts case; this covers the empty-cap case and asset/finding-only runs
+// with an explicit incomplete conclusion so the next planner round never sees
+// a silent dead intent.
 func harvestCapConclusion(ts *db.ExplorationStore, intentID int64, roundText string, reason harness.TerminalReason, wrote WriteCounts) int64 {
-	if ts == nil || intentID <= 0 || strings.TrimSpace(roundText) != "" || wrote.Total() > 0 {
+	if ts == nil || intentID <= 0 || strings.TrimSpace(roundText) != "" || wrote.Facts > 0 {
 		return 0
 	}
 	summary := fmt.Sprintf("Run ended by %s without a written conclusion and without persisted facts; treat this intent as incomplete, inspect its trace, and re-dispatch a narrower step if still worth pursuing.", string(reason))
@@ -370,7 +371,10 @@ func collectUnresumedChainCheckpoints(factNodes, intentNodes []*db.Node, limit i
 		var p struct {
 			ContinuationCheckpointID int64 `json:"continuation_checkpoint_id"`
 		}
-		if json.Unmarshal(in.Payload, &p) == nil && p.ContinuationCheckpointID > 0 {
+		// A failed/blocked/stopped continuation did not resume the chain; only a
+		// live or completed continuation owns the checkpoint.
+		if (in.State == "open" || in.State == "running" || in.State == "done") &&
+			json.Unmarshal(in.Payload, &p) == nil && p.ContinuationCheckpointID > 0 {
 			resumed[p.ContinuationCheckpointID] = true
 		}
 	}

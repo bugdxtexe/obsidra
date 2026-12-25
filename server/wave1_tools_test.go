@@ -80,7 +80,7 @@ func TestDismissTriageFeedbackTool(t *testing.T) {
 		"finding_id": f.FindingID, "status": "needs_evidence", "reason": "control missing",
 		"missing_evidence": []string{"negative control request"}, "suggested_next_test": "Replay as B and capture the 403",
 	}, false)
-	dedup := fmt.Sprintf("triage_needs_evidence|f%d|ev0", f.FindingID)
+	dedup := triageFeedbackDedupKey(pg, f.FindingID, 0, db.FindingNeedsEvidence)
 	payload, count := hintByDedupKey(t, pg, expID, dedup)
 	if count != 1 || payload == nil || payload["triage_feedback"] != true {
 		t.Fatalf("feedback hint missing: count=%d payload=%v", count, payload)

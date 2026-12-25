@@ -116,16 +116,22 @@ type ScreenshotInput struct {
 
 // ScreenshotOptions mirrors Caido Screenshot Mode's exact configuration model.
 type ScreenshotOptions struct {
-	Layout           string          `json:"layout,omitempty"`             // "side_by_side" / "split" / "horizontal" (default) | "stacked" / "vertical"
-	WidthMode        string          `json:"width_mode,omitempty"`         // "full" (1280px, default) | "a4" (595px) | "letter" (612px) | "pixel"
-	Width            int             `json:"width,omitempty"`              // custom CSS width when width_mode=="pixel" (480..1920)
-	HideHeaders      []string        `json:"headers_to_hide,omitempty"`    // custom header names (or "!Header" to force-show); nil uses DefaultHeadersToHide when UseDefaultHiddenHeaders is true
-	UseDefaultHidden bool            `json:"use_default_hidden,omitempty"` // apply DefaultHeadersToHide when HideHeaders is empty
-	Redact           bool            `json:"redact,omitempty"`             // quick-blur sensitive auth/cookie/API-key header values
-	RedactMode       string          `json:"redact_mode,omitempty"`        // "blur" (default) | "opaque" | "replace" for quick Redact
-	Highlights       []string        `json:"highlights,omitempty"`         // shorthand string highlights (applied to both panes in yellow)
-	HighlightRules   []HighlightRule `json:"highlight_rules,omitempty"`    // full Caido highlight rules
-	RedactionRules   []RedactionRule `json:"redaction_rules,omitempty"`    // full Caido redaction rules
+	Layout           string   `json:"layout,omitempty"`             // "side_by_side" / "split" / "horizontal" (default) | "stacked" / "vertical"
+	WidthMode        string   `json:"width_mode,omitempty"`         // "full" (1280px, default) | "a4" (595px) | "letter" (612px) | "pixel"
+	Width            int      `json:"width,omitempty"`              // custom CSS width when width_mode=="pixel" (480..1920)
+	HideHeaders      []string `json:"headers_to_hide,omitempty"`    // custom header names (or "!Header" to force-show); nil uses DefaultHeadersToHide when UseDefaultHiddenHeaders is true
+	UseDefaultHidden bool     `json:"use_default_hidden,omitempty"` // apply DefaultHeadersToHide when HideHeaders is empty
+	// Redact is tri-state so "omitted" and "explicitly false" stay distinct:
+	// nil/absent keeps the secure default (redact on when RedactMode is
+	// omitted), a bool is an explicit on/off, and *bool is accepted for callers
+	// that model presence. A plain bool could not distinguish omitted from
+	// false, so ScreenshotOptions{Redact:false} was forced back on by the
+	// omitted-mode secure default.
+	Redact           any             `json:"redact,omitempty"`          // quick-blur sensitive auth/cookie/API-key header values
+	RedactMode       string          `json:"redact_mode,omitempty"`     // "blur" (default) | "opaque" | "replace" for quick Redact
+	Highlights       []string        `json:"highlights,omitempty"`      // shorthand string highlights (applied to both panes in yellow)
+	HighlightRules   []HighlightRule `json:"highlight_rules,omitempty"` // full Caido highlight rules
+	RedactionRules   []RedactionRule `json:"redaction_rules,omitempty"` // full Caido redaction rules
 	ShowTimestamp    bool            `json:"show_timestamp,omitempty"`
 	ShowResponseInfo bool            `json:"show_response_info,omitempty"`
 	PrettyJSON       bool            `json:"pretty_json,omitempty"` // default false (raw HTTP like Caido), true indents JSON body
@@ -147,6 +153,21 @@ const (
 var sensitiveHeaderValueRegex = `(?i)^(?:Authorization|Proxy-Authorization|Cookie|Set-Cookie|X-API-Key|API-Key|ApiKey|X-Auth-Token|X-Access-Token|X-Session-Token|X-CSRF-Token|X-XSRF-Token|Ocp-Apim-Subscription-Key|X-Functions-Key|X-Client-Secret|Client-Secret):\s*(.+)$`
 
 var reHexColor = regexp.MustCompile(`^#[0-9a-fA-F]{6}$`)
+
+// redactSetting resolves the tri-state Redact field. specified is false only
+// when the field was left absent (nil), which is what lets Normalize keep the
+// secure default for an omitted switch without overriding an explicit false.
+func (opts ScreenshotOptions) redactSetting() (enabled bool, specified bool) {
+	switch v := opts.Redact.(type) {
+	case bool:
+		return v, true
+	case *bool:
+		if v != nil {
+			return *v, true
+		}
+	}
+	return false, false
+}
 
 // NormalizeScreenshotOptions resolves defaults matching Caido Screenshot Mode.
 func NormalizeScreenshotOptions(opts ScreenshotOptions) ScreenshotOptions {
@@ -184,9 +205,11 @@ func NormalizeScreenshotOptions(opts ScreenshotOptions) ScreenshotOptions {
 		opts.Width = maxScreenshotWidth
 	}
 
+	redact, redactSpecified := opts.redactSetting()
 	switch strings.ToLower(strings.TrimSpace(opts.RedactMode)) {
 	case "opaque":
 		opts.RedactMode = "opaque"
+		opts.Redact = redact
 	case "off", "none":
 		// Explicit opt-out: the only way to render unredacted. Export paths
 		// (RenderEvidencePNG and the HTML it renders from) must never emit a
@@ -195,19 +218,30 @@ func NormalizeScreenshotOptions(opts ScreenshotOptions) ScreenshotOptions {
 		opts.Redact = false
 	case "replace":
 		opts.RedactMode = "replace"
+		opts.Redact = redact
 	case "blur":
 		// Style only: respect the caller's Redact switch. The Screenshot
 		// Mode dialog always sends a style (default "blur") even with its
 		// Auto-redact toggle off; forcing Redact=true here made that toggle
 		// a no-op (finding 194: Authorization blurred with the toggle off).
 		opts.RedactMode = "blur"
+		opts.Redact = redact
 	case "":
-		// No style specified: GD-16 secure default — redact on.
+		// No style specified: GD-16 secure default — redact on when the
+		// caller did not explicitly turn the switch off.
 		opts.RedactMode = "blur"
-		opts.Redact = true
+		if redactSpecified {
+			opts.Redact = redact
+			if !redact {
+				opts.RedactMode = "off"
+			}
+		} else {
+			opts.Redact = true
+		}
 	default:
 		// Unknown style: fall back to blur without forcing the switch.
 		opts.RedactMode = "blur"
+		opts.Redact = redact
 	}
 
 	// Merge shorthand string highlights into HighlightRules.
@@ -350,6 +384,7 @@ func FilterHTTPHeaders(rawHead string, headerRules []string) string {
 // marks, and optional timestamp/bytes footer), locked with CSP default-src 'none'.
 func RenderEvidenceHTML(in ScreenshotInput, opts ScreenshotOptions) (string, int) {
 	opts = NormalizeScreenshotOptions(opts)
+	redactOn, _ := opts.redactSetting()
 
 	hideRules := opts.HideHeaders
 	if len(hideRules) == 0 && opts.UseDefaultHidden {
@@ -363,11 +398,11 @@ func RenderEvidenceHTML(in ScreenshotInput, opts ScreenshotOptions) (string, int
 	reqRedactions := filterRedactionsFor(opts.RedactionRules, "request")
 	respRedactions := filterRedactionsFor(opts.RedactionRules, "response")
 
-	reqEditorHTML, reqLines := renderCaidoEditorHTML(reqHead, in.ReqBody, in.ReqTruncated, in.ReqBytes, true, opts.Redact, opts.RedactMode, opts.PrettyJSON, reqHighlights, reqRedactions)
-	respEditorHTML, respLines := renderCaidoEditorHTML(respHead, in.RespBody, in.RespTruncated, in.RespBytes, false, opts.Redact, opts.RedactMode, opts.PrettyJSON, respHighlights, respRedactions)
+	reqEditorHTML, reqLines := renderCaidoEditorHTML(reqHead, in.ReqBody, in.ReqTruncated, in.ReqBytes, true, redactOn, opts.RedactMode, opts.PrettyJSON, reqHighlights, reqRedactions)
+	respEditorHTML, respLines := renderCaidoEditorHTML(respHead, in.RespBody, in.RespTruncated, in.RespBytes, false, redactOn, opts.RedactMode, opts.PrettyJSON, respHighlights, respRedactions)
 
 	displayURL := formatCaidoDisplayURL(in.URL)
-	if opts.Redact {
+	if redactOn {
 		displayURL = formatCaidoDisplayURL(redactURLForDisplay(in.URL))
 	}
 	sni := strings.TrimSpace(in.SNI)

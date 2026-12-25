@@ -371,6 +371,7 @@ func (s *Supervisor) unregister(leaseID int64) {
 	s.mu.Lock()
 	delete(s.leases, leaseID)
 	s.mu.Unlock()
+	releasePlaywrightPort(leaseID)
 }
 
 // Health reports every tracked lease honestly: live, restarting, failed or
@@ -478,6 +479,17 @@ func (s *Supervisor) CloseLease(ctx context.Context, leaseID int64) error {
 		return nil
 	}
 	return ss.Close(ctx)
+}
+
+// Tracks reports whether this supervisor currently holds a session for the
+// lease. A tracked session's close already stops its engine (and removes a
+// docker container); only an untracked expired lease may have left a
+// container behind from a crashed process.
+func (s *Supervisor) Tracks(leaseID int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	_, held := s.leases[leaseID]
+	return held
 }
 
 func (s *Supervisor) Shutdown(ctx context.Context) error {
@@ -665,6 +677,7 @@ func (ss *supervisedSession) close(ctx context.Context, state string) error {
 		_ = proc.Wait()
 	}
 	_ = removeSupervisorSidecar(ss.lease.ArtifactRoot)
+	releasePlaywrightPort(ss.lease.ID)
 	ss.doneOnce.Do(func() { close(ss.done) })
 	return errors.Join(errs...)
 }

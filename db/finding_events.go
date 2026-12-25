@@ -74,10 +74,11 @@ func (d *DB) FindingEvents(findingID int64, limit int) ([]FindingEvent, error) {
 	return out, rows.Err()
 }
 
-// validateFindingTransition is the result gate: confirmed means the finding is accepted
-// evidence, so it requires a verified verification state and a non-empty report. Fixed
-// is the post-remediation state of a finding that had been proven, so it requires the
-// same verification. Every other state is a triage/lifecycle state with no such claim.
+// validateFindingTransition is the result gate: confirmed means the finding is
+// accepted evidence, so it requires a verified verification state and a
+// non-empty report. Fixed is a post-acceptance lifecycle state (operator action
+// or a completed retest); retestFixedPromotable controls which prior states may
+// be promoted, so it is intentionally not gated here.
 func validateFindingTransition(status, verificationStatus, report string) error {
 	switch status {
 	case FindingConfirmed:
@@ -87,8 +88,6 @@ func validateFindingTransition(status, verificationStatus, report string) error 
 		if strings.TrimSpace(report) == "" {
 			return fmt.Errorf("%w: confirmed requires a non-empty report", ErrFindingTransitionRefused)
 		}
-		// "fixed" is a post-acceptance lifecycle state (retest of an already-proven finding);
-		// it is not a promotion of an unproven claim, so only "confirmed" is gated here.
 	}
 	return nil
 }

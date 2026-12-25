@@ -1413,6 +1413,7 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).Scan(&v.desc, &v.impact, &v.remediati
 	if !load(dupID, &dup) || !load(canonicalID, &c) {
 		return nil
 	}
+	before := c
 	rank := func(s string) int {
 		switch s {
 		case "critical":
@@ -1451,6 +1452,38 @@ FROM findings WHERE id=$1 FOR UPDATE`, id).Scan(&v.desc, &v.impact, &v.remediati
 summary=$6, evidence=$7, severity=$8, verification_status=$9, verification_note=$10, poe_level=$11
 WHERE id=$1`, canonicalID, c.desc, c.impact, c.remediation, c.report, c.summary, c.evidence,
 		c.severity, c.verification, c.verificationNote, c.poe); err != nil {
+		return err
+	}
+	// The canonical row is a projection; record every merged field change so a
+	// duplicate merge cannot silently raise severity/verification or replace the
+	// report without an audit trail.
+	for _, f := range []struct{ field, old, new string }{
+		{"description", before.desc, c.desc},
+		{"impact", before.impact, c.impact},
+		{"remediation", before.remediation, c.remediation},
+		{"report", before.report, c.report},
+		{"summary", before.summary, c.summary},
+		{"evidence", before.evidence, c.evidence},
+		{"severity", before.severity, c.severity},
+		{"verification_status", before.verification, c.verification},
+		{"verification_note", before.verificationNote, c.verificationNote},
+		{"poe_level", fmt.Sprintf("%d", before.poe), fmt.Sprintf("%d", c.poe)},
+	} {
+		if f.old != f.new {
+			if err := appendFindingEventTx(ctx, tx, FindingEvent{
+				FindingID: canonicalID, Kind: "duplicate_merge", Actor: "system",
+				Field: f.field, OldValue: f.old, NewValue: f.new,
+				Note: fmt.Sprintf("duplicate finding %d merged into canonical", dupID),
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	if err := appendFindingEventTx(ctx, tx, FindingEvent{
+		FindingID: canonicalID, Kind: "duplicate_merge", Actor: "system",
+		Field: "merged_from", NewValue: fmt.Sprintf("%d", dupID),
+		Note: "duplicate finding merged into canonical",
+	}); err != nil {
 		return err
 	}
 	// Preserve proof attribution when consolidating duplicates: copy any bound traffic
@@ -1498,8 +1531,14 @@ ORDER BY r.id`, dupID, canonicalID); err != nil {
 	if n > 0 {
 		return bumpEvidenceVersionTx(tx, canonicalID)
 	}
-	_, err = invalidateColdBindingTx(ctx, tx, canonicalID, "duplicate finding merged into canonical", "system")
-	return err
+	had, err := invalidateColdBindingTx(ctx, tx, canonicalID, "duplicate finding merged into canonical", "system")
+	if err != nil {
+		return err
+	}
+	if had {
+		return regradeColdFindingTx(ctx, tx, canonicalID, FindingNeedsReview, "duplicate finding merged into canonical")
+	}
+	return nil
 }
 
 // SetFindingReportByNodeID sets the Markdown report on the standalone finding row

@@ -842,7 +842,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		sysBody += constraintBlock(ts) // operation constraints (if any) injected into the system prompt to frame the exploration boundary
 	}
 	system, boundary := deferredSystem(sysBody, def)
-	// Bound each planning round to defaultPlannerRoundTimeout (5m) so a hung LLM
+	// Bound each planning round to defaultPlannerRoundTimeout (8m) so a hung LLM
 	// stream cannot freeze the planner for hours when the task has no global deadline.
 	// In the Final endgame round, the task's absolute deadline has already elapsed, so
 	// give the round a dedicated bounded budget instead of clamping remaining<=0 to 1s.

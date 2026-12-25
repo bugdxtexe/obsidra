@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -368,7 +370,7 @@ func (s *Server) captureCreatedIdentities(ctx context.Context, since time.Time, 
 		limit = 1000
 	}
 	rows, err := tr.DB().Query(`
-SELECT e.host, e.url, CAST(b.req_body AS TEXT)
+SELECT e.host, e.url, e.status, CAST(b.req_body AS TEXT), CAST(b.resp_body AS TEXT)
 FROM exchanges e JOIN exchange_bodies b ON b.id = e.id
 WHERE e.ts >= ? AND e.method = 'POST' AND e.status IN (200, 201)
   AND (e.url LIKE '%/accounts%' OR e.url LIKE '%/signup%' OR e.url LIKE '%/register%'
@@ -392,8 +394,15 @@ ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 	}
 	var found []candidate
 	for rows.Next() {
-		var host, rawURL, body string
-		if rows.Scan(&host, &rawURL, &body) != nil {
+		var host, rawURL, body, respBody string
+		var status int
+		if rows.Scan(&host, &rawURL, &status, &body, &respBody) != nil {
+			continue
+		}
+		// A POST to /accounts/search or /tenants/find is a read, not an identity
+		// creation. Only explicit creation endpoints may feed the minted-identity
+		// ledger, and the response must confirm the identifier (or be a 201).
+		if !identityCreationPathAllowed(rawURL) {
 			continue
 		}
 		tasks := captureCandidateTasks(traffic.CapturedEndpoint{Host: host}, scopes)
@@ -401,6 +410,9 @@ ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 			continue
 		}
 		for _, id := range identityCandidates([]byte(body)) {
+			if status != http.StatusCreated && !strings.Contains(strings.ToLower(respBody), strings.ToLower(id.Identifier)) {
+				continue
+			}
 			found = append(found, candidate{tasks, id.Kind, id.Identifier, host})
 		}
 	}
@@ -418,6 +430,33 @@ ORDER BY e.ts DESC LIMIT ?`, since.Unix(), limit)
 		log.Printf("[identities] recorded %d engine-minted identity row(s) from captured signup traffic", written)
 	}
 	return written
+}
+
+// identityCreationPathAllowed reports whether a captured POST path is an
+// explicit account/tenant/store creation endpoint rather than a search/query
+// endpoint that happens to share a noun.
+func identityCreationPathAllowed(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	p := strings.ToLower(strings.Trim(strings.TrimSpace(u.Path), "/"))
+	if p == "" {
+		return false
+	}
+	segs := strings.Split(p, "/")
+	for _, s := range segs {
+		switch s {
+		case "search", "query", "list", "find", "lookup", "filter", "check", "validate", "availability", "exists":
+			return false
+		}
+	}
+	last := segs[len(segs)-1]
+	switch last {
+	case "signup", "sign-up", "register", "registration", "accounts", "account", "users", "user", "centres", "centre", "centers", "center", "tenants", "tenant", "stores", "store", "members", "member":
+		return true
+	}
+	return strings.Contains(p, "/signup") || strings.Contains(p, "/register")
 }
 
 // identityCandidate is one engine-minted identity parsed from a successful signup or
@@ -471,7 +510,7 @@ func (s *Server) extractCapabilityGatesAndPrincipals(ctx context.Context, since 
 	// registrar_only" and "this account already existed" are true whenever they were
 	// observed. A task scoped to a host inherits ALL of that host's captured gates
 	// and oracle-proven principals in the 24h window, regardless of when the traffic
-	// was recorded relative to the task's creation (Tarnblisset's gates predate the
+	// was recorded relative to the task's creation (captured gates predate the
 	// verification task entirely). Both tables are UNIQUE-deduped, so the full-window
 	// rescan every cycle is idempotent.
 	earliest := time.Now().Add(-24 * time.Hour)
@@ -516,7 +555,7 @@ func (s *Server) extractCapabilityGatesAndPrincipals(ctx context.Context, since 
 	if ps, err := tr.CapturedSeededPrincipals(ctx, earliest, 5000); err == nil {
 		for _, p := range ps {
 			for _, taskID := range captureCandidateTasks(traffic.CapturedEndpoint{Host: p.Host}, scopes) {
-				// The Tarnblisset finding-1860 filter: an oracle hit on an identifier this
+				// The seeded-principal filter: an oracle hit on an identifier this
 				// run minted itself is its own registration, never a seeded principal.
 				if own, err := s.m.pg.WeOwnIdentity(ctx, taskID, p.Identifier); err == nil && own {
 					continue

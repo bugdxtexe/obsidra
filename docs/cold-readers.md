@@ -120,6 +120,11 @@ receipt insert + `HasPassingReceipt`, zero-tool separation and no
 validator→owner leakage, replay request rewrite/body preservation, auth
 redaction, and test-server replay.
 
-Not deployed while the Tarnbuckle baseline (task 81) runs; the current schema
-(v73) already carries `test_principals`, and the stricter replay contract needs
-no schema change.
+## Status (historical)
+
+This document was written while the Hard arena baseline (task 81) was running;
+the original note said it was not deployed during that baseline. Task 81 ended
+on 2026-12-15 at 03:13:19 UTC, so that deployment-freeze note is historical and
+is not a current deployment instruction or a statement about any live server.
+Current `schemaVersion` is 77; `test_principals` is present and the stricter
+replay contract needs no schema change.

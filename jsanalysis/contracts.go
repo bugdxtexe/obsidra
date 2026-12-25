@@ -910,10 +910,16 @@ func isParamName(name string) bool {
 	if len(name) < 2 || len(name) > 60 {
 		return false
 	}
-	// Reject obvious JS keywords/HTML ids that are not property names.
+	// Reject generic wrapper/HTML-ish names and JS keywords that appear as
+	// object keys in bundle code but are not meaningful request parameters.
+	// The switch used to return true in every arm, making the filter a no-op.
 	switch strings.ToLower(name) {
-	case "id", "url", "uri", "type", "name", "value", "key", "data", "body", "method", "headers", "params", "query", "status", "state":
-		return true
+	case "id", "url", "uri", "type", "name", "value", "key", "data", "body", "method", "headers", "params", "query", "status", "state",
+		"true", "false", "null", "undefined", "function", "return", "new", "this", "var", "let", "const",
+		"if", "else", "for", "while", "switch", "case", "default", "break", "continue", "typeof", "instanceof",
+		"delete", "void", "in", "of", "yield", "await", "class", "extends", "super", "import", "export", "from",
+		"try", "catch", "finally", "throw", "debugger", "with", "enum":
+		return false
 	}
 	return true
 }

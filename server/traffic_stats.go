@@ -11,47 +11,55 @@ import (
 	"obsidra/traffic"
 )
 
-// driftSample is one GET 200 response body observed for a URL template.
+// driftSample is one GET 200 response body observed for a host + URL template.
 type driftSample struct {
+	Host     string
 	Template string
 	Body     []byte
 }
 
-// summarizeDrift groups GET 200 response bodies by URL template and reports the
-// templates whose body changed during the run: state drift. A template with one
-// distinct body hash is stable; two or more means the resource changed between
-// reads (other workers, the operator's own writes, or a reset) and baselines
-// taken earlier are no longer valid. Pure so it can be tested without a store.
+// summarizeDrift groups GET 200 response bodies by (host, URL template) and
+// reports the pairs whose body changed during the run: state drift. A pair
+// with one distinct body hash is stable; two or more means the resource changed
+// between reads (other workers, the operator's own writes, or a reset) and
+// baselines taken earlier are no longer valid. Pure so it can be tested without
+// a store.
 func summarizeDrift(samples []driftSample, limit int) []map[string]any {
 	type acc struct {
 		hashes map[string]struct{}
 		n      int
 	}
-	by := map[string]*acc{}
+	type key struct{ host, template string }
+	by := map[key]*acc{}
 	for _, s := range samples {
-		a := by[s.Template]
+		k := key{host: s.Host, template: s.Template}
+		a := by[k]
 		if a == nil {
 			a = &acc{hashes: map[string]struct{}{}}
-			by[s.Template] = a
+			by[k] = a
 		}
 		sum := sha256.Sum256(s.Body)
 		a.hashes[hex.EncodeToString(sum[:])] = struct{}{}
 		a.n++
 	}
 	type row struct {
+		host     string
 		template string
 		distinct int
 		samples  int
 	}
 	rows := make([]row, 0, len(by))
-	for tpl, a := range by {
+	for k, a := range by {
 		if len(a.hashes) > 1 {
-			rows = append(rows, row{template: tpl, distinct: len(a.hashes), samples: a.n})
+			rows = append(rows, row{host: k.host, template: k.template, distinct: len(a.hashes), samples: a.n})
 		}
 	}
 	sort.Slice(rows, func(i, j int) bool {
 		if rows[i].distinct != rows[j].distinct {
 			return rows[i].distinct > rows[j].distinct
+		}
+		if rows[i].host != rows[j].host {
+			return rows[i].host < rows[j].host
 		}
 		return rows[i].template < rows[j].template
 	})
@@ -60,7 +68,7 @@ func summarizeDrift(samples []driftSample, limit int) []map[string]any {
 	}
 	out := make([]map[string]any, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, map[string]any{"template": r.template, "distinct_bodies": r.distinct, "samples": r.samples})
+		out = append(out, map[string]any{"host": r.host, "template": r.template, "distinct_bodies": r.distinct, "samples": r.samples})
 	}
 	return out
 }
@@ -82,23 +90,62 @@ func trafficTaskStats(pg *db.DB, tr *traffic.Traffic, taskID int64) (map[string]
 	if err := pg.QueryRow(`SELECT created_at FROM tasks WHERE id=$1`, taskID).Scan(&start); err != nil {
 		return nil, err
 	}
-	var hosts []string
-	if pg.Assets() != nil {
-		if scopes, err := pg.Assets().ListTaskScope(taskID); err == nil {
-			for _, h := range taskScopeHosts(scopes) {
-				hosts = append(hosts, strings.ToLower(strings.TrimSpace(h)))
-			}
-		}
+	as := pg.Assets()
+	if as == nil {
+		return nil, nil
 	}
-	if len(hosts) == 0 {
+	scopes, err := as.ListTaskScope(taskID)
+	if err != nil {
+		return nil, err
+	}
+	if len(scopes) == 0 {
 		// No scope hosts recorded for this task: counting every exchange since
 		// task start would mix in other tasks' traffic. Omit the block rather
 		// than report numbers that look task-scoped but are not.
 		return nil, nil
 	}
+	// Resolve observed hosts through the task's declared scope semantics instead
+	// of an exact apex-host IN list: root_domain covers its subtree, ip/cidr
+	// cover addresses in range, company/icp rows resolve via the canonical gate,
+	// and subdomain/dependency rows stay exact.
+	hostRows, err := tdb.Query(`SELECT DISTINCT lower(host) FROM exchanges WHERE ts >= ? AND COALESCE(host,'') <> ''`, start.Unix())
+	if err != nil {
+		return nil, err
+	}
+	var observedHosts []string
+	for hostRows.Next() {
+		var h string
+		if hostRows.Scan(&h) == nil {
+			h = strings.ToLower(strings.TrimSpace(h))
+			if h != "" {
+				observedHosts = append(observedHosts, h)
+			}
+		}
+	}
+	if err := hostRows.Err(); err != nil {
+		hostRows.Close()
+		return nil, err
+	}
+	hostRows.Close()
+	hasExclusions := true
+	if err := pg.QueryRow(`SELECT EXISTS(SELECT 1 FROM task_scope_exclusion WHERE task_id=$1)`, taskID).Scan(&hasExclusions); err != nil {
+		return nil, err
+	}
+	hosts := make([]string, 0, len(observedHosts))
+	for _, h := range observedHosts {
+		if evidenceScopeAllows(scopes, h) && !hasExclusions {
+			hosts = append(hosts, h)
+			continue
+		}
+		if allowed, aerr := as.TaskAllowsHostAuthorized(taskID, h); aerr == nil && allowed {
+			hosts = append(hosts, h)
+		}
+	}
 	where := "ts >= ?"
 	args := []any{start.Unix()}
-	{
+	if len(hosts) == 0 {
+		where += " AND 1=0"
+	} else {
 		ph := make([]string, len(hosts))
 		for i, h := range hosts {
 			ph[i] = "?"
@@ -131,10 +178,12 @@ func trafficTaskStats(pg *db.DB, tr *traffic.Traffic, taskID int64) (map[string]
 	}
 
 	// state_drift: GET 200 response bodies per URL template, hashed.
-	dq := `SELECT e.url_template, b.resp_body FROM exchanges e JOIN exchange_bodies b ON b.id = e.id
+	dq := `SELECT lower(e.host), e.url_template, b.resp_body FROM exchanges e JOIN exchange_bodies b ON b.id = e.id
 	WHERE e.ts >= ?`
 	dargs := []any{start.Unix()}
-	{
+	if len(hosts) == 0 {
+		dq += " AND 1=0"
+	} else {
 		ph := make([]string, len(hosts))
 		for i, h := range hosts {
 			ph[i] = "?"
@@ -147,19 +196,24 @@ func trafficTaskStats(pg *db.DB, tr *traffic.Traffic, taskID int64) (map[string]
 	if err == nil {
 		samples := make([]driftSample, 0, 256)
 		for rows.Next() {
-			var tpl string
+			var host, tpl string
 			var body []byte
-			if rows.Scan(&tpl, &body) == nil && len(body) > 0 {
-				samples = append(samples, driftSample{Template: tpl, Body: body})
+			if rows.Scan(&host, &tpl, &body) == nil && len(body) > 0 {
+				samples = append(samples, driftSample{Host: strings.ToLower(strings.TrimSpace(host)), Template: tpl, Body: body})
 			}
 		}
 		rows.Close()
-		drift := summarizeDrift(samples, 10)
+		allDrift := summarizeDrift(samples, 0)
+		totalDrift := len(allDrift)
+		drift := allDrift
+		if len(drift) > 10 {
+			drift = drift[:10]
+		}
 		out["state_drift"] = drift
-		out["state_drift_templates"] = len(drift)
+		out["state_drift_templates"] = totalDrift
 		out["state_samples"] = len(samples)
 	}
-	out["note"] = "Run-level HTTP traffic for this task's scope hosts since task start. A high not_found_share means the round is spending its budget on enumeration; state_drift lists URL templates whose GET 200 body changed during the run (other workers or your own writes) - baselines taken before the change are stale, snapshot before/after any mutation."
+	out["note"] = "Run-level HTTP traffic for this task's authorized scope since task start. A high not_found_share means the round is spending its budget on enumeration; state_drift lists (host, URL template) pairs whose GET 200 body changed during the run (other workers or your own writes) - baselines taken before the change are stale, snapshot before/after any mutation."
 	return out, nil
 }
 

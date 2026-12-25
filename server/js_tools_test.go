@@ -831,3 +831,70 @@ func TestIntegrationJSPipelineRunSource(t *testing.T) {
 		t.Fatalf("source=run wrote no recon observations: %+v err=%v", observations, err)
 	}
 }
+
+// source=run must not follow a symlinked parent directory out of the intent
+// working directory: lexical Abs + final-component Lstat allowed
+// runDir/link/secret.js with link -> outside to read outside the root.
+func TestCollectRunJSFilesRejectsParentSymlinkEscape(t *testing.T) {
+	base := t.TempDir()
+	outside := filepath.Join(base, "outside")
+	runDir := filepath.Join(base, "run")
+	protected := filepath.Join(base, "protected")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(runDir, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(runDir, "a"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	const secretBody = "console.log('outside-secret-body');\n"
+	if err := os.WriteFile(filepath.Join(outside, "secret.js"), []byte(secretBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const okBody = "console.log('inside-ok');\n"
+	if err := os.WriteFile(filepath.Join(runDir, "sub", "ok.js"), []byte(okBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(runDir, "linkdir")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(runDir, "a", "b")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "secret.js"), filepath.Join(runDir, "link.js")); err != nil {
+		t.Fatal(err)
+	}
+
+	files, warnings, err := collectRunJSFiles(1, runDir, protected, []string{
+		"linkdir/secret.js",
+		"a/b/secret.js",
+		"link.js",
+		"../outside/secret.js",
+		"sub/ok.js",
+	})
+	if err != nil {
+		t.Fatalf("collectRunJSFiles: %v", err)
+	}
+	if len(files) != 1 || files[0].URL != "file://sub/ok.js" {
+		t.Fatalf("files = %+v, want only the in-root sub/ok.js", files)
+	}
+	if len(warnings) < 4 {
+		t.Fatalf("warnings = %v, want one for each rejected escape", warnings)
+	}
+	secretSHA := sha256.Sum256([]byte(secretBody))
+	secretPath := filepath.Join(protected, hex.EncodeToString(secretSHA[:])+".js")
+	if _, err := os.Stat(secretPath); !os.IsNotExist(err) {
+		t.Fatalf("outside secret body was copied into the protected root (stat err = %v)", err)
+	}
+	for _, file := range files {
+		body, err := os.ReadFile(file.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(body), "outside-secret-body") {
+			t.Fatalf("protected file %s contains outside content", file.Path)
+		}
+	}
+}

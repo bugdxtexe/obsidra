@@ -3,11 +3,12 @@ package server
 import (
 	"context"
 	"crypto/tls"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strings"
 	"time"
@@ -20,7 +21,7 @@ import (
 //
 // A live target is a stateful system that can reset under a run: lab instances wipe,
 // staging deploys restart, and accounts/fixtures created minutes ago are gone. Measured
-// on a real run (Tarnblisset 1980): the instance emitted 242 x HTTP 503 "Your instance is
+// on a real run: the instance emitted 242 x HTTP 503 "Your instance is
 // still starting" at 10:09, wiped every account, and the engine kept hunting for another
 // 25 minutes, producing 15 meaningless "clean negative" facts that later closed three
 // capture goals as exhausted. This monitor makes the reset an observable fact instead of
@@ -85,7 +86,8 @@ func (e *Engine) targetStateLoop(ctx context.Context, t *Task) {
 }
 
 // targetStateTick runs one monitor cycle and returns the host to remember for the
-// next one. It never probes a paused task: pausing an engagement means "stop
+// next one. It re-resolves the scope every tick so a scope edit cannot leave the
+// monitor probing a stale host. It never probes a paused task: pausing an engagement means "stop
 // touching the target", and Engine.Pause deliberately keeps the task's routine
 // goroutines alive for the resume path, so the monitor itself has to honour pause
 // here. Before this guard every paused task kept issuing GET https://<host>/ every
@@ -99,11 +101,14 @@ func (e *Engine) targetStateTick(ctx context.Context, t *Task, host string, prob
 	if t == nil || e == nil {
 		return host
 	}
-	// Resolve lazily every cycle: the scope is often declared by the planner's
-	// first round (or the operator) AFTER the task started, and a monitor that
-	// captured an empty host at startup would never probe at all.
-	if host == "" {
-		host = e.primaryTargetHost(t)
+	// Re-resolve every cycle: the scope is often declared or changed by the
+	// planner/operator AFTER the task started. A cached host would otherwise keep
+	// probing a host that is no longer the task's primary target (or keep probing
+	// after the scope was removed).
+	if resolved := e.primaryTargetHost(t); resolved != "" {
+		host = resolved
+	} else if e.m != nil && e.m.Assets() != nil {
+		host = ""
 	}
 	if host == "" || !e.targetStateProbeAllowed(t) {
 		return host
@@ -124,8 +129,9 @@ func (e *Engine) targetStateProbeAllowed(t *Task) bool {
 	return e.m == nil || !isTerminalStatus(e.m.TaskStatus(t.ID))
 }
 
-// primaryTargetHost returns the exact host to probe: the first declared subdomain, else
-// the first root domain (probed as "https://<root>/").
+// primaryTargetHost returns the exact host to probe: the first declared
+// subdomain/dependency, else the first root domain, else an address from an
+// ip/cidr row, else a host resolved from a company scope.
 func (e *Engine) primaryTargetHost(t *Task) string {
 	if e == nil || e.m == nil {
 		return ""
@@ -142,29 +148,171 @@ func (e *Engine) primaryTargetHost(t *Task) string {
 	if err != nil {
 		return ""
 	}
-	var root string
+	var root, network, company string
 	for _, sc := range scopes {
-		d := strings.TrimSuffix(strings.TrimSpace(sc.Domain), ".")
-		if d == "" || strings.ContainsAny(d, " *") {
-			continue
-		}
+		d := normalizeTargetHost(sc.Domain)
 		switch sc.Kind {
 		case "subdomain", "dependency":
-			return d
+			if d != "" {
+				return d
+			}
 		case "root_domain":
-			if root == "" {
+			if root == "" && d != "" {
 				root = d
+			}
+		case "ip", "cidr":
+			if network == "" {
+				network = targetHostFromNetwork(sc.Kind, sc.Net, sc.Value)
+			}
+		case "company":
+			if company == "" && sc.CompanyID != nil && *sc.CompanyID > 0 {
+				company = e.companyTargetHost(*sc.CompanyID)
 			}
 		}
 	}
-	return root
+	if root != "" {
+		return root
+	}
+	if network != "" {
+		return network
+	}
+	return company
+}
+
+func normalizeTargetHost(raw string) string {
+	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(raw), "."))
+	if d == "" || strings.ContainsAny(d, " *") {
+		return ""
+	}
+	return d
+}
+
+func targetHostFromNetwork(kind, network, value string) string {
+	raw := strings.TrimSpace(network)
+	if raw == "" {
+		raw = strings.TrimSpace(value)
+	}
+	if raw == "" {
+		return ""
+	}
+	if kind == "ip" {
+		if ip, err := netip.ParseAddr(raw); err == nil {
+			return ip.String()
+		}
+	}
+	if prefix, err := netip.ParsePrefix(raw); err == nil {
+		return prefix.Addr().String()
+	}
+	if ip, err := netip.ParseAddr(raw); err == nil {
+		return ip.String()
+	}
+	return ""
+}
+
+func targetHostFromScopeIdentifier(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if strings.Contains(raw, "://") {
+		u, err := url.Parse(raw)
+		if err != nil || u.Hostname() == "" {
+			return ""
+		}
+		raw = strings.TrimPrefix(u.Hostname(), "*.")
+	} else {
+		raw = strings.TrimPrefix(raw, "*.")
+		if strings.Contains(raw, "/") {
+			if host := targetHostFromNetwork("cidr", raw, ""); host != "" {
+				return host
+			}
+			raw = strings.SplitN(raw, "/", 2)[0]
+		}
+		if host, _, err := net.SplitHostPort(raw); err == nil {
+			raw = host
+		}
+	}
+	return normalizeTargetHost(raw)
+}
+
+// companyTargetHost resolves a concrete probe host for a company scope row:
+// first a company asset's domain/root_domain, then an eligible program-scope
+// identifier. It never guesses a hostname from the company name.
+func (e *Engine) companyTargetHost(companyID int64) string {
+	if e == nil || e.m == nil || e.m.pg == nil || companyID <= 0 {
+		return ""
+	}
+	var assetHost string
+	err := e.m.pg.QueryRow(`SELECT COALESCE(NULLIF(lower(trim(domain)),''), NULLIF(lower(trim(root_domain)),''))
+		FROM assets
+		WHERE company_id=$1 AND COALESCE(NULLIF(trim(domain),''), NULLIF(trim(root_domain),'')) IS NOT NULL
+		ORDER BY CASE WHEN NULLIF(trim(domain),'') IS NOT NULL THEN 0 ELSE 1 END, id
+		LIMIT 1`, companyID).Scan(&assetHost)
+	if err == nil {
+		if host := normalizeTargetHost(assetHost); host != "" {
+			return host
+		}
+	}
+	scopeRows, scopeErr := e.m.pg.Query(`SELECT kind, COALESCE(domain,''), COALESCE(net::text,''), COALESCE(value,'')
+		FROM company_scope WHERE company_id=$1
+		ORDER BY CASE kind WHEN 'domain' THEN 0 WHEN 'ip' THEN 1 WHEN 'cidr' THEN 2 ELSE 3 END, id
+		LIMIT 20`, companyID)
+	if scopeErr == nil {
+		for scopeRows.Next() {
+			var kind, domain, network, value string
+			if scopeRows.Scan(&kind, &domain, &network, &value) != nil {
+				continue
+			}
+			var host string
+			switch kind {
+			case "domain":
+				host = normalizeTargetHost(domain)
+			case "ip", "cidr":
+				host = targetHostFromNetwork(kind, network, value)
+			case "keyword":
+				host = targetHostFromScopeIdentifier(value)
+			}
+			if host != "" {
+				scopeRows.Close()
+				return host
+			}
+		}
+		scopeRows.Close()
+	}
+	rows, qerr := e.m.pg.Query(`SELECT cps.identifier
+		FROM company_program_scope cps
+		JOIN company_programs cp ON cp.id=cps.company_program_id
+		WHERE cp.company_id=$1 AND cps.eligible_for_submission=true
+		ORDER BY cps.id LIMIT 50`, companyID)
+	if qerr != nil {
+		return ""
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var ident string
+		if rows.Scan(&ident) != nil {
+			continue
+		}
+		if host := targetHostFromScopeIdentifier(ident); host != "" {
+			return host
+		}
+	}
+	return ""
+}
+
+func targetProbeURL(host string) string {
+	h := strings.TrimSpace(host)
+	if addr, err := netip.ParseAddr(h); err == nil && addr.Is6() {
+		h = "[" + addr.String() + "]"
+	}
+	return "https://" + h + "/"
 }
 
 // probeTargetState classifies one probe and records an epoch transition.
 func (e *Engine) probeTargetState(ctx context.Context, t *Task, host string) {
 	ctx, cancel := context.WithTimeout(ctx, targetProbeTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://"+host+"/", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetProbeURL(host), nil)
 	if err != nil {
 		return
 	}
@@ -247,13 +395,27 @@ func (e *Engine) recordTargetEpoch(t *Task, host, state, detail string) {
 	if t == nil || t.Store == nil {
 		return
 	}
-	var epoch int64 = 1
-	if v, ok := e.targetEpoch.Load(t.ID); ok {
-		if n, ok := v.(int64); ok {
-			epoch = n + 1
+	// Epoch numbers are persisted in the fact payload; derive the next value from
+	// the store (payload key lookup, not a fixed newest-N window) so a process
+	// restart continues monotonically instead of restarting at 1.
+	var persisted int64
+	if t.Store.DB() != nil {
+		if err := t.Store.DB().QueryRow(`SELECT COALESCE(MAX(CASE WHEN payload->>'target_epoch' ~ '^[0-9]+$' THEN (payload->>'target_epoch')::bigint ELSE 0 END),0)
+			FROM exploration_nodes
+			WHERE exploration_id=$1 AND kind=$2 AND jsonb_exists(payload,'target_epoch')`,
+			t.Store.ID(), db.KindFact).Scan(&persisted); err != nil {
+			log.Printf("[target-state] task %s persisted epoch lookup: %v", t.ID, err)
 		}
 	}
-	e.targetEpoch.Store(t.ID, epoch)
+	var epoch = persisted
+	if v, ok := e.targetEpoch.Load(t.ID); ok {
+		if n, ok := v.(int64); ok {
+			if n > epoch {
+				epoch = n
+			}
+		}
+	}
+	epoch++
 	verb := "reset and wiped its state"
 	if state == targetStopped {
 		verb = "stopped"
@@ -272,36 +434,12 @@ func (e *Engine) recordTargetEpoch(t *Task, host, state, detail string) {
 		log.Printf("[target-state] task %s epoch fact: %v", t.ID, err)
 		return
 	}
+	e.targetEpoch.Store(t.ID, epoch)
 	hint := map[string]any{"text": fmt.Sprintf("TARGET EPOCH %d (%s): the target reset. Everything you learned about *state* before this point (accounts, sessions, seeded tenants, fixture contents, 'no findings' sweeps) is stale. Re-register, re-verify the seeded fixtures named in the goal, and never use a pre-reset fact as evidence that the surface is exhausted.", epoch, host)}
 	if _, err := t.Store.AddNode(db.KindHint, hint, 0, "active", "system", nil); err != nil {
 		log.Printf("[target-state] task %s epoch hint: %v", t.ID, err)
 	}
 }
-
-// latestTargetEpochFact returns the newest epoch fact for a task (0 = none).
-func latestTargetEpochFact(ts *db.ExplorationStore) (id int64, summary string) {
-	if ts == nil {
-		return 0, ""
-	}
-	facts, err := ts.ListByKind(db.KindFact, 200)
-	if err != nil {
-		return 0, ""
-	}
-	for _, n := range facts { // newest first
-		var p map[string]any
-		if jsonUnmarshalNode(n.Payload, &p) != nil {
-			continue
-		}
-		if _, ok := p["target_epoch"]; ok {
-			s, _ := p["summary"].(string)
-			return n.ID, s
-		}
-	}
-	return 0, ""
-}
-
-// jsonUnmarshalNode is a tiny indirection so tests can stub node payload decoding.
-func jsonUnmarshalNode(raw json.RawMessage, v any) error { return json.Unmarshal(raw, v) }
 
 // classifyTargetProbe maps one HTTP probe onto a target-state class. It is the pure
 // core of the epoch monitor: a 410 means the instance is gone, a 503 carrying the

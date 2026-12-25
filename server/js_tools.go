@@ -1133,6 +1133,19 @@ func collectRunJSFiles(taskID int64, runDir, protectedDir string, paths []string
 	if err != nil {
 		return nil, nil, fmt.Errorf("the intent working directory could not be resolved")
 	}
+	// Resolve the working directory itself (it may legitimately live under a
+	// symlinked temp path), then confine every lookup to that resolved root.
+	// os.Root refuses any path component that escapes the root, including a
+	// symlinked parent directory inside the working tree.
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		return nil, nil, fmt.Errorf("the intent working directory could not be resolved")
+	}
+	rootFS, err := os.OpenRoot(resolvedRoot)
+	if err != nil {
+		return nil, nil, fmt.Errorf("the intent working directory could not be opened")
+	}
+	defer rootFS.Close()
 	if err := os.MkdirAll(protectedDir, 0o700); err != nil {
 		return nil, nil, fmt.Errorf("the protected JavaScript directory could not be created: %w", err)
 	}
@@ -1158,14 +1171,10 @@ func collectRunJSFiles(taskID int64, runDir, protectedDir string, paths []string
 			warnings = append(warnings, fmt.Sprintf("JavaScript path %q leaves the intent working directory and was skipped.", rel))
 			continue
 		}
-		full := filepath.Join(root, clean)
-		abs, err := filepath.Abs(full)
-		if err != nil || (abs != root && !strings.HasPrefix(abs, root+string(filepath.Separator))) {
-			warnings = append(warnings, fmt.Sprintf("JavaScript path %q leaves the intent working directory and was skipped.", rel))
-			continue
-		}
-		info, err := os.Lstat(abs)
-		if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		// Reject a symlink in any component of the parent chain, not only a
+		// symlink at the final component: runDir/link/secret.js with link ->
+		// /outside used to pass the lexical Abs check and read outside.
+		if err := verifyRunJSPathChain(rootFS, clean); err != nil {
 			warnings = append(warnings, fmt.Sprintf("JavaScript path %q is not a regular file, so it was skipped.", rel))
 			continue
 		}
@@ -1175,13 +1184,30 @@ func collectRunJSFiles(taskID int64, runDir, protectedDir string, paths []string
 			warnings = append(warnings, fmt.Sprintf("JavaScript path %q is not a .js/.mjs/.cjs file, so it was skipped.", rel))
 			continue
 		}
+		file, err := rootFS.Open(clean)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("JavaScript path %q could not be read, so it was skipped.", rel))
+			continue
+		}
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			_ = file.Close()
+			warnings = append(warnings, fmt.Sprintf("JavaScript path %q is not a regular file, so it was skipped.", rel))
+			continue
+		}
 		if info.Size() <= 0 || info.Size() > jsPipelineMaxBodyBytes {
+			_ = file.Close()
 			warnings = append(warnings, fmt.Sprintf("JavaScript path %q is empty or larger than the 16 MiB analysis limit, so it was skipped.", rel))
 			continue
 		}
-		body, err := os.ReadFile(abs)
+		body, err := io.ReadAll(io.LimitReader(file, jsPipelineMaxBodyBytes+1))
+		_ = file.Close()
 		if err != nil {
 			warnings = append(warnings, fmt.Sprintf("JavaScript path %q could not be read, so it was skipped.", rel))
+			continue
+		}
+		if len(body) > jsPipelineMaxBodyBytes {
+			warnings = append(warnings, fmt.Sprintf("JavaScript path %q is larger than the 16 MiB analysis limit, so it was skipped.", rel))
 			continue
 		}
 		sum := sha256.Sum256(body)
@@ -1210,6 +1236,43 @@ func collectRunJSFiles(taskID int64, runDir, protectedDir string, paths []string
 		})
 	}
 	return files, warnings, nil
+}
+
+// verifyRunJSPathChain checks every component of clean beneath rootFS with
+// Lstat: no component may be a symlink, every parent must be a directory and
+// the final component must be a regular file. rootFS.Open then confines the
+// actual read to the resolved working directory even if a component is
+// swapped concurrently.
+func verifyRunJSPathChain(rootFS *os.Root, clean string) error {
+	parts := strings.Split(clean, string(filepath.Separator))
+	current := ""
+	for i, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		if current == "" {
+			current = part
+		} else {
+			current = filepath.Join(current, part)
+		}
+		info, err := rootFS.Lstat(current)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return errors.New("path component is a symlink")
+		}
+		if i == len(parts)-1 {
+			if !info.Mode().IsRegular() {
+				return errors.New("final component is not a regular file")
+			}
+			continue
+		}
+		if !info.IsDir() {
+			return errors.New("parent component is not a directory")
+		}
+	}
+	return nil
 }
 
 // trustedDirectoryChain verifies every component of the task's protected

@@ -49,8 +49,12 @@ func (s *Server) toolDismissTriageFeedback() actool.CoreTool {
 			})
 			res, err := s.m.pg.Exec(`
 UPDATE exploration_nodes SET payload = payload || $2::jsonb
-WHERE exploration_id = (SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1)
-  AND kind='hint' AND payload->>'triage_feedback'='true' AND payload->>'finding_id'=$3`,
+WHERE id = (
+  SELECT id FROM exploration_nodes
+  WHERE exploration_id = (SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1)
+    AND kind='hint' AND payload->>'triage_feedback'='true' AND payload->>'finding_id'=$3
+  ORDER BY id DESC LIMIT 1
+)`,
 				*f.TaskID, string(fields), fmt.Sprintf("%d", f.ID))
 			if err != nil {
 				return actool.Errorf("dismiss triage feedback: " + err.Error()), nil

@@ -421,6 +421,9 @@ type browserLeaseRow struct {
 	status       string
 	awaiting     string
 	artifactRoot string
+	// expiresAt is the lease TTL deadline. An active row past it is expired
+	// even when the periodic reaper has not run yet.
+	expiresAt *time.Time
 	// lastDetail is the human-readable reason recorded with the status. It is
 	// what tells a pause apart from a lease held after an approval timeout:
 	// both are status "blocked", but only the pause may be cleared by the
@@ -431,9 +434,10 @@ type browserLeaseRow struct {
 func (m *Manager) browserLeaseRowWhere(where string, args ...any) (browserLeaseRow, bool, error) {
 	var row browserLeaseRow
 	var intentID sql.NullInt64
-	err := m.pg.QueryRow(`SELECT id, task_id, intent_id, engine, profile_path, status, awaiting_operation, artifact_root, COALESCE(last_detail,'')
+	var expiresAt sql.NullTime
+	err := m.pg.QueryRow(`SELECT id, task_id, intent_id, engine, profile_path, status, awaiting_operation, artifact_root, expires_at, COALESCE(last_detail,'')
 FROM browser_leases `+where, args...).
-		Scan(&row.id, &row.taskID, &intentID, &row.engine, &row.profilePath, &row.status, &row.awaiting, &row.artifactRoot, &row.lastDetail)
+		Scan(&row.id, &row.taskID, &intentID, &row.engine, &row.profilePath, &row.status, &row.awaiting, &row.artifactRoot, &expiresAt, &row.lastDetail)
 	if errors.Is(err, sql.ErrNoRows) {
 		return row, false, nil
 	}
@@ -443,6 +447,10 @@ FROM browser_leases `+where, args...).
 	if intentID.Valid && intentID.Int64 > 0 {
 		value := intentID.Int64
 		row.intentID = &value
+	}
+	if expiresAt.Valid {
+		value := expiresAt.Time
+		row.expiresAt = &value
 	}
 	return row, true, nil
 }
@@ -460,6 +468,9 @@ func (s *Server) browserSessionTaskLease(action string, runInfo agent.RunInfo, l
 	if leaseID <= 0 {
 		return browserLeaseRow{}, browserSessionError(action, "browser_session requires the lease_id returned by open"), false
 	}
+	// Enforce the TTL before every lookup, not only on the periodic reaper's
+	// schedule: an active row past expires_at must never act or be reused.
+	s.reapExpiredBrowserLeases()
 	row, found, err := s.m.browserLeaseRowByID(leaseID)
 	if err != nil {
 		return browserLeaseRow{}, browserSessionError(action, "the browser lease could not be read"), false
@@ -486,16 +497,21 @@ const browserApprovalTimeoutDetail = "browser approval timed out"
 // both were labels the tool never consulted, so a paused or approval-held lease
 // kept navigating, screenshotting and downloading.
 func browserSessionTrafficGate(action string, row browserLeaseRow, stack *browserSessionStack) (actool.Result, bool) {
+	if row.expiresAt != nil && !row.expiresAt.After(time.Now()) {
+		return browserSessionError(action, "the browser lease has expired; open a fresh one"), false
+	}
 	switch row.status {
 	case pgdb.BrowserLeaseStatusActive, pgdb.BrowserLeaseStatusDegraded:
 		return actool.Result{}, true
 	case pgdb.BrowserLeaseStatusAwaitingApproval:
-		// Resolution 4's approval protocol is non-blocking: the agent polls by
-		// re-invoking the SAME request, and the approval flow refuses a
-		// different action itself ("another browser approval is pending for
-		// this lease"). Blocking here would break polling, so this status is
-		// left to the approval flow.
-		return actool.Result{}, true
+		// Resolution 4: an approval-held lease sends no traffic. The agent
+		// polls by re-invoking the SAME sensitive request; browserSessionNavigate
+		// routes only a download/fill request into the approval flow. Every
+		// other target-touching action (including a plain navigate,
+		// screenshot, audit, checkpoint, open) is refused here. status and
+		// close stay available outside this gate.
+		return browserSessionError(action,
+			"a browser approval is pending for this lease; only the exact pending request may be re-invoked (status and close remain available)"), false
 	case pgdb.BrowserLeaseStatusBlocked:
 		if strings.EqualFold(strings.TrimSpace(row.lastDetail), browserApprovalTimeoutDetail) {
 			return browserSessionError(action,
@@ -634,6 +650,15 @@ func (s *Server) seedBrowserTools() {
 			log.Printf("[browser] clear deferral for %s failed: %v", tool.Name(), err)
 		}
 	}
+	// SeedTool is first-insert-only; existing databases seeded when
+	// browser_session was deferred/unbound need the planner+worker default
+	// backfilled explicitly. AddAgentToToolBinding is idempotent.
+	if err := s.m.PG().AddAgentToToolBinding("planner", []string{browserSessionToolName}); err != nil {
+		log.Printf("[browser] bind browser_session to planner failed: %v", err)
+	}
+	if err := s.m.PG().AddAgentToToolBinding("worker", []string{browserSessionToolName}); err != nil {
+		log.Printf("[browser] bind browser_session to worker failed: %v", err)
+	}
 	s.reconcileStaleBrowserLeasesOnStartup()
 	if s.ctx != nil {
 		go s.reapOrphanBrowserEnginesLoop()
@@ -675,14 +700,73 @@ func (s *Server) removeOrphanBrowserEngines(leaseIDs []int64) {
 	}
 }
 
-// reapOrphanBrowserEnginesLoop periodically removes engine containers for
-// expired browser leases; ReapExpired had no non-test caller before, so a lease
-// that expired at runtime (or before a crash loop) kept its container forever.
+// reapExpiredBrowserLeases marks every non-terminal lease whose TTL has
+// passed as expired and stops the engine/supervisor session it holds. It is
+// called by the periodic reaper and on lease lookup so an active lease past
+// its TTL can never be reused before the timer next fires.
+func (s *Server) reapExpiredBrowserLeases() []int64 {
+	if s == nil || s.m == nil || s.m.PG() == nil {
+		return nil
+	}
+	leases := s.m.PG().BrowserLeases()
+	if leases == nil {
+		return nil
+	}
+	ids, err := leases.ReapExpired(time.Now())
+	if err != nil {
+		log.Printf("[browser] lease TTL reap failed: %v", err)
+		return nil
+	}
+	if len(ids) > 0 {
+		s.stopBrowserEngineLeases(ids)
+	}
+	return ids
+}
+
+// stopBrowserEngineLeases closes any cached manager handle and supervised
+// engine for the leases, then removes containers left by a crashed process.
+func (s *Server) stopBrowserEngineLeases(ids []int64) {
+	if len(ids) == 0 || s == nil || s.m == nil {
+		return
+	}
+	stack := s.m.browserSessionStackOf()
+	var orphanIDs []int64
+	for _, id := range ids {
+		if stack != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			if err := stack.closeSession(ctx, id); err != nil {
+				log.Printf("[browser] expired lease %d: close session: %v", id, err)
+			}
+			if stack.sup != nil {
+				if err := stack.sup.CloseLease(ctx, id); err != nil {
+					log.Printf("[browser] expired lease %d: stop engine: %v", id, err)
+				}
+			}
+			cancel()
+			if stack.sup != nil && stack.sup.Tracks(id) {
+				// CloseLease already stopped the engine (and a docker
+				// container); do not run a name-based docker rm that could
+				// target another instance's container with the same lease id.
+				continue
+			}
+		}
+		orphanIDs = append(orphanIDs, id)
+	}
+	s.removeOrphanBrowserEngines(orphanIDs)
+}
+
+// reapOrphanBrowserEnginesLoop periodically enforces lease TTLs and removes
+// engine containers for expired browser leases. ReapExpired now has a
+// production caller, so a lease that expires at runtime is actually marked
+// expired and its engine is stopped instead of being reused forever.
 func (s *Server) reapOrphanBrowserEnginesLoop() {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return
 	}
 	reap := func() {
+		s.reapExpiredBrowserLeases()
+		// Also retry container cleanup for rows already expired (including
+		// those reconciled at startup and those reaped above).
 		rows, qerr := s.m.pg.Query(`SELECT id FROM browser_leases WHERE status='expired' ORDER BY id DESC LIMIT 200`)
 		if qerr != nil {
 			return
@@ -695,7 +779,14 @@ func (s *Server) reapOrphanBrowserEnginesLoop() {
 			}
 		}
 		rows.Close()
-		s.removeOrphanBrowserEngines(ids)
+		stack := s.m.browserSessionStackOf()
+		var orphanIDs []int64
+		for _, id := range ids {
+			if stack == nil || stack.sup == nil || !stack.sup.Tracks(id) {
+				orphanIDs = append(orphanIDs, id)
+			}
+		}
+		s.removeOrphanBrowserEngines(orphanIDs)
 	}
 	reap()
 	ticker := time.NewTicker(2 * time.Minute)
@@ -826,6 +917,9 @@ func resolveBrowserProxyPolicy(requested string, captureActive bool) (string, er
 }
 
 func (s *Server) browserSessionOpen(ctx context.Context, runInfo agent.RunInfo, args browserSessionArgs, stack *browserSessionStack) (actool.Result, error) {
+	// Expire TTL-lapsed leases before deriving a live slot, so an abandoned
+	// lease is never reattached forever.
+	s.reapExpiredBrowserLeases()
 	available := stack.engineNames()
 	engine, _, registered := resolveBrowserSessionEngine(args.Engine, func(name string) bool {
 		_, ok := stack.engineNamed(name)
@@ -902,6 +996,9 @@ func (s *Server) browserSessionOpen(ctx context.Context, runInfo agent.RunInfo, 
 // browserSessionOpenLease opens (or reattaches) the lease's session, audits
 // the engine identity and reports the honest lease and resume state.
 func (s *Server) browserSessionOpenLease(ctx context.Context, runInfo agent.RunInfo, row browserLeaseRow, stack *browserSessionStack) (actool.Result, error) {
+	if gateFail, allowed := browserSessionTrafficGate("open", row, stack); !allowed {
+		return gateFail, nil
+	}
 	session, err := stack.openSession(ctx, row.id, browserSessionLeaseOwner)
 	if err != nil {
 		return browserSessionOpenError(err), nil
@@ -969,7 +1066,18 @@ func (s *Server) browserSessionNavigate(ctx context.Context, runInfo agent.RunIn
 	if !ok {
 		return fail, nil
 	}
-	if gateFail, allowed := browserSessionTrafficGate(action, row, stack); !allowed {
+	if row.expiresAt != nil && !row.expiresAt.After(time.Now()) {
+		return browserSessionError(action, "the browser lease has expired; open a fresh one"), nil
+	}
+	if row.status == pgdb.BrowserLeaseStatusAwaitingApproval {
+		// The only navigate allowed while an approval is pending is a
+		// download/fill request that can reach the approval flow to poll its
+		// exact pending operation. Plain navigation is refused here.
+		if !args.Download && len(args.Fill) == 0 {
+			return browserSessionError(action,
+				"a browser approval is pending for this lease; only the exact pending request may be re-invoked or status/close used"), nil
+		}
+	} else if gateFail, allowed := browserSessionTrafficGate(action, row, stack); !allowed {
 		return gateFail, nil
 	}
 	gate := s.m.BrowserNavigationGate(runInfo.TaskID)
@@ -1024,6 +1132,15 @@ func (s *Server) browserSessionNavigateChecked(ctx context.Context, runInfo agen
 		if len(args.Fill) > 0 {
 			authAction = browserSessionFillAction
 		}
+	}
+
+	// While an approval is pending, only the exact sensitive request that
+	// created it may be re-invoked (to poll its decision). A plain navigation
+	// touches the target without going through the approval flow, so it is
+	// refused rather than allowed to run alongside the pending request.
+	if row.status == pgdb.BrowserLeaseStatusAwaitingApproval && authAction == "" {
+		return browserSessionError(action,
+			"a browser approval is pending for this lease; only the exact pending request may be re-invoked or status/close used"), nil
 	}
 
 	if authAction != "" {
@@ -1351,8 +1468,48 @@ func (s *Server) browserSessionPerformNavigation(ctx context.Context, row browse
 	if err != nil {
 		return browserSessionOpenError(err), nil
 	}
-	if err := session.Navigate(ctx, fetch.finalURL.String()); err != nil {
+	// Load the originally authorized URL in the engine, not the unauthenticated
+	// preflight's final URL. The preflight HTTP client has no browser cookies,
+	// so an authenticated URL commonly redirects it to /login; navigating the
+	// engine there lost the authenticated page. The preflight still gates the
+	// redirect chain before the engine starts, and the engine's actual final
+	// URL is verified below before the navigation is reported as performed.
+	if err := session.Navigate(ctx, target.String()); err != nil {
 		return browserSessionError(action, "the engine could not load the page, so the navigation did not complete"), nil
+	}
+	actualRaw, err := session.Evaluate(ctx, "location.href")
+	if err != nil {
+		return browserSessionError(action, "the engine did not report its final page URL, so the navigation cannot be verified"), nil
+	}
+	var actualHref string
+	if err := json.Unmarshal(actualRaw, &actualHref); err != nil || strings.TrimSpace(actualHref) == "" {
+		return browserSessionError(action, "the engine did not report a usable final page URL, so the navigation cannot be verified"), nil
+	}
+	actualURL, err := url.Parse(strings.TrimSpace(actualHref))
+	if err != nil || actualURL.Host == "" || (actualURL.Scheme != "http" && actualURL.Scheme != "https") {
+		return browserSessionError(action, "the engine reported an unusable final page URL, so the navigation cannot be verified"), nil
+	}
+	if actualURL.String() != target.String() {
+		decision, gateErr := gate.Check(ctx, actualURL, browser.KindRedirect)
+		if gateErr != nil {
+			return browserSessionError(action, "the redirect gate is unavailable, so the engine's redirect was not verified"), nil
+		}
+		if !decision.Allowed {
+			outcome := browser.OutcomeDenied
+			if decision.Outcome == browser.OutcomeRedirectOutOfScope {
+				outcome = browser.OutcomeRedirectOutOfScope
+			}
+			refusal, _ := browserSessionJSON(map[string]any{
+				"action": action, "status": "refused", "outcome": outcome,
+				"host": decision.Host, "from": target.String(), "url": actualURL.String(),
+				"reason": "the engine followed a redirect to " + decision.Host + ", which is outside the task's scope and the flow rules; the navigation was refused",
+			}, true)
+			return refusal, nil
+		}
+	}
+	fetch.finalURL = actualURL
+	if actualURL.String() == target.String() {
+		fetch.hops = 0
 	}
 	body := map[string]any{
 		"action": action, "status": "performed", "outcome": browser.OutcomeAllowed,
@@ -1569,7 +1726,7 @@ func (s *Server) browserSessionHAR(ctx context.Context, runInfo agent.RunInfo, l
 	}
 	// The snapshot carries inline bodies and previews; it is programmatic
 	// state, never tool output. Bodies are fetched through the traffic
-	// tools by their deterministic har-<sha8> ids.
+	// tools by their deterministic har-<sha256> ids.
 	return browserSessionJSON(map[string]any{
 		"action": action, "lease_id": row.id,
 		"artifact": map[string]any{

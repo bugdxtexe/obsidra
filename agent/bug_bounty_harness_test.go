@@ -158,17 +158,17 @@ func TestDispatchedClassesForWorklist(t *testing.T) {
 	}
 }
 
-// Gablewrick task 103: a class sweep whose summary names paths but not the
+// A historical run: a class sweep whose summary names paths but not the
 // authority host (the host is in detail / asset ids) was never credited to the
 // host, so coverage_worklist kept recommending the same already-finished
 // classes for 67 minutes. Host attribution must read the whole payload.
 func TestWorklistCreditsClassDispatchHostFromDetail(t *testing.T) {
-	const host = "5f7083709465e6951e31.ctfbox.net"
+	const host = "app.example.test"
 	routes := []db.CanonicalRoute{
 		{ID: 1, Authority: host, Method: "POST", PathTemplate: "/api/v1/certificates/upload"},
 	}
 	// Shape of intent 27725: vuln_class set, host only in detail.
-	withDetail := &db.Node{ID: 27725, Kind: db.KindIntent, Payload: json.RawMessage(`{"vuln_class":"file-upload","summary":"Sweep non-JSON binding on POST /api/v1/certificates/upload, /certificates/request and /api/v1/contacts","detail":"Target: https://` + host + `/ and https://estate-` + host + ` — multipart/form-data, form-urlencoded, filename path traversal, polyglot label/fingerprint payloads."}`)}
+	withDetail := &db.Node{ID: 27725, Kind: db.KindIntent, Payload: json.RawMessage(`{"vuln_class":"file-upload","summary":"Sweep non-JSON binding on POST /api/v1/certificates/upload, /certificates/request and /api/v1/contacts","detail":"Target: https://` + host + `/ and https://api-` + host + ` — multipart/form-data, form-urlencoded, filename path traversal, polyglot label/fingerprint payloads."}`)}
 	byClass, byHost := dispatchedClassesForWorklist([]*db.Node{withDetail})
 	if byClass["file-upload"] != 1 {
 		t.Fatalf("class histogram wrong: %+v", byClass)

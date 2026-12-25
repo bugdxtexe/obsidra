@@ -59,4 +59,20 @@ func TestAuditDuplicateMergeCarriesReceipt(t *testing.T) {
 	if err != nil || !ok || rid != receipts[0].ID {
 		t.Fatalf("HasPassingReceipt canonical ok=%v id=%d err=%v; receipts=%+v", ok, rid, err, receipts)
 	}
+	events, err := d.FindingEvents(canonical, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergedAudit, verifiedAudit := false, false
+	for _, e := range events {
+		if e.Kind == "duplicate_merge" {
+			mergedAudit = true
+			if e.Field == "verification_status" {
+				verifiedAudit = true
+			}
+		}
+	}
+	if !mergedAudit || !verifiedAudit {
+		t.Fatalf("canonical merge audit missing: events=%+v", events)
+	}
 }

@@ -894,6 +894,95 @@ func TestManagerResumeSkipsUnreadableCheckpointAndUsesPrevious(t *testing.T) {
 	}
 }
 
+// A checkpoint copied from another lease, task or engine must never be
+// imported into this session, even when its envelope and storage state are
+// otherwise valid.
+func TestManagerResumeRejectsForeignCheckpointProvenance(t *testing.T) {
+	lease := supTestLease(t, 79, "fake-engine")
+	backend := mgrNewBackend("fake-engine", "sleep 300", true)
+	h := mgrNewHarness(t, lease, map[string]Backend{"fake-engine": backend}, SuperviseOptions{}, mgrExplicitOpts)
+	ctx := context.Background()
+
+	sess, err := h.mgr.OpenSession(ctx, lease.ID, lease.Owner)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	if err := sess.Navigate(ctx, "https://scope.test/provenance"); err != nil {
+		t.Fatalf("navigate: %v", err)
+	}
+	if err := sess.SetStorageState(ctx, []byte(mgrStateHeaded)); err != nil {
+		t.Fatalf("set storage state: %v", err)
+	}
+	if _, err := h.mgr.Checkpoint(ctx, lease.ID); err != nil {
+		t.Fatalf("checkpoint: %v", err)
+	}
+	if err := sess.Close(ctx); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	original := mgrReadCheckpoint(t, lease.ArtifactRoot, 1)
+	want := checkpointProvenance{LeaseID: lease.ID, TaskID: lease.TaskID, Engine: lease.Engine}
+	if _, err := readCheckpointFile(lease.ArtifactRoot, 1, want); err != nil {
+		t.Fatalf("valid checkpoint rejected: %v", err)
+	}
+	checkpointPath := filepath.Join(lease.ArtifactRoot, "checkpoints", "1.json")
+	writeEnvelope := func(env checkpointEnvelope) {
+		t.Helper()
+		raw, err := json.Marshal(env)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(checkpointPath, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	variants := []struct {
+		name   string
+		mutate func(*checkpointEnvelope)
+		reason string
+	}{
+		{"lease", func(env *checkpointEnvelope) { env.LeaseID = lease.ID + 1000 }, "belongs to lease"},
+		{"task", func(env *checkpointEnvelope) { env.TaskID = lease.TaskID + 1000 }, "belongs to task"},
+		{"engine", func(env *checkpointEnvelope) { env.Engine = "other-engine" }, "belongs to engine"},
+	}
+	for _, variant := range variants {
+		env := original
+		variant.mutate(&env)
+		writeEnvelope(env)
+		if _, err := readCheckpointFile(lease.ArtifactRoot, 1, want); err == nil || !strings.Contains(err.Error(), variant.reason) {
+			t.Fatalf("foreign %s checkpoint: readCheckpointFile err = %v, want %q", variant.name, err, variant.reason)
+		}
+		resumed, err := h.mgr.OpenSession(ctx, lease.ID, lease.Owner)
+		if err != nil {
+			t.Fatalf("open after foreign %s checkpoint: %v", variant.name, err)
+		}
+		if got := backend.lastSession().importCount(); got != 0 {
+			t.Fatalf("a foreign %s checkpoint was imported (%d imports)", variant.name, got)
+		}
+		status, ok := h.mgr.Status(lease.ID)
+		if !ok || status.ResumedFrom != 0 || !strings.Contains(status.Note, "skipped unreadable checkpoint(s) [1]") {
+			t.Fatalf("foreign %s checkpoint status = %+v ok=%v, want honest fresh start", variant.name, status, ok)
+		}
+		if err := resumed.Close(ctx); err != nil {
+			t.Fatalf("close after foreign %s checkpoint: %v", variant.name, err)
+		}
+	}
+
+	// The original valid checkpoint still restores once restored to disk.
+	writeEnvelope(original)
+	resumed, err := h.mgr.OpenSession(ctx, lease.ID, lease.Owner)
+	if err != nil {
+		t.Fatalf("open with valid checkpoint: %v", err)
+	}
+	if got := backend.lastSession().importPayload(); got != mgrStateHeaded {
+		t.Fatalf("valid checkpoint import = %q, want %q", got, mgrStateHeaded)
+	}
+	if err := resumed.Close(ctx); err != nil {
+		t.Fatalf("close valid resume: %v", err)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Exclusivity: one open per lease
 // ---------------------------------------------------------------------------

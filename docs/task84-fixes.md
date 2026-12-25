@@ -1,6 +1,10 @@
 # Task 84 open audit errors — root causes, fixes and verification (2026-12-15)
 
-Audit source: live task 84 (Tarnbuckle; terminal timeout at 10:11:52 UTC,
+> **Historical fix record (2026-12-15).** This documents a past debugging pass;
+> deployment/runtime details are historical and are not a statement about current
+> live state. Target/program names are redacted.
+
+Audit source: live task 84 (a Hard arena lab; terminal timeout at 10:11:52 UTC,
 settlement 10:13:05; 10 findings) and its 447 error rows. No live LLM calls
 were made for this work. Code commits: `4bd0bd7` and `81f5443` (pushed to
 `origin/main`); live binary `450bfc4c...` health-checked as version `81f5443`.
@@ -30,7 +34,7 @@ were made for this work. Code commits: `4bd0bd7` and `81f5443` (pushed to
 
 ## Already fixed / mitigated before this pass
 
-- **Interrupted-tool file loss**: current code (`6b53dd0`) auto-harvests stranded run-dir artifacts (`harvestStrandedRunDirArtifacts`) and the task-timeout wrap-up prompt inspects newest `.tmp/.out/.json` files; task 84 ran on code containing this. The earlier local Tarnbuckle task 2524 that left `opk.tmp` predated it. No additional code change.
+- **Interrupted-tool file loss**: current code (`6b53dd0`) auto-harvests stranded run-dir artifacts (`harvestStrandedRunDirArtifacts`) and the task-timeout wrap-up prompt inspects newest `.tmp/.out/.json` files; task 84 ran on code containing this. The earlier local run of the same lab (task 2524) that left `opk.tmp` predated it. No additional code change.
 - **Device provisioning/ADB errors**: all 17 `adb kill-server timed out`, 42 `mobile_ensure_device`, 6 `android_stealth_browse` error rows occurred before `a4b1e4f` was deployed (~10:20 UTC). Device-agent restarted with `a4b1e4f`; `/health` OK, no adb/error rows in its logs since 10:20.
 - **`93ca23c` scope fix**: lab-provided hosts/app intel resolution was already pushed to
   `origin/main`; it is included in the deployed `4bd0bd7` build.
@@ -47,7 +51,7 @@ were made for this work. Code commits: `4bd0bd7` and `81f5443` (pushed to
 - Auto-stall blocks for **active** probes remain by design (one nudge per run when ≥25 probes are executed without a successful graph write); only non-probes/local reads are now exempt.
 - Remaining traceback/model-only classes: `record_fact` typo `"factss"` (worker retried correctly), `record_coverage` missing evidence refs (clear validation), `propose_hypothesis` on terminal `refuted` (intentional), stale `node_detail`/foreign `get_task_graph` ids, `obsidra_test_account` `get` without id, worker script errors. These are not harness defects.
 - Device-agent code update was copied into the running container and verified; the source is in the repo. Recreating the container from the old image would require re-copying it unless the image is rebuilt (no `vs` CLI or credentials are baked into source).
-- **Task 85** (`running`, `paused=true`, Coupang Taiwan) was left untouched; deploy guard ignores paused tasks. `active_unpaused=0`, device leases 0, and task state survived the restart.
+- **Task 85** (`running`, `paused=true`, target redacted) was left untouched; deploy guard ignores paused tasks. `active_unpaused=0`, device leases 0, and task state survived the restart.
 - Task 84 findings/triage/quarantine decisions are policy, not tool defects; no change.
 - Unrelated untracked benchmark files under `bench/` were not included in this commit.
 

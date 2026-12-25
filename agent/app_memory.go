@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	acperm "obsidra-sdk/permission"
 	actool "obsidra-sdk/tool"
 	"obsidra/db"
 )
@@ -70,6 +71,7 @@ func appFamilyIdentity(t *ToolSet) db.AppResearchState {
 		}
 	}
 	if t.as != nil {
+		var parts []string
 		for _, typ := range []string{"app", "http_service"} {
 			assets, aerr := t.as.QueryByTask(t.taskID, typ, 30, 0)
 			if aerr != nil {
@@ -86,17 +88,24 @@ func appFamilyIdentity(t *ToolSet) db.AppResearchState {
 				if label == "" {
 					continue
 				}
-				fingerprint = normalizeAppLabel(label)
+				part := typ + ":" + normalizeAppLabel(label)
 				if len(a.Technologies) > 0 {
 					tech := append([]string(nil), a.Technologies...)
 					sort.Strings(tech)
-					fingerprint += "|" + normalizeAppLabel(strings.Join(tech, ","))
+					part += "|" + normalizeAppLabel(strings.Join(tech, ","))
 				}
-				break
+				parts = append(parts, part)
 			}
-			if fingerprint != "" {
-				break
+		}
+		if len(parts) > 0 {
+			sort.Strings(parts)
+			unique := parts[:0]
+			for _, p := range parts {
+				if len(unique) == 0 || unique[len(unique)-1] != p {
+					unique = append(unique, p)
+				}
 			}
+			fingerprint = strings.Join(unique, ";")
 		}
 	}
 	if fingerprint == "" && task != nil {
@@ -200,9 +209,25 @@ func (t *ToolSet) appResearchStateBlock() map[string]any {
 
 func (t *ToolSet) appMemory() actool.CoreTool {
 	strArray := map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
-	return t.readExpTool("app_memory",
-		"Read or update program/app-family research state carried across runs (keyed by program identity + app fingerprint, never randomized hostname). action=get returns stored state; action=save merges explicit fields/notes; action=capture snapshots the current task's canonical routes, parameters, API versions, coverage/authz cells, dead ends, confirmed/primitive findings, failed escalations and open frontier into app state. target_revision guards stale reuse.",
-		obj(map[string]any{
+	if t.expOnly == nil {
+		t.expOnly = map[string]bool{}
+	}
+	t.expOnly["app_memory"] = true
+	actionOf := func(in json.RawMessage) string {
+		var a struct {
+			Action string `json:"action"`
+		}
+		_ = json.Unmarshal(in, &a)
+		a.Action = strings.ToLower(strings.TrimSpace(a.Action))
+		if a.Action == "" {
+			return "get"
+		}
+		return a.Action
+	}
+	return actool.Build(actool.Spec{
+		Name:        "app_memory",
+		Description: "Read or update program/app-family research state carried across runs (keyed by program identity + app fingerprint, never randomized hostname). action=get returns stored state; action=save merges explicit fields/notes; action=capture snapshots the current task's canonical routes, parameters, API versions, coverage/authz cells, dead ends, confirmed/primitive findings, failed escalations and open frontier into app state. target_revision guards stale reuse.",
+		Schema: obj(map[string]any{
 			"action":           map[string]any{"type": "string", "enum": []string{"get", "save", "capture"}, "description": "default get"},
 			"app_key":          str("optional explicit app key override; omit to derive from program+app fingerprint"),
 			"program_identity": str("optional program/company identity override"),
@@ -212,111 +237,119 @@ func (t *ToolSet) appMemory() actool.CoreTool {
 			"tested_authz_cells": strArray, "dead_ends": strArray, "verified_primitives": strArray,
 			"failed_escalations": strArray, "frontier": strArray, "decoy_patterns": strArray, "notes": strArray,
 		}),
-		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
-			if t == nil || t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
-				return actool.Errorf("app_memory needs a task context"), nil
-			}
-			var a struct {
-				Action             string   `json:"action"`
-				AppKey             string   `json:"app_key"`
-				ProgramIdentity    string   `json:"program_identity"`
-				AppFingerprint     string   `json:"app_fingerprint"`
-				TargetRevision     string   `json:"target_revision"`
-				KnownRoutes        []string `json:"known_routes"`
-				Parameters         []string `json:"parameters"`
-				APIVersions        []string `json:"api_versions"`
-				TestedAuthzCells   []string `json:"tested_authz_cells"`
-				DeadEnds           []string `json:"dead_ends"`
-				VerifiedPrimitives []string `json:"verified_primitives"`
-				FailedEscalations  []string `json:"failed_escalations"`
-				Frontier           []string `json:"frontier"`
-				DecoyPatterns      []string `json:"decoy_patterns"`
-				Notes              []string `json:"notes"`
-			}
-			if err := json.Unmarshal(in, &a); err != nil {
-				return actool.Errorf("invalid app_memory input: " + err.Error()), nil
-			}
-			action := strings.ToLower(strings.TrimSpace(a.Action))
-			if action == "" {
-				action = "get"
-			}
-			ident := appFamilyIdentity(t)
-			if strings.TrimSpace(a.AppKey) != "" {
-				ident.AppKey = strings.TrimSpace(a.AppKey)
-			}
-			if ident.AppKey == "" {
-				return actool.Errorf("cannot derive app_key; pass app_key or program_identity+app_fingerprint"), nil
-			}
-			if a.ProgramIdentity != "" {
-				ident.ProgramIdentity = strings.TrimSpace(a.ProgramIdentity)
-			}
-			if a.AppFingerprint != "" {
-				ident.AppFingerprint = strings.TrimSpace(a.AppFingerprint)
-			}
-			if a.TargetRevision != "" {
-				ident.TargetRevision = strings.TrimSpace(a.TargetRevision)
-			} else if cur := currentTargetRevision(t); cur != "" {
-				ident.TargetRevision = cur
-			}
-			if action == "get" {
-				st, err := t.ts.DB().GetAppResearchState(ctx, ident.AppKey)
-				if err != nil {
-					return actool.Errorf("app_memory get: " + err.Error()), nil
+		ReadOnly:   func(in json.RawMessage) bool { return actionOf(in) == "get" },
+		Concurrent: func(in json.RawMessage) bool { return actionOf(in) == "get" },
+		Permissions: func(context.Context, json.RawMessage, acperm.Context) acperm.Decision {
+			return acperm.Allowed()
+		},
+		Run: func(ctx context.Context, in json.RawMessage, _ *actool.ToolContext) (actool.Result, error) {
+			return t.needExploration("app_memory", func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
+				if t == nil || t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
+					return actool.Errorf("app_memory needs a task context"), nil
 				}
-				out := map[string]any{"app_key": ident.AppKey, "found": st != nil, "program_identity": ident.ProgramIdentity, "app_fingerprint": ident.AppFingerprint, "current_target_revision": currentTargetRevision(t)}
-				if st != nil {
-					out["state"] = st
-					if st.TargetRevision != "" && ident.TargetRevision != "" && st.TargetRevision != ident.TargetRevision {
-						out["stale"] = true
-						out["stale_note"] = "stored target_revision differs from current epoch; revalidate before reuse"
+				var a struct {
+					Action             string   `json:"action"`
+					AppKey             string   `json:"app_key"`
+					ProgramIdentity    string   `json:"program_identity"`
+					AppFingerprint     string   `json:"app_fingerprint"`
+					TargetRevision     string   `json:"target_revision"`
+					KnownRoutes        []string `json:"known_routes"`
+					Parameters         []string `json:"parameters"`
+					APIVersions        []string `json:"api_versions"`
+					TestedAuthzCells   []string `json:"tested_authz_cells"`
+					DeadEnds           []string `json:"dead_ends"`
+					VerifiedPrimitives []string `json:"verified_primitives"`
+					FailedEscalations  []string `json:"failed_escalations"`
+					Frontier           []string `json:"frontier"`
+					DecoyPatterns      []string `json:"decoy_patterns"`
+					Notes              []string `json:"notes"`
+				}
+				if err := json.Unmarshal(in, &a); err != nil {
+					return actool.Errorf("invalid app_memory input: " + err.Error()), nil
+				}
+				action := strings.ToLower(strings.TrimSpace(a.Action))
+				if action == "" {
+					action = "get"
+				}
+				ident := appFamilyIdentity(t)
+				if strings.TrimSpace(a.AppKey) != "" {
+					ident.AppKey = strings.TrimSpace(a.AppKey)
+				}
+				if ident.AppKey == "" {
+					return actool.Errorf("cannot derive app_key; pass app_key or program_identity+app_fingerprint"), nil
+				}
+				if a.ProgramIdentity != "" {
+					ident.ProgramIdentity = strings.TrimSpace(a.ProgramIdentity)
+				}
+				if a.AppFingerprint != "" {
+					ident.AppFingerprint = strings.TrimSpace(a.AppFingerprint)
+				}
+				if a.TargetRevision != "" {
+					ident.TargetRevision = strings.TrimSpace(a.TargetRevision)
+				} else if cur := currentTargetRevision(t); cur != "" {
+					ident.TargetRevision = cur
+				}
+				if action == "get" {
+					st, err := t.ts.DB().GetAppResearchState(ctx, ident.AppKey)
+					if err != nil {
+						return actool.Errorf("app_memory get: " + err.Error()), nil
 					}
+					out := map[string]any{"app_key": ident.AppKey, "found": st != nil, "program_identity": ident.ProgramIdentity, "app_fingerprint": ident.AppFingerprint, "current_target_revision": currentTargetRevision(t)}
+					if st != nil {
+						out["state"] = st
+						if st.TargetRevision != "" && ident.TargetRevision != "" && st.TargetRevision != ident.TargetRevision {
+							out["stale"] = true
+							out["stale_note"] = "stored target_revision differs from current epoch; revalidate before reuse"
+						}
+					}
+					return jsonResult(out)
 				}
-				return jsonResult(out)
-			}
-			upd := ident
-			upd.LastTaskID = t.taskID
-			upd.KnownRoutes, upd.Parameters, upd.APIVersions = a.KnownRoutes, a.Parameters, a.APIVersions
-			upd.TestedAuthzCells, upd.DeadEnds, upd.VerifiedPrimitives = a.TestedAuthzCells, a.DeadEnds, a.VerifiedPrimitives
-			upd.FailedEscalations, upd.DecoyPatterns, upd.Notes = a.FailedEscalations, a.DecoyPatterns, a.Notes
-			if a.Frontier != nil {
-				upd.Frontier = a.Frontier
-			}
-			if action == "capture" {
-				snap := t.captureAppResearchState(ctx)
-				// Explicit fields in the request win over captured values.
-				if len(a.KnownRoutes) == 0 {
-					upd.KnownRoutes = snap.KnownRoutes
+				upd := ident
+				upd.LastTaskID = t.taskID
+				upd.KnownRoutes, upd.Parameters, upd.APIVersions = a.KnownRoutes, a.Parameters, a.APIVersions
+				upd.TestedAuthzCells, upd.DeadEnds, upd.VerifiedPrimitives = a.TestedAuthzCells, a.DeadEnds, a.VerifiedPrimitives
+				upd.FailedEscalations, upd.DecoyPatterns, upd.Notes = a.FailedEscalations, a.DecoyPatterns, a.Notes
+				if a.Frontier != nil {
+					upd.Frontier = a.Frontier
 				}
-				if len(a.Parameters) == 0 {
-					upd.Parameters = snap.Parameters
+				if action == "capture" {
+					snap := t.captureAppResearchState(ctx)
+					// Explicit fields in the request win over captured values.
+					if len(a.KnownRoutes) == 0 {
+						upd.KnownRoutes = snap.KnownRoutes
+					}
+					if len(a.Parameters) == 0 {
+						upd.Parameters = snap.Parameters
+					}
+					if len(a.APIVersions) == 0 {
+						upd.APIVersions = snap.APIVersions
+					}
+					if len(a.TestedAuthzCells) == 0 {
+						upd.TestedAuthzCells = snap.TestedAuthzCells
+					}
+					if len(a.DeadEnds) == 0 {
+						upd.DeadEnds = snap.DeadEnds
+					}
+					if len(a.VerifiedPrimitives) == 0 {
+						upd.VerifiedPrimitives = snap.VerifiedPrimitives
+					}
+					if len(a.FailedEscalations) == 0 {
+						upd.FailedEscalations = snap.FailedEscalations
+					}
+					if a.Frontier == nil {
+						upd.Frontier = snap.Frontier
+					}
+				} else if action != "save" {
+					return actool.Errorf("action must be get, save or capture"), nil
 				}
-				if len(a.APIVersions) == 0 {
-					upd.APIVersions = snap.APIVersions
+				if err := t.ts.DB().UpsertAppResearchState(ctx, &upd); err != nil {
+					return actool.Errorf("app_memory save: " + err.Error()), nil
 				}
-				if len(a.TestedAuthzCells) == 0 {
-					upd.TestedAuthzCells = snap.TestedAuthzCells
-				}
-				if len(a.DeadEnds) == 0 {
-					upd.DeadEnds = snap.DeadEnds
-				}
-				if len(a.VerifiedPrimitives) == 0 {
-					upd.VerifiedPrimitives = snap.VerifiedPrimitives
-				}
-				if len(a.FailedEscalations) == 0 {
-					upd.FailedEscalations = snap.FailedEscalations
-				}
-				if a.Frontier == nil {
-					upd.Frontier = snap.Frontier
-				}
-			} else if action != "save" {
-				return actool.Errorf("action must be get, save or capture"), nil
-			}
-			if err := t.ts.DB().UpsertAppResearchState(ctx, &upd); err != nil {
-				return actool.Errorf("app_memory save: " + err.Error()), nil
-			}
-			st, _ := t.ts.DB().GetAppResearchState(ctx, upd.AppKey)
-			return jsonResult(map[string]any{"app_key": upd.AppKey, "saved": true, "state": st})
-		})
+				st, _ := t.ts.DB().GetAppResearchState(ctx, upd.AppKey)
+				return jsonResult(map[string]any{"app_key": upd.AppKey, "saved": true, "state": st})
+			})(ctx, in)
+		},
+	})
 }
 
 // captureAppResearchState builds a deterministic snapshot of the current task
@@ -351,7 +384,7 @@ func (t *ToolSet) captureAppResearchState(ctx context.Context) db.AppResearchSta
 		if ledger, err := t.as.CoverageLedger(t.taskID); err == nil && ledger != nil {
 			for _, e := range ledger.Entries {
 				switch e.Outcome {
-				case "no_issue_found", "not_applicable":
+				case "no_issue_found", "not_applicable", "ruled_out":
 					out.DeadEnds = append(out.DeadEnds, clipCoverageRunes(e.Surface+" | "+e.RiskArea+" | "+e.Outcome, 200))
 				case "reported":
 					out.VerifiedPrimitives = append(out.VerifiedPrimitives, clipCoverageRunes(e.Surface+" | "+e.RiskArea, 200))
@@ -394,6 +427,7 @@ func (t *ToolSet) captureAppResearchState(ctx context.Context) db.AppResearchSta
 		}
 		rows.Close()
 	}
+	out.Frontier = []string{}
 	if intents, err := t.ts.ListByKind(db.KindIntent, 300); err == nil {
 		for _, n := range intents {
 			if n == nil || (n.State != "open" && n.State != "running") {

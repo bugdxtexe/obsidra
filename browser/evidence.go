@@ -711,28 +711,98 @@ func parseHAR(raw []byte) ([]harEntry, error) {
 	return log.Entries, nil
 }
 
-// harExchangeID derives the deterministic exchange id for one HAR entry:
-// "har-" plus the first 8 hex characters of the SHA-256 over the exact
-// content that gets stored (method, URL, status, content type, request and
-// response bodies, each length-framed so the hash is unambiguous). The same
-// exchange content therefore addresses to the same id no matter which HAR
-// file carried it, which is what makes repeated imports idempotent.
+// harExchangeID derives the deterministic exchange id from the legacy
+// method/URL/content-type/status/body tuple. Imported HAR entries use
+// harExchangeIDForEntry, which additionally covers headers, timestamp and
+// HTTP metadata; this wrapper keeps the historical call shape for callers
+// that only hold the summary fields.
+func harExchangeID(method, rawURL, contentType string, status int, reqBody, respBody []byte) string {
+	entry := harEntry{
+		Request: harRequest{Method: method, URL: rawURL},
+		Response: harResponse{
+			Status:  json.Number(strconv.Itoa(status)),
+			Content: harContent{MimeType: contentType},
+		},
+	}
+	return harExchangeIDForEntry(entry, reqBody, respBody)
+}
+
+// harExchangeIDForEntry derives the deterministic exchange id for one HAR entry:
+// "har-" plus the full 256-bit SHA-256 over the stored content. The digest
+// covers the timestamp, method, URL, HTTP versions, canonicalized request
+// and response headers, request post-data MIME type and body, response
+// status/status text/content type and decoded body, each length-framed so
+// concatenated fields cannot alias. Header order is canonicalized (sorted
+// by lowercase name then value) so the same headers in a different order
+// address to the same id. A truncated 32-bit digest let distinct exchanges
+// collide and silently deduplicate; the full digest removes that.
 //
 // Deliberately NOT deduplicated against proxy-captured exchanges (plan
 // resolution 5): live proxy rows use capture-time ids ("<unix>-<seq>") and
 // record different provenance (a real interception at a real moment versus
 // an external file the operator supplied), so the same exchange seen both
 // ways intentionally produces two rows. The id spaces cannot collide.
-func harExchangeID(method, rawURL, contentType string, status int, reqBody, respBody []byte) string {
+func harExchangeIDForEntry(entry harEntry, reqBody, respBody []byte) string {
 	digest := sha256.New()
-	writeFramed(digest, []byte(method))
-	writeFramed(digest, []byte(rawURL))
-	writeFramed(digest, []byte(strconv.Itoa(status)))
-	writeFramed(digest, []byte(contentType))
+	writeFramed(digest, []byte("har-exchange-v2"))
+	writeFramed(digest, []byte(canonicalHARTimestamp(entry.StartedDateTime)))
+	writeFramed(digest, []byte(entry.Request.Method))
+	writeFramed(digest, []byte(entry.Request.URL))
+	writeFramed(digest, []byte(entry.Request.HTTPVersion))
+	postMIME := ""
+	if entry.Request.PostData != nil {
+		postMIME = entry.Request.PostData.MimeType
+	}
+	writeFramed(digest, []byte(postMIME))
 	writeFramed(digest, reqBody)
+	writeCanonicalHARHeaders(digest, entry.Request.Headers)
+	writeFramed(digest, []byte(entry.Response.Status.String()))
+	writeFramed(digest, []byte(entry.Response.StatusText))
+	writeFramed(digest, []byte(entry.Response.HTTPVersion))
+	writeFramed(digest, []byte(entry.Response.Content.MimeType))
 	writeFramed(digest, respBody)
+	writeCanonicalHARHeaders(digest, entry.Response.Headers)
 	sum := digest.Sum(nil)
-	return "har-" + hex.EncodeToString(sum[:4])
+	return "har-" + hex.EncodeToString(sum)
+}
+
+// canonicalHARTimestamp normalizes an RFC3339 startedDateTime so equivalent
+// instants with different offsets or fractional-second spellings hash the
+// same. Unparseable values are hashed verbatim (never dropped).
+func canonicalHARTimestamp(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := time.Parse(time.RFC3339Nano, trimmed)
+	if err != nil {
+		return raw
+	}
+	return parsed.UTC().Format(time.RFC3339Nano)
+}
+
+// writeCanonicalHARHeaders hashes headers in a canonical order (lowercased
+// names sorted by name then value), preserving duplicate values.
+func writeCanonicalHARHeaders(w io.Writer, headers []harNameValue) {
+	type pair struct{ name, value string }
+	pairs := make([]pair, 0, len(headers))
+	for _, header := range headers {
+		pairs = append(pairs, pair{
+			name:  strings.ToLower(strings.TrimSpace(header.Name)),
+			value: header.Value,
+		})
+	}
+	sort.SliceStable(pairs, func(i, j int) bool {
+		if pairs[i].name != pairs[j].name {
+			return pairs[i].name < pairs[j].name
+		}
+		return pairs[i].value < pairs[j].value
+	})
+	writeFramed(w, []byte(strconv.Itoa(len(pairs))))
+	for _, p := range pairs {
+		writeFramed(w, []byte(p.name))
+		writeFramed(w, []byte(p.value))
+	}
 }
 
 // writeFramed writes one length-framed chunk, so concatenated fields with
@@ -872,7 +942,7 @@ func buildHARSnapshot(stage string, entries []harEntry) (traffic.ArchiveSnapshot
 		contentType := entry.Response.Content.MimeType
 
 		exchange := traffic.ArchiveExchange{
-			ID:          harExchangeID(entry.Request.Method, entry.Request.URL, contentType, status, reqBody, respBody),
+			ID:          harExchangeIDForEntry(entry, reqBody, respBody),
 			TS:          harTimestamp(entry.StartedDateTime),
 			Host:        target.Hostname(),
 			Method:      entry.Request.Method,

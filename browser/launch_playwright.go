@@ -2,7 +2,9 @@ package browser
 
 import (
 	"fmt"
+	"net"
 	"strconv"
+	"sync"
 )
 
 // The Playwright MCP engine is the compatibility fallback: a local
@@ -30,13 +32,85 @@ type PlaywrightMCPConfig struct {
 	Port int
 }
 
-// defaultPlaywrightMCPPort keeps the engine reachable when the caller has not
-// allocated a port yet, and playwrightPortLeaseRange bounds the per-lease
-// offset, so 1000 concurrent leases can never collide.
-const (
-	defaultPlaywrightMCPPort = 8931
-	playwrightPortLeaseRange = 1000
-)
+// defaultPlaywrightMCPPort is the preferred starting port for a per-lease
+// allocation. Every live lease gets a distinct port: a lease-derived offset
+// (ID % 1000) collided for IDs a thousand apart, and a fixed custom port
+// collided for every lease.
+const defaultPlaywrightMCPPort = 8931
+
+// playwrightPortAllocator reserves a free loopback port per lease for the
+// lifetime of the supervised session. Ports are probed with a real bind
+// before being handed out, and released when the supervisor drops the lease.
+type playwrightPortAllocator struct {
+	mu      sync.Mutex
+	byLease map[int64]int
+	used    map[int]bool
+}
+
+var playwrightPorts = &playwrightPortAllocator{byLease: map[int64]int{}, used: map[int]bool{}}
+
+// reservePlaywrightPort returns the lease's already-allocated port or picks a
+// free loopback port, preferring the configured base and probing upward
+// before falling back to an OS-assigned ephemeral port.
+func reservePlaywrightPort(leaseID int64, preferred int) int {
+	playwrightPorts.mu.Lock()
+	defer playwrightPorts.mu.Unlock()
+	if port, ok := playwrightPorts.byLease[leaseID]; ok {
+		return port
+	}
+	for offset := 0; offset < 1000; offset++ {
+		port := preferred + offset
+		if port < 1 || port > 65535 {
+			break
+		}
+		if playwrightPorts.used[port] || !playwrightPortFree(port) {
+			continue
+		}
+		playwrightPorts.byLease[leaseID] = port
+		playwrightPorts.used[port] = true
+		return port
+	}
+	for attempt := 0; attempt < 100; attempt++ {
+		listener, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			continue
+		}
+		port := listener.Addr().(*net.TCPAddr).Port
+		_ = listener.Close()
+		if playwrightPorts.used[port] {
+			continue
+		}
+		playwrightPorts.byLease[leaseID] = port
+		playwrightPorts.used[port] = true
+		return port
+	}
+	// No free port could be observed; keep the preferred port so the engine
+	// start surfaces the bind failure honestly instead of silently sharing.
+	playwrightPorts.byLease[leaseID] = preferred
+	playwrightPorts.used[preferred] = true
+	return preferred
+}
+
+func playwrightPortFree(port int) bool {
+	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
+	if err != nil {
+		return false
+	}
+	_ = listener.Close()
+	return true
+}
+
+// releasePlaywrightPort frees a closed lease's port reservation. It is
+// idempotent so both the session close path and supervisor unregister can
+// call it.
+func releasePlaywrightPort(leaseID int64) {
+	playwrightPorts.mu.Lock()
+	defer playwrightPorts.mu.Unlock()
+	if port, ok := playwrightPorts.byLease[leaseID]; ok {
+		delete(playwrightPorts.byLease, leaseID)
+		delete(playwrightPorts.used, port)
+	}
+}
 
 // PlaywrightMCPLaunchPlanner implements LaunchPlanner for the local Playwright
 // MCP engine.
@@ -75,13 +149,12 @@ func NewPlaywrightMCPLaunchPlanner(cfg PlaywrightMCPConfig) (*PlaywrightMCPLaunc
 //   - --allow-unrestricted-file-access is never passed (file:// stays blocked
 //     and filesystem access stays confined to the workspace roots).
 func (p *PlaywrightMCPLaunchPlanner) LaunchPlan(cfg SessionConfig) LaunchSpec {
-	// Every lease gets its own SSE port. The port is derived from the lease id
-	// (deterministic, so a restart reuses the same endpoint) inside a bounded
-	// range above the configured base; the engine binds it itself, so no
-	// separate allocation window exists to race.
+	// Every lease gets its own SSE port from the allocator. The supervisor
+	// keeps the LaunchSpec for restarts, so a restarted lease reuses its
+	// allocated port; a closed lease releases its reservation.
 	port := p.port
-	if p.port == defaultPlaywrightMCPPort {
-		port += int(cfg.Lease.ID % playwrightPortLeaseRange)
+	if cfg.Lease.ID > 0 {
+		port = reservePlaywrightPort(cfg.Lease.ID, p.port)
 	}
 	args := []string{
 		"--host", "127.0.0.1",

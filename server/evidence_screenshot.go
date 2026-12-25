@@ -33,12 +33,28 @@ func parseScreenshotOptions(r *http.Request) evidence.ScreenshotOptions {
 		var body mcpserver.EvidenceScreenshotRequest
 		raw, _ := io.ReadAll(io.LimitReader(r.Body, 256<<10))
 		if len(bytes.TrimSpace(raw)) > 0 && json.Unmarshal(raw, &body) == nil {
+			// Preserve presence for the tri-state Redact field: omitted keeps
+			// the secure default, explicit false without a style encodes as
+			// mode off, matching the MCP tool's presence handling.
+			var rawArgs map[string]json.RawMessage
+			if json.Unmarshal(raw, &rawArgs) == nil {
+				if _, present := rawArgs["redact"]; !present {
+					body.Redact = true
+				} else if !body.Redact && strings.TrimSpace(body.RedactMode) == "" {
+					body.RedactMode = "off"
+				}
+			} else {
+				body.Redact = true
+			}
 			return screenshotOptionsFromRequest(body)
 		}
 	}
 	q := r.URL.Query()
 	width, _ := strconv.Atoi(strings.TrimSpace(q.Get("width")))
-	redact := strings.EqualFold(strings.TrimSpace(q.Get("redact")), "true") || strings.TrimSpace(q.Get("redact")) == "1"
+	var redact any
+	if q.Has("redact") {
+		redact = strings.EqualFold(strings.TrimSpace(q.Get("redact")), "true") || strings.TrimSpace(q.Get("redact")) == "1"
+	}
 	showTS := strings.EqualFold(strings.TrimSpace(q.Get("show_timestamp")), "true") || strings.TrimSpace(q.Get("show_timestamp")) == "1"
 	showInfo := true
 	if raw := strings.TrimSpace(q.Get("show_response_info")); raw != "" {
@@ -50,7 +66,7 @@ func parseScreenshotOptions(r *http.Request) evidence.ScreenshotOptions {
 	}
 	prettyJSON := strings.EqualFold(strings.TrimSpace(q.Get("pretty_json")), "true") || strings.TrimSpace(q.Get("pretty_json")) == "1"
 	redactMode := q.Get("redact_mode")
-	if q.Has("redact") && !redact && strings.TrimSpace(redactMode) == "" {
+	if q.Has("redact") && redact == false && strings.TrimSpace(redactMode) == "" {
 		// Explicit ?redact=false with no style: encode the opt-out as "off"
 		// so Normalize's omitted-mode secure default cannot override it.
 		redactMode = "off"

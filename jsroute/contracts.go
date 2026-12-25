@@ -6,6 +6,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 var (
@@ -325,24 +327,29 @@ func ExtractOpenAPIRouteSpecs(body []byte, defaultHost string) []RouteSpec {
 
 // openAPIHostAllowed reports whether a spec-declared host may stand in for
 // the fetched origin (TR-23): exact match, a subdomain of the origin, or a
-// sibling under the same registrable-style parent (last two labels — the
-// usual app.example.com → api.example.com shape). A host from an unrelated
-// domain named only by the untrusted body is never allowed.
+// sibling under the same registrable domain (the usual app.example.com →
+// api.example.com shape). The registrable domain is resolved with the public
+// suffix list, so a multi-label suffix such as co.uk is not mistaken for a
+// parent: evil.co.uk is not a sibling of app.example.co.uk. A host from an
+// unrelated domain named only by the untrusted body is never allowed.
 func openAPIHostAllowed(docHost, origin string) bool {
 	if docHost == "" || origin == "" {
 		return false
 	}
+	docHost = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(docHost)), ".")
+	origin = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(origin)), ".")
 	if docHost == origin || strings.HasSuffix(docHost, "."+origin) {
 		return true
 	}
-	parent := func(h string) string {
-		parts := strings.Split(h, ".")
-		if len(parts) < 2 {
-			return h
-		}
-		return strings.Join(parts[len(parts)-2:], ".")
+	docRegistrable, err := publicsuffix.EffectiveTLDPlusOne(docHost)
+	if err != nil {
+		return false
 	}
-	return parent(docHost) == parent(origin)
+	originRegistrable, err := publicsuffix.EffectiveTLDPlusOne(origin)
+	if err != nil {
+		return false
+	}
+	return docRegistrable == originRegistrable
 }
 
 // ExtractGraphQLIntrospectionRoutes turns a GraphQL __schema introspection JSON

@@ -332,6 +332,9 @@ func BuildCoverageMatrix(entries []CoverageEntry) *CoverageMatrix {
 		case ca.followUp:
 			cs.Status = "follow_up"
 			m.CellsFollowUp++
+		case ca.claimed:
+			cs.Status = "claimed"
+			m.CellsClaimed++
 		case ca.covered:
 			cs.Status = "covered"
 			m.CellsCovered++
@@ -431,15 +434,15 @@ func coverageClassCellStatus(cells []CoverageCellStatus, routeSurface string) st
 			continue
 		}
 		switch c.Status {
-		case "covered":
-			return "covered"
 		case "follow_up":
-			if status == "" {
-				status = "follow_up"
-			}
+			return "follow_up"
 		case "claimed":
-			if status == "" {
+			if status != "claimed" {
 				status = "claimed"
+			}
+		case "covered":
+			if status == "" {
+				status = "covered"
 			}
 		}
 	}
@@ -463,26 +466,78 @@ func coverageSurfaceCoversRoute(recorded, eligible string) bool {
 		return false
 	}
 	method := fields[0]
-	// Eligible labels are "METHOD authority/path" (authority and path joined
-	// without a space), while workers often write "METHOD authority /path" or
-	// a concrete URL. Extract the path from the first slash after the method.
-	rest := strings.TrimSpace(strings.TrimPrefix(e, method))
-	path := fields[len(fields)-1]
-	if i := strings.Index(rest, "/"); i >= 0 {
-		path = rest[i:]
+	if !strings.HasPrefix(r, method+" ") {
+		return false
 	}
-	prefix := path
+	eAuth, ePath := splitRouteSurface(strings.TrimSpace(strings.TrimPrefix(e, method)))
+	rAuth, rPath := splitRouteSurface(strings.TrimSpace(strings.TrimPrefix(r, method)))
+	if ePath == "" || rPath == "" {
+		return false
+	}
+	// A recorded URL/host must agree with the eligible authority. A path-only
+	// observation (no authority supplied) may still satisfy a template.
+	if eAuth != "" && rAuth != "" && stripRoutePort(eAuth) != stripRoutePort(rAuth) {
+		return false
+	}
+	prefix := ePath
 	if i := strings.Index(prefix, "{"); i > 0 {
 		prefix = strings.TrimRight(prefix[:i], "/")
 	}
+	prefix = strings.TrimRight(prefix, "/")
 	if prefix == "" {
 		return false
 	}
-	hasMethod := strings.HasPrefix(r, method+" ") || strings.Contains(r, " "+method+" ")
-	if !hasMethod {
-		return false
+	// Require a path-segment boundary: /api/user/{id} must not match /api/users,
+	// /api/items-admin must not match /api/items/{id}, and a different host must
+	// never satisfy the cell.
+	if rPath == prefix {
+		return true
 	}
-	return strings.Contains(r, prefix)
+	for _, sep := range []string{"/", "?", "#"} {
+		if strings.HasPrefix(rPath, prefix+sep) {
+			return true
+		}
+	}
+	return false
+}
+
+// splitRouteSurface turns the part after METHOD into (authority, path). It
+// accepts "authority/path", "authority /path", "https://authority/path" and
+// "/path", truncating a concrete path at the first whitespace/query/fragment.
+func splitRouteSurface(rest string) (authority, path string) {
+	rest = strings.TrimSpace(rest)
+	if rest == "" {
+		return "", ""
+	}
+	if i := strings.Index(rest, "://"); i >= 0 {
+		rest = rest[i+3:]
+	}
+	if strings.HasPrefix(rest, "/") {
+		return "", routePathPart(rest)
+	}
+	i := strings.Index(rest, "/")
+	if i < 0 {
+		return "", ""
+	}
+	authority = strings.TrimSpace(rest[:i])
+	path = routePathPart(rest[i:])
+	return authority, path
+}
+
+func routePathPart(s string) string {
+	s = strings.TrimSpace(s)
+	if i := strings.IndexAny(s, " \t\r\n?#"); i >= 0 {
+		s = s[:i]
+	}
+	return strings.TrimRight(s, ".,;:!)]")
+}
+
+func stripRoutePort(authority string) string {
+	authority = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(authority, "http://"), "https://"))
+	if i := strings.LastIndex(authority, ":"); i > 0 && !strings.Contains(authority[i:], "]") {
+		return authority[:i]
+	}
+	return authority
 }
 
 // CoverageClassCount returns how many canonical classes the matrix defines.

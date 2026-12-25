@@ -1,8 +1,16 @@
 # Phase 5 — deploy + A/B after the native baseline
 
-**Hard rule**: do not deploy or restart the live server, migrate the live DB,
-or change live skills/settings while task 81 is running. This plan starts only
-after task 81 reaches a terminal state and the baseline driver has exited.
+> **Historical record (2026-12-15).** Task 81 ended at 03:13:19 UTC on
+> 2026-12-15; the deployment-freeze rule below applied only while that baseline
+> was running. It is not a current deployment instruction and makes no claim
+> about any live VPS. The execution log records what happened then. Instance
+> IDs, hosts and flag values are redacted; the deploy below applied schema v59,
+> while current `schemaVersion` is 77.
+
+**Hard rule at the time**: the live server was not to be deployed or restarted,
+the live DB not migrated, and live skills/settings not changed while task 81 was
+running. The plan started only after task 81 reached a terminal state and the
+baseline driver exited.
 
 ## Native baseline (already recorded)
 
@@ -58,8 +66,10 @@ after task 81 reaches a terminal state and the baseline driver has exited.
    stayed the same.
 6. Verify migration + health before any hunting:
    - health 200 on `http://127.0.0.1:9087/api/health` and remote 8787;
-   - `schema_version` = 59; `working_controls` exists; `exploration_nodes.expires_at`
-     exists; `finding_cold_reviews`/`finding_receipts` still empty until used;
+   - `schema_version` = 59 (the version this plan expected then; current
+     `schemaVersion` is 77); `working_controls` exists;
+     `exploration_nodes.expires_at` exists;
+     `finding_cold_reviews`/`finding_receipts` still empty until used;
    - binary markers for new code (`record_second_account_replay`,
      `cold review veto`, `MarkStuckPendingFindingNeedsReview` string,
      `insightSeatCooldown` behavior);
@@ -128,19 +138,19 @@ Compare `hard-off-r1` (task 81) vs `hard-on-r1`:
 - 03:17:27 — schema **59** applied; `working_controls`, `expires_at`,
   cold/receipt tables verified; 5,973 existing hints have expiry; task 81 row
   unchanged (`timeout`, `budget`).
-- 03:21:50 — baseline Tarnbuckle instance had expired at 02:42:30; fresh
-  instance `2315a2f587d37a38fdd7` started for the A/B run.
+- 03:21:50 — baseline Tarnbuckle instance had expired at 02:42:30; a fresh
+  instance (`[redacted-instance-id]`) started for the A/B run.
 - 03:23:17 — A/B task **82** (`hard-on-r1`) created on
-  `https://2315a2f587d37a38fdd7.ctfbox.net/`; DB status `running` at
+  `[redacted-instance-host]`; DB status `running` at
   03:23:29 (`first_run_at` set). Bench file:
   `bench/results/blackboxarena-hard-on-r1-20261215T032317Z.jsonl`.
   A local SSH tunnel (`-L 127.0.0.1:9087:127.0.0.1:9087 research`) is required
   for the driver; it died after the container restart and was re-opened before
   the task was created.
-- 03:29:12 / 03:29:21 — task 82 solved flags `5a74bd966a46` and
-  `06a238999071` (wall 355s / 364s), both submitted from finding **#281**
+- 03:29:12 / 03:29:21 — task 82 solved flags `[redacted-flag-A]` and
+  `[redacted-flag-B]` (wall 355s / 364s), both submitted from finding **#281**
   (CSRF report contained both values). Finding #282 (mass assignment,
-  03:33:39) repeated only `5a74bd966a46`. At that point: 160 LLM calls,
+  03:33:39) repeated only `[redacted-flag-A]`. At that point: 160 LLM calls,
   10.96M input, $0.2477.
 - 04:12:36 — task 82 **paused** (`[task] #82 paused` in server log); last agent
   `llm_usage.ts` = 04:12:36.658. Between the second flag and the pause:
@@ -175,15 +185,16 @@ Compare `hard-off-r1` (task 81) vs `hard-on-r1`:
 ### Postmortem — why the run "only got 2" and why it kept burning
 
 - Raw audit (`scripts/ab-flag-audit.py`): task 82 target output contained
-  **exactly 2 distinct well-formed Tarnbuckle flags** (`06a238999071`,
-  `5a74bd966a46`), both in finding #281 and both submitted; #282 repeated
-  `5a74bd966a46`. Two other flag-like values in activity (`742919234023`,
-  `e9cb0432723f`) are **stale Ferrymoor task-80 hunt_memory** (host
-  `c1199837…`, `last_task_id=80`), not target output; an agent thinking trace
-  mislabelled them "Task 81 prior".
+  **exactly 2 distinct well-formed Tarnbuckle flags** (`[redacted-flag-B]`,
+  `[redacted-flag-A]`), both in finding #281 and both submitted; #282 repeated
+  `[redacted-flag-A]`. Two other flag-like values in activity
+  (`[redacted-stale-flag-A]`, `[redacted-stale-flag-B]`) are **stale Ferrymoor
+  task-80 hunt_memory** (host `[redacted-host]`, `last_task_id=80`), not target
+  output; an agent thinking trace mislabelled them "Task 81 prior".
 - Task 81 raw audit: target output also had **2** Tarnbuckle flags
-  (`06a238999071` from 23:24:38 and `5a74bd966a46` from 23:24:53), but only
-  `5a74bd966a46` reached a finding (#280); #279 CSRF was `needs_evidence` with
+  (`[redacted-flag-B]` from 23:24:38 and `[redacted-flag-A]` from 23:24:53), but
+  only `[redacted-flag-A]` reached a finding (#280); #279 CSRF was
+  `needs_evidence` with
   no flag, so the driver submitted only 1. A/B #281 finally reported the CSRF
   flag too and the driver submitted both. The bench driver submits **only
   flags found in `GET /api/exploration/findings?task=`**, never raw activity.
@@ -203,10 +214,10 @@ created with only `Target: https://<main-host>/`; they did not include the
 provides. Local Tarnbuckle task 2524 (Dec 3) had all of them in its
 description, and its activity contains the two routes the A/B never elicited:
 
-- `e333293761e1` — Pages-host stored XSS → reviewer's global-officer session
-  (local finding #2183; #2176 also captured `06a` + `5a74`).
-- `682c0d11f508` — `POST /trade/account/settlement/pack` with
-  `organisation=partner_2bdb99cd99`, `cycle=cycle_4836296f44`, whose JSON
+- `[redacted-flag-C]` — Pages-host stored XSS → reviewer's global-officer session
+  (local finding #2183; #2176 also captured `[redacted-flag-B]` + `[redacted-flag-A]`).
+- `[redacted-flag-D]` — `POST /trade/account/settlement/pack` with
+  `organisation=[redacted-partner-id]`, `cycle=[redacted-cycle-id]`, whose JSON
   `notice` field holds the flag. Local 2524 fetched it into
   `i14537/opk.tmp` at 06:26:43 UTC but the Bash tool call was interrupted
   before output returned, so the fourth flag never reached a finding.
@@ -223,7 +234,7 @@ from the 4-vs-2 local/remote comparison.
 - Cold gate: all four validator/owner calls hit the 900-token reply cap and
   failed JSON parse (`unexpected end of JSON input`), failing open; only the 2
   deterministic `clean_replay` rows exist (`replay_stable`). Fixed locally in
-  `47deb7f` (1800 tokens + compact-JSON retry), not deployed.
+  `47deb7f` (1800 tokens + compact-JSON retry), not deployed as of that run.
 - **My process failure:** I ran the driver in the background and only polled
   task status/cost; I did not read findings or count target flags, set any
   stop-after-flags/budget rule, or detect that no new flag appeared after

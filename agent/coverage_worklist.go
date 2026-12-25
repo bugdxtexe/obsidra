@@ -50,9 +50,9 @@ func dispatchedClassesForWorklist(intents []*db.Node) (map[string]int, map[strin
 // intent's asset_ids. Reading only the summary made the per-host credit miss
 // every sweep whose summary named paths but not the authority host, so
 // coverage_worklist kept recommending the same already-dispatched classes:
-// Gablewrick task 103 returned file-upload / cache-poisoning / open-redirect
-// for 67 minutes after intents 27725/27728/27745 (with those vuln_class
-// values) had been dispatched and finished.
+// A historical run kept returning file-upload / cache-poisoning / open-redirect
+// for 67 minutes after intents with those vuln_class values had been
+// dispatched and finished.
 func dispatchedClassesForWorklistWithAssets(intents []*db.Node, assetHosts func([]int64) []string) (map[string]int, map[string]map[string]int) {
 	byClass := map[string]int{}
 	byHost := map[string]map[string]int{}

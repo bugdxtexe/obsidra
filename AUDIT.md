@@ -12,7 +12,7 @@ The pass-by-pass notes below are historical: they describe the tree at each pass
 not a current guarantee. The following source-verified facts supersede the stale claims
 identified by the 2026-12-18 RSI lanes:
 
-- **Schema version:** `db/migrate.go` declares **schema v73** (not v50); the architecture
+- **Schema version:** `db/migrate.go` declares **schema v77** (not v50); the architecture
   diagram was updated accordingly.
 - **Lazy JS/source-map fetch:** a cycle collects at most **16 candidate URLs** and stops
   after **15 successful fetches**, and `CheckRedirect` re-checks task host authorization on

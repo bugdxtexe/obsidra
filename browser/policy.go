@@ -304,19 +304,22 @@ func SensitiveAction(tool string) bool {
 }
 
 // autoApproveExcludedActions are sensitive actions browser_auto_approve must
-// NEVER mint tokens for (IN-9): file upload is session-takeover-shaped, so one
-// operator flag (plus a prompt injection) must not be able to turn it into an
-// unattended capability. It always takes the human APPROVAL_REQUIRED path.
+// NEVER mint tokens for (IN-9): file upload is session-takeover-shaped and
+// run_code executes arbitrary code in the Playwright driver process, so one
+// operator flag (plus a prompt injection) must not turn either into an
+// unattended capability. Both always take the human APPROVAL_REQUIRED path.
 var autoApproveExcludedActions = map[string]bool{
-	"browser_file_upload": true,
+	"browser_file_upload":     true,
+	"browser_run_code_unsafe": true,
 }
 
 // NOTE: browser_evaluate is deliberately NOT in the exclusion set above and is
 // not classifier-gated: under browser_auto_approve any evaluate payload
 // auto-mints (operator directive: unattended workers must not stall on eval
-// approvals). browser_run_code_unsafe stays classifier-gated: only provably
-// read-only-shaped payloads auto-mint; everything else takes the human path
-// below. See evalclassify.go for the fail-closed rules.
+// approvals). browser_run_code_unsafe executes arbitrary code in the
+// Playwright driver process, so no token heuristic may auto-mint it: it is
+// excluded from browser_auto_approve and always takes the human path below.
+// RunCodeReadOnlyShape remains defence-in-depth and fail-closed.
 
 // AutoApproveExcluded reports whether action is excluded from auto-approve.
 func AutoApproveExcluded(action string) bool { return autoApproveExcludedActions[action] }
@@ -645,11 +648,10 @@ func (f *ApprovalFlow) Authorize(ctx context.Context, leaseID int64, action stri
 
 	// IN-9: excluded actions never auto-mint, whatever the setting says.
 	// browser_evaluate auto-mints under browser_auto_approve regardless of
-	// payload shape; browser_run_code_unsafe is classifier-gated instead:
-	// only provably read-only-shaped payloads auto-mint, everything else
-	// falls through to the ask.
-	runCodeBlocked := action == ToolRunCodeUnsafe && !RunCodeArgumentsReadOnly(metadata)
-	if f.deps.AutoApprove != nil && !AutoApproveExcluded(action) && !runCodeBlocked && f.deps.AutoApprove(action, metadata) {
+	// payload shape; browser_run_code_unsafe is excluded because arbitrary
+	// run-code payloads cannot be proven read-only, so it falls through to
+	// the ask.
+	if f.deps.AutoApprove != nil && !AutoApproveExcluded(action) && f.deps.AutoApprove(action, metadata) {
 		state, err := f.deps.LoadLease(leaseID)
 		if err != nil || !state.Found {
 			return ActionDenied("browser lease is unavailable")

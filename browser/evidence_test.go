@@ -15,12 +15,15 @@ package browser
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -901,8 +904,8 @@ func TestImportHARBuildsDeterministicExchanges(t *testing.T) {
 
 	ids := map[string]bool{}
 	for _, exchange := range imported.Snapshot.Exchanges {
-		if !strings.HasPrefix(exchange.ID, "har-") || len(exchange.ID) != len("har-")+8 {
-			t.Fatalf("exchange id %q is not har-<sha8>", exchange.ID)
+		if !strings.HasPrefix(exchange.ID, "har-") || len(exchange.ID) != len("har-")+64 {
+			t.Fatalf("exchange id %q is not har-<sha256>", exchange.ID)
 		}
 		if ids[exchange.ID] {
 			t.Fatalf("duplicate exchange id %q", exchange.ID)
@@ -958,6 +961,119 @@ func TestImportHARBuildsDeterministicExchanges(t *testing.T) {
 	count, err := tr.Count()
 	if err != nil || count != 2 {
 		t.Fatalf("store holds %d exchanges (err %v), want exactly 2", count, err)
+	}
+}
+
+func harEntryFromSpec(t *testing.T, spec harEntrySpec) (harEntry, []byte, []byte) {
+	t.Helper()
+	entries, err := parseHAR(buildHAR(t, spec))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("parse HAR entry: entries=%d err=%v", len(entries), err)
+	}
+	entry := entries[0]
+	var reqBody []byte
+	if entry.Request.PostData != nil {
+		reqBody = []byte(entry.Request.PostData.Text)
+	}
+	respBody, err := decodeHARBody(entry.Response.Content)
+	if err != nil {
+		t.Fatalf("decode HAR response body: %v", err)
+	}
+	return entry, reqBody, respBody
+}
+
+// The old id hashed only method/url/status/content-type/bodies and truncated
+// SHA-256 to 32 bits, so headers and timestamps were invisible and distinct
+// exchanges could silently deduplicate. The full digest covers all stored
+// content and canonical headers.
+func TestHARExchangeIDCoversHeadersTimestampBodiesAndAvoids32BitCollisions(t *testing.T) {
+	baseSpec := harEntrySpec{
+		Method:      "GET",
+		URL:         "https://target.example/api/item",
+		Status:      200,
+		RespMIME:    "application/json",
+		RespBody:    `{"ok":true}`,
+		RespHeaders: [][2]string{{"X-One", "a"}, {"X-Two", "b"}},
+		Started:     "2026-11-19T10:00:00Z",
+	}
+	base, baseReq, baseResp := harEntryFromSpec(t, baseSpec)
+	baseID := harExchangeIDForEntry(base, baseReq, baseResp)
+	if !strings.HasPrefix(baseID, "har-") || len(baseID) != len("har-")+64 {
+		t.Fatalf("harExchangeID = %q, want har-<full sha256>", baseID)
+	}
+
+	// Header order is canonicalized: the same headers in another order must
+	// keep the same id.
+	reorderedSpec := baseSpec
+	reorderedSpec.RespHeaders = [][2]string{{"x-two", "b"}, {"X-One", "a"}}
+	reordered, reorderedReq, reorderedResp := harEntryFromSpec(t, reorderedSpec)
+	if got := harExchangeIDForEntry(reordered, reorderedReq, reorderedResp); got != baseID {
+		t.Fatalf("canonical header order changed the id: %s != %s", got, baseID)
+	}
+
+	// Each of headers, timestamp, request body and response body participates
+	// in the id.
+	changedHeader := baseSpec
+	changedHeader.RespHeaders = [][2]string{{"X-One", "a"}, {"X-Two", "changed"}}
+	if e, req, resp := harEntryFromSpec(t, changedHeader); harExchangeIDForEntry(e, req, resp) == baseID {
+		t.Fatal("a changed response header did not change the exchange id")
+	}
+	changedTime := baseSpec
+	changedTime.Started = "2026-11-19T10:00:01Z"
+	if e, req, resp := harEntryFromSpec(t, changedTime); harExchangeIDForEntry(e, req, resp) == baseID {
+		t.Fatal("a changed timestamp did not change the exchange id")
+	}
+	changedReq := baseSpec
+	changedReq.Method = "POST"
+	changedReq.ReqBody = "a=1"
+	if e, req, resp := harEntryFromSpec(t, changedReq); harExchangeIDForEntry(e, req, resp) == baseID {
+		t.Fatal("a changed request body did not change the exchange id")
+	}
+	changedResp := baseSpec
+	changedResp.RespBody = `{"ok":false}`
+	if e, req, resp := harEntryFromSpec(t, changedResp); harExchangeIDForEntry(e, req, resp) == baseID {
+		t.Fatal("a changed response body did not change the exchange id")
+	}
+
+	// Find two response bodies that collide under the old 32-bit id, then
+	// prove the new id distinguishes them.
+	legacyID := func(body []byte) string {
+		digest := sha256.New()
+		writeFramed(digest, []byte("GET"))
+		writeFramed(digest, []byte(baseSpec.URL))
+		writeFramed(digest, []byte("200"))
+		writeFramed(digest, []byte("application/json"))
+		writeFramed(digest, nil)
+		writeFramed(digest, body)
+		return hex.EncodeToString(digest.Sum(nil)[:4])
+	}
+	seen := make(map[string]int, 200000)
+	var collideA, collideB []byte
+	for i := 0; i < 1000000; i++ {
+		body := []byte("collision-body-" + strconv.Itoa(i))
+		id := legacyID(body)
+		if previous, ok := seen[id]; ok {
+			collideA = []byte("collision-body-" + strconv.Itoa(previous))
+			collideB = body
+			break
+		}
+		seen[id] = i
+	}
+	if collideA == nil {
+		t.Fatal("could not find a legacy 32-bit collision fixture")
+	}
+	entryFor := func(body []byte) harEntry {
+		return harEntry{
+			StartedDateTime: baseSpec.Started,
+			Request:         harRequest{Method: "GET", URL: baseSpec.URL, HTTPVersion: "HTTP/1.1"},
+			Response: harResponse{
+				Status: "200", StatusText: "OK", HTTPVersion: "HTTP/1.1",
+				Content: harContent{MimeType: "application/json", Text: string(body)},
+			},
+		}
+	}
+	if harExchangeIDForEntry(entryFor(collideA), nil, collideA) == harExchangeIDForEntry(entryFor(collideB), nil, collideB) {
+		t.Fatalf("the full digest still collides for legacy-colliding bodies %q and %q", collideA, collideB)
 	}
 }
 

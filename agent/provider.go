@@ -165,7 +165,7 @@ func (c Config) CompactionWindow() int {
 // in tokens. agentcore.NewSession wires the summarizer (same provider) when this
 // is set on Options.Compaction.
 //
-// Aligns with BB Arena's high-cache long-horizon regime:
+// Aligns with high-cache long-horizon regimes:
 //   - MicroThresholdPct: 85 (do not mutate historical tool outputs or break the
 //     prompt cache prefix until 85% of the effective context window is reached)
 //   - MicroKeepRecent: 32 (keep the last 32 tool outputs verbatim so Rung 1..3

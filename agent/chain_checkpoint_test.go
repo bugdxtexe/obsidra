@@ -120,10 +120,19 @@ func TestChainCheckpointRejectsRungZeroHydratesSameTaskArtifactsAndQueuesUnresum
 	resumedIntentPayload, _ := json.Marshal(map[string]any{"continuation_checkpoint_id": 100})
 	unresumed := collectUnresumedChainCheckpoints(
 		[]*db.Node{mkCPNode(100, rung1), mkCPNode(101, rung1), mkCPNode(102, rung3)},
-		[]*db.Node{{ID: 200, Kind: db.KindIntent, Payload: resumedIntentPayload}},
+		[]*db.Node{{ID: 200, Kind: db.KindIntent, State: "done", Payload: resumedIntentPayload}},
 		10,
 	)
 	if len(unresumed) != 2 || unresumed[0]["checkpoint_node_id"] != int64(102) || unresumed[1]["checkpoint_node_id"] != int64(101) {
 		t.Fatalf("unexpected unresumed checkpoints ordering: %+v", unresumed)
+	}
+	// A failed continuation did not resume the checkpoint; it stays visible.
+	failed := collectUnresumedChainCheckpoints(
+		[]*db.Node{mkCPNode(100, rung1)},
+		[]*db.Node{{ID: 201, Kind: db.KindIntent, State: "stopped", Payload: resumedIntentPayload}},
+		10,
+	)
+	if len(failed) != 1 {
+		t.Fatalf("stopped continuation hid checkpoint: %+v", failed)
 	}
 }

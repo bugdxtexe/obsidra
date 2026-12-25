@@ -1537,9 +1537,10 @@ CREATE TABLE IF NOT EXISTS findings (
     worker      TEXT NOT NULL DEFAULT '',
     asset_ids   JSONB NOT NULL DEFAULT '[]',
     -- Triage status: pending / in_progress / confirmed / resolved / fixed /
-    -- false_positive / ignored / duplicate / risk_accepted.
-    -- No CHECK on the values: older databases get the column from the ALTER below and a CHECK cannot be
-    -- backfilled, so whitelist validation lives server-side.
+    -- false_positive / ignored / duplicate / risk_accepted / needs_evidence /
+    -- needs_review / quarantined / primitive. The authoritative CHECK is
+    -- ck_findings_status near the integrity-constraint section at the end of
+    -- this file; server-side ValidFindingStatus must stay in sync.
     status      TEXT NOT NULL DEFAULT 'pending',
     -- Detailed finding report (Markdown); empty by default, read and shown only on the detail page, kept
     -- out of list endpoints so the payload does not balloon.
@@ -2984,7 +2985,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_audit_chain_prev_hash ON audit_chain_log(pr
 
 -- DB-5: findings integrity. Pre-clean first, then CHECKs + duplicate_of FK.
 UPDATE findings SET status='pending'
-WHERE status NOT IN ('pending','in_progress','confirmed','resolved','fixed','false_positive','ignored','duplicate','risk_accepted','needs_evidence','needs_review','quarantined');
+WHERE status NOT IN ('pending','in_progress','confirmed','resolved','fixed','false_positive','ignored','duplicate','risk_accepted','needs_evidence','needs_review','quarantined','primitive');
 UPDATE findings SET severity=''
 WHERE severity NOT IN ('','critical','high','medium','low','informational','info');
 UPDATE findings SET verification_status='unverified' WHERE verification_status='';

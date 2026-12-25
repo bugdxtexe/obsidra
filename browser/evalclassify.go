@@ -32,14 +32,15 @@ func ClassifyEvaluate(code string) (bool, []string) {
 	if strings.TrimSpace(code) == "" || len(code) > 64*1024 {
 		return true, []string{"empty or oversized evaluate payload"}
 	}
-	if strings.Contains(code, "\\u") {
-		return true, []string{"unicode escape in evaluate payload (fail-closed)"}
+	if strings.Contains(code, "\\") {
+		return true, []string{"escape sequence in evaluate payload (fail-closed)"}
 	}
 	toks, ok := tokenizeJS(code)
 	if !ok {
 		return true, []string{"evaluate payload could not be tokenized"}
 	}
-	c := &evalClassifier{toks: toks, declared: collectDeclared(toks)}
+	declared, plain := collectDeclared(toks)
+	c := &evalClassifier{toks: toks, declared: declared, plain: plain}
 	c.run()
 	if len(c.reasons) > 3 {
 		c.reasons = c.reasons[:3]
@@ -111,8 +112,10 @@ func tokenizeJS(src string) ([]jsToken, bool) {
 }
 
 // scanJQString scans a quoted string starting at src[i]; returns its raw
-// inner content (template ${} expressions are flattened into the content
-// with the delimiters kept as text markers so inner tokens still classify).
+// inner content. Template interpolations are refused outright: an
+// interpolation can contain arbitrary expressions (including nested
+// templates and strings carrying braces), so the token classifier cannot
+// prove it read-only. Callers treat a failed scan as sensitive.
 func scanJQString(src string, i int) (string, int, bool) {
 	quote := src[i]
 	var b strings.Builder
@@ -128,24 +131,7 @@ func scanJQString(src string, i int) (string, int, bool) {
 			continue
 		}
 		if quote == '`' && ch == '$' && j+1 < len(src) && src[j+1] == '{' {
-			// Flatten ${...} so blocked tokens inside still classify.
-			depth := 1
-			k := j + 2
-			for k < len(src) && depth > 0 {
-				switch src[k] {
-				case '{':
-					depth++
-				case '}':
-					depth--
-				}
-				k++
-			}
-			if depth != 0 {
-				return "", 0, false
-			}
-			b.WriteString(src[j:k])
-			j = k
-			continue
+			return "", 0, false
 		}
 		if ch == quote {
 			return b.String(), j + 1, true
@@ -160,55 +146,19 @@ func scanJQString(src string, i int) (string, int, bool) {
 }
 
 // collectDeclared gathers locally declared names (const/let/var declarators
-// and function/arrow parameters) so writes to genuinely local objects are
-// not flagged. Approximation is safe-direction: missing a declaration only
-// makes the classifier stricter.
-func collectDeclared(toks []jsToken) map[string]bool {
-	declared := map[string]bool{"document": true, "window": false} // document pre-seeded differently below
-	delete(declared, "document")
-	delete(declared, "window")
+// and function/arrow parameters) and the subset that is provably a plain
+// local object/array/primitive. Only plain locals may be mutated: a local
+// bound to window, document or a DOM node is still target state.
+func collectDeclared(toks []jsToken) (declared, plain map[string]bool) {
+	declared = map[string]bool{}
+	plain = map[string]bool{}
 	for i, t := range toks {
 		if t.kind != "ident" {
 			continue
 		}
 		switch t.text {
 		case "const", "let", "var":
-			// Walk declarator list at depth 0: NAME (= init)? (, NAME ...)*
-			depth := 0
-			expectName := true
-		walkDecl:
-			for j := i + 1; j < len(toks); j++ {
-				tk := toks[j]
-				if tk.kind == "punct" {
-					switch tk.text {
-					case "(", "[", "{":
-						// Destructuring: every ident until } is a declaration.
-						if expectName && tk.text == "{" {
-							for k := j + 1; k < len(toks) && toks[k].text != "}"; k++ {
-								if toks[k].kind == "ident" {
-									declared[toks[k].text] = true
-								}
-							}
-						}
-						depth++
-					case ")", "]", "}":
-						depth--
-					case ",":
-						if depth == 0 {
-							expectName = true
-							continue
-						}
-					case ";":
-						if depth <= 0 {
-							break walkDecl
-						}
-					}
-				}
-				if expectName && depth == 0 && tk.kind == "ident" {
-					declared[tk.text] = true
-					expectName = false
-				}
-			}
+			collectVarDeclarations(toks, i, declared, plain)
 		case "function":
 			// function name? (params)
 			j := i + 1
@@ -250,12 +200,166 @@ func collectDeclared(toks []jsToken) map[string]bool {
 			declared[toks[i-1].text] = true
 		}
 	}
-	return declared
+	return declared, plain
+}
+
+// matchingDelimiter returns the index of the delimiter matching the one at
+// open, or false when the token stream is unbalanced.
+func matchingDelimiter(toks []jsToken, open int) (int, bool) {
+	if open < 0 || open >= len(toks) {
+		return 0, false
+	}
+	var want string
+	switch toks[open].text {
+	case "(":
+		want = ")"
+	case "[":
+		want = "]"
+	case "{":
+		want = "}"
+	default:
+		return 0, false
+	}
+	depth := 0
+	for i := open; i < len(toks); i++ {
+		switch toks[i].text {
+		case "(", "[", "{":
+			depth++
+		case ")", "]", "}":
+			depth--
+			if depth == 0 {
+				if toks[i].text != want {
+					return 0, false
+				}
+				return i, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// collectVarDeclarations walks one const/let/var statement, recording simple
+// declarator names, destructuring bindings (never property keys), and which
+// locals are provably plain literals.
+func collectVarDeclarations(toks []jsToken, start int, declared, plain map[string]bool) {
+	j := start + 1
+	for j < len(toks) {
+		if j < len(toks) && toks[j].kind == "ident" {
+			name := toks[j].text
+			declared[name] = true
+			j++
+			if j < len(toks) && toks[j].text == "=" {
+				j++
+				if j < len(toks) && isPlainLiteralStart(toks[j]) {
+					plain[name] = true
+				}
+			}
+		} else if j < len(toks) && (toks[j].text == "{" || toks[j].text == "[") {
+			closeIdx, ok := matchingDelimiter(toks, j)
+			if !ok {
+				return
+			}
+			collectPatternBindings(toks, j, closeIdx, declared)
+			j = closeIdx + 1
+		} else {
+			return
+		}
+		// Skip the initializer until the next top-level declarator comma or
+		// the end of the statement.
+		depth := 0
+		for j < len(toks) {
+			switch toks[j].text {
+			case "(", "[", "{":
+				depth++
+			case ")", "]", "}":
+				if depth > 0 {
+					depth--
+				}
+			case ",":
+				if depth == 0 {
+					j++
+					goto nextDeclarator
+				}
+			case ";":
+				if depth == 0 {
+					return
+				}
+			}
+			j++
+		}
+		return
+	nextDeclarator:
+	}
+}
+
+// isPlainLiteralStart reports whether a token starts an object/array/primitive
+// literal that a local can safely own and mutate.
+func isPlainLiteralStart(t jsToken) bool {
+	switch t.kind {
+	case "string", "number":
+		return true
+	case "ident":
+		switch t.text {
+		case "true", "false", "null", "undefined":
+			return true
+		}
+	case "punct":
+		return t.text == "{" || t.text == "["
+	}
+	return false
+}
+
+// collectPatternBindings records the binding identifiers of a destructuring
+// pattern. Object property keys (the identifier before a colon) are not
+// bindings and must not be treated as locals.
+func collectPatternBindings(toks []jsToken, open, close int, declared map[string]bool) {
+	for i := open + 1; i < close; i++ {
+		t := toks[i]
+		if t.text == "{" || t.text == "[" {
+			if end, ok := matchingDelimiter(toks, i); ok && end <= close {
+				collectPatternBindings(toks, i, end, declared)
+				i = end
+				continue
+			}
+		}
+		if t.kind != "ident" {
+			continue
+		}
+		if i+1 < close && toks[i+1].text == ":" {
+			// Property key: the binding follows the colon.
+			continue
+		}
+		declared[t.text] = true
+		// Skip a default initializer so identifiers in it are not mistaken
+		// for bindings.
+		if i+1 < close && toks[i+1].text == "=" {
+			depth := 0
+			i++
+			for i+1 < close {
+				next := toks[i+1].text
+				switch next {
+				case "(", "[", "{":
+					depth++
+				case ")", "]", "}":
+					if depth > 0 {
+						depth--
+					}
+				case ",":
+					if depth == 0 {
+						goto nextBinding
+					}
+				}
+				i++
+			}
+		nextBinding:
+		}
+	}
 }
 
 type evalClassifier struct {
 	toks     []jsToken
 	declared map[string]bool
+	plain    map[string]bool
 	reasons  []string
 }
 
@@ -269,7 +373,14 @@ var evalBlockedIdents = map[string]bool{
 	"defineProperty": true, "defineGetter": true, "defineSetter": true,
 	"alert": true, "confirm": true, "prompt": true,
 	"setTimeout": true, "setInterval": true, "requestAnimationFrame": true,
-	"queueMicrotask": true, "open": false,
+	"queueMicrotask": true, "setImmediate": true,
+	"Reflect": true, "Proxy": true, "process": true, "require": true,
+	"module": true, "exports": true, "Buffer": true, "Deno": true, "Bun": true,
+	"global": true, "constructor": true, "__proto__": true, "prototype": true,
+	"__defineGetter__": true, "__defineSetter__": true,
+	"__lookupGetter__": true, "__lookupSetter__": true,
+	"$eval": true, "$$eval": true, "evaluateAll": true, "waitForFunction": true,
+	"this": true, "arguments": true,
 }
 
 // blocked member names (call or computed access): DOM/storage mutation,
@@ -284,10 +395,16 @@ var evalBlockedMembers = map[string]bool{
 	"write": true, "writeln": true,
 	"postMessage": true, "send": true, "connect": true, "defineProperty": true,
 	"defineGetter": true, "defineSetter": true, "importScripts": true,
-	"execCommand": true, "requestPointerLock": true, "focus": false,
+	"execCommand": true, "requestPointerLock": true,
+	"constructor": true, "__proto__": true, "prototype": true,
+	"__defineGetter__": true, "__defineSetter__": true,
+	"__lookupGetter__": true, "__lookupSetter__": true,
+	"$eval": true, "$$eval": true, "evaluateAll": true, "evaluateJavascript": true,
+	"waitForFunction": true, "waitForExpression": true, "setImmediate": true,
+	"addLocatorHandler": true, "on": true, "once": true,
 }
 
-// array mutators blocked unless the receiver root is a declared local.
+// array mutators blocked unless the receiver root is a provably plain local.
 var evalMutatingMethods = map[string]bool{
 	"push": true, "pop": true, "splice": true, "shift": true, "unshift": true,
 	"sort": true, "reverse": true, "fill": true, "copyWithin": true,
@@ -296,6 +413,7 @@ var evalMutatingMethods = map[string]bool{
 var evalGlobalRoots = map[string]bool{
 	"document": true, "window": true, "globalThis": true, "location": true,
 	"navigator": true, "localStorage": true, "sessionStorage": true, "history": true,
+	"self": true, "top": true, "parent": true, "frames": true, "this": true,
 }
 
 var assignOps = map[string]bool{
@@ -307,10 +425,9 @@ func (c *evalClassifier) run() {
 	for i, t := range toks {
 		if t.kind == "ident" {
 			if evalBlockedIdents[t.text] {
-				// Bare globals only: a declared local shadowing the name is fine.
-				if !c.declared[t.text] {
-					c.flag("blocked identifier " + t.text)
-				}
+				// A local binding can alias a global capability (const e =
+				// window.eval), so declarations never exempt a blocked name.
+				c.flag("blocked identifier " + t.text)
 			}
 			if t.text == "import" && i+1 < len(toks) && toks[i+1].text == "(" {
 				c.flag("dynamic import()")
@@ -331,8 +448,8 @@ func (c *evalClassifier) run() {
 			if evalBlockedMembers[name] {
 				c.flag("blocked member " + name)
 			}
-			if evalMutatingMethods[name] && !c.declared[root] {
-				c.flag("mutating method " + name + " on non-local receiver")
+			if evalMutatingMethods[name] && !c.plain[root] {
+				c.flag("mutating method " + name + " on non-plain-local receiver")
 			}
 			// assign/replace/open are read patterns on ordinary objects
 			// (Object.assign merge, String.replace) but navigation/eval
@@ -391,6 +508,9 @@ func (c *evalClassifier) rootIdent(dotIdx int) string {
 }
 
 func (c *evalClassifier) checkBracket(open int) {
+	if c.isArrayLiteralBracket(open) {
+		return
+	}
 	root := c.rootIdent(open)
 	if evalGlobalRoots[root] {
 		// Computed access on a global with anything but a plain read-only
@@ -406,16 +526,50 @@ func (c *evalClassifier) checkBracket(open int) {
 		c.flag("computed access on global " + root)
 		return
 	}
-	if open+2 < len(c.toks) && c.toks[open+1].kind == "string" && c.toks[open+2].text == "]" {
+	// Non-global receivers: a literal string/number key may be checked, but a
+	// computed key can hide a blocked member (window[['ev','al'].join('')])
+	// or reach through a local alias of a global -> sensitive.
+	if open+2 < len(c.toks) && (c.toks[open+1].kind == "string" || c.toks[open+1].kind == "number") && c.toks[open+2].text == "]" {
 		key := c.toks[open+1].text
 		if evalBlockedMembers[key] || evalBlockedIdents[key] || key == "cookie" {
 			c.flag("computed access to blocked key " + key)
 		}
+		return
 	}
+	c.flag("computed access with non-literal key")
+}
+
+// isArrayLiteralBracket distinguishes an array literal's opening bracket
+// (which is not a member access) from computed member access on an
+// expression.
+func (c *evalClassifier) isArrayLiteralBracket(open int) bool {
+	if open <= 0 {
+		return true
+	}
+	prev := c.toks[open-1]
+	switch prev.kind {
+	case "ident":
+		switch prev.text {
+		case "return", "typeof", "in", "of", "new", "delete", "void", "yield", "await", "case", "instanceof":
+			return true
+		}
+		return false
+	case "number", "string":
+		return false
+	case "punct":
+		switch prev.text {
+		case ")", "]", "}":
+			return false
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // checkAssignmentTarget flags writes (plain or compound) whose target is a
-// member chain rooted at a non-local. Writes to declared locals are fine.
+// member chain rooted at anything but a provably plain local. Plain-local
+// reassignment loses its plain status so later member writes are checked.
 func (c *evalClassifier) checkAssignmentTarget(opIdx int) {
 	j := opIdx - 1
 	if j < 0 {
@@ -434,10 +588,17 @@ func (c *evalClassifier) checkAssignmentTarget(opIdx int) {
 			}
 			j--
 			if isMember {
-				if !c.declared[tk.text] {
+				if !c.plain[tk.text] {
 					c.flag("member assignment on " + tk.text)
 				}
 				return
+			}
+			if c.toks[opIdx].text == "=" {
+				// A declaration initializer (= after const/let/var) creates
+				// the plain local; it does not invalidate it.
+				if j < 0 || (c.toks[j].text != "const" && c.toks[j].text != "let" && c.toks[j].text != "var") {
+					delete(c.plain, tk.text)
+				}
 			}
 			return // plain identifier assignment
 		case tk.text == "]":

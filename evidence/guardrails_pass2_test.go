@@ -3,6 +3,7 @@ package evidence
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,6 +65,8 @@ func TestNormalizeScreenshotRedactToggleHonoured(t *testing.T) {
 		wantMode string
 	}{
 		{"omitted mode defaults on", ScreenshotOptions{}, true, "blur"},
+		{"explicit off with omitted mode", ScreenshotOptions{Redact: false}, false, "off"},
+		{"explicit on with omitted mode", ScreenshotOptions{Redact: true}, true, "blur"},
 		{"explicit off with blur style", ScreenshotOptions{Redact: false, RedactMode: "blur"}, false, "blur"},
 		{"explicit off with replace style", ScreenshotOptions{Redact: false, RedactMode: "replace"}, false, "replace"},
 		{"explicit off with opaque style", ScreenshotOptions{Redact: false, RedactMode: "opaque"}, false, "opaque"},
@@ -85,6 +88,52 @@ func TestNormalizeScreenshotRedactToggleHonoured(t *testing.T) {
 	doc, _ := RenderEvidenceHTML(in, ScreenshotOptions{Redact: false, RedactMode: "blur"})
 	if !strings.Contains(doc, "dXNlcjpwYXNzd29yZA==") {
 		t.Fatalf("toggle-off render must show the Authorization value:\n%s", doc)
+	}
+}
+
+// The omitted-mode secure default must not override an explicit false. The
+// Redact field is tri-state so absent (nil), explicit false and explicit true
+// are distinguishable, including across JSON round-trips.
+func TestNormalizeScreenshotExplicitFalseSurvivesOmittedMode(t *testing.T) {
+	in := ScreenshotInput{
+		Method: "GET", URL: "https://target.example/x", Status: 200,
+		ReqHead:  "GET /x HTTP/1.1\r\nHost: target.example\r\nAuthorization: Basic dXNlcjpwYXNzd29yZA==",
+		RespHead: "HTTP/1.1 200 OK\r\nContent-Type: application/json",
+	}
+	// Explicit false with no style: must render the Authorization value.
+	doc, _ := RenderEvidenceHTML(in, ScreenshotOptions{Redact: false})
+	if !strings.Contains(doc, "dXNlcjpwYXNzd29yZA==") {
+		t.Fatalf("explicit Redact:false was overridden by the omitted-mode default:\n%s", doc)
+	}
+	// Truly absent: secure default still redacts.
+	defaultDoc, _ := RenderEvidenceHTML(in, ScreenshotOptions{})
+	if strings.Contains(defaultDoc, "dXNlcjpwYXNzd29yZA==") {
+		t.Fatalf("omitted Redact switch must keep the secure default:\n%s", defaultDoc)
+	}
+
+	var absent, explicitFalse, explicitTrue ScreenshotOptions
+	if err := json.Unmarshal([]byte(`{}`), &absent); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"redact":false}`), &explicitFalse); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"redact":true}`), &explicitTrue); err != nil {
+		t.Fatal(err)
+	}
+	if got := NormalizeScreenshotOptions(absent); got.Redact != true {
+		t.Fatalf("absent JSON switch: Redact=%v, want true", got.Redact)
+	}
+	if got := NormalizeScreenshotOptions(explicitFalse); got.Redact != false {
+		t.Fatalf("explicit false JSON switch: Redact=%v, want false", got.Redact)
+	}
+	if got := NormalizeScreenshotOptions(explicitTrue); got.Redact != true {
+		t.Fatalf("explicit true JSON switch: Redact=%v, want true", got.Redact)
+	}
+	// Pointer form is accepted too.
+	off := false
+	if got := NormalizeScreenshotOptions(ScreenshotOptions{Redact: &off}); got.Redact != false {
+		t.Fatalf("pointer false: Redact=%v, want false", got.Redact)
 	}
 }
 

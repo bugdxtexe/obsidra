@@ -266,6 +266,10 @@ func (s *Server) delegateToTask(ctx context.Context, in json.RawMessage, pick fu
 	tsx := agent.NewToolSet(t.Store, "orchestrator")
 	if s.m != nil {
 		tsx.SetTrafficURLResolver(trafficURLResolverFor(s.m.Traffic())) // AG-4
+		if tid, terr := parseTaskID(t.ID); terr == nil && tid > 0 {
+			tsx.SetTaskID(tid)
+			tsx.SetCoverageEnabled(s.m.Assets() == nil || s.m.Assets().CoverageEnabled(tid))
+		}
 	}
 	if s.m.Assets() != nil {
 		tsx.SetAssetStore(s.m.Assets(), s.m.Assets().Companies())
@@ -344,7 +348,7 @@ func (s *Server) toolListLLMProfiles() actool.CoreTool {
 
 func (s *Server) toolSpawnTask() actool.CoreTool {
 	return wrTool("spawn_task",
-		"Create a subtask and start the exploration engine, returning task_id. Use it to dispatch one thing (e.g. a challenge or a target) as an independent task. parent_ref is optional: set the parent task id of the current orchestration for parent-child linking.",
+		"Create a subtask and start the exploration engine, returning task_id. Use it to dispatch one independent piece of work as a separate task. parent_ref is optional: set the parent task id of the current orchestration for parent-child linking.",
 		objSchema(map[string]any{
 			"description":            strParam("task description (short title)"),
 			"goal":                   strParam("task goal (what should be achieved)"),
@@ -689,7 +693,7 @@ func (s *Server) seedOrchestrationTools() {
 // silently skipped the refresh, which is what made the schema-drift test fail for weeks
 // while looking "pre-existing". Bump toolSchemaRefreshVersion on every code-default
 // schema/description change.
-const toolSchemaRefreshVersion = 19 // 19: planner gains reopen_escalation_candidate + dismiss_triage_feedback; 18: set_finding_triage gains suggested_next_test + structured CVSS v3.1 fields
+const toolSchemaRefreshVersion = 20 // 20: set_finding_triage status enum gains primitive + check_submission_readiness gains optional readiness inputs; 19: planner gains reopen_escalation_candidate + dismiss_triage_feedback; 18: set_finding_triage gains suggested_next_test + structured CVSS v3.1 fields
 
 // bump this when the schema/descriptions below change.
 func (s *Server) refreshBuiltinToolSchemas() {
@@ -1438,7 +1442,74 @@ func (s *Server) seedTriagerAgent() {
 		}
 	}
 	s.ensureTriagePipelineTriggers()
+	s.upgradeTriagerPrimitiveRollout()
 	log.Printf("[triager] seeded the triage reviewer and disabled the reporter trigger")
+}
+
+// upgradeTriagerPrimitiveRollout is the one-shot migration for existing
+// deployments whose triager was seeded before status=primitive existed. It
+// refreshes the old untouched report_finding trigger message and the old
+// system-seeded triager prompt once, preserving operator-edited prompts and
+// custom trigger text.
+func (s *Server) upgradeTriagerPrimitiveRollout() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "triager_primitive_rollout_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	defer func() { _ = s.m.pg.SetSetting(flag, "true") }()
+
+	if triggers, err := s.m.pg.ListTriggersFor("triager"); err == nil {
+		for _, tr := range triggers {
+			if tr == nil || !tr.OnToolCall || tr.ToolCallMessage == triagerToolCallMessage {
+				continue
+			}
+			wantsReportFinding := false
+			for _, name := range tr.ToolNames {
+				if name == "report_finding" {
+					wantsReportFinding = true
+					break
+				}
+			}
+			if !wantsReportFinding || strings.Contains(tr.ToolCallMessage, "accepted/primitive") {
+				continue
+			}
+			// Only the pre-primitive default wording is migrated; operator-edited
+			// trigger messages are left untouched.
+			if !strings.Contains(tr.ToolCallMessage, "with status accepted/quarantined/needs_evidence/needs_review/duplicate.") {
+				continue
+			}
+			tr.ToolCallMessage = triagerToolCallMessage
+			if err := s.m.pg.UpdateTrigger(tr); err != nil {
+				log.Printf("[triager] failed to upgrade primitive trigger message: %v", err)
+			}
+		}
+	}
+	a, err := s.m.pg.GetAgentByKey("triager")
+	if err != nil || a == nil {
+		return
+	}
+	cur, err := s.m.pg.CurrentPrompt(a.ID)
+	if err != nil || strings.Contains(cur, "- primitive:") {
+		return
+	}
+	oldMarkers := []string{
+		"You are the **triage reviewer**",
+		"cargo-cult-validation",
+		"Proof binding plus baseline binding",
+		"set_finding_triage",
+	}
+	if !promptMatchesOldSeededDefault(cur, oldMarkers, []string{"- primitive:"}) || s.promptCurrentVersionOperatorEdited(a.ID) {
+		log.Printf("[triager] primitive prompt upgrade skipped: prompt is customized or already upgraded")
+		return
+	}
+	if _, err := s.m.pg.ResetPromptToDefault(a.ID, agent.TriagerDefaultPrompt); err != nil {
+		log.Printf("[triager] failed to upgrade prompt for primitive rollout: %v", err)
+		return
+	}
+	log.Printf("[triager] appended a new default prompt version with primitive triage wording (one-shot)")
 }
 
 // ensureAgentToolCallTrigger guarantees one on-tool-call trigger for agentKey/toolName

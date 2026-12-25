@@ -1,5 +1,10 @@
 # Step/cost retro — BB Arena runs, 2026-12-14
 
+> **Historical retro (2026-12-14/15).** This records past arena runs. Instance
+> IDs, hosts and flag values are redacted; measured counts and lessons are
+> unchanged. It is not a current deployment instruction or a statement about any
+> live deployment.
+
 Generated with `cmd/retro` from raw `activity`, `findings` and `llm_usage` rows
 (raw exports stay outside the repo; the CLI can also query Postgres directly
 with `-task <id>` when a DSN is configured).
@@ -117,8 +122,8 @@ the same retro will show whether confirmed findings hold.
   **schema 59** at 03:17:27 UTC: `working_controls` created,
   `exploration_nodes.expires_at` present (5,973 hints all carry expiry),
   `finding_cold_reviews`/`finding_receipts` still empty; task 81 row unchanged.
-- **A/B run:** fresh Tarnbuckle instance `2315a2f587d37a38fdd7` (new id, not
-  baseline `03876088…`) with new features; task **82** `hard-on-r1` created
+- **A/B run:** fresh Tarnbuckle instance (`[redacted-instance-id]`; new id, not
+  the baseline instance) with new features; task **82** `hard-on-r1` created
   03:23:17 UTC; DB status **`running`** immediately (phase-4 task-status fix).
   Results are added below when task 82 and its bench driver finish.
 
@@ -129,16 +134,16 @@ stopped with no `run_summary`. Raw audit (`scripts/ab-flag-audit.py`, no raw
 flags printed):
 
 - **Exactly 2 Tarnbuckle target flags** ever appeared in target output:
-  `06a238999071` (first 03:27:30) and `5a74bd966a46` (first 03:27:42). Both
+  `[redacted-flag-B]` (first 03:27:30) and `[redacted-flag-A]` (first 03:27:42). Both
   are in finding **#281** (CSRF, confirmed) and both were submitted at
   03:29:12/03:29:21; finding **#282** (mass assignment, confirmed 03:33:39)
-  repeats `5a74bd966a46`.
-- Two other flag-like values in activity (`742919234023`, `e9cb0432723f`) are
-  **stale Ferrymoor task-80 `hunt_memory`** (host `c1199837608bb909d9af`,
-  `last_task_id=80`), not target output; never submitted.
+  repeats `[redacted-flag-A]`.
+- Two other flag-like values in activity (`[redacted-stale-flag-A]`,
+  `[redacted-stale-flag-B]`) are **stale Ferrymoor task-80 `hunt_memory`** (host
+  `[redacted-host]`, `last_task_id=80`), not target output; never submitted.
 - Task 81 raw audit: the same **2** target flags appeared
-  (`06a238999071` from 23:24:38; `5a74bd966a46` from 23:24:53), but only
-  `5a74bd966a46` reached finding #280; #279 (CSRF) was `needs_evidence` with
+  (`[redacted-flag-B]` from 23:24:38; `[redacted-flag-A]` from 23:24:53), but only
+  `[redacted-flag-A]` reached finding #280; #279 (CSRF) was `needs_evidence` with
   no flag. Baseline therefore submitted 1 of the 2 observable Tarnbuckle
   flags; A/B submitted 2 of 2.
 - **Spend:** up to the second flag 160 calls / 10.96M input / **$0.2477**;
@@ -159,7 +164,7 @@ flags printed):
   **~$11.7588** (triager $0.1607, missed-review $0.0393, human $0.0036).
   Corrected cost/confirmed ≥$1.70 vs ~$11.76, input/confirmed ~76M vs ~484M.
 - A/B cold-review gate calls all hit the 900-token cap and failed open
-  (`47deb7f` fix local, not deployed); the 2 `clean_replay` rows are
+  (`47deb7f` fix local, not deployed at the time); the 2 `clean_replay` rows are
   deterministic `replay_stable`.
 
 ## Notes and limits

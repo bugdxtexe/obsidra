@@ -1212,6 +1212,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 					e.recordSettlementReview(ctx, t.ID)
 					e.emitActivity(t, db.Activity{Worker: "system", Kind: "text",
 						Summary: "All goals reached, directly dispatched intents finished, task complete"})
+					e.m.finishTerminalAppSnapshot(t.ID, "task completed: no active intents")
 				}
 			}
 			return // the goalless branch never enters planner.Plan
@@ -1266,12 +1267,8 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				// The last-goal proof no longer waits for the frontier to drain, so
 				// queued (never claimed) directions would otherwise stay open on a
 				// terminal task; stop them with an explicit reason.
-				if n, serr := t.Store.StopOpenIntents("task completed: all goals proven"); serr != nil {
-					log.Printf("[planner] task %s failed to stop leftover open intents: %v", t.ID, serr)
-				} else if n > 0 {
-					log.Printf("[planner] task %s stopped %d leftover open intent(s) at completion", t.ID, n)
-				}
 				e.cancelExec(t.ID, agent.AbortGoalMet)
+				e.m.finishTerminalAppSnapshot(t.ID, "task completed: all goals proven")
 			}
 		default:
 			plannerErrStreak = 0

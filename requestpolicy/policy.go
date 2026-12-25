@@ -104,13 +104,36 @@ func IsToolUserAgent(value string) bool {
 	return IsScannerUserAgent(lower)
 }
 
+// SanitizeOptions selects optional outbound-header cleanup beyond the
+// platform's own leak headers.
+type SanitizeOptions struct {
+	// StripForwardingHeaders removes Forwarded and X-Forwarded-* headers.
+	// The zero value preserves them: forwarding headers are legitimate
+	// host-header, cache-poisoning and access-control probes sent by the
+	// researcher, not platform identity leaks. Enable this only when a caller
+	// explicitly wants agent-supplied forwarding chains dropped.
+	StripForwardingHeaders bool
+}
+
 // SanitizeOutboundHeaders scrubs automation/scanner tells from a target-facing
 // HTTP request right before it leaves the recording proxy:
 //   - replaces missing, library-default, HeadlessChrome, or platform-named UAs
 //     with replacementUA (or DefaultAssessmentUserAgent when empty);
 //   - rewrites HeadlessChrome client hints in Sec-Ch-Ua* to Google Chrome;
 //   - removes proxy/platform leak headers (Via, Proxy-Connection, X-Obsidra-*).
+//
+// Forwarded and X-Forwarded-* are preserved by default because they are
+// legitimate probe inputs. Set OBSIDRA_STRIP_FORWARDING_HEADERS=1 (or call
+// SanitizeOutboundHeadersWithOptions) for an explicit opt-out.
 func SanitizeOutboundHeaders(req *http.Request, replacementUA string) {
+	SanitizeOutboundHeadersWithOptions(req, replacementUA, SanitizeOptions{
+		StripForwardingHeaders: envFlag("OBSIDRA_STRIP_FORWARDING_HEADERS"),
+	})
+}
+
+// SanitizeOutboundHeadersWithOptions is SanitizeOutboundHeaders with explicit
+// control over optional forwarding-header stripping.
+func SanitizeOutboundHeadersWithOptions(req *http.Request, replacementUA string, opts SanitizeOptions) {
 	if req == nil {
 		return
 	}
@@ -118,11 +141,12 @@ func SanitizeOutboundHeaders(req *http.Request, replacementUA string) {
 	for name, values := range req.Header {
 		low := strings.ToLower(name)
 		// GD-23: strip platform/proxy leak headers — Via, Proxy-Connection,
-		// X-Obsidra-* and the dashless XObsidra* spellings, plus Forwarded /
-		// X-Forwarded-* (agent-set forwarding chains leak internal topology).
+		// X-Obsidra-* and the dashless XObsidra* spellings. Forwarded and
+		// X-Forwarded-* are only removed on an explicit opt-out (below): they
+		// are valid probe inputs and the platform does not add them.
 		if low == "via" || low == "proxy-connection" || low == "x-obsidra" ||
 			strings.HasPrefix(low, "x-obsidra-") || strings.HasPrefix(low, "xobsidra") ||
-			low == "forwarded" || strings.HasPrefix(low, "x-forwarded-") {
+			(opts.StripForwardingHeaders && (low == "forwarded" || strings.HasPrefix(low, "x-forwarded-"))) {
 			req.Header.Del(name)
 			continue
 		}
@@ -141,6 +165,14 @@ func SanitizeOutboundHeaders(req *http.Request, replacementUA string) {
 			}
 		}
 	}
+}
+
+func envFlag(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
 }
 
 func replaceCaseInsensitive(s, oldSub, newSub string) string {

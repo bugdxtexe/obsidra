@@ -140,11 +140,13 @@ func classSample(classes []string, n int) []string {
 //     pending classes, an intent on an already-covered class is refused (work a
 //     pending class instead), and at most maxActiveIntentsPerClass intents may
 //     be open/running on one class. Recon intents are exempt: bootstrapping a
-//     new surface is not a tunnel.
+//     new surface is not a tunnel. An exploit intent is exempt only when it is
+//     linked to a finding or depth mode is active (a confirmed/primitive
+//     finding exists); a triage follow-up intent is exempt.
 //
 // The guard fails open when the store cannot be read: it is a scheduling aid,
 // not a safety boundary.
-func (t *ToolSet) plannerDispatchGuard(class string, escalationFindingID int64, kind string) error {
+func (t *ToolSet) plannerDispatchGuard(class string, escalationFindingID, followUpFindingID int64, kind string) error {
 	if t == nil || t.ts == nil || t.worker != "planner" {
 		return nil
 	}
@@ -176,8 +178,13 @@ func (t *ToolSet) plannerDispatchGuard(class string, escalationFindingID int64, 
 		}
 		return nil
 	}
-	if kind == "recon" || kind == "exploit" {
+	if kind == "recon" || followUpFindingID > 0 {
 		return nil
+	}
+	if kind == "exploit" {
+		if fh, err := t.ts.FindingHealthDigest(); err == nil && fh.Counts["confirmed"]+fh.Counts[db.FindingPrimitive] > 0 {
+			return nil
+		}
 	}
 	m := t.coverageMatrixForTask()
 	if m == nil || len(m.Pending) == 0 {

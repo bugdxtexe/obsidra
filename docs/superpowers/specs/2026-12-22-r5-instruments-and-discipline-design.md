@@ -1,6 +1,6 @@
 # r5 post-run: instrument fixes and decision discipline (generic, target-agnostic)
 
-Date: 2026-12-22. Root causes verified from task 107 (Gablewrick r5) evidence.
+Date: 2026-12-22. Root causes verified from task 107 (hard-lab r5) evidence.
 
 ## Root causes
 

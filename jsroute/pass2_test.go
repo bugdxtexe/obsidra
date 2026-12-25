@@ -63,6 +63,34 @@ func TestOpenAPIHostOverrideGatedToOrigin(t *testing.T) {
 	}
 }
 
+// A public suffix such as co.uk is not a registrable parent. Comparing only
+// the last two labels accepted evil.co.uk as a "sibling" of
+// app.example.co.uk, letting an untrusted spec redirect the surface.
+func TestOpenAPIHostSiblingUsesRegistrableDomain(t *testing.T) {
+	if openAPIHostAllowed("evil.co.uk", "app.example.co.uk") {
+		t.Fatal("evil.co.uk accepted as sibling of app.example.co.uk")
+	}
+	if !openAPIHostAllowed("api.example.co.uk", "app.example.co.uk") {
+		t.Fatal("same registrable domain api.example.co.uk rejected")
+	}
+	if !openAPIHostAllowed("api.example.com", "app.example.com") {
+		t.Fatal("same registrable domain api.example.com rejected")
+	}
+	if openAPIHostAllowed("evil.com", "app.example.com") {
+		t.Fatal("unrelated evil.com accepted")
+	}
+
+	body := []byte(`{"openapi":"3.0.0","servers":[{"url":"https://evil.co.uk/v1"}],
+"paths":{"/items":{"get":{"parameters":[]}}}}`)
+	specs := ExtractOpenAPIRouteSpecs(body, "app.example.co.uk")
+	if len(specs) != 1 {
+		t.Fatalf("specs=%d, want 1", len(specs))
+	}
+	if specs[0].Host != "app.example.co.uk" {
+		t.Fatalf("host=%q, want fetched origin app.example.co.uk (evil.co.uk rejected)", specs[0].Host)
+	}
+}
+
 // TR-23: local $ref parameter/schema references resolve (bounded, one level
 // plus cycle guard) instead of silently dropping the parameters.
 func TestOpenAPIRefParametersResolve(t *testing.T) {

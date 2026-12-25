@@ -193,3 +193,56 @@ func TestCoverageMatrixEligibleCellsRouteSurfaceMatching(t *testing.T) {
 			m.EligibleTotal, m.EligibleCovered, m.EligiblePending)
 	}
 }
+
+func TestCoverageMatrixRouteMatchingRequiresSegmentBoundaryAndAuthority(t *testing.T) {
+	cases := []struct {
+		name, recorded, eligible string
+		want                     bool
+	}{
+		{"same template", "GET api.example.com /api/items/{id}", "GET api.example.com /api/items/{id}", true},
+		{"concrete path", "GET /api/items/123 returned 403", "GET api.example.com /api/items/{id}", true},
+		{"same static path", "GET /api/items", "GET api.example.com /api/items/{id}", true},
+		{"segment boundary", "GET /api/items/123", "GET api.example.com /api/items/{id}", true},
+		{"query boundary", "GET /api/items?limit=1", "GET api.example.com /api/items/{id}", true},
+		{"suffix collision", "GET /api/users", "GET api.example.com /api/user/{id}", false},
+		{"prefix collision", "GET /api/items-admin", "GET api.example.com /api/items/{id}", false},
+		{"other host", "GET admin.example.com /api/items/123", "GET api.example.com /api/items/{id}", false},
+		{"other host with scheme", "GET https://admin.example.com/api/items/123", "GET api.example.com /api/items/{id}", false},
+		{"same host with scheme", "GET https://api.example.com/api/items/123", "GET api.example.com /api/items/{id}", true},
+		{"different method", "POST /api/items/123", "GET api.example.com /api/items/{id}", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := coverageSurfaceCoversRoute(tc.recorded, tc.eligible); got != tc.want {
+				t.Fatalf("coverageSurfaceCoversRoute(%q, %q) = %v, want %v", tc.recorded, tc.eligible, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCoverageMatrixMixedCellPrecedence(t *testing.T) {
+	m := BuildCoverageMatrix([]CoverageEntry{
+		// A verified entry must not hide an open follow-up on the same cell.
+		{Surface: "GET /api/items", RiskArea: "idor", Outcome: OutcomeNoIssueFound, Evidence: "403 control"},
+		{Surface: "get /api/items", RiskArea: "idor", Outcome: OutcomeNeedsFollowUp, Reason: "retest cross-tenant"},
+		// A verified entry plus a claimed (no-evidence) terminal entry must
+		// remain claimed, not covered.
+		{Surface: "GET /api/orders", RiskArea: "idor", Outcome: OutcomeNoIssueFound, Evidence: "403 control"},
+		{Surface: "get /api/orders", RiskArea: "idor", Outcome: OutcomeNoIssueFound},
+	})
+	if m.CellsFollowUp != 1 || m.CellsClaimed != 1 || m.CellsCovered != 0 {
+		t.Fatalf("mixed cells = follow_up:%d claimed:%d covered:%d; want 1/1/0", m.CellsFollowUp, m.CellsClaimed, m.CellsCovered)
+	}
+	m.ApplyEligibleCells([]CoverageCell{
+		{Surface: "GET api.example.com /api/items/{id}", Class: "idor"},
+		{Surface: "GET api.example.com /api/orders/{id}", Class: "idor"},
+	})
+	if m.EligiblePending != 2 || m.EligibleCovered != 0 {
+		t.Fatalf("mixed eligible cells = pending:%d covered:%d, want 2/0", m.EligiblePending, m.EligibleCovered)
+	}
+	for _, c := range m.EligiblePendingCells {
+		if c.Status != "follow_up" && c.Status != "claimed" {
+			t.Fatalf("eligible pending cell status = %q, want follow_up/claimed", c.Status)
+		}
+	}
+}

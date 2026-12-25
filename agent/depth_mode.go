@@ -16,7 +16,8 @@ A confirmed finding exists. Treat each confirmed finding or proven primitive as 
 - Only after depth has genuinely stalled should you spend remaining capacity on uncovered coverage classes.
 `
 
-// depthModeActive reports whether the overview says a confirmed finding exists.
+// depthModeActive reports whether the overview says a confirmed finding or
+// proven primitive exists.
 func depthModeActive(overview map[string]any) bool {
 	if overview == nil {
 		return false
@@ -36,7 +37,7 @@ func intentIsDepth(it intentItem) bool {
 		return true
 	}
 	switch strings.ToLower(strings.TrimSpace(it.Kind)) {
-	case "exploit", "chain":
+	case "exploit", "chain", "exploitation":
 		return true
 	}
 	return false

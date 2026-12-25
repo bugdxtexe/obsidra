@@ -1,10 +1,10 @@
 // Package guard implements the safety boundary layer (docs §11): an audit log,
 // user-configured intercept-rule evaluation, and Observer/G5 failure attribution.
 // Every tool call passes through the PreToolUse hook before executing.
-// (The RoE authorization-scope mechanism was removed; a replacement may be added
-// later.) Destructive/exfil gating is no longer hard-coded here — it lives in the
-// DB intercept rules (seeded as ordinary [builtin] rules, so users can disable or
-// delete them), evaluated via applyIntercept.
+// (The legacy RoE authorization-scope mechanism was replaced by the egress
+// scope gate below.) Destructive/exfil gating is no longer hard-coded here — it
+// lives in the DB intercept rules (seeded as ordinary [builtin] rules, so users
+// can disable or delete them), evaluated via applyIntercept.
 package guard
 
 import (
@@ -516,7 +516,7 @@ func plausibleScopeHost(host string) bool {
 
 // reconHostFamilies are PREFIX rules for whole classes of recon service, so a new
 // registry/WHOIS/DNS provider is covered without a code change. A literal allowlist
-// cannot work here: rdap.arin.net was refused on task 2518 minutes after the list was
+// cannot work here: RDAP/WHOIS hosts were refused after the allowlist was
 // extended, because every engagement introduces another intel provider. The rule is a
 // first-label prefix on the host (rdap. covers rdap.arin.net, rdap.org, rdap.db.ripe.net).
 var reconHostFamilies = []string{
@@ -629,11 +629,11 @@ func egressExemptHost(host string) bool {
 		"hackertarget.com", "viewdns.info", "dnsdumpster.com", "securitytrails.com",
 		"crt.sh", "certspotter.com", "whoisxmlapi.com", "domaintools.com",
 		// exposure / attack-surface intel
-		// RDAP / WHOIS registration data (rdap.arin.net x1 blocked on task 2518)
+		// RDAP / WHOIS registration data
 		"rdap.arin.net", "rdap.org", "rdap.iana.org", "rdap.verisign.com", "rdap.markmonitor.com",
 		"whois.arin.net", "whois.iana.org", "whois.verisign-grs.com", "whois.ripe.net",
 		"rdap.db.ripe.net", "rdap.apnic.net", "rdap.lacnic.net", "rdap.afrinic.net",
-		"e7567.dsca.arin.net", "bgpview.io", "bgp.he.net", "ipinfo.io", "ip-api.com",
+		"bgpview.io", "bgp.he.net", "ipinfo.io", "ip-api.com",
 		"leakix.net", "fofa.info", "quake.360.net", "fullhunt.io", "netlas.io",
 		"binaryedge.io", "criminalip.io", "onyphe.io", "hunter.io", "intelx.io",
 		"dehashed.com", "haveibeenpwned.com", "pastebin.com", "urlscan.io",
@@ -1119,9 +1119,11 @@ var bashPayloadFlags = []string{
 }
 
 // bashEgressText returns the part of a Bash command that can actually cause a
-// connection: the command with payload/header argument VALUES removed, plus the hosts
-// named by redirection flags (--resolve / --connect-to), which DO redirect the dial to
-// an attacker-chosen address (e.g. --resolve target.io:443:169.254.169.254).
+// connection: the command with payload/header argument VALUES removed, plus the
+// bodies of shell command substitutions ($(...) and backticks) that the shell
+// executes before the payload flag's command runs. Without restoring those
+// bodies, `curl in-scope -d "$(curl https://out-of-scope/)"` looked like it only
+// reached the in-scope target.
 func bashEgressText(cmd string) string {
 	keep := cmd
 	for _, flag := range bashPayloadFlags {
@@ -1133,7 +1135,152 @@ func bashEgressText(cmd string) string {
 		re := regexp.MustCompile(`(^|[\s;|&])` + regexp.QuoteMeta(flag) + `(?:=|\s+)("[^"]*"|'[^']*'|\S+)`)
 		keep = re.ReplaceAllString(keep, "$1 ")
 	}
+	for _, sub := range bashCommandSubstitutions(cmd) {
+		if strings.TrimSpace(sub) != "" {
+			keep += "\n" + sub
+		}
+	}
 	return keep
+}
+
+// bashCommandSubstitutions returns the bodies of the shell command
+// substitutions the shell would execute. Single-quoted text is literal data and
+// is skipped; substitutions in unquoted and double-quoted text (including
+// nested $() inside a substitution) are returned.
+func bashCommandSubstitutions(cmd string) []string {
+	var out []string
+	for i := 0; i < len(cmd); {
+		switch cmd[i] {
+		case '\\':
+			i += 2
+		case '\'':
+			i++
+			for i < len(cmd) && cmd[i] != '\'' {
+				i++
+			}
+			if i < len(cmd) {
+				i++
+			}
+		case '"':
+			i++
+			for i < len(cmd) && cmd[i] != '"' {
+				if cmd[i] == '\\' {
+					i += 2
+					continue
+				}
+				if cmd[i] == '$' && i+1 < len(cmd) && cmd[i+1] == '(' {
+					if body, next, ok := scanDollarSubstitution(cmd, i); ok {
+						out = append(out, body)
+						i = next
+						continue
+					}
+					i += 2
+					continue
+				}
+				if cmd[i] == '`' {
+					if body, next, ok := scanBacktickSubstitution(cmd, i); ok {
+						out = append(out, body)
+						i = next
+						continue
+					}
+				}
+				i++
+			}
+			if i < len(cmd) {
+				i++
+			}
+		case '$':
+			if i+1 < len(cmd) && cmd[i+1] == '(' {
+				if body, next, ok := scanDollarSubstitution(cmd, i); ok {
+					out = append(out, body)
+					i = next
+					continue
+				}
+				i += 2
+				continue
+			}
+			i++
+		case '`':
+			if body, next, ok := scanBacktickSubstitution(cmd, i); ok {
+				out = append(out, body)
+				i = next
+				continue
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return out
+}
+
+// scanDollarSubstitution finds the ')' matching the "$(" at start, honouring
+// nested parentheses and quotes, and returns the substitution body and the
+// index just past the closing ')'.
+func scanDollarSubstitution(cmd string, start int) (string, int, bool) {
+	depth := 1
+	var quote byte
+	for i := start + 2; i < len(cmd); {
+		c := cmd[i]
+		if quote != 0 {
+			if c == '\\' && quote != '\'' {
+				i += 2
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			i++
+			continue
+		}
+		switch c {
+		case '\\':
+			i += 2
+		case '\'', '"':
+			quote = c
+			i++
+		case '`':
+			end := i + 1
+			for end < len(cmd) && cmd[end] != '`' {
+				if cmd[end] == '\\' {
+					end += 2
+					continue
+				}
+				end++
+			}
+			if end >= len(cmd) {
+				return "", start + 2, false
+			}
+			i = end + 1
+		case '(':
+			depth++
+			i++
+		case ')':
+			depth--
+			if depth == 0 {
+				return cmd[start+2 : i], i + 1, true
+			}
+			i++
+		default:
+			i++
+		}
+	}
+	return "", start + 2, false
+}
+
+// scanBacktickSubstitution returns the body of the backtick substitution at
+// start and the index just past its closing backtick.
+func scanBacktickSubstitution(cmd string, start int) (string, int, bool) {
+	for i := start + 1; i < len(cmd); i++ {
+		if cmd[i] == '\\' {
+			i++
+			continue
+		}
+		if cmd[i] == '`' {
+			return cmd[start+1 : i], i + 1, true
+		}
+	}
+	return "", start + 1, false
 }
 
 // bashRedirectTargets returns the addresses named by curl redirection flags as
@@ -1144,18 +1291,58 @@ func bashRedirectTargets(cmd string) []string {
 		re := regexp.MustCompile(regexp.QuoteMeta(flag) + `(?:=|\s+)("[^"]*"|'[^']*'|[^\s'"]+)`)
 		for _, m := range re.FindAllStringSubmatch(cmd, -1) {
 			spec := strings.Trim(m[1], `"'`)
-			parts := strings.Split(spec, ":")
-			if len(parts) < 3 {
-				continue
-			}
-			addr := parts[len(parts)-1]
-			if flag == "--connect-to" && len(parts) >= 4 {
-				addr = parts[2]
-			}
-			if addr = strings.TrimSpace(addr); addr != "" {
-				out = append(out, "http://"+addr)
+			for _, one := range splitBracketAware(spec, ',') {
+				parts := splitBracketAware(one, ':')
+				var addr string
+				if flag == "--connect-to" {
+					if len(parts) < 4 {
+						continue
+					}
+					addr = strings.Join(parts[2:len(parts)-1], ":")
+				} else {
+					if len(parts) < 3 {
+						continue
+					}
+					addr = strings.Join(parts[2:], ":")
+				}
+				if addr = strings.TrimSpace(addr); addr != "" {
+					out = append(out, "http://"+bracketHostForURL(addr))
+				}
 			}
 		}
 	}
 	return out
+}
+
+// splitBracketAware splits s on sep, ignoring separators inside a bracketed
+// IPv6 literal such as [fd00::1].
+func splitBracketAware(s string, sep byte) []string {
+	parts := make([]string, 0, 4)
+	depth := 0
+	start := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '[':
+			depth++
+		case ']':
+			if depth > 0 {
+				depth--
+			}
+		case sep:
+			if depth == 0 {
+				parts = append(parts, s[start:i])
+				start = i + 1
+			}
+		}
+	}
+	return append(parts, s[start:])
+}
+
+// bracketHostForURL wraps an unbracketed IPv6 literal so net/url parses it as
+// a host in the pseudo-URL built by bashRedirectTargets.
+func bracketHostForURL(addr string) string {
+	if strings.HasPrefix(addr, "[") || !strings.Contains(addr, ":") {
+		return addr
+	}
+	return "[" + addr + "]"
 }

@@ -133,30 +133,65 @@ func valueLooksSecret(value string) bool {
 	return false
 }
 
-// redactCandidateURL replaces credential-bearing query values in one candidate
-// URL and reports how many were removed. The URL is returned unchanged when it
-// carries nothing secret, so ordinary endpoints keep their exact shape.
+// redactCandidateURL replaces credential-bearing query values, userinfo and
+// fragments in one candidate URL and reports how many were removed. Userinfo
+// and fragments are handled even when the URL has no query string: a URL like
+// https://user:pass@host/path or https://host/path#access_token=... carries a
+// credential without a RawQuery, and the old RawQuery=="" early return let
+// both through. The URL is returned unchanged when it carries nothing secret,
+// so ordinary endpoints keep their exact shape.
 func redactCandidateURL(raw string) (string, int) {
 	parsed, err := url.Parse(raw)
-	if err != nil || parsed.RawQuery == "" {
-		return raw, 0
+	if err != nil {
+		// Unparseable input is not emitted as-is: at least scrub token shapes.
+		return RedactText(raw)
 	}
-	query := parsed.Query()
 	redacted := 0
-	for name, values := range query {
-		for index, value := range values {
-			if !sensitiveParamName(name) && !valueLooksSecret(value) {
-				continue
+	changed := false
+	if parsed.User != nil {
+		username := parsed.User.Username()
+		_, hasPassword := parsed.User.Password()
+		if username != "" || hasPassword {
+			if hasPassword {
+				parsed.User = url.UserPassword(redactedPlaceholder, redactedPlaceholder)
+			} else {
+				parsed.User = url.User(redactedPlaceholder)
 			}
-			values[index] = redactedPlaceholder
 			redacted++
+			changed = true
 		}
-		query[name] = values
 	}
-	if redacted == 0 {
+	// A fragment is never sent to the server and routinely carries OAuth
+	// access/id tokens (or a bare token). Redact it whole rather than trying to
+	// enumerate every fragment parameter spelling.
+	if parsed.Fragment != "" {
+		parsed.Fragment = redactedPlaceholder
+		parsed.RawFragment = ""
+		redacted++
+		changed = true
+	}
+	if parsed.RawQuery != "" {
+		query := parsed.Query()
+		queryRedacted := 0
+		for name, values := range query {
+			for index, value := range values {
+				if !sensitiveParamName(name) && !valueLooksSecret(value) {
+					continue
+				}
+				values[index] = redactedPlaceholder
+				queryRedacted++
+			}
+			query[name] = values
+		}
+		if queryRedacted > 0 {
+			parsed.RawQuery = query.Encode()
+			redacted += queryRedacted
+			changed = true
+		}
+	}
+	if !changed {
 		return raw, 0
 	}
-	parsed.RawQuery = query.Encode()
 	return parsed.String(), redacted
 }
 

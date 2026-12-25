@@ -1,12 +1,14 @@
 package traffic
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -122,7 +124,21 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 		if readErr != nil && !os.IsNotExist(readErr) {
 			return 0, readErr
 		}
-		item.ReqHead, item.RespHead = string(req), string(resp)
+		// Legacy request.http/response.http files hold the whole raw message
+		// (head, blank line, body). Store them the same way current rows are
+		// stored — head and body separately — otherwise the body sits inside
+		// req_head, req_body stays empty and a re-imported exchange fails the
+		// evidence length/checksum check (body read 0 bytes, expected req_len).
+		reqHead, reqBody, err := splitLegacyHTTPMessage(req)
+		if err != nil {
+			return 0, fmt.Errorf("traffic: split legacy request for %s: %w", item.ID, err)
+		}
+		respHead, respBody, err := splitLegacyHTTPMessage(resp)
+		if err != nil {
+			return 0, fmt.Errorf("traffic: split legacy response for %s: %w", item.ID, err)
+		}
+		item.ReqHead, item.ReqBody = reqHead, reqBody
+		item.RespHead, item.RespBody = respHead, respBody
 	}
 
 	// Blob bytes (outside wmu, under the cross-instance flock, TR-8/19).
@@ -206,6 +222,16 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	}
 	if len(snapshot.Blobs) > importMaxExchanges {
 		return 0, fmt.Errorf("traffic archive has %d blobs, cap %d", len(snapshot.Blobs), importMaxExchanges)
+	}
+	// Backward compatibility for archives written before the legacy split:
+	// their req_head/resp_head still contain the whole raw message and the
+	// body fields are empty. Recover the body only when its length exactly
+	// matches the recorded req_len/resp_len, so a genuine head is never
+	// rewritten speculatively.
+	for i := range snapshot.Exchanges {
+		item := &snapshot.Exchanges[i]
+		item.ReqHead, item.ReqBody = repairLegacyArchiveMessage(item.ReqHead, item.ReqBody, item.ReqLen)
+		item.RespHead, item.RespBody = repairLegacyArchiveMessage(item.RespHead, item.RespBody, item.RespLen)
 	}
 	blobSet := make(map[string]struct{}, len(snapshot.Blobs))
 	for _, hash := range snapshot.Blobs {
@@ -335,4 +361,37 @@ func uniqueArchiveHosts(hosts []string) []string {
 	}
 	sort.Strings(out)
 	return out
+}
+
+// splitLegacyHTTPMessage splits a legacy whole-message .http file into the
+// stored head (including its final newline, matching current rows) and body.
+// The same blank-line rule as splitLegacyEvidence is used so readers and
+// exports agree on where the body starts.
+func splitLegacyHTTPMessage(raw []byte) (string, []byte, error) {
+	if len(raw) == 0 {
+		return "", nil, nil
+	}
+	head, rest, err := splitLegacyEvidence(bytes.NewReader(raw))
+	if err != nil {
+		return "", nil, err
+	}
+	body, err := io.ReadAll(rest)
+	if err != nil {
+		return "", nil, err
+	}
+	return head, body, nil
+}
+
+// repairLegacyArchiveMessage recovers a body that an older exporter left
+// inside the head field. It only acts when the trailing bytes after the
+// blank-line separator have exactly the recorded length.
+func repairLegacyArchiveMessage(head string, body []byte, expectedLen int) (string, []byte) {
+	if len(body) != 0 || expectedLen <= 0 || len(head) <= expectedLen {
+		return head, body
+	}
+	splitHead, splitBody, err := splitLegacyHTTPMessage([]byte(head))
+	if err != nil || len(splitBody) != expectedLen {
+		return head, body
+	}
+	return splitHead, splitBody
 }

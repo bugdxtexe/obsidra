@@ -490,11 +490,14 @@ func (t *transport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if task == "" || req.Method != http.MethodGet || (req.Body != nil && req.Body != http.NoBody) {
 		return t.send(req)
 	}
-	// The key holds the headers: a request with other credentials is its own.
+	// The key holds the headers and the explicit Host override: a request with
+	// other credentials, or one probing a different virtual host via req.Host,
+	// is its own response. req.Host is separate from req.Header in net/http, so
+	// without it two Host-header probes to the same URL shared a cache entry.
 	var hdr bytes.Buffer
 	_ = req.Header.Write(&hdr)
 	var own *http.Response // the leader's response when too large to share
-	key := t.namespace + "\x00" + task + "\x00GET " + req.URL.String() + "\x00" + hdr.String()
+	key := t.namespace + "\x00" + task + "\x00GET " + req.URL.String() + "\x00" + req.Host + "\x00" + hdr.String()
 	v, err := t.g.share(req.Context(), HostKey(req.URL), key, func() (any, time.Duration, error) {
 		resp, err := t.send(req)
 		if err != nil {

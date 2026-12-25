@@ -146,19 +146,25 @@ func scanSecretsAndSinks(body []byte, sourceFile string) scanOutput {
 		for _, location := range pattern.re.FindAllSubmatchIndex(body, -1) {
 			snippet := string(body[location[0]:location[1]])
 			label := ""
+			keyMaterial := snippet
 			if pattern.capture {
+				rawLabel := ""
 				if len(location) >= 4 && location[2] >= 0 {
-					label = strings.TrimSpace(string(body[location[2]:location[3]]))
+					rawLabel = strings.TrimSpace(string(body[location[2]:location[3]]))
 				} else {
-					label = strings.TrimSpace(snippet)
+					rawLabel = strings.TrimSpace(snippet)
 				}
+				// Labels are public output: a captured WebSocket/cloud-storage
+				// URL can carry a token in its query string, userinfo or
+				// fragment. Redact before truncation so a secret is never cut
+				// into a shape the token patterns no longer recognise.
+				redactedLabel, _ := redactCandidateURL(rawLabel)
+				redactedLabel, _ = RedactText(redactedLabel)
+				label = redactedLabel
 				if len(label) > 120 {
 					label = label[:120]
 				}
-			}
-			keyMaterial := snippet
-			if label != "" {
-				keyMaterial = label
+				keyMaterial = rawLabel
 			}
 			fingerprint := secretFingerprint(pattern.kind, keyMaterial)
 			if seenSinks[fingerprint] {

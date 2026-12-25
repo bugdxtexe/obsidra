@@ -96,13 +96,14 @@ passthrough added (or the UI settings) to take effect under Docker.
 
 ## Verified end-to-end
 
-State of a working local install, each line re-checkable in one command:
+Snapshot from a working local install; counts below are current-tree expectations at
+schema v77. Re-measure on your own instance — data-dependent counts vary:
 
 | Check | Command | Expected |
 |---|---|---|
 | Console up | `curl -s localhost:8787/api/health` | `{"ok":true,...}` |
-| Schema migrated | `docker exec obsidra-postgres-1 psql -U obsidra -d obsidra -tAc "select count(*) from information_schema.tables where table_schema='public'"` | 106 tables (schema v50: 103 in `db/schema.sql` + `schema_migrations`, `llm_usage`, `llm_records`) |
-| Skills visible | `... -tAc "select count(distinct skill_name) from agent_skill_visibility"` | 100 on a fresh DB (the default-visible subset; all 410 skills are on disk in `skills/`) |
+| Schema migrated | `docker exec obsidra-postgres-1 psql -U obsidra -d obsidra -tAc "select count(*) from information_schema.tables where table_schema='public'"` | 142 tables on a fresh DB at schema v77: 139 `CREATE TABLE` statements in `db/schema.sql`, plus `schema_migrations` (`db/migrate.go`), `llm_usage` (`db/llm_usage.go`) and `llm_records` (`db/commands.go`) |
+| Skills visible | `... -tAc "select count(distinct skill_name) from agent_skill_visibility"` | 166 on a fresh DB: `seedDefaultSkillVisibility` (`server/skill_enablement.go`) enables every on-disk library skill for `worker`, `auto` and `pentest` once; there are 166 `SKILL.md` files under `skills/` |
 | Agents seeded | `... -tAc "select count(*) from agents"` | 6 |
 | Model calls landing | `... -tAc "select count(*) from llm_usage where ts > now() - interval '5 minutes'"` | non-zero while a task runs |
 | Toolkit present | `docker exec obsidra-obsidra-1 sh -c 'command -v ffuf nuclei httpx subfinder naabu sqlmap nmap'` | all resolve |
@@ -195,9 +196,9 @@ container, so editing a skill needs no rebuild.
 
 | | |
 |---|---|
-| Count | **410** |
+| Count | **166** `SKILL.md` files under `skills/` (`find skills -name SKILL.md -type f` returns 166) |
 | Frontmatter | agentskills.io shape: `name`, `description`, plus optional `category`, `aliases`, `depends_on` |
-| Visibility | only a default-visible subset is bound on a fresh DB — 77 skills from `builtinSkillVisibility` (bound to `auto`/`pentest`/`worker`, except `obsidra-test-account`, worker-only) plus the 23 wide-scope skills (same three agents) = 100 distinct; the hunt pack's 74 are a subset of the 77. The other on-disk skills ship invisible until toggled per agent; planner/goals/mainagent/reporter/retester see none of the default set |
+| Visibility | On a fresh DB, `seedDefaultSkillVisibility` (`server/skill_enablement.go`, one-shot setting `skill_visibility_default_all_v1`) enables every on-disk library skill for `worker`, `auto` and `pentest`, so all 166 `skill_name`s are visible in `agent_skill_visibility`. The built-in map in `db/db.go` also binds a few skills to `planner`/`mainagent`/`reporter`/`triager`. Operator toggles after the seed are preserved across restarts; a new skill directory added later still needs to be enabled. |
 | Naming | lower-case hyphenated; `depends_on` entries use the same names |
 
 Binding a skill added later:
@@ -209,10 +210,10 @@ WHERE a.key IN ('worker','pentest','auto')
 ON CONFLICT (agent_id, skill_name) DO NOTHING;
 ```
 
-Skill listing budget: the Skill tool's prompt caps at 8 000 chars, so even with
-the ~100 default-visible skills most entries degrade to name-only in the
-listing — by design (the model can still invoke any by name; descriptions are
-browsable in the UI's Skills page).
+Skill listing budget: the Skill tool's listing budget is small relative to the
+full library, so with all 166 skills visible most entries degrade to name-only
+in the listing — by design (the model can still invoke any by name; descriptions
+are browsable in the UI's Skills page).
 
 ## English conversion (this checkout)
 

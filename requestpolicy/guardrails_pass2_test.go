@@ -26,8 +26,10 @@ func TestApplyAssessmentUserAgentAllKeys(t *testing.T) {
 	}
 }
 
-// GD-23: x-obsidra without the dash and Forwarded / X-Forwarded-* are stripped.
-func TestSanitizeStripsForwardedAndDashlessObsidra(t *testing.T) {
+// GD-23: x-obsidra without the dash is stripped; Forwarded / X-Forwarded-* are
+// legitimate probe inputs and survive by default. They are dropped only when
+// the caller explicitly opts out.
+func TestSanitizePreservesForwardingHeadersUnlessOptedOut(t *testing.T) {
 	req, _ := http.NewRequest("GET", "https://target.example/", nil)
 	req.Header.Set("XObsidra-Trace", "1")
 	req.Header.Set("X-Obsidra", "1")
@@ -36,12 +38,34 @@ func TestSanitizeStripsForwardedAndDashlessObsidra(t *testing.T) {
 	req.Header.Set("X-Forwarded-Host", "internal.example")
 	req.Header.Set("X-Custom-Keep", "yes")
 	SanitizeOutboundHeaders(req, "")
-	for _, h := range []string{"XObsidra-Trace", "X-Obsidra", "Forwarded", "X-Forwarded-For", "X-Forwarded-Host"} {
+	for _, h := range []string{"XObsidra-Trace", "X-Obsidra"} {
 		if req.Header.Get(h) != "" {
 			t.Errorf("header %s survived sanitization", h)
 		}
 	}
+	for _, h := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host"} {
+		if req.Header.Get(h) == "" {
+			t.Errorf("probe header %s was stripped by default", h)
+		}
+	}
 	if req.Header.Get("X-Custom-Keep") != "yes" {
 		t.Error("unrelated header must be preserved")
+	}
+
+	// Explicit opt-out through options strips the forwarding chain too.
+	SanitizeOutboundHeadersWithOptions(req, "", SanitizeOptions{StripForwardingHeaders: true})
+	for _, h := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host"} {
+		if req.Header.Get(h) != "" {
+			t.Errorf("header %s survived explicit opt-out", h)
+		}
+	}
+
+	// Explicit opt-out through the environment flag does the same.
+	req2, _ := http.NewRequest("GET", "https://target.example/", nil)
+	req2.Header.Set("X-Forwarded-For", "10.0.0.1")
+	t.Setenv("OBSIDRA_STRIP_FORWARDING_HEADERS", "1")
+	SanitizeOutboundHeaders(req2, "")
+	if req2.Header.Get("X-Forwarded-For") != "" {
+		t.Error("X-Forwarded-For survived OBSIDRA_STRIP_FORWARDING_HEADERS=1")
 	}
 }

@@ -48,8 +48,8 @@ func TestSubresourcePrivateGate(t *testing.T) {
 	}
 }
 
-// IN-9: browser_auto_approve never mints for file upload; run_code_unsafe
-// stays classifier-gated; browser_evaluate auto-mints.
+// IN-9: browser_auto_approve never mints for file upload or run_code_unsafe;
+// browser_evaluate auto-mints.
 func TestAutoApproveExcludesRunCodeAndUpload(t *testing.T) {
 	fake := newFakeApprovalDeps()
 	fake.leases[8] = fakeLeaseRow{status: "active"}

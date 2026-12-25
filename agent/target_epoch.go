@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
 
 	"obsidra/db"
@@ -18,24 +19,25 @@ func latestTargetEpoch(ts *db.ExplorationStore) (id int64, summary string, epoch
 	if ts == nil {
 		return 0, "", 0
 	}
-	facts, err := ts.ListByKind(db.KindFact, 200) // newest first
+	if ts.DB() == nil {
+		return 0, "", 0
+	}
+	var payload []byte
+	// Query by the epoch payload key instead of scanning a fixed newest-N
+	// window: a long task can record >200 later facts and hide its latest epoch.
+	err := ts.DB().QueryRowContext(context.Background(), `SELECT id, payload FROM exploration_nodes
+		WHERE exploration_id=$1 AND kind=$2 AND jsonb_exists(payload,'target_epoch')
+		ORDER BY id DESC LIMIT 1`, ts.ID(), db.KindFact).Scan(&id, &payload)
 	if err != nil {
 		return 0, "", 0
 	}
-	for _, n := range facts {
-		var p map[string]any
-		if json.Unmarshal(n.Payload, &p) != nil {
-			continue
-		}
-		v, ok := p["target_epoch"]
-		if !ok {
-			continue
-		}
-		if f, ok := v.(float64); ok {
-			epoch = f
-		}
-		s, _ := p["summary"].(string)
-		return n.ID, s, epoch
+	var p map[string]any
+	if json.Unmarshal(payload, &p) != nil {
+		return id, "", 0
 	}
-	return 0, "", 0
+	if f, ok := p["target_epoch"].(float64); ok {
+		epoch = f
+	}
+	s, _ := p["summary"].(string)
+	return id, s, epoch
 }

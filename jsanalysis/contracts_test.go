@@ -197,3 +197,20 @@ func TestSSRFRedirectNamesAreNotSinks(t *testing.T) {
 		}
 	}
 }
+
+func TestIsParamNameRejectsKeywordsAndGenericWrapperNames(t *testing.T) {
+	for _, name := range []string{
+		"id", "url", "uri", "type", "name", "value", "key", "data", "body",
+		"method", "headers", "params", "query", "status", "state",
+		"if", "else", "for", "while", "function", "return", "true", "false", "null", "undefined",
+	} {
+		if isParamName(name) {
+			t.Errorf("isParamName(%q) = true, want false", name)
+		}
+	}
+	for _, name := range []string{"userId", "accountId", "tenantId", "webhook_url", "email", "role", "searchTerm"} {
+		if !isParamName(name) {
+			t.Errorf("isParamName(%q) = false, want true", name)
+		}
+	}
+}

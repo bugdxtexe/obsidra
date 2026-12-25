@@ -133,7 +133,7 @@ OBSIDRA_TARGETS=linux/amd64,windows/amd64 ./build.sh --release
 
 ## Updating and upgrading
 
-> Upgrading only replaces the program, never the data: the Postgres data volume `pgdata`, the `obsidra-data` volume (local binary: `./data` — signing keys under `.keys/`, traffic store, browser profiles) and `./skills` are all preserved. **No manual database migration is needed** -- `obsidra` idempotently re-runs `schema.sql` on every start (with `ADD COLUMN` / `CREATE INDEX IF NOT EXISTS`), i.e. "restart is migration". Back up the data volume (or `./data`) and the database before upgrading anyway.
+> Upgrading only replaces the program, never the data: the Postgres data volume `pgdata`, the `obsidra-data` volume (local binary: `./data` — signing keys under `.keys/`, traffic store, browser profiles) and `./skills` are all preserved. **No manual database migration step is needed** -- the schema is versioned in `db/migrate.go` (currently `schemaVersion` 77). On startup the binary compares the stored version in `schema_migrations` with its own: the `schema.sql` DDL runs only when the database is behind, under a schema-migration advisory lock with a bounded `lock_timeout`; at the current version it verifies the recorded checksum and applies no schema DDL. A checksum mismatch at the same version fails closed (startup refuses with a schema-drift error), and a database newer than the binary is refused by the downgrade guard. Back up the data volume (or `./data`) and the database before upgrading anyway.
 
 ### Option 1: one-command update script
 
@@ -381,7 +381,7 @@ flowchart TB
     TR["triager & retester: proof gate + re-openable escalations"]
     MA["mainagent: human-in-the-loop chat"]
   end
-  subgraph DB["PostgreSQL (Schema v50)"]
+  subgraph DB["PostgreSQL (Schema v77)"]
     AGRAPH["asset graph: companies · assets · task_scope · task_scope_exclusion"]
     CGRAPH["canonical & auth: canonical_routes · canonical_inputs · test_principals · observed_objects · auth_matrix_cells"]
     EGRAPH["exploration graph: goals · intents · facts · capabilities · findings · finding_escalations"]
@@ -421,7 +421,7 @@ flowchart TB
 | **server** | `net/http` routing + HttpOnly cookie auth (credentialed cookie SSE with explicit-origin CORS; `Authorization: Bearer` still accepted for API clients; stream-only tickets/query token remain for non-browser clients) + immediate-flush SSE; `Manager` owns task lifecycle, runtime policy seeding, and 2-minute traffic discovery (endpoint/auth/JS/sourcemap automation) |
 | **engine** | one `plannerLoop` plus N parallel worker goroutines per task; event-driven claiming, timeouts/pause/drain, and triager/retester lanes |
 | **agent** | goals / planner / worker / triager / retester / mainagent on `obsidra-sdk` with auto-routed skills, worker capability ledger, and deterministic `SynthesizeChainOpportunities` |
-| **db** | asset graph, canonical route/input matrix, passive auth/object matrix, scope exclusions, and exploration graph in Postgres (`pgx`); idempotently migrated on every start via `go:embed` |
+| **db** | asset graph, canonical route/input matrix, passive auth/object matrix, scope exclusions, and exploration graph in Postgres (`pgx`); versioned `go:embed` schema, DDL applied only when the stored version is behind, checksum-checked and fail-closed |
 | **support** | recording MITM proxy (`:8788`) with per-host policy headers/RPS & fail-closed configured upstream (no silent direct dial when the upstream is unreachable), explicit OOS hard-block guard, async enrichment, OOB collaborator, MCP/retained skills/hunt memory |
 
 ### Dual-graph & canonical auth-matrix architecture

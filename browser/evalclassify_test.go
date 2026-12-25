@@ -104,7 +104,7 @@ func TestAuthorizeEvaluateAutoApprovesUnderSetting(t *testing.T) {
 	if !d2.Allowed || d2.Token == "" {
 		t.Fatalf("mutating evaluate under auto-approve = %+v, want allowed token", d2)
 	}
-	// run_code_unsafe stays classifier-gated; file_upload stays excluded.
+	// run_code_unsafe and file_upload stay excluded from auto-approve.
 	for _, action := range []string{"browser_run_code_unsafe", "browser_file_upload"} {
 		fake.leases[7] = fakeLeaseRow{status: "active"}
 		f3, _ := NewApprovalFlow(deps)
@@ -113,11 +113,23 @@ func TestAuthorizeEvaluateAutoApprovesUnderSetting(t *testing.T) {
 			t.Fatalf("%s under auto-approve = %+v, want APPROVAL_REQUIRED", action, d3)
 		}
 	}
+	// Even a payload the classifier calls read-only must never auto-mint:
+	// run-code executes arbitrary code in the Playwright driver process.
+	fake.leases[7] = fakeLeaseRow{status: "active"}
+	f4, _ := NewApprovalFlow(deps)
+	readOnlyRunCode := json.RawMessage(`{"code":"async (page) => page.title()"}`)
+	d4 := f4.Authorize(context.Background(), 7, "browser_run_code_unsafe", readOnlyRunCode)
+	if d4.Allowed || d4.Outcome != OutcomeApprovalRequired {
+		t.Fatalf("read-only-shaped run_code under auto-approve = %+v, want APPROVAL_REQUIRED", d4)
+	}
 	if AutoApproveExcluded("browser_evaluate") {
 		t.Fatal("browser_evaluate must not be in the unconditional exclusion set")
 	}
 	if !AutoApproveExcluded("browser_file_upload") {
 		t.Fatal("file_upload must stay excluded")
+	}
+	if !AutoApproveExcluded("browser_run_code_unsafe") {
+		t.Fatal("run_code must stay excluded from auto-approve")
 	}
 }
 
@@ -159,8 +171,64 @@ func TestClassifyRunCodeReadOnlyShape(t *testing.T) {
 	if RunCodeArgumentsReadOnly(json.RawMessage(`{}`)) {
 		t.Fatal("missing code arg must fail closed")
 	}
-	// The unconditional exclusion set no longer covers run_code (classifier does).
-	if AutoApproveExcluded("browser_run_code_unsafe") {
-		t.Fatal("run_code must leave the exclusion set (classifier-gated)")
+	// run_code is excluded from auto-approve in addition to the classifier.
+	if !AutoApproveExcluded("browser_run_code_unsafe") {
+		t.Fatal("run_code must be excluded from auto-approve")
+	}
+}
+
+// The audit bypass payloads: nested template interpolation, computed member
+// access, and the evaluate/evaluateAll/waitForFunction family must all be
+// sensitive in both classifiers.
+func TestClassifiersFailClosedOnAuditBypassPayloads(t *testing.T) {
+	runCodeSensitive := []string{
+		`async (page) => page.$eval('#x', el => el.textContent)`,
+		`async (page) => page.$$eval('a', els => els.length)`,
+		`async (page) => page.locator('a').evaluateAll(els => els.length)`,
+		`async (page) => page.waitForFunction(() => document.body)`,
+		"async (page) => { const x = `${page.evaluate(() => document.title)}`; return x; }",
+		"async (page) => { const x = `${`${page.evaluate(() => 1)}`}`; return x; }",
+		"async (page) => `${'}' + page.evaluate(() => 1)}`",
+		`async (page) => page['evaluate'](() => 1)`,
+		`async (page) => page['ev' + 'al']('1')`,
+		`async (page) => { const k = 'evaluate'; return page[k](() => 1); }`,
+		`async (page) => { return window['eval']('1'); }`,
+		`async (page) => { const e = globalThis['eval']; return e('1'); }`,
+		`async (page) => { return process.mainModule.require('child_process').execSync('id'); }`,
+		`async (page) => ({}).constructor.constructor('return process')()`,
+		`async (page) => { const { eval: e } = globalThis; return e('1'); }`,
+	}
+	for _, code := range runCodeSensitive {
+		if sensitive, reasons := ClassifyRunCode(code); !sensitive {
+			t.Errorf("run_code bypass classified read-only: %s", code)
+		} else if len(reasons) == 0 {
+			t.Errorf("sensitive run_code has no reason: %s", code)
+		}
+		if RunCodeReadOnlyShape(code) {
+			t.Errorf("RunCodeReadOnlyShape=true for bypass: %s", code)
+		}
+	}
+
+	evalSensitive := []string{
+		"() => `${fetch('/x')}`",
+		"() => `${`${eval('1')}`}`",
+		"() => `${'}' + fetch('/x')}`",
+		`() => window['eval']('1')`,
+		`() => self['ev' + 'al']('1')`,
+		`() => window['\x65val']('1')`,
+		`() => { const { fetch: f } = window; return f('/x'); }`,
+		`() => { const e = window.eval; return e('1'); }`,
+		`() => ({}).constructor.constructor('return process')()`,
+		`() => document['coo' + 'kie']`,
+		`() => self['fetch']('/x')`,
+		`() => { const w = window; return w['eval']('1'); }`,
+		`() => { const w = window; w.location.href = '/x'; }`,
+		`() => { const el = document.querySelector('div'); el.innerHTML = 'x'; }`,
+		`() => { const { arr: x } = {}; arr.push(document.title); }`,
+	}
+	for _, code := range evalSensitive {
+		if ok := EvaluateReadOnlyShape(code); ok {
+			t.Errorf("evaluate bypass classified read-only: %s", code)
+		}
 	}
 }

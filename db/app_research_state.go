@@ -53,6 +53,7 @@ func (d *DB) GetAppResearchState(ctx context.Context, appKey string) (*AppResear
 		}
 	}
 	st.AppKey = appKey
+	st.LastTaskID = 0
 	if last.Valid {
 		st.LastTaskID = last.Int64
 	}
@@ -123,21 +124,47 @@ func (d *DB) UpsertAppResearchState(ctx context.Context, in *AppResearchState) e
 	if d == nil || in == nil || strings.TrimSpace(in.AppKey) == "" {
 		return errors.New("app research state requires an app_key")
 	}
-	old, err := d.GetAppResearchState(ctx, in.AppKey)
+	key := strings.TrimSpace(in.AppKey)
+	copyIn := *in
+	copyIn.AppKey = key
+	tx, err := d.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	merged := mergeAppResearchState(old, in)
-	raw, err := json.Marshal(merged)
+	defer tx.Rollback() //nolint:errcheck // no-op after commit
+	if _, err := tx.ExecContext(ctx, `INSERT INTO app_research_states(app_key,state,last_task_id,updated_at) VALUES($1,'{}'::jsonb,NULL,now()) ON CONFLICT (app_key) DO NOTHING`, key); err != nil {
+		return err
+	}
+	var raw []byte
+	var last sql.NullInt64
+	var updated time.Time
+	if err := tx.QueryRowContext(ctx, `SELECT state,last_task_id,updated_at FROM app_research_states WHERE app_key=$1 FOR UPDATE`, key).Scan(&raw, &last, &updated); err != nil {
+		return err
+	}
+	old := &AppResearchState{AppKey: key}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, old); err != nil {
+			return err
+		}
+	}
+	old.AppKey = key
+	old.LastTaskID = 0
+	if last.Valid {
+		old.LastTaskID = last.Int64
+	}
+	old.UpdatedAt = updated
+	merged := mergeAppResearchState(old, &copyIn)
+	raw, err = json.Marshal(merged)
 	if err != nil {
 		return err
 	}
-	_, err = d.ExecContext(ctx, `
-INSERT INTO app_research_states(app_key, state, last_task_id, updated_at)
-VALUES($1, $2::jsonb, NULLIF($3,0), now())
-ON CONFLICT (app_key) DO UPDATE SET
-  state = EXCLUDED.state,
-  last_task_id = COALESCE(EXCLUDED.last_task_id, app_research_states.last_task_id),
-  updated_at = now()`, merged.AppKey, string(raw), merged.LastTaskID)
-	return err
+	if _, err := tx.ExecContext(ctx, `
+UPDATE app_research_states SET
+  state = $2::jsonb,
+  last_task_id = COALESCE(NULLIF($3,0), last_task_id),
+  updated_at = now()
+WHERE app_key=$1`, key, string(raw), merged.LastTaskID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

@@ -39,6 +39,10 @@ func (t *ToolSet) triageFeedbackEntries(hints []*db.Node) []map[string]any {
 		if fid <= 0 || seen[fid] {
 			continue
 		}
+		// The newest feedback hint for a finding owns the current triage state.
+		// If it names a different verdict, do not fall back to an older hint of
+		// the current verdict (that older hint may already be acted/dismissed).
+		seen[fid] = true
 		verdict, _ := p["verdict"].(string)
 		verdict = strings.ToLower(strings.TrimSpace(verdict))
 		if dbh != nil {
@@ -54,7 +58,6 @@ func (t *ToolSet) triageFeedbackEntries(hints []*db.Node) []map[string]any {
 				continue
 			}
 		}
-		seen[fid] = true
 		disp, _ := p["disposition"].(string)
 		if strings.TrimSpace(disp) == "" {
 			disp = "open"
@@ -128,8 +131,12 @@ func (t *ToolSet) markTriageFeedbackDisposition(findingID int64, disposition, re
 	}
 	_, err = t.ts.DB().Exec(`
 UPDATE exploration_nodes SET payload = payload || $2::jsonb
-WHERE exploration_id = (SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1)
-  AND kind='hint' AND payload->>'triage_feedback'='true' AND payload->>'finding_id'=$3`,
+WHERE id = (
+  SELECT id FROM exploration_nodes
+  WHERE exploration_id = (SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1)
+    AND kind='hint' AND payload->>'triage_feedback'='true' AND payload->>'finding_id'=$3
+  ORDER BY id DESC LIMIT 1
+)`,
 		t.taskID, string(b), strconv.FormatInt(findingID, 10))
 	return err
 }

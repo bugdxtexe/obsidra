@@ -55,6 +55,10 @@ type stringLiteral struct {
 // bracket the slash divides. This is the standard lexical heuristic, and it errs
 // toward "regex" only where a division cannot legally appear.
 func regexCanStartAt(body []byte, i int) bool {
+	if i+1 < len(body) && (body[i+1] == '/' || body[i+1] == '*') {
+		// "//" and "/*" are comment openers, never regex literals.
+		return false
+	}
 	j := i - 1
 	for j >= 0 {
 		switch body[j] {
@@ -137,6 +141,15 @@ func scanStringLiterals(body []byte) []stringLiteral {
 			case c == '\n':
 				line++
 				i++
+			case c == '/' && i+1 < len(body) && body[i+1] == '/':
+				// Comment branches must precede the regex-literal branch:
+				// otherwise `// "https://..."` is read as an empty regex and
+				// the quoted URL inside the comment is emitted as a candidate.
+				state = stateLineComment
+				i += 2
+			case c == '/' && i+1 < len(body) && body[i+1] == '*':
+				state = stateBlockComment
+				i += 2
 			case c == '/' && regexCanStartAt(body, i):
 				// A regex literal, not a comment or a division: skip it whole.
 				//
@@ -146,12 +159,6 @@ func scanStringLiterals(body []byte) []stringLiteral {
 				// scanner swallowed every endpoint after it - silently, with the
 				// record still reporting "analyzed".
 				i = skipRegexLiteral(body, i)
-			case c == '/' && i+1 < len(body) && body[i+1] == '/':
-				state = stateLineComment
-				i += 2
-			case c == '/' && i+1 < len(body) && body[i+1] == '*':
-				state = stateBlockComment
-				i += 2
 			case c == '"' || c == '\'' || c == '`':
 				state = stateString
 				quote = c

@@ -303,7 +303,7 @@ func deriveOrgTokens(rawURL string) []string {
 	skip := map[string]bool{
 		"www": true, "app": true, "api": true, "cdn": true, "static": true, "assets": true,
 		"js": true, "com": true, "net": true, "org": true, "io": true, "co": true, "dev": true,
-		"ai": true, "cloud": true, "gov": true, "edu": true, "ctfbox": true, "localhost": true,
+		"ai": true, "cloud": true, "gov": true, "edu": true, "localhost": true,
 	}
 	for _, p := range parts {
 		if len(p) < 4 || skip[p] {

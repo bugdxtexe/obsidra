@@ -9,25 +9,70 @@ import (
 	"strings"
 
 	actool "obsidra-sdk/tool"
+	"obsidra/agent"
 	"obsidra/db"
 )
 
 // escalationCheckpointIssue enforces the chain-checkpoint requirement on a
 // proposed/confirmed escalated result. Standalone legacy findings with no task
 // cannot be scoped to an exploration, so the check only applies to task-bound
-// findings.
+// findings. A matching subtype string is not enough: the fact must carry a
+// valid explicit ChainCheckpoint payload (not an auto-harvested fallback) and
+// be linked by yields from the intent that produced it.
 func (s *Server) escalationCheckpointIssue(f *db.DBFinding) string {
 	if s == nil || s.m == nil || s.m.pg == nil || f == nil || f.TaskID == nil || *f.TaskID <= 0 {
 		return ""
 	}
-	var n int
-	if err := s.m.pg.QueryRow(`SELECT count(*) FROM exploration_nodes n JOIN tasks t ON t.exploration_id=n.exploration_id WHERE t.id=$1 AND n.kind='fact' AND n.payload->>'subtype'='chain_checkpoint'`, *f.TaskID).Scan(&n); err != nil {
+	var expID int64
+	if err := s.m.pg.QueryRow(`SELECT exploration_id FROM tasks WHERE id=$1`, *f.TaskID).Scan(&expID); err != nil {
 		return "escalated requires a verifiable chain checkpoint, but the checkpoint lookup failed: " + err.Error()
 	}
-	if n == 0 {
-		return "escalated requires a chain checkpoint: call record_chain_checkpoint(proven_rungs, traffic_ids, live_state, next_hop, ruled_out) before proposing escalation"
+	rows, err := s.m.pg.Query(`SELECT n.id, n.payload FROM exploration_nodes n
+		WHERE n.exploration_id=$1 AND n.kind='fact' AND n.payload->>'subtype'='chain_checkpoint'`, expID)
+	if err != nil {
+		return "escalated requires a verifiable chain checkpoint, but the checkpoint lookup failed: " + err.Error()
 	}
-	return ""
+	type candidate struct {
+		id      int64
+		payload []byte
+	}
+	var candidates []candidate
+	for rows.Next() {
+		var c candidate
+		if rows.Scan(&c.id, &c.payload) == nil {
+			candidates = append(candidates, c)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return "escalated requires a verifiable chain checkpoint, but the checkpoint lookup failed: " + err.Error()
+	}
+	rows.Close()
+	for _, c := range candidates {
+		var p struct {
+			Subtype    string                 `json:"subtype"`
+			Auto       bool                   `json:"auto"`
+			Checkpoint *agent.ChainCheckpoint `json:"checkpoint"`
+		}
+		if json.Unmarshal(c.payload, &p) != nil || p.Subtype != agent.FactSubtypeChainCheckpoint || p.Auto || p.Checkpoint == nil {
+			continue
+		}
+		cp := *p.Checkpoint
+		if cp.Validate() != nil || cp.IntentID <= 0 {
+			continue
+		}
+		var linked int
+		if err := s.m.pg.QueryRow(`SELECT count(*) FROM exploration_edges e
+			JOIN exploration_nodes i ON i.id=e.src_id AND i.exploration_id=e.exploration_id
+			WHERE e.exploration_id=$1 AND e.rel=$2 AND e.dst_id=$3 AND i.kind='intent' AND i.id=$4`,
+			expID, db.RelYields, c.id, cp.IntentID).Scan(&linked); err != nil {
+			return "escalated requires a verifiable chain checkpoint, but the checkpoint link lookup failed: " + err.Error()
+		}
+		if linked > 0 {
+			return ""
+		}
+	}
+	return "escalated requires a valid non-auto chain checkpoint from record_chain_checkpoint(proven_rungs, traffic_ids, live_state, next_hop, ruled_out), linked to the intent that recorded it, before proposing escalation"
 }
 
 // toolUpdateFindingEscalation records the outcome of one escalation intent and
@@ -246,8 +291,9 @@ func (s *Server) toolConfirmFindingEscalation() actool.CoreTool {
 					if id <= 0 || id == f.ID {
 						continue
 					}
-					if _, err := s.m.pg.SetFindingStatus(id, db.FindingDuplicate); err != nil {
-						return actool.Errorf(fmt.Sprintf("mark finding %d duplicate: %v", id, err)), nil
+					if _, err := s.m.pg.SetFindingTriageWithDuplicate(id, db.FindingDuplicate,
+						fmt.Sprintf("folded into escalation finding #%d", f.ID), f.ID); err != nil {
+						return actool.Errorf(fmt.Sprintf("fold finding %d duplicate: %v", id, err)), nil
 					}
 					folded++
 				}

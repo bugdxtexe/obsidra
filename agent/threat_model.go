@@ -16,7 +16,7 @@ import (
 // survive rounds and are visible to node_detail/list_facts. The latest node per
 // key wins.
 //
-// Why these exist (Gablewrick r4 postmortem): the planner kept a flat gap list
+// Why these exist: the planner kept a flat gap list
 // whose only terminal states were confirmed/killed. A direction that depended on
 // a value nobody could guess yet (an enrolment record, a token, a credential)
 // was "killed" after a failed guess sweep and never revisited, and

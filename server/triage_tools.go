@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -25,6 +26,66 @@ var (
 	bearerTokenRe = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._\-]{16,}`)
 	secretKVRe    = regexp.MustCompile(`(?i)\b((?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]\s*)["']?[^\s"',}]{6,}`)
 )
+
+const (
+	findingReadinessEventKind  = "triage_inputs"
+	findingReadinessEventField = "submission_readiness_inputs"
+)
+
+// findingReadinessInputs is the triage-time input set that
+// EvaluateSubmissionReadiness consumes beyond the finding's class/severity/report.
+// It is persisted as an append-only finding event so check_submission_readiness
+// and the readiness HTTP endpoint evaluate the same inputs the triager used.
+type findingReadinessInputs struct {
+	BusinessIntent string                  `json:"business_intent,omitempty"`
+	Prerequisites  []PrerequisiteLedgerRow `json:"prerequisites,omitempty"`
+	PureDoS        bool                    `json:"pure_dos,omitempty"`
+	SelfOnlyState  bool                    `json:"self_only_state,omitempty"`
+	SessionSwap    bool                    `json:"session_swap,omitempty"`
+}
+
+type findingReadinessOverrides struct {
+	BusinessIntent *string
+	Prerequisites  *[]PrerequisiteLedgerRow
+	PureDoS        *bool
+	SelfOnlyState  *bool
+	SessionSwap    *bool
+}
+
+func (s *Server) persistFindingReadinessInputs(findingID int64, in findingReadinessInputs) error {
+	if s == nil || s.m == nil || s.m.pg == nil || findingID <= 0 {
+		return fmt.Errorf("finding readiness storage unavailable")
+	}
+	raw, err := json.Marshal(in)
+	if err != nil {
+		return err
+	}
+	return s.m.pg.AppendFindingEvent(db.FindingEvent{
+		FindingID: findingID,
+		Kind:      findingReadinessEventKind,
+		Actor:     "triager",
+		Field:     findingReadinessEventField,
+		NewValue:  string(raw),
+		Note:      "submission readiness inputs recorded with triage verdict",
+	})
+}
+
+func (s *Server) loadFindingReadinessInputs(findingID int64) findingReadinessInputs {
+	var out findingReadinessInputs
+	if s == nil || s.m == nil || s.m.pg == nil || findingID <= 0 {
+		return out
+	}
+	var raw string
+	if err := s.m.pg.QueryRow(`SELECT COALESCE(new_value,'') FROM findings_events
+		WHERE finding_id=$1 AND kind=$2 AND field=$3 ORDER BY id DESC LIMIT 1`,
+		findingID, findingReadinessEventKind, findingReadinessEventField).Scan(&raw); err != nil {
+		return out
+	}
+	if json.Unmarshal([]byte(raw), &out) != nil {
+		return findingReadinessInputs{}
+	}
+	return out
+}
 
 // scrubCandidateSecrets redacts secret-shaped values from candidate text.
 func scrubCandidateSecrets(s string) string {
@@ -277,14 +338,19 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 						}
 					}
 					reason += " Material contribution (STRENGTHENS_CANONICAL): " + strings.Join(facts, "; ")
-					_ = s.m.pg.UpsertFindingEscalation(&db.FindingEscalation{
-						FindingID:    canonical.ID,
-						Status:       db.EscalationCandidateStatus,
-						Hypothesis:   fmt.Sprintf("Fold unique material facts from duplicate finding #%d into canonical report: %s", f.ID, strings.Join(facts, "; ")),
-						FromSeverity: canonical.Severity,
-						Model:        "triager",
-						Result:       "canonical upgrade queued from duplicate convergence",
-					})
+					if existing, gerr := s.m.pg.GetFindingEscalation(canonical.ID); gerr == nil && (existing == nil || existing.Status != db.EscalationEscalated) {
+						err := s.m.pg.UpsertFindingEscalation(&db.FindingEscalation{
+							FindingID:    canonical.ID,
+							Status:       db.EscalationCandidateStatus,
+							Hypothesis:   fmt.Sprintf("Fold unique material facts from duplicate finding #%d into canonical report: %s", f.ID, strings.Join(facts, "; ")),
+							FromSeverity: canonical.Severity,
+							Model:        "triager",
+							Result:       "canonical upgrade queued from duplicate convergence",
+						})
+						if err != nil && !errors.Is(err, db.ErrEscalationTransitionRefused) {
+							log.Printf("[triage] canonical finding %d: queue duplicate convergence escalation: %v", canonical.ID, err)
+						}
+					}
 				}
 			default:
 				return actool.Errorf("unknown status: " + a.Status), nil
@@ -313,6 +379,15 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 			if triageErr != nil {
 				return actool.Errorf(triageErr.Error()), nil
 			}
+			if err := s.persistFindingReadinessInputs(f.ID, findingReadinessInputs{
+				BusinessIntent: a.BusinessIntent,
+				Prerequisites:  a.PrerequisiteLedger,
+				PureDoS:        a.PureDoS,
+				SelfOnlyState:  a.SelfOnlyState,
+				SessionSwap:    a.SessionSwap,
+			}); err != nil {
+				return actool.Errorf("triage saved, but submission readiness inputs were not recorded: " + err.Error()), nil
+			}
 			if cvssProvided {
 				reported := strings.ToLower(strings.TrimSpace(f.Severity))
 				if err := s.m.pg.UpsertFindingCVSS(&db.FindingCVSS{
@@ -334,11 +409,14 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 				if hypothesis == "" {
 					hypothesis = "Escalate this proven primitive into a higher-impact chain (cross-tenant data, privilege, entitlement, financial or ATO)."
 				}
-				if existing, _ := s.m.pg.GetFindingEscalation(f.ID); existing == nil || existing.Status == db.EscalationNotEscalatable {
-					_ = s.m.pg.UpsertFindingEscalation(&db.FindingEscalation{
+				if existing, gerr := s.m.pg.GetFindingEscalation(f.ID); gerr == nil && (existing == nil || existing.Status == db.EscalationNotEscalatable) {
+					err := s.m.pg.UpsertFindingEscalation(&db.FindingEscalation{
 						FindingID: f.ID, Status: db.EscalationCandidateStatus, Hypothesis: hypothesis,
 						FromSeverity: f.Severity, Model: "triager", Result: "proven primitive kept alive for depth/escalation",
 					})
+					if err != nil && !errors.Is(err, db.ErrEscalationTransitionRefused) {
+						log.Printf("[triage] finding %d: queue primitive escalation: %v", f.ID, err)
+					}
 				}
 				s.notifyTaskPrimitive(ctx, f, reason, a.MissingEvidence, a.SuggestedNextTest)
 			}
@@ -370,14 +448,23 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 					if hypothesis == "" {
 						hypothesis = "Find a higher-impact chain from this accepted finding."
 					}
-					if err := s.m.pg.UpsertFindingEscalation(&db.FindingEscalation{
-						FindingID: f.ID, Status: db.EscalationCandidateStatus,
-						Hypothesis: hypothesis, FromSeverity: f.Severity,
-						Model: "triager", Result: "queued by triage",
-					}); err != nil {
-						return actool.Errorf("triage saved, but escalation candidate not queued: " + err.Error()), nil
+					existing, gerr := s.m.pg.GetFindingEscalation(f.ID)
+					if gerr != nil {
+						return actool.Errorf("triage saved, but escalation lookup failed: " + gerr.Error()), nil
 					}
-					escalation = "; escalation=candidate"
+					if existing == nil || existing.Status != db.EscalationEscalated {
+						if err := s.m.pg.UpsertFindingEscalation(&db.FindingEscalation{
+							FindingID: f.ID, Status: db.EscalationCandidateStatus,
+							Hypothesis: hypothesis, FromSeverity: f.Severity,
+							Model: "triager", Result: "queued by triage",
+						}); err != nil {
+							if !errors.Is(err, db.ErrEscalationTransitionRefused) {
+								return actool.Errorf("triage saved, but escalation candidate not queued: " + err.Error()), nil
+							}
+						} else {
+							escalation = "; escalation=candidate"
+						}
+					}
 				}
 			}
 			warnSuffix := ""
@@ -395,6 +482,10 @@ func (s *Server) toolSetFindingTriage() actool.CoreTool {
 // evaluateFindingReadinessByID loads a persisted finding from PostgreSQL and
 // runs the deterministic submission-readiness gate against its live state.
 func (s *Server) evaluateFindingReadinessByID(findingID int64) (SubmissionReadinessResult, error) {
+	return s.evaluateFindingReadinessByIDWithInputs(findingID, nil)
+}
+
+func (s *Server) evaluateFindingReadinessByIDWithInputs(findingID int64, override *findingReadinessOverrides) (SubmissionReadinessResult, error) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return SubmissionReadinessResult{}, fmt.Errorf("database unavailable")
 	}
@@ -407,10 +498,33 @@ func (s *Server) evaluateFindingReadinessByID(findingID int64) (SubmissionReadin
 		(esc.Status == db.EscalationCandidateStatus || esc.Status == db.EscalationRunning) {
 		hasEsc = true
 	}
+	inputs := s.loadFindingReadinessInputs(f.ID)
+	if override != nil {
+		if override.BusinessIntent != nil {
+			inputs.BusinessIntent = *override.BusinessIntent
+		}
+		if override.Prerequisites != nil {
+			inputs.Prerequisites = *override.Prerequisites
+		}
+		if override.PureDoS != nil {
+			inputs.PureDoS = *override.PureDoS
+		}
+		if override.SelfOnlyState != nil {
+			inputs.SelfOnlyState = *override.SelfOnlyState
+		}
+		if override.SessionSwap != nil {
+			inputs.SessionSwap = *override.SessionSwap
+		}
+	}
 	res := EvaluateSubmissionReadiness(SubmissionReadinessInput{
 		VulnClass:               f.VulnClass,
 		Severity:                f.Severity,
 		Report:                  f.Report,
+		BusinessIntent:          inputs.BusinessIntent,
+		Prerequisites:           inputs.Prerequisites,
+		PureDoS:                 inputs.PureDoS,
+		SelfOnlyState:           inputs.SelfOnlyState,
+		SessionSwap:             inputs.SessionSwap,
 		HasEscalationHypothesis: hasEsc,
 		MinSeverity:             s.submissionFloorMinSeverity(),
 	})
@@ -430,16 +544,36 @@ func (s *Server) toolCheckSubmissionReadiness() actool.CoreTool {
 	return roTool("check_submission_readiness",
 		"Run deterministic pre-submit readiness and researcher-floor checks (YES | NO | NOT_YET | CANNOT_DECIDE_SAFELY) on a finding before accepting or submitting: pure DoS, SSRF High/Critical floor, rate-limit hardening miss, severity floor (configured via settings.submission_floor_min_severity, default medium; access-control classes IDOR/BOLA/BFLA/authz sit one step below it), UUID Owned-test-account trap warning, verification status, and 1,500-word report cap.",
 		objSchema(map[string]any{
-			"finding_id": map[string]any{"type": "integer", "description": "standalone finding record id"},
+			"finding_id":          map[string]any{"type": "integer", "description": "standalone finding record id"},
+			"business_intent":     map[string]any{"type": "string", "enum": []string{"security_bug", "intended_but_overexposed", "intended_behavior", "unclear"}, "description": "optional override: business-intent verdict to evaluate"},
+			"prerequisite_ledger": map[string]any{"type": "array", "description": "optional override: attacker prerequisite reachability ledger (status: reachable|not_reachable|blocked)", "items": map[string]any{"type": "object"}},
+			"pure_dos":            map[string]any{"type": "boolean", "description": "optional override: set true when highest proven impact is only availability/lockout/flooding"},
+			"self_only_state":     map[string]any{"type": "boolean", "description": "optional override: set true when impact only modifies attacker's own state with no downstream trust consumer"},
+			"session_swap":        map[string]any{"type": "boolean", "description": "optional override: set true for login CSRF / attacker-account session swap without proven High+ victim impact"},
 		}, "finding_id"),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				FindingID int64 `json:"finding_id"`
+				FindingID          int64                    `json:"finding_id"`
+				BusinessIntent     *string                  `json:"business_intent"`
+				PrerequisiteLedger *[]PrerequisiteLedgerRow `json:"prerequisite_ledger"`
+				PureDoS            *bool                    `json:"pure_dos"`
+				SelfOnlyState      *bool                    `json:"self_only_state"`
+				SessionSwap        *bool                    `json:"session_swap"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil || a.FindingID <= 0 {
 				return actool.Errorf("finding_id is required"), nil
 			}
-			res, err := s.evaluateFindingReadinessByID(a.FindingID)
+			var override *findingReadinessOverrides
+			if a.BusinessIntent != nil || a.PrerequisiteLedger != nil || a.PureDoS != nil || a.SelfOnlyState != nil || a.SessionSwap != nil {
+				override = &findingReadinessOverrides{
+					BusinessIntent: a.BusinessIntent,
+					Prerequisites:  a.PrerequisiteLedger,
+					PureDoS:        a.PureDoS,
+					SelfOnlyState:  a.SelfOnlyState,
+					SessionSwap:    a.SessionSwap,
+				}
+			}
+			res, err := s.evaluateFindingReadinessByIDWithInputs(a.FindingID, override)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -715,6 +849,38 @@ func (s *Server) notifyTaskPrimitive(ctx context.Context, f *db.DBFinding, reaso
 	s.notifyTaskTriageFeedback(ctx, f, db.FindingPrimitive, reason, missing, suggestedNextTest)
 }
 
+// triageFeedbackGeneration returns the finding's latest triage transition id.
+// Status changes do not bump evidence_version, so without this generation a
+// needs_evidence -> primitive -> needs_evidence round-trip would collide with
+// the first hint's dedup key and reuse its already-acted disposition.
+func triageFeedbackGeneration(pg *db.DB, findingID int64) int64 {
+	var generation int64
+	if pg == nil || findingID <= 0 {
+		return 0
+	}
+	if err := pg.QueryRow(`SELECT COALESCE(MAX(id),0) FROM findings_events WHERE finding_id=$1 AND kind='triage'`, findingID).Scan(&generation); err != nil {
+		log.Printf("[triage] finding %d: triage generation lookup: %v", findingID, err)
+		return 0
+	}
+	return generation
+}
+
+func triageFeedbackDedupKeyWithGeneration(findingID, evidenceVersion int64, verdict string, generation int64) string {
+	verdict = strings.ToLower(strings.TrimSpace(verdict))
+	prefix := "triage_needs_evidence"
+	switch verdict {
+	case db.FindingQuarantined:
+		prefix = "triage_quarantined"
+	case db.FindingPrimitive:
+		prefix = "triage_primitive"
+	}
+	return fmt.Sprintf("%s|f%d|ev%d|verdict=%s|g%d", prefix, findingID, evidenceVersion, verdict, generation)
+}
+
+func triageFeedbackDedupKey(pg *db.DB, findingID, evidenceVersion int64, verdict string) string {
+	return triageFeedbackDedupKeyWithGeneration(findingID, evidenceVersion, verdict, triageFeedbackGeneration(pg, findingID))
+}
+
 // notifyTaskTriageFeedback writes the deduplicated triage-feedback hint into the
 // owning task's graph (kind=hint, payload triage_feedback=true, verdict,
 // missing_evidence, suggested_next_test, reason) and wakes the planner.
@@ -729,12 +895,8 @@ func (s *Server) notifyTaskTriageFeedback(ctx context.Context, f *db.DBFinding, 
 	if err := s.m.pg.QueryRowContext(ctx, `SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, taskID).Scan(&expID); err != nil || expID <= 0 {
 		return
 	}
-	dedup := fmt.Sprintf("triage_needs_evidence|f%d|ev%d", f.ID, f.EvidenceVersion)
-	if verdict == db.FindingQuarantined {
-		dedup = fmt.Sprintf("triage_quarantined|f%d|ev%d", f.ID, f.EvidenceVersion)
-	} else if verdict == db.FindingPrimitive {
-		dedup = fmt.Sprintf("triage_primitive|f%d|ev%d", f.ID, f.EvidenceVersion)
-	}
+	generation := triageFeedbackGeneration(s.m.pg, f.ID)
+	dedup := triageFeedbackDedupKeyWithGeneration(f.ID, f.EvidenceVersion, verdict, generation)
 	var existing int
 	// XC-12: a failed dedup scan reads as "not existing" and can duplicate
 	// the hint — log with exploration + dedup key.
@@ -750,6 +912,7 @@ func (s *Server) notifyTaskTriageFeedback(ctx context.Context, f *db.DBFinding, 
 		"dedup_key":           dedup,
 		"finding_id":          f.ID,
 		"evidence_version":    f.EvidenceVersion,
+		"triage_generation":   generation,
 		"missing_evidence":    missing,
 		"triage_feedback":     true,
 		"verdict":             verdict,
