@@ -131,7 +131,7 @@ func TestPlannerStallNoteHasNextRoundDirective(t *testing.T) {
 
 // Guidance carries the saturation playbook and the overdue steering rule.
 func TestPlannerGuidanceSaturationAndOverdue(t *testing.T) {
-	for _, want := range []string{"Saturation playbook.", "graph_overview.saturation", "overdue=true", "elapsed_min reaches 40"} {
+	for _, want := range []string{"Saturation playbook.", "saturation is present", "overdue=true", "elapsed_min 40"} {
 		if !strings.Contains(bugBountyPlannerGuidance, want) {
 			t.Errorf("planner guidance missing %q", want)
 		}

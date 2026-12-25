@@ -151,3 +151,33 @@ func TestCoverageFirstGuardRefusalNamesEscapeHatch(t *testing.T) {
 		}
 	}
 }
+
+// Two generic rules derived from the BB Arena research, phrased target-agnostically
+// (bug bounty / pentest / CTF alike): yield-weighted class depth and the capability
+// inventory (VALUE / ACCESS / FOOTHOLD -> CONSUMER) after any finding or primitive.
+func TestGenericDepthGuidanceCapabilityInventoryAndClassPrior(t *testing.T) {
+	for _, want := range []string{
+		"Use what you got", "VALUE", "ACCESS", "FOOTHOLD", "CONSUMER",
+		"Yield-weighted depth", "server-side access, secrets/crypto and code execution",
+	} {
+		if !strings.Contains(bugBountyPlannerGuidance, want) {
+			t.Errorf("planner guidance missing %q", want)
+		}
+	}
+	for _, want := range []string{"Capability inventory", "VALUE", "ACCESS", "FOOTHOLD", "CONSUMER", "Depth-weighted class priority"} {
+		if !strings.Contains(depthModeGuidance, want) {
+			t.Errorf("depth mode guidance missing %q", want)
+		}
+	}
+	for _, want := range []string{"record what it yields", "VALUE", "ACCESS", "FOOTHOLD", "record_chain_checkpoint"} {
+		if !strings.Contains(bugBountyWorkerProofGuidance, want) {
+			t.Errorf("worker guidance missing %q", want)
+		}
+	}
+	// The generic planner rules must not carry CTF-only vocabulary.
+	for _, banned := range []string{"BBCTF", "flag", "rung", "receipt"} {
+		if strings.Contains(strings.ToLower(bugBountyPlannerGuidance), banned) {
+			t.Errorf("generic planner guidance contains CTF-specific term %q", banned)
+		}
+	}
+}

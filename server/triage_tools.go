@@ -655,7 +655,7 @@ func buildTriageFeedbackHint(f *db.DBFinding, verdict, reason string, missing []
 			b.WriteString(" Do not re-dispatch the same claim unless a materially new mechanism or evidence source appears.")
 		}
 	} else if verdict == db.FindingPrimitive {
-		fmt.Fprintf(&b, " Keep this primitive alive: dispatch a chain_lead escalation/continuation intent with escalation_finding_id=%d (or a materially new chain hypothesis) to bind higher impact; do not discard it because it is self-only or low today.", f.ID)
+		fmt.Fprintf(&b, " Keep this primitive alive: inventory what it yields (VALUE/ACCESS/FOOTHOLD) and the consumer that reads or trusts it, then dispatch a chain_lead escalation/continuation intent with escalation_finding_id=%d (or a materially new chain hypothesis) to bind higher impact; do not discard it because it is self-only or low today.", f.ID)
 	} else {
 		fmt.Fprintf(&b, " Dispatch a focused CANDIDATE prerequisite-first worker (tier=\"candidate_prereq\") to resolve this exact prerequisite/control first before any report polishing, bind it with bind_finding_traffic(finding_id=%d), or record a clean disproof listing every source checked.", f.ID)
 	}

@@ -56,7 +56,7 @@ func TestWorkerBudgetBlockHasSeventyPercentCloseout(t *testing.T) {
 // A2/A7 guidance: the planner guidance carries the post-finding depth rule and
 // the steering rule (running_intents.elapsed_min -> steer_work).
 func TestPlannerGuidancePostFindingAndSteering(t *testing.T) {
-	for _, want := range []string{"After a finding.", "switch from breadth to depth", "Pacing and steering.", "elapsed_min", "steer_work"} {
+	for _, want := range []string{"Use what you got", "inventory what it yields", "Pacing and steering.", "elapsed_min", "steer_work"} {
 		if !strings.Contains(bugBountyPlannerGuidance, want) {
 			t.Errorf("planner guidance missing %q", want)
 		}
