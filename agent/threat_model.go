@@ -249,10 +249,7 @@ func (t *ToolSet) threatModelRows(limit int) []threatModelRow {
 	if t == nil || t.ts == nil {
 		return nil
 	}
-	facts, err := t.ts.ListByKind(db.KindFact, 800) // newest first
-	if err != nil {
-		return nil
-	}
+	facts := t.allNodesOfKind(db.KindFact)
 	seen := map[string]bool{}
 	rows := make([]threatModelRow, 0, 8)
 	for _, n := range facts {
@@ -300,7 +297,7 @@ func (t *ToolSet) modelGaps() []string {
 		return nil
 	}
 	referenced := map[string]bool{}
-	if intents, err := t.ts.ListByKind(db.KindIntent, 500); err == nil {
+	if intents := t.allIntentNodes(); len(intents) > 0 {
 		for _, n := range intents {
 			var p struct {
 				ModelRef string `json:"model_ref"`
@@ -316,9 +313,6 @@ func (t *ToolSet) modelGaps() []string {
 			gaps = append(gaps, r.Key)
 		}
 	}
-	if len(gaps) > 12 {
-		gaps = gaps[:12]
-	}
 	return gaps
 }
 
@@ -327,10 +321,7 @@ func (t *ToolSet) assumptionRows(limit int) []assumptionRow {
 	if t == nil || t.ts == nil {
 		return nil
 	}
-	facts, err := t.ts.ListByKind(db.KindFact, 800)
-	if err != nil {
-		return nil
-	}
+	facts := t.allNodesOfKind(db.KindFact)
 	seen := map[string]bool{}
 	rows := make([]assumptionRow, 0, 8)
 	for _, n := range facts {
@@ -382,10 +373,7 @@ func (t *ToolSet) assumptionReopenCandidates(limit int) []map[string]any {
 	if t == nil || t.ts == nil {
 		return nil
 	}
-	facts, err := t.ts.ListByKind(db.KindFact, 800)
-	if err != nil {
-		return nil
-	}
+	facts := t.allNodesOfKind(db.KindFact)
 	out := make([]map[string]any, 0, 4)
 	for _, a := range t.assumptionRows(0) {
 		if a.ReopenOn == "" || (a.Status != "needs_source" && a.Status != "refuted") {

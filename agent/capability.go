@@ -195,10 +195,7 @@ func (t *ToolSet) capabilityOverview() (held, required, closed []map[string]any)
 	if t.ts == nil {
 		return nil, nil, nil
 	}
-	nodes, err := t.ts.ListByKind(db.KindFact, 500)
-	if err != nil {
-		return nil, nil, nil
-	}
+	nodes := t.allNodesOfKind(db.KindFact)
 	for _, n := range nodes {
 		p, ok := isCapabilityNode(n)
 		if !ok {

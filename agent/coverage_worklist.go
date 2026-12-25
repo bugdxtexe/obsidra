@@ -265,7 +265,7 @@ func (t *ToolSet) coverageWorklist() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			return jsonResult(map[string]any{
+			out := map[string]any{
 				"items":        items,
 				"items_shown":  len(items),
 				"routes_total": routesTotal,
@@ -273,7 +273,16 @@ func (t *ToolSet) coverageWorklist() actool.CoreTool {
 				"note": "Ranked uncovered cells. Dispatch top items as intents; authz_sweep_plan holds the " +
 					"principal x route x method x object cells for a mandatory authorization sweep. An empty " +
 					"list with routes_total==0 means run API-first bootstrap discovery first.",
-			})
+			}
+			var allRoutes int
+			if cerr := t.ts.DB().QueryRowContext(ctx, `SELECT count(*) FROM canonical_routes WHERE task_id=$1`, t.taskID).Scan(&allRoutes); cerr != nil || allRoutes > routesTotal {
+				out["surface_truncated"] = true
+				out["routes_total_all"] = allRoutes
+				out["surface_note"] = "canonical route read is bounded or the count lookup failed; this worklist does not cover every route"
+			} else {
+				out["surface_truncated"] = false
+			}
+			return jsonResult(out)
 		},
 	)
 }
@@ -296,10 +305,7 @@ func (t *ToolSet) coverageWorklistItems(ctx context.Context, limit int) (items [
 	if err != nil {
 		return nil, 0, 0, fmt.Errorf("coverage_worklist surface read failed: %w", err)
 	}
-	intents, err := t.ts.ListByKind(db.KindIntent, 500)
-	if err != nil {
-		return nil, 0, 0, fmt.Errorf("coverage_worklist intent read failed: %w", err)
-	}
+	intents := t.allIntentNodes()
 	dispatched, byHost := dispatchedClassesForWorklistDB(ctx, t.ts.DB(), intents)
 	return BuildCoverageWorklist(routes, inputs, dispatched, byHost, limit), len(routes), len(inputs), nil
 }

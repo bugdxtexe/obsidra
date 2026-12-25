@@ -417,7 +417,7 @@ func (t *ToolSet) captureAppResearchState(ctx context.Context) db.AppResearchSta
 			out.VerifiedPrimitives = append(out.VerifiedPrimitives, clipCoverageRunes(fmt.Sprintf("finding:%d|%s|%s|%s", n.ID, st, p.Severity, label), 240))
 		}
 	}
-	if rows, err := t.ts.DB().QueryContext(ctx, `SELECT fe.finding_id, fe.hypothesis, fe.result FROM finding_escalations fe JOIN findings f ON f.id=fe.finding_id WHERE f.task_id=$1 AND fe.status='not_escalatable' ORDER BY fe.updated_at DESC LIMIT 50`, t.taskID); err == nil {
+	if rows, err := t.ts.DB().QueryContext(ctx, `SELECT fe.finding_id, fe.hypothesis, fe.result FROM finding_escalations fe JOIN findings f ON f.id=fe.finding_id WHERE f.task_id=$1 AND fe.status='not_escalatable' ORDER BY fe.updated_at DESC`, t.taskID); err == nil {
 		for rows.Next() {
 			var fid int64
 			var hyp, res string

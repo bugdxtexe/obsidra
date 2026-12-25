@@ -78,7 +78,7 @@ func (t *ToolSet) threadDetail() actool.CoreTool {
 						}
 					}
 				}
-				if hints, herr := t.ts.ListByKind(db.KindHint, 100); herr == nil {
+				if hints := t.allNodesOfKind(db.KindHint); len(hints) > 0 {
 					for _, fb := range t.triageFeedbackEntries(hints) {
 						if payloadInt64(fb["finding_id"]) == f.ID {
 							out["feedback"] = fb
@@ -125,7 +125,7 @@ func (t *ToolSet) threadIndexData() map[string]any {
 		threads = append(threads, row)
 	}
 	// Open triage feedback first: it is the triager's explicit next-test request.
-	if hints, err := t.ts.ListByKind(db.KindHint, 100); err == nil {
+	if hints := t.allNodesOfKind(db.KindHint); len(hints) > 0 {
 		for _, fb := range t.triageFeedbackEntries(hints) {
 			if disp, _ := fb["disposition"].(string); disp != "" && disp != "open" {
 				continue
@@ -151,7 +151,7 @@ func (t *ToolSet) threadIndexData() map[string]any {
 		}
 	}
 	// Recorded leads not yet derived into an intent.
-	if facts, err := t.ts.ListByKind(db.KindFact, 300); err == nil {
+	if facts := t.allNodesOfKind(db.KindFact); len(facts) > 0 {
 		derivedFrom := map[int64]bool{}
 		if edges, eerr := t.ts.Edges(5000); eerr == nil {
 			for _, e := range edges {
@@ -201,7 +201,7 @@ func (t *ToolSet) threadIndexData() map[string]any {
 		}
 	}
 	// Open/running intents.
-	if intents, err := t.ts.ListByKind(db.KindIntent, 300); err == nil {
+	if intents := t.allIntentNodes(); len(intents) > 0 {
 		for _, n := range intents {
 			if n.State != "open" && n.State != "running" {
 				continue
@@ -225,10 +225,12 @@ func (t *ToolSet) threadIndexData() map[string]any {
 	}
 	out["counts"] = counts
 	out["thread_count"] = len(threads)
+	out["threads_total"] = len(threads)
 	const capN = 25
 	if len(threads) > capN {
 		out["threads"] = threads[:capN]
 		out["truncated"] = true
+		out["threads_omitted"] = len(threads) - capN
 	} else {
 		out["threads"] = threads
 	}

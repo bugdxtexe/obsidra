@@ -224,7 +224,7 @@ func (t *ToolSet) recordStateDrift(out map[string]any) {
 	if !ok {
 		return
 	}
-	if facts, err := t.ts.ListByKind(db.KindFact, 400); err == nil {
+	if facts := t.allNodesOfKind(db.KindFact); len(facts) > 0 {
 		for _, n := range facts {
 			var p struct {
 				Subtype   string `json:"subtype"`

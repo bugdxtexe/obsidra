@@ -690,6 +690,15 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		hsum = append(hsum, hint)
 	}
 	out["hints"] = hsum
+	if t.ts.DB() != nil {
+		var hintsTotal int
+		if herr := t.ts.DB().QueryRow(`SELECT count(*) FROM exploration_nodes WHERE exploration_id=$1 AND kind=$2 AND state='active' AND (expires_at IS NULL OR expires_at > now())`, t.ts.ID(), db.KindHint).Scan(&hintsTotal); herr == nil {
+			out["hints_total"] = hintsTotal
+			if omitted := hintsTotal - len(hsum); omitted > 0 {
+				out["hints_omitted"] = omitted
+			}
+		}
+	}
 	// Structured triage feedback (needs_evidence / quarantined): the triager's
 	// missing-proof checklist and suggested next test, surfaced as a first-class
 	// block so the planner reads it every round instead of mining hint prose.
@@ -1191,6 +1200,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		findingList = append(findingList, m)
 	}
 	out["finding_list"] = findingList
+	if omitted := len(vulnNodes) - len(findingList); omitted > 0 {
+		out["finding_list_omitted"] = omitted
+	}
 	// finding_health / activity_health: triage-pile and worker-failure digests
 	// for planner overview/review context. finding_list above is a newest-10 window that
 	// skips quarantined rows; these blocks aggregate the whole pile (status
@@ -1258,6 +1270,10 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 		recentFacts = append(recentFacts, m)
 	}
 	out["recent_facts"] = recentFacts
+	out["recent_facts_total"] = len(factNodes)
+	if omitted := len(factNodes) - len(recentFacts); omitted > 0 {
+		out["recent_facts_omitted"] = omitted
+	}
 	// leads: recorded handoff leads ("Handoff lead: ...", "Leads for the Planner:
 	// ...", "Lead: ...") that no intent has been derived from yet. They are the
 	// workers' own next-test / anomaly notes — work or explicitly dismiss them
