@@ -179,10 +179,8 @@ func (m *Manager) browserSessionStackOf() *browserSessionStack {
 	opts.CaptureProxyFor = func(taskID int64) *url.URL {
 		addr, _, ok := m.TaskProxy(taskID)
 		if !ok {
-			if m.browserCfg.captureProxy == "" {
-				if err := m.EnsureTaskCaptureProxy(taskID); err != nil {
-					log.Printf("[browser] task %d capture proxy unavailable: %v", taskID, err)
-				}
+			if err := m.EnsureTaskCaptureProxy(taskID); err != nil {
+				log.Printf("[browser] task %d capture proxy unavailable: %v", taskID, err)
 			}
 			addr, _, ok = m.TaskProxy(taskID)
 			if !ok {
@@ -1492,7 +1490,12 @@ func (s *Server) browserSessionPerformNavigation(ctx context.Context, row browse
 	// redirect chain before the engine starts, and the engine's actual final
 	// URL is verified below before the navigation is reported as performed.
 	if err := session.Navigate(ctx, target.String()); err != nil {
-		return browserSessionError(action, "the engine could not load the page, so the navigation did not complete"), nil
+		log.Printf("[browser] task %d lease %d navigate failed: %v", row.taskID, row.id, err)
+		detail := strings.TrimSpace(err.Error())
+		if len(detail) > 500 {
+			detail = detail[:500] + "…"
+		}
+		return browserSessionError(action, "the engine could not load the page, so the navigation did not complete: "+detail), nil
 	}
 	actualRaw, err := session.Evaluate(ctx, "location.href")
 	if err != nil {

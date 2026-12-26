@@ -64,11 +64,12 @@ func TestObscuraLaunchPlanAuthorizesPrivateNetworkOnlyWhenTheLeaseDoes(t *testin
 	if strings.Contains(strings.Join(plain.Args, " "), "--allow-private-network") {
 		t.Fatalf("private network must default to denied: %v", plain.Args)
 	}
-	// A normal capture-proxy lease is not a private-network authorization.
+	// An explicit proxy needs the flag because Obscura SSRF-checks the proxy
+	// host too; the capture proxy is a private Docker service.
 	proxy := mustPlannerURL(t, "http://obsidra:8788")
 	proxied := planFor(t, SessionConfig{Proxy: proxy, BearerCDP: strings.Repeat("c", 64)})
-	if strings.Contains(strings.Join(proxied.Args, " "), "--allow-private-network") {
-		t.Fatalf("a proxy-only lease must keep private-network egress denied: %v", proxied.Args)
+	if !strings.Contains(strings.Join(proxied.Args, " "), "--allow-private-network") {
+		t.Fatalf("a proxy lease must allow Obscura to reach the private capture proxy: %v", proxied.Args)
 	}
 	lab := planFor(t, SessionConfig{AllowPrivateNetwork: true, BearerCDP: strings.Repeat("c", 64)})
 	if !strings.Contains(strings.Join(lab.Args, " "), "--allow-private-network") {
@@ -86,8 +87,8 @@ func TestObscuraLaunchPlanCarriesExplicitProxyOnly(t *testing.T) {
 	if got := strings.Join(spec.Args, " "); !strings.Contains(got, "--proxy "+proxy.String()) {
 		t.Fatalf("an explicit proxy must reach the engine through its own flag: %v", spec.Args)
 	}
-	if strings.Contains(strings.Join(spec.Args, " "), "--allow-private-network") {
-		t.Fatalf("an explicit proxy must not disable the engine's private-network protection: %v", spec.Args)
+	if !strings.Contains(strings.Join(spec.Args, " "), "--allow-private-network") {
+		t.Fatalf("an explicit proxy must let Obscura reach the private capture proxy: %v", spec.Args)
 	}
 }
 

@@ -677,8 +677,10 @@ func obscuraCDPLaunchArgs(cfg SessionConfig) []string {
 	}
 	if cfg.Proxy != nil {
 		args = append(args, "--proxy", cfg.Proxy.String())
+		// Obscura SSRF-checks the proxy host too; a private capture proxy needs this.
+		args = append(args, "--allow-private-network")
 	}
-	if cfg.AllowPrivateNetwork {
+	if cfg.AllowPrivateNetwork && cfg.Proxy == nil {
 		args = append(args, "--allow-private-network")
 	}
 	return args

@@ -64,9 +64,10 @@ func NewObscuraCDPLaunchPlanner(cfg ObscuraCDPConfig) (*ObscuraCDPLaunchPlanner,
 //     process identity consistent);
 //   - --proxy carries the explicit egress proxy. Obscura does not inherit
 //     HTTP_PROXY, and the launcher never passes ambient proxy variables;
-//   - --allow-private-network is passed ONLY when the lease authorized a
-//     private-network target. Obscura denies loopback, RFC1918 and link-local
-//     fetches by default, which is what we want everywhere else;
+//   - --allow-private-network is passed for an explicitly authorized private
+//     target or whenever an explicit proxy is configured: Obscura's SSRF guard
+//     also checks the proxy host, and the capture proxy is a private Docker
+//     service (obsidra:8788 resolves to an RFC1918/ULA address);
 //   - --allow-file-access is never passed: a CDP client must not be able to
 //     read local files;
 //   - --storage-dir points at the mounted per-lease profile when the launcher
@@ -79,12 +80,15 @@ func (p *ObscuraCDPLaunchPlanner) LaunchPlan(cfg SessionConfig) LaunchSpec {
 	}
 	if cfg.Proxy != nil {
 		args = append(args, "--proxy", cfg.Proxy.String())
+		// Obscura applies its SSRF guard to the configured proxy host too.
+		// Without this, the capture proxy hostname resolves to a private
+		// Docker address and every browser navigation fails before reaching it.
+		args = append(args, "--allow-private-network")
 	}
-	if cfg.AllowPrivateNetwork {
-		// Only an explicit lab authorization permits private-network egress.
-		// A capture-proxy lease is not such an authorization: the proxy is the
-		// engine's configured egress path, and the engine must keep refusing
-		// loopback/RFC1918/link-local targets the page tries to reach.
+	if cfg.AllowPrivateNetwork && cfg.Proxy == nil {
+		// Direct (proxy-less) private-network access still requires the
+		// explicit lab authorization; a proxy lease already needed the flag
+		// above for proxy connectivity.
 		args = append(args, "--allow-private-network")
 	}
 	if cfg.ProfilePath != "" {
