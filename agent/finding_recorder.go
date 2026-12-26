@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"fmt"
 
 	"obsidra/db"
 )
@@ -22,6 +23,37 @@ type FindingRecorder interface {
 const findingTrafficGuidance = "\n\n**Vulnerability traffic evidence (optional)**: when calling report_finding to report a vulnerability, if you have already inspected HTTP requests/responses that you confirmed support the vulnerability conclusion, you may bind their real IDs as traffic_refs in reproduction order; host name and timestamp only narrow the candidates, they do not imply a link. For non-HTTP vulnerabilities such as TCP, or when nothing was captured or there is no exact match, omit the field or pass [], keep the other verifiable evidence (command output, logs) in evidence, and preferably say why nothing was bound. Do not guess IDs, and do not re-probe merely to fill in traffic."
 
 func (t *ToolSet) SetFindingRecorder(r FindingRecorder) { t.findingRecorder = r }
+
+type taskFindingRecorder interface {
+	RecordForTask(context.Context, db.RecordFindingInput, []db.TrafficRef) (*db.RecordedFinding, error)
+}
+
+type taskAttributionChecker interface {
+	RefsAttributedToTask(context.Context, int64, []db.TrafficRef) (bool, error)
+}
+
+// recordFinding uses the strict task-bound recorder when every cited exchange
+// belongs to this task. Unowned legacy capture (operator/custom clients) falls
+// back to Record, which still rejects another task's attributed traffic.
+func (t *ToolSet) recordFinding(ctx context.Context, in db.RecordFindingInput, refs []db.TrafficRef) (*db.RecordedFinding, error) {
+	if t == nil || t.findingRecorder == nil {
+		return nil, fmt.Errorf("traffic evidence storage is unavailable; the vulnerability was not recorded")
+	}
+	if t.taskID > 0 {
+		if tr, ok := t.findingRecorder.(taskFindingRecorder); ok {
+			if chk, ok := t.findingRecorder.(taskAttributionChecker); ok {
+				all, err := chk.RefsAttributedToTask(ctx, t.taskID, refs)
+				if err != nil {
+					return nil, err
+				}
+				if all {
+					return tr.RecordForTask(ctx, in, refs)
+				}
+			}
+		}
+	}
+	return t.findingRecorder.Record(ctx, in, refs)
+}
 func (w *Worker) SetCaptureEnabled(fn func() bool)      { w.captureEnabledFn = fn }
 func (p *Planner) SetCaptureEnabled(fn func() bool)     { p.captureEnabledFn = fn }
 func (m *MainAgent) SetCaptureEnabled(fn func() bool)   { m.captureEnabledFn = fn }

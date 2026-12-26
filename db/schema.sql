@@ -4142,3 +4142,33 @@ CREATE TABLE IF NOT EXISTS finding_cvss (
     actor             TEXT NOT NULL DEFAULT '',
     updated_at        TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- =====================================================================
+-- Proof-gated per-method/actor coverage frontier (schema v79).
+-- Cells materialize canonical routes x risk areas x HTTP method x actor.
+-- A clean/ruled-out outcome closes a cell only with a recorded exchange
+-- matching host+path+method (or a reported finding for vulnerable/waived).
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS coverage_frontier (
+    id                          BIGSERIAL PRIMARY KEY,
+    task_id                     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    surface                     TEXT NOT NULL,
+    risk_area                   TEXT NOT NULL,
+    method                      TEXT NOT NULL DEFAULT '',
+    actor                       TEXT NOT NULL DEFAULT '',
+    state                       TEXT NOT NULL DEFAULT 'untested'
+                                CHECK (state IN ('untested','running','verified_clean','vulnerable','waived','out_of_scope')),
+    intent_id                   BIGINT,
+    evidence                    TEXT NOT NULL DEFAULT '',
+    proof_exchange_ids          JSONB NOT NULL DEFAULT '[]'::jsonb,
+    waiver_reason               TEXT NOT NULL DEFAULT '',
+    waived_by                   TEXT NOT NULL DEFAULT '',
+    stagnation_count            INTEGER NOT NULL DEFAULT 0,
+    last_stagnation_exchange_id TEXT NOT NULL DEFAULT '',
+    last_stagnation_at          TIMESTAMPTZ,
+    created_at                  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at                  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (task_id, surface, risk_area, method, actor)
+);
+CREATE INDEX IF NOT EXISTS idx_coverage_frontier_task_state ON coverage_frontier(task_id, state);
+CREATE INDEX IF NOT EXISTS idx_coverage_frontier_task_risk ON coverage_frontier(task_id, risk_area, state);

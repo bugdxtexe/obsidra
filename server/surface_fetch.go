@@ -71,6 +71,13 @@ func configureSurfaceFetch(m *Manager) {
 					CheckRedirect: checkRedirect,
 				}
 			}
+			if signed := m.CaptureProxyURLForTask(taskID, false); signed != "" {
+				return &http.Client{
+					Transport:     buildCaptureProxyTransport(signed, store.CACertPath(), true),
+					Timeout:       30 * time.Second,
+					CheckRedirect: checkRedirect,
+				}
+			}
 		}
 		return globalClient
 	}

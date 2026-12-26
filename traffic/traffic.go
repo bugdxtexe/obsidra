@@ -55,7 +55,9 @@ CREATE TABLE IF NOT EXISTS exchanges (
   req_len      INTEGER,
   resp_len     INTEGER,
   path         TEXT,
-  req_ua       TEXT
+  req_ua       TEXT,
+  task_id      INTEGER NOT NULL DEFAULT 0,
+  duration_ms  INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_ex_host ON exchanges(host);
 CREATE INDEX IF NOT EXISTS idx_ex_host_ts ON exchanges(host, ts);
@@ -80,6 +82,22 @@ CREATE TABLE IF NOT EXISTS blob_refs (
   PRIMARY KEY (hash, exchange_id)
 );
 CREATE INDEX IF NOT EXISTS idx_blob_refs_ex ON blob_refs(exchange_id);
+
+CREATE TABLE IF NOT EXISTS stream_messages (
+  exchange_id  TEXT NOT NULL,
+  seq          INTEGER NOT NULL,
+  ts           INTEGER NOT NULL DEFAULT 0,
+  direction    TEXT NOT NULL,
+  kind         INTEGER NOT NULL DEFAULT 0,
+  event        TEXT NOT NULL DEFAULT '',
+  event_id     TEXT NOT NULL DEFAULT '',
+  retry        INTEGER NOT NULL DEFAULT 0,
+  size         INTEGER NOT NULL DEFAULT 0,
+  payload      BLOB,
+  payload_blob TEXT,
+  truncated    INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (exchange_id, seq)
+);
 `
 
 // ftsSchema is applied separately from indexSchema: a driver build without FTS5
@@ -261,6 +279,26 @@ type Traffic struct {
 	// (TR-13; 0 = process-wide main instance). Set via SetPolicyTaskID before
 	// Start; jump/pool secondary instances set it to their task.
 	policyTaskID  atomic.Int64
+	// taskAuthKey signs per-task proxy credentials (TaskProxyURL) and verifies
+	// the attribution on incoming connections. Persisted under dir so the main
+	// recorder and per-task secondary instances sharing the index agree on it
+	// across restarts. Nil disables signed attribution (unattributed capture
+	// keeps working).
+	taskAuthKey []byte
+	// connTasks remembers the verified task of a client connection, keyed by
+	// *mproxy.ClientConn (the same pointer is shared by every flow of a
+	// connection, including the separate WebSocket flow). flowTasks carries
+	// that attribution onto one request flow so it survives the client
+	// disconnecting before the async recorder writes the exchange.
+	connTasks sync.Map // *mproxy.ClientConn -> int64
+	flowTasks sync.Map // *mproxy.Flow -> int64
+	// flowStarts holds when a request was about to leave for the target (after
+	// the pacing wait in Requestheaders), so duration_ms measures target time
+	// and not time the recorder held the request.
+	flowStarts sync.Map // *mproxy.Flow -> time.Time
+	// flowDurations holds the wall-clock duration measured in the Response hook
+	// (before the flow is queued), consumed by recordLocked.
+	flowDurations sync.Map // *mproxy.Flow -> int64
 	wafBreaker    *WAFBreaker
 	wafRotateHost sync.Map
 }
@@ -327,7 +365,16 @@ func OpenWithOptions(dir, addr string, opts OpenOptions) (*Traffic, error) {
 	if err != nil {
 		return nil, err
 	}
-	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), wafBreaker: newWAFBreaker(), skipFTSIntegrity: opts.SkipFTSIntegrityCheck || opts.SecondaryInstance, ftsPendingOnly: opts.SecondaryInstance, recordQueue: make(chan *mproxy.Flow, recordQueueCap), recorderDone: make(chan struct{})}
+	// The task-attribution HMAC key is shared by every Traffic instance over
+	// this directory (main + per-task secondary proxies) and survives restarts,
+	// so a proxy URL minted by one instance verifies on whichever instance the
+	// task's client reaches. A key failure disables signed attribution only.
+	taskKey, keyErr := loadOrCreateTaskAuthKey(dir)
+	if keyErr != nil {
+		log.Printf("[traffic] signed task attribution disabled: %v", keyErr)
+		taskKey = nil
+	}
+	t := &Traffic{dir: dir, addr: addr, db: db, closed: make(chan struct{}), wafBreaker: newWAFBreaker(), skipFTSIntegrity: opts.SkipFTSIntegrityCheck || opts.SecondaryInstance, ftsPendingOnly: opts.SecondaryInstance, recordQueue: make(chan *mproxy.Flow, recordQueueCap), recorderDone: make(chan struct{}), taskAuthKey: taskKey}
 	t.hostRPS = envFloat("OBSIDRA_HOST_RATE_RPS", 0)
 	t.hostBurst = envFloat("OBSIDRA_HOST_RATE_BURST", 10)
 	if t.hostBurst < 1 {
@@ -581,9 +628,9 @@ func (t *Traffic) initIndex() error {
 	if _, err := conn.ExecContext(ctx, indexSchema); err != nil {
 		return err
 	}
-	// req_ua was added after the index shipped: fresh databases get it from the
-	// CREATE above, existing ones need the column before record() can insert it.
-	var hasUA bool
+	// Columns added after the index shipped: fresh databases get them from the
+	// CREATE above, existing ones need them before record() can insert them.
+	haveColumns := map[string]bool{}
 	if rows, err := conn.QueryContext(ctx, `PRAGMA table_info(exchanges)`); err == nil {
 		for rows.Next() {
 			var cid int
@@ -592,16 +639,28 @@ func (t *Traffic) initIndex() error {
 			var dflt any
 			if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
 				log.Printf("[traffic] schema probe scan of exchanges failed: %v", err)
-			} else if name == "req_ua" {
-				hasUA = true
+			} else {
+				haveColumns[name] = true
 			}
 		}
 		rows.Close()
 	}
-	if !hasUA {
-		if _, err := conn.ExecContext(ctx, `ALTER TABLE exchanges ADD COLUMN req_ua TEXT`); err != nil {
+	for _, col := range []struct{ name, ddl string }{
+		{"req_ua", `ALTER TABLE exchanges ADD COLUMN req_ua TEXT`},
+		{"task_id", `ALTER TABLE exchanges ADD COLUMN task_id INTEGER NOT NULL DEFAULT 0`},
+		{"duration_ms", `ALTER TABLE exchanges ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0`},
+	} {
+		if haveColumns[col.name] {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, col.ddl); err != nil {
 			return err
 		}
+	}
+	// Created after the column migration so an index from before task attribution
+	// exists (where exchanges has no task_id yet) does not fail the whole schema.
+	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_ex_task ON exchanges(task_id, ts)`); err != nil {
+		return err
 	}
 	if _, err := conn.ExecContext(ctx, ftsSchema); err != nil {
 		log.Printf("[traffic] full-text index unavailable, body search will be disabled (metadata search is unaffected): %v", err)
@@ -1682,6 +1741,9 @@ type sink struct {
 	// paced holds client-connection ids whose proxy URL carried the egress
 	// pace marker (see pace.go): their requests are paced by the noise profile.
 	paced sync.Map
+	// streams tracks live WebSocket/SSE flows by *mproxy.Flow so each message
+	// hook can append to the exchange started by WebSocketStart/SSEStart.
+	streams sync.Map // *mproxy.Flow -> *streamState
 }
 
 func (s *sink) Requestheaders(f *mproxy.Flow) {
@@ -1699,11 +1761,41 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 	if f.ConnContext != nil && f.ConnContext.ClientConn != nil {
 		connID = f.ConnContext.ClientConn.Id
 	}
-	if auth := f.Request.Header.Get("Proxy-Authorization"); auth != "" {
+	upgrade := isWebSocketUpgrade(f.Request.Header)
+	auth := f.Request.Header.Get("Proxy-Authorization")
+	if auth != "" {
 		if connID != nil && egress.IsPaceMarker(auth) {
 			s.paced.Store(connID, struct{}{})
 		}
+		// Signed per-task credentials: remember the verified task on the
+		// connection so every flow of it (including the separate WebSocket
+		// flow and requests inside the TLS tunnel) is attributed.
+		if conn := clientConnOf(f); conn != nil {
+			if taskID, ok := s.t.verifyTaskAttribution(auth); ok {
+				s.t.connTasks.Store(conn, taskID)
+			}
+		}
 		f.Request.Header.Del("Proxy-Authorization")
+	}
+	// A per-task dedicated proxy (jump host / egress pool, SetPolicyTaskID) is
+	// itself the task credential: attribute connections that have no signed
+	// credential of their own to the instance's task.
+	if conn := clientConnOf(f); conn != nil {
+		if inst := s.t.policyTaskID.Load(); inst > 0 {
+			if _, exists := s.t.connTasks.Load(conn); !exists {
+				s.t.connTasks.Store(conn, inst)
+			}
+		}
+	}
+	// Carry the connection's task onto this request flow so it survives the
+	// client disconnecting before the async recorder writes the exchange.
+	// CONNECT flows and WebSocket upgrade handshakes are not themselves
+	// recorded (their WebSocketStart flow reads the connection attribution),
+	// so they get no flow entry that nothing would ever consume.
+	if !strings.EqualFold(f.Request.Method, http.MethodConnect) && !upgrade {
+		if taskID := s.t.taskForConn(clientConnOf(f)); taskID > 0 {
+			s.t.flowTasks.Store(f, taskID)
+		}
 	}
 	host := ""
 	if f.Request.URL != nil {
@@ -1728,11 +1820,31 @@ func (s *sink) Requestheaders(f *mproxy.Flow) {
 			pace(f)
 		}
 	}
+	// Start the duration clock once the request is about to leave for the
+	// target: pacing/rate-limit waits above must not read as target latency.
+	// CONNECT and WebSocket upgrade flows never reach the Response hook.
+	if !strings.EqualFold(f.Request.Method, http.MethodConnect) && !upgrade {
+		s.t.flowStarts.Store(f, time.Now())
+	}
 }
 
 func (s *sink) Response(f *mproxy.Flow) {
 	if f.Request == nil || f.Response == nil {
 		return
+	}
+	// Measure before the flow is queued: the recorder runs asynchronously and
+	// queue wait must not read as target latency. Prefer the post-pacing clock
+	// from Requestheaders, falling back to the library's flow start.
+	start := f.StartTime
+	if v, ok := s.t.flowStarts.LoadAndDelete(f); ok {
+		if t0, ok := v.(time.Time); ok {
+			start = t0
+		}
+	}
+	if !start.IsZero() {
+		if ms := time.Since(start).Milliseconds(); ms > 0 {
+			s.t.flowDurations.Store(f, ms)
+		}
 	}
 	if f.Request.URL != nil {
 		host := f.Request.URL.Hostname()
@@ -1760,8 +1872,16 @@ func (s *sink) Response(f *mproxy.Flow) {
 // errors) — not a plain target-unreachable error — we flag the host for
 // transparent passthrough so future requests to it succeed instead of dying.
 func (s *sink) RequestError(f *mproxy.Flow, err error) {
+	s.t.forgetFlow(f)
 	s.t.invalidateUpstreamHealth()
 	s.t.maybePassthrough(f, err)
+}
+
+// isWebSocketUpgrade reports whether a request header set asks for a
+// WebSocket upgrade. The library hands such a request to the WebSocket hooks
+// (which start a new flow) instead of the Response hook.
+func isWebSocketUpgrade(h http.Header) bool {
+	return strings.EqualFold(strings.TrimSpace(h.Get("Upgrade")), "websocket")
 }
 
 // passthroughTTL bounds how long a host stays transparently tunneled after a
@@ -2579,6 +2699,8 @@ func (t *Traffic) recordLocked(f *mproxy.Flow) {
 	tmpl := db.TemplatePath(f.Request.URL.EscapedPath())
 	now := time.Now()
 	id := nextExchangeID(now)
+	taskID := t.takeFlowTaskID(f)
+	durationMs := t.takeFlowDurationMs(f)
 
 	ct := f.Response.Header.Get("Content-Type")
 	url := f.Request.URL.String()
@@ -2615,10 +2737,10 @@ func (t *Traffic) recordLocked(f *mproxy.Flow) {
 
 	// path stays empty for db-resident exchanges; a non-empty path marks a legacy
 	// row whose bodies still live in the old on-disk tree (see Get).
-	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,req_ua)
-VALUES(?,?,?,?,?,?,?,?,?,?,'',?)`,
+	res, err := tx.Exec(`INSERT OR REPLACE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,req_ua,task_id,duration_ms)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?)`,
 		id, now.Unix(), host, method, tmpl, url, f.Response.StatusCode, ct,
-		len(f.Request.Body), len(f.Response.Body), f.Request.Header.Get("User-Agent"))
+		len(f.Request.Body), len(f.Response.Body), f.Request.Header.Get("User-Agent"), taskID, durationMs)
 	if err != nil {
 		log.Printf("[traffic] failed to record %s (write index): %v", url, err)
 		t.noteRecordFailure(err)
@@ -2650,39 +2772,7 @@ VALUES(?,?,?,?,?,?,?)`,
 		}
 	}
 
-	if t.fts {
-		idx := strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n")
-		// TR-7: a failed pending insert must leave a retried outbox row in the
-		// same transaction, never a silently unindexed exchange. The counter
-		// is bumped either way so the loss window stays observable.
-		writePending := func() error {
-			_, err := tx.Exec(`INSERT OR REPLACE INTO ex_fts_pending(rowid,id,content) VALUES(?,?,?)`, rowid, id, idx)
-			if err == nil {
-				return nil
-			}
-			t.noteRecordFailure(err)
-			if _, oerr := tx.Exec(`INSERT OR REPLACE INTO ex_fts_outbox(rowid,id,content) VALUES(?,?,?)`, rowid, id, idx); oerr != nil {
-				log.Printf("[traffic] full-text pending AND outbox write failed; exchange recorded without index text: %v (outbox: %v)", err, oerr)
-				t.noteRecordFailure(oerr)
-			} else {
-				log.Printf("[traffic] full-text pending write failed; parked in outbox for retry: %v", err)
-			}
-			return err
-		}
-		if t.ftsq != nil {
-			if err := writePending(); err == nil {
-				job = &ftsJob{rowid: rowid, id: id}
-			}
-		} else if t.ftsPendingOnly {
-			// Secondary shared-index instance: pending rows only, never ex_fts.
-			_ = writePending()
-		} else {
-			if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
-				log.Printf("[traffic] full-text index write failed; recording the exchange without it: %v", err)
-				t.noteRecordFailure(err)
-			}
-		}
-	}
+	job = t.writeExchangeFTS(tx, rowid, id, strings.Join([]string{url, reqHead, reqB.index, respHead, respB.index}, "\n"))
 
 	commitStart := time.Now()
 	commitErr := tx.Commit()
@@ -2693,6 +2783,47 @@ VALUES(?,?,?,?,?,?,?)`,
 		return
 	}
 	t.noteRecordSuccess()
+}
+
+// writeExchangeFTS adds one exchange's searchable text to the full-text index
+// inside tx and returns the async job to enqueue after commit (nil when there
+// is none). TR-7: a failed pending insert must leave a retried outbox row in
+// the same transaction, never a silently unindexed exchange. The counter is
+// bumped either way so the loss window stays observable.
+func (t *Traffic) writeExchangeFTS(tx *sql.Tx, rowid int64, id, idx string) *ftsJob {
+	if !t.fts {
+		return nil
+	}
+	writePending := func() error {
+		_, err := tx.Exec(`INSERT OR REPLACE INTO ex_fts_pending(rowid,id,content) VALUES(?,?,?)`, rowid, id, idx)
+		if err == nil {
+			return nil
+		}
+		t.noteRecordFailure(err)
+		if _, oerr := tx.Exec(`INSERT OR REPLACE INTO ex_fts_outbox(rowid,id,content) VALUES(?,?,?)`, rowid, id, idx); oerr != nil {
+			log.Printf("[traffic] full-text pending AND outbox write failed; exchange recorded without index text: %v (outbox: %v)", err, oerr)
+			t.noteRecordFailure(oerr)
+		} else {
+			log.Printf("[traffic] full-text pending write failed; parked in outbox for retry: %v", err)
+		}
+		return err
+	}
+	if t.ftsq != nil {
+		if err := writePending(); err == nil {
+			return &ftsJob{rowid: rowid, id: id}
+		}
+		return nil
+	}
+	if t.ftsPendingOnly {
+		// Secondary shared-index instance: pending rows only, never ex_fts.
+		_ = writePending()
+		return nil
+	}
+	if _, err := tx.Exec(`INSERT INTO ex_fts(rowid,content) VALUES(?,?)`, rowid, idx); err != nil {
+		log.Printf("[traffic] full-text index write failed; recording the exchange without it: %v", err)
+		t.noteRecordFailure(err)
+	}
+	return nil
 }
 
 // storedBody is one body after the inline/spill decision: inline is what goes in
@@ -2713,6 +2844,13 @@ type storedBody struct {
 // are handed to the full-text index in full (up to maxIndexBody) — indexing is
 // independent of where the bytes end up.
 func (t *Traffic) spill(body []byte, contentType string) storedBody {
+	return t.spillAt(body, contentType, maxInlineBody)
+}
+
+// spillAt is spill with an explicit inline threshold: a body longer than
+// maxInline spills to the content-addressed blob store and keeps the same
+// preview inline. Stream messages use a smaller threshold than exchanges.
+func (t *Traffic) spillAt(body []byte, contentType string, maxInline int) storedBody {
 	if len(body) == 0 {
 		return storedBody{}
 	}
@@ -2723,7 +2861,7 @@ func (t *Traffic) spill(body []byte, contentType string) storedBody {
 		}
 		return string(clipBytes(body, maxIndexBody))
 	}
-	if len(body) <= maxInlineBody {
+	if len(body) <= maxInline {
 		return storedBody{inline: body, index: indexText()}
 	}
 
@@ -3517,6 +3655,9 @@ func (t *Traffic) deleteWhere(tx *sql.Tx, where string, args ...any) (int64, err
 	}
 	if _, err := tx.Exec(`DELETE FROM exchange_bodies WHERE id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
 		return 0, fmt.Errorf("delete body: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM stream_messages WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
+		return 0, fmt.Errorf("delete stream messages: %w", err)
 	}
 	if _, err := tx.Exec(`DELETE FROM blob_refs WHERE exchange_id IN (SELECT id FROM exchanges WHERE `+where+`)`, args...); err != nil {
 		return 0, fmt.Errorf("delete blob reference: %w", err)
@@ -4518,7 +4659,7 @@ func (t *Traffic) Tools() []actool.CoreTool {
 		},
 	})
 
-	return []actool.CoreTool{search, get, blob}
+	return append([]actool.CoreTool{search, get, blob, t.StreamMessagesTool()}, append(t.PassiveSignalTools(), t.DiffTools()...)...)
 }
 
 // SeedToolMetas returns the traffic tools built on a ZERO receiver, for seeding the

@@ -328,13 +328,18 @@ func (e *Engine) probeTargetState(ctx context.Context, t *Task, host string) {
 	// host / egress pool) wins when one is configured; otherwise the instance-wide
 	// capture proxy is used.
 	proxyAddr := ""
-	if taskIDNum, perr := parseTaskID(t.ID); perr == nil && taskIDNum > 0 {
+	taskIDNum, taskIDErr := parseTaskID(t.ID)
+	if taskIDErr == nil && taskIDNum > 0 {
 		if addr, _, ok := e.m.TaskProxy(taskIDNum); ok {
 			proxyAddr = addr
 		}
 	}
 	if proxyAddr == "" && e.m != nil {
-		proxyAddr = e.m.ProxyAddr()
+		if taskIDErr == nil && taskIDNum > 0 {
+			proxyAddr = e.m.CaptureProxyURLForTask(taskIDNum, false)
+		} else {
+			proxyAddr = e.m.ProxyAddr()
+		}
 		if proxyAddr != "" && !strings.Contains(proxyAddr, "://") {
 			proxyAddr = "http://" + proxyAddr
 		}

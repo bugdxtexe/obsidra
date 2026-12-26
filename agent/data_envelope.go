@@ -69,7 +69,7 @@ func frameLessonsBlock(block string) string {
 
 // overviewDerivedFields are the graph_overview keys whose content is derived
 // from agent or target text; renderOverviewSections frames each of them.
-var overviewDerivedFields = []string{"recent_facts", "finding_list", "cold_digests", "related_tasks"}
+var overviewDerivedFields = []string{"recent_facts", "finding_list", "cold_digests", "related_tasks", "unlocked_chains"}
 
 // intentSummaryKeys are the graph_overview intent lists whose summary is written
 // by a planner: the structured fields stay in the plain JSON, every summary goes

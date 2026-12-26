@@ -824,7 +824,11 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 	if len(fetchTargets) == 0 || s.m.Traffic() == nil || s.m.Assets() == nil {
 		return
 	}
-	proxyURL, perr := url.Parse(s.m.Traffic().ProxyAddr())
+	proxyRaw := s.m.Traffic().ProxyAddr()
+	if signed := s.m.CaptureProxyURLForTask(taskID, false); signed != "" {
+		proxyRaw = signed
+	}
+	proxyURL, perr := url.Parse(proxyRaw)
 	if perr != nil {
 		return
 	}

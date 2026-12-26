@@ -461,6 +461,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// bbot output by path: in-scope assets via insert_assets, the rest as
 		// third_party_intel facts (never auto-scoped). Worker only, as in ARTEX.
 		t.ingestBbot(),
+		// server-side source surface extraction (routes/sinks/params/missing-guard leads).
+		t.ingestSourceSurface(),
 		// search_all_worker_traces: no need to know intent_id first; pull matching steps globally by keyword;
 		// get_worker_trace: after locking onto one work, list its steps / search in place / fetch full content.
 		t.searchAllWorkerTraces(), t.getWorkerTrace(),
@@ -481,6 +483,7 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// untested principal x route x method x object authorization cells.
 		t.coverageWorklist(), t.authzSweepPlan(),
 		t.coverageMatrixTool(), t.coverageAuditTool(),
+		t.FrontierStatusTool(), t.RecordFrontierOutcomeTool(),
 		// unified research thread index (read model over existing ledgers).
 		t.threadIndex(), t.threadDetail(),
 		// program/app-family memory carried across runs (never hostname-keyed).
@@ -508,6 +511,8 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 	tools = append(tools, t.kbTools()...)
 	tools = append(tools, t.legislationTools()...)
 	tools = append(tools, t.targetLearningTools()...)
+	// deterministic injection probes + exploratory AuthMatrix (runtime installed by server).
+	tools = append(tools, t.ProbeTools()...)
 	return append(tools, t.oobTools()...)
 }
 

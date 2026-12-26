@@ -7,7 +7,9 @@ import (
 
 	"obsidra-sdk/permission"
 	"obsidra/agent"
+	"obsidra/db"
 	"obsidra/intercept"
+	"obsidra/traffic"
 )
 
 // settingAccountAutoApprove lets the operator pre-authorize test-account provisioning so an
@@ -22,6 +24,9 @@ const settingAccountAutoApprove = "account_auto_approve"
 func wireToolsWithAccounts(m *Manager) {
 	if m == nil {
 		agent.AuthorizeAccountAction = nil
+		agent.SetDefaultProbeRuntime(nil)
+		agent.SetDefaultFrontierExchangeLookup(nil)
+		agent.TaskProxyURL = nil
 		wireTrafficURLResolver(nil)
 		wireTrafficStats(nil)
 		return
@@ -32,6 +37,29 @@ func wireToolsWithAccounts(m *Manager) {
 	trafficURLResolver := trafficURLResolverFor(m.Traffic())
 	wireTrafficURLResolver(trafficURLResolver)
 	wireTrafficStats(trafficStatsFor(m.pg, m.Traffic()))
+	agent.SetDefaultProbeRuntime(agent.NewTrafficProbeRuntime(func() *traffic.Traffic { return m.Traffic() }))
+	agent.TaskProxyURL = func(proxyAddr string, taskID int64, paced bool) string {
+		tr := m.Traffic()
+		if tr == nil {
+			return proxyAddr
+		}
+		return tr.TaskProxyURL(proxyAddr, taskID, paced)
+	}
+	agent.SetDefaultFrontierExchangeLookup(func(ctx context.Context, id string) (db.FrontierExchange, bool) {
+		tr := m.Traffic()
+		if tr == nil {
+			return db.FrontierExchange{}, false
+		}
+		var out db.FrontierExchange
+		err := tr.ReadEvidence(ctx, []string{id}, func(e traffic.EvidenceExchange) error {
+			out = db.FrontierExchange{ID: e.ID, Method: e.Method, URL: e.URL, Status: e.Status}
+			return nil
+		})
+		if err != nil || out.URL == "" {
+			return db.FrontierExchange{}, false
+		}
+		return out, true
+	})
 	domainReg := buildDomainReg(m.Assets(), trafficURLResolver)
 	wireTools(m.pg, domainReg)
 	configureSurfaceFetch(m)

@@ -1000,6 +1000,10 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	proxyAddr, proxyCA := s.m.ProxyAddr(), s.m.ProxyCACert()
 	if addr, ca, ok := s.m.TaskProxy(int64Of(t.ID)); ok {
 		proxyAddr, proxyCA = addr, ca
+	} else if taskID := int64Of(t.ID); taskID > 0 {
+		if signed := s.captureProxyURLForTask(taskID, false); signed != "" {
+			proxyAddr = signed
+		}
 	}
 	goalRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "goals"}
 	plannerRuntime := &taskLLMRuntime{s: s, taskID: t.ID, agentKey: "planner"}
@@ -1055,6 +1059,15 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	wk.SetConstraintInject(s.constraintInjectWorker) // operating-constraint injection for the worker (configurable, on by default)
 	pl := agent.NewPlanner(plannerRuntime, "task-router", s.m.dir, tx, plannerRuntime.CompactionWindow(), s.agentMaxTurns("planner"))
 	pl.SetFindingRecorder(s.evidenceStore())
+	if s.m != nil && s.m.Traffic() != nil {
+		pl.SetPassiveSignals(agent.NewTrafficSignalFeedSource(s.m.Traffic(), func(taskID int64) []string {
+			scopes, err := s.m.Assets().ListTaskScope(taskID)
+			if err != nil {
+				return nil
+			}
+			return agent.ScopeHostsFromTaskScopes(scopes)
+		}))
+	}
 	pl.SetOOB(s.oobCollaborator()) // the planner files findings too; blind classes need the proof tools
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
 	pl.SetNonStreaming(plannerRuntime.nonStreaming)

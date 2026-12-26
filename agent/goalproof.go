@@ -680,6 +680,90 @@ func factProvenanceActivityIssue(f factProofFields, actKind, actDetail string) s
 	return ""
 }
 
+// factSources is the set of sources a record_fact item may declare. The source
+// is declared by the agent, so on its own it cannot distinguish an observation
+// from a claim: record_fact ties every fact to the activity of its intent and
+// stores the result beside the payload; only a tie (or an explicit operator
+// statement) is authoritative.
+var factSources = []string{factSourceTargetResponse, factSourceToolOutput, factSourceThirdPartyIntel, factSourceOperatorInput, factSourceInference}
+
+// normalizeFactSource returns the stored source for a record_fact input: empty
+// means inference, a value outside factSources is an error.
+func normalizeFactSource(s string) (string, error) {
+	norm := strings.ToLower(strings.TrimSpace(s))
+	if norm == "" {
+		return factSourceInference, nil
+	}
+	for _, v := range factSources {
+		if norm == v {
+			return v, nil
+		}
+	}
+	return "", fmt.Errorf("source %q is not valid: use one of %s (omit it for inference)", s, strings.Join(factSources, ", "))
+}
+
+// factProvenance can identify an activity in this intent. A shared-recorder
+// text match cannot establish which task sent an exchange, so only the
+// recorded activity of the same intent counts.
+//
+//   - operator_input: evidence must quote a human turn on this intent.
+//   - tool_output: every evidence line must occur in ONE authoritative
+//     tool_result of this intent, and none of those lines may occur in the
+//     input of an earlier tool call of this exploration (a heredoc, echo,
+//     printf, or a file written by one call and read back by another). Text
+//     written into a tool's input is not an observation. The newest result
+//     that qualifies wins, so a later echo of an older real output does not
+//     invalidate the older result.
+//   - any other source: an activity match may be recorded, but it does not
+//     establish the source of the quoted text (unverified).
+func (t *ToolSet) factProvenance(source, evidence string, intent int64) (status string, activityID int64, note string) {
+	if intent <= 0 || t.ts == nil || t.ts.DB() == nil {
+		return factProvenanceUnverified, 0, "no intent was recorded, so no activity could corroborate the evidence"
+	}
+	lines := factEvidenceLines(evidence)
+	if len(lines) == 0 {
+		return factProvenanceUnverified, 0, "evidence is missing or too short to quote a recorded activity; a fact proves a goal only when its evidence is tied to one"
+	}
+	if source == factSourceOperatorInput {
+		id, err := t.ts.OperatorActivityContainingQuote(intent, strings.TrimSpace(evidence))
+		if err != nil || id == 0 {
+			return factProvenanceUnverified, 0, "the evidence does not quote a verified operator message in this intent"
+		}
+		return factProvenanceOperator, id, ""
+	}
+	if source == factSourceToolOutput {
+		quoted, fits := factQuotedLines(evidence)
+		if !fits {
+			return factProvenanceUnverified, 0, fmt.Sprintf("evidence has more than %d lines; quote only the few output lines that prove the fact, each exactly as the tool printed it", factEvidenceMaxLines)
+		}
+		id, _, ok, echoed, incomplete, err := t.ts.ToolResultActivityContainingEvidence(intent, lines, quoted)
+		if err != nil {
+			return factProvenanceUnverified, 0, "the recorded tool activity could not be read, so the evidence is unverified"
+		}
+		if echoed {
+			return factProvenanceUnverified, 0, "the quoted tool output also appears in the input of an earlier tool call of this task (a heredoc, echo, printf, or a file written and read back), and text written into a tool's input is not an observation; quote output the tool produced, not text it was given"
+		}
+		if incomplete {
+			return factProvenanceUnverified, 0, "a line of the evidence is not in the recorded tool_result that holds the rest: every evidence line must quote that one tool output verbatim (a line under 12 characters must be a whole output line); put the command and any commentary in detail, not in evidence"
+		}
+		if !ok {
+			return factProvenanceUnverified, 0, "evidence does not quote any line of this intent's recorded tool_result activity; quote the tool output verbatim instead of paraphrasing it"
+		}
+		return factProvenanceRecorded, id, ""
+	}
+	id, _, ok, err := t.ts.ActivityContainingEvidence(intent, lines)
+	if err != nil {
+		return factProvenanceUnverified, 0, "the recorded activity could not be read, so the evidence is unverified"
+	}
+	if !ok {
+		return factProvenanceUnverified, 0, "evidence does not quote any line of this intent's recorded activity; quote the output verbatim instead of paraphrasing it"
+	}
+	if source == factSourceTargetResponse {
+		return factProvenanceRecorded, id, ""
+	}
+	return factProvenanceUnverified, id, "the recorded activity does not establish the source of the quoted text"
+}
+
 // boundTrafficSnapshot is one bound traffic_ref as loaded server-side: the
 // captured exchange ID and the snapshot URL recorded at bind time.
 type boundTrafficSnapshot struct {

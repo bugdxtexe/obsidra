@@ -42,6 +42,29 @@ type ArchiveExchange struct {
 	RespBody    []byte `json:"resp_body,omitempty"`
 	RespBlob    string `json:"resp_blob,omitempty"`
 	ReqUA       string `json:"req_ua,omitempty"`
+	TaskID      int64  `json:"task_id,omitempty"`
+	DurationMS  int64  `json:"duration_ms,omitempty"`
+	// StreamMessages preserves WebSocket/SSE payloads for stream exchanges;
+	// ordinary HTTP exchanges leave this empty. PayloadBlob entries are copied
+	// through the same content-addressed blob list as request/response bodies.
+	StreamMessages []ArchiveStreamMessage `json:"stream_messages,omitempty"`
+}
+
+// ArchiveStreamMessage is one bounded WebSocket/SSE message in a portable
+// traffic snapshot. Payload is the stored preview (or full inline payload);
+// PayloadBlob is the content-addressed hash for an oversized payload.
+type ArchiveStreamMessage struct {
+	Seq         int64  `json:"seq"`
+	TS          int64  `json:"ts"`
+	Direction   string `json:"direction"`
+	Kind        int    `json:"kind"`
+	Event       string `json:"event,omitempty"`
+	EventID     string `json:"event_id,omitempty"`
+	Retry       int    `json:"retry,omitempty"`
+	Size        int    `json:"size"`
+	Payload     []byte `json:"payload,omitempty"`
+	PayloadBlob string `json:"payload_blob,omitempty"`
+	Truncated   bool   `json:"truncated,omitempty"`
 }
 
 // ExportHosts writes an exact-host snapshot to dir. TR-19: the writer lock
@@ -72,7 +95,7 @@ func (t *Traffic) ExportHosts(hosts []string, dir string) (int64, error) {
 		t.wmu.Lock()
 		defer t.wmu.Unlock()
 
-		rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,COALESCE(req_ua,'')
+		rows, err := t.db.Query(`SELECT id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,COALESCE(req_ua,''),COALESCE(task_id,0),COALESCE(duration_ms,0)
 FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,id`, args...)
 		if err != nil {
 			return err
@@ -82,7 +105,8 @@ FROM exchanges WHERE host IN (`+strings.Join(placeholders, ",")+`) ORDER BY ts,i
 			var item ArchiveExchange
 			var legacyPath string
 			if err := rows.Scan(&item.ID, &item.TS, &item.Host, &item.Method, &item.URLTemplate,
-				&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath, &item.ReqUA); err != nil {
+				&item.URL, &item.Status, &item.ContentType, &item.ReqLen, &item.RespLen, &legacyPath, &item.ReqUA,
+				&item.TaskID, &item.DurationMS); err != nil {
 				return err
 			}
 			var reqBlob, respBlob sql.NullString
@@ -99,6 +123,30 @@ FROM exchange_bodies WHERE id=?`, item.ID).Scan(&item.ReqHead, &item.ReqBody, &r
 					blobs[hash] = struct{}{}
 				}
 			}
+			streamRows, serr := t.db.Query(`SELECT seq,ts,direction,kind,event,event_id,retry,size,payload,COALESCE(payload_blob,''),truncated
+FROM stream_messages WHERE exchange_id=? ORDER BY seq`, item.ID)
+			if serr != nil {
+				return serr
+			}
+			for streamRows.Next() {
+				var msg ArchiveStreamMessage
+				var truncated int
+				if err := streamRows.Scan(&msg.Seq, &msg.TS, &msg.Direction, &msg.Kind, &msg.Event, &msg.EventID,
+					&msg.Retry, &msg.Size, &msg.Payload, &msg.PayloadBlob, &truncated); err != nil {
+					streamRows.Close()
+					return err
+				}
+				msg.Truncated = truncated != 0
+				if msg.PayloadBlob != "" {
+					blobs[msg.PayloadBlob] = struct{}{}
+				}
+				item.StreamMessages = append(item.StreamMessages, msg)
+			}
+			if serr := streamRows.Err(); serr != nil {
+				streamRows.Close()
+				return serr
+			}
+			streamRows.Close()
 			snapshot.Exchanges = append(snapshot.Exchanges, item)
 		}
 		return rows.Err()
@@ -255,6 +303,17 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 				return 0, fmt.Errorf("exchange %s: blob %s not listed in archive snapshot", item.ID, hash)
 			}
 		}
+		for _, msg := range item.StreamMessages {
+			if msg.PayloadBlob == "" {
+				continue
+			}
+			if !blobHashRe.MatchString(msg.PayloadBlob) {
+				return 0, fmt.Errorf("exchange %s: invalid stream message blob hash %q", item.ID, msg.PayloadBlob)
+			}
+			if _, ok := blobSet[msg.PayloadBlob]; !ok {
+				return 0, fmt.Errorf("exchange %s: stream message blob %s not listed in archive snapshot", item.ID, msg.PayloadBlob)
+			}
+		}
 	}
 	// Blob copy + hash verification OUTSIDE the writer lock (TR-20).
 	for _, hash := range snapshot.Blobs {
@@ -291,9 +350,9 @@ func (t *Traffic) ImportArchive(dir string) (int64, error) {
 	defer tx.Rollback() //nolint:errcheck
 	var imported int64
 	for _, item := range snapshot.Exchanges {
-		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,req_ua)
-VALUES(?,?,?,?,?,?,?,?,?,?,'',?)`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
-			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen, item.ReqUA)
+		res, err := tx.Exec(`INSERT OR IGNORE INTO exchanges(id,ts,host,method,url_template,url,status,content_type,req_len,resp_len,path,req_ua,task_id,duration_ms)
+VALUES(?,?,?,?,?,?,?,?,?,?,'',?,?,?)`, item.ID, item.TS, item.Host, item.Method, item.URLTemplate,
+			item.URL, item.Status, item.ContentType, item.ReqLen, item.RespLen, item.ReqUA, item.TaskID, item.DurationMS)
 		if err != nil {
 			return imported, err
 		}
@@ -309,6 +368,18 @@ VALUES(?,?,?,?,?,?,?)`, item.ID, item.ReqHead, item.ReqBody, nullIfEmpty(item.Re
 		for _, hash := range []string{item.ReqBlob, item.RespBlob} {
 			if hash != "" {
 				if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, hash, item.ID); err != nil {
+					return imported, err
+				}
+			}
+		}
+		for _, msg := range item.StreamMessages {
+			if _, err := tx.Exec(`INSERT INTO stream_messages(exchange_id,seq,ts,direction,kind,event,event_id,retry,size,payload,payload_blob,truncated)
+VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, item.ID, msg.Seq, msg.TS, msg.Direction, msg.Kind, msg.Event, msg.EventID,
+				msg.Retry, msg.Size, msg.Payload, nullIfEmpty(msg.PayloadBlob), boolInt(msg.Truncated)); err != nil {
+				return imported, err
+			}
+			if msg.PayloadBlob != "" {
+				if _, err := tx.Exec(`INSERT OR IGNORE INTO blob_refs(hash,exchange_id) VALUES(?,?)`, msg.PayloadBlob, item.ID); err != nil {
 					return imported, err
 				}
 			}

@@ -204,7 +204,7 @@ func (w *Worker) buildSubprobeRunner(taskID int64, runDir string, hooks harness.
 			WebFetchProxies:          egressPool(w.egressProxies),
 			WebFetchCACert:           w.proxyCACert,
 			WebFetchTransportWrapper: egress.WebFetchWrapper,
-			BashEnv:                  withTaskSandbox(w.workDir, taskID, subDir, withUASuffix(proxyEnv(w.proxyAddr, w.proxyCACert), w.uaSuffix)),
+			BashEnv:                  withTaskSandbox(w.workDir, taskID, subDir, withUASuffix(proxyEnvForTask(w.proxyAddr, w.proxyCACert, taskID), w.uaSuffix)),
 			WorkingDir:               subDir,
 			ToolOutputDir:            cmdOutDir(subDir),
 			MaxTurns:                 subprobeMaxTurns,

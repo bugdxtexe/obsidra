@@ -46,7 +46,7 @@ func (s *Server) wideScopeProxyForTask(taskID int64) (proxyURL, caPath string) {
 		}
 	}
 	if tr := s.m.Traffic(); tr != nil && strings.TrimSpace(tr.ProxyAddr()) != "" {
-		return strings.TrimSpace(tr.ProxyAddr()), tr.CACertPath()
+		return s.captureProxyURLForTask(taskID, false), tr.CACertPath()
 	}
 	if gp := strings.TrimSpace(s.m.GlobalProxy()); gp != "" {
 		return gp, ""

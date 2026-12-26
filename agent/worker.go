@@ -501,6 +501,26 @@ func proxyEnv(proxyAddr, caCert string) []string {
 	if caCert != "" {
 		proxyAddr = egress.MarkProxyURL(proxyAddr)
 	}
+	return proxyEnvForAddr(proxyAddr, caCert)
+}
+
+// TaskProxyURL, when installed by the server, mints a signed task-attributed
+// recording-proxy URL. It is a hook to avoid an agent -> traffic import cycle.
+var TaskProxyURL func(proxyAddr string, taskID int64, paced bool) string
+
+// proxyEnvForTask signs the recording proxy URL with the task's attribution
+// credential when capture is on. Unattributed traffic stays task_id=0 and is
+// never accepted by strict task-bound evidence APIs.
+func proxyEnvForTask(proxyAddr, caCert string, taskID int64) []string {
+	if caCert != "" && taskID > 0 && TaskProxyURL != nil {
+		if signed := TaskProxyURL(proxyAddr, taskID, true); signed != "" && signed != proxyAddr {
+			return proxyEnvForAddr(signed, caCert)
+		}
+	}
+	return proxyEnv(proxyAddr, caCert)
+}
+
+func proxyEnvForAddr(proxyAddr, caCert string) []string {
 	var env []string
 	if proxyAddr != "" {
 		env = append(env,
@@ -571,7 +591,7 @@ func workerTrafficBlock(recording bool) string {
 	if !recording {
 		return ""
 	}
-	return "\n\n**Traffic tools**:\n- traffic_search / traffic_get / traffic_blob: look back at responses and find resources already visited; **check traffic first instead of curling the same URL again**. traffic_search **requires host** and by default returns only 3 very lightweight index entries (id/method/url/status/resp_len, no response content); ask for more by raising limit explicitly; use body_contains for a full-text search in request/response bodies (at least 3 characters, substring and Chinese supported, e.g. finding passwords/keys/errors/internal addresses); to read one entry's raw text use traffic_get(id), where an oversized body appears as @blob sha256:<hash> - fetch the whole thing in pages with traffic_blob(hash)."
+	return "\n\n**Traffic tools**:\n- traffic_search / traffic_get / traffic_blob: look back at responses and find resources already visited; **check traffic first instead of curling the same URL again**. traffic_search **requires host** and by default returns only 3 very lightweight index entries (id/method/url/status/resp_len, no response content); ask for more by raising limit explicitly; use body_contains for a full-text search in request/response bodies (at least 3 characters, substring and Chinese supported, e.g. finding passwords/keys/errors/internal addresses); to read one entry's raw text use traffic_get(id), where an oversized body appears as @blob sha256:<hash> - fetch the whole thing in pages with traffic_blob(hash)." + ProbeToolGuidance()
 }
 
 // artifactSpec is section [C]: the code-owned, non-editable tail appended to every
@@ -951,7 +971,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		DeepSeekSearchModel:   w.webSearch.DeepSeekModel,
 		WebSearchProxy:        w.webSearch.Proxy,
 		// Bash subcommands' HTTP goes through the recording proxy and trusts its CA by default (no -x/-k needed in tools).
-		BashEnv:    withTaskSandbox(w.workDir, taskID, runDir, withUASuffix(proxyEnv(w.proxyAddr, w.proxyCACert), w.uaSuffix)),
+		BashEnv:    withTaskSandbox(w.workDir, taskID, runDir, withUASuffix(proxyEnvForTask(w.proxyAddr, w.proxyCACert, taskID), w.uaSuffix)),
 		WorkingDir: runDir,
 		MaxTurns:   w.maxTurns, // 0 = unlimited (configurable in agent management)
 		// Wall-clock budget, judged at turn boundaries, not interrupting mid-step; 0 = unlimited. With a task-level deadline it is clamped to min(its own budget,

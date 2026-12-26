@@ -156,7 +156,27 @@ func (s *Store) StageFindingsExport(ctx context.Context, findings []*db.DBFindin
 	})
 }
 
+// prepare is the legacy, unattributed binding path: it preserves the original
+// behavior (no task ownership check) for existing callers and operator flows.
+// New task-scoped callers use prepareBound.
 func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.PreparedTrafficEvidence, error) {
+	return s.prepareOwned(ctx, 0, refs, false, false)
+}
+
+// prepareBound builds the snapshots for a task-bound binding. When
+// allowUnowned is false every cited exchange must exist and be attributed to
+// ownerTaskID. When allowUnowned is true (operator/manual binding) the finding
+// owner's own exchanges are accepted, plus exchanges with no task attribution
+// (task_id 0); another task's exchange is never accepted. ownerTaskID 0 with
+// allowUnowned accepts only unowned exchanges (unassigned findings).
+func (s *Store) prepareBound(ctx context.Context, ownerTaskID int64, refs []db.TrafficRef, allowUnowned bool) ([]db.PreparedTrafficEvidence, error) {
+	if ownerTaskID < 0 || (ownerTaskID == 0 && !allowUnowned) {
+		return nil, errors.New("traffic binding requires a task owner")
+	}
+	return s.prepareOwned(ctx, ownerTaskID, refs, true, allowUnowned)
+}
+
+func (s *Store) prepareOwned(ctx context.Context, ownerTaskID int64, refs []db.TrafficRef, checkOwnership, allowUnowned bool) ([]db.PreparedTrafficEvidence, error) {
 	refs, err := db.NormalizeTrafficRefs(refs)
 	if err != nil {
 		return nil, err
@@ -165,6 +185,27 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.Prepare
 	if len(refs) == 0 {
 		return out, nil
 	}
+	if s == nil || s.Traffic == nil || s.Traffic.DB() == nil {
+		return nil, errors.New("traffic recording store unavailable")
+	}
+	if checkOwnership {
+		for _, ref := range refs {
+			owner, exists, err := s.Traffic.ExchangeOwnership(ctx, ref.TrafficID)
+			if err != nil {
+				return nil, fmt.Errorf("check traffic %s ownership: %w", ref.TrafficID, err)
+			}
+			switch {
+			case !exists:
+				return nil, fmt.Errorf("traffic %s does not exist in the live capture", ref.TrafficID)
+			case ownerTaskID > 0 && owner == ownerTaskID:
+				// the finding's own task traffic
+			case allowUnowned && owner == 0:
+				// operator-selected pre-attribution/panel capture
+			default:
+				return nil, fmt.Errorf("traffic %s does not belong to this task", ref.TrafficID)
+			}
+		}
+	}
 	ids := make([]string, len(refs))
 	byID := map[string]db.TrafficRef{}
 	for i, ref := range refs {
@@ -172,6 +213,21 @@ func (s *Store) prepare(ctx context.Context, refs []db.TrafficRef) ([]db.Prepare
 		byID[ref.TrafficID] = ref
 	}
 	err = s.Traffic.ReadEvidence(ctx, ids, func(e traffic.EvidenceExchange) error {
+		// A stream has no stored response body and, once it has ended, a recorded
+		// length: its messages are the body. Only a WebSocket has messages of the
+		// client; the request of an event stream is an ordinary one. The
+		// transcript keeps an explicit byte length per message so payload text
+		// cannot forge a message boundary in the evidence quote.
+		sent, received, ok, err := s.Traffic.StreamTranscript(ctx, e.ID)
+		if err != nil {
+			return err
+		}
+		if ok {
+			e.Response, e.RespLen, e.RespHash = bytes.NewReader(received), int64(len(received)), ""
+			if e.ContentType == "websocket" {
+				e.Request, e.ReqLen, e.ReqHash = bytes.NewReader(sent), int64(len(sent)), ""
+			}
+		}
 		rh, err := s.writeBody(e.Request, e.ReqLen, e.ReqHash)
 		if err != nil {
 			return err
@@ -197,7 +253,14 @@ func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.
 		if err := db.LockTaskEvidenceTx(tx, in.TaskID); err != nil {
 			return err
 		}
-		prepared, err := s.prepare(ctx, refs)
+		var prepared []db.PreparedTrafficEvidence
+		if in.TaskID > 0 {
+			// Agent-recorded findings may cite the task's attributed traffic or
+			// legacy unowned capture (task_id=0), but never another task's rows.
+			prepared, err = s.prepareBound(ctx, in.TaskID, refs, true)
+		} else {
+			prepared, err = s.prepare(ctx, refs)
+		}
 		if err != nil {
 			return err
 		}
@@ -208,6 +271,33 @@ func (s *Store) Record(ctx context.Context, in db.RecordFindingInput, refs []db.
 		// Post-commit side effects: close the surfaces the finding proved and record
 		// the winning technique as "worked" hunt memory. Best-effort and outside the
 		// evidence transaction so a hook can never fail the finding write.
+		s.DB.ApplyFindingRecordHooks(context.WithoutCancel(ctx), out.FindingID)
+	}
+	return
+}
+
+// RecordForTask is Record for a caller that acts for in.TaskID: every cited
+// exchange must exist and be attributed to that task. The legacy Record stays
+// permissive for existing callers and operator flows.
+func (s *Store) RecordForTask(ctx context.Context, in db.RecordFindingInput, refs []db.TrafficRef) (out *db.RecordedFinding, err error) {
+	if s == nil || s.DB == nil {
+		return nil, errors.New("evidence store is not initialized")
+	}
+	if in.TaskID <= 0 {
+		return nil, errors.New("task-bound recording needs the task")
+	}
+	err = s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		if err := db.LockTaskEvidenceTx(tx, in.TaskID); err != nil {
+			return err
+		}
+		prepared, err := s.prepareBound(ctx, in.TaskID, refs, false)
+		if err != nil {
+			return err
+		}
+		out, err = db.RecordFindingTx(ctx, tx, in, prepared)
+		return err
+	})
+	if err == nil && out != nil {
 		s.DB.ApplyFindingRecordHooks(context.WithoutCancel(ctx), out.FindingID)
 	}
 	return
@@ -229,6 +319,107 @@ func (s *Store) Bind(ctx context.Context, findingID int64, refs []db.TrafficRef)
 		return err
 	})
 	return
+}
+
+var errFindingOfAnotherTask = errors.New("the finding belongs to another task")
+
+// BindForTask is Bind for a caller that acts for one task: a finding that
+// another task owns, or that no task owns, is refused before any of its traffic
+// is looked at. Every cited exchange must exist and be attributed to taskID;
+// unattributed and other-task exchanges are refused.
+func (s *Store) BindForTask(ctx context.Context, taskID, findingID int64, refs []db.TrafficRef) (*db.FindingTraffic, error) {
+	if s == nil || s.DB == nil {
+		return nil, errors.New("evidence store is not initialized")
+	}
+	if taskID <= 0 {
+		return nil, errors.New("binding for a task needs the task")
+	}
+	return s.bindBound(ctx, findingID, refs, false, taskID)
+}
+
+// BindAllowUnowned is the operator/manual binding path: the finding's own task
+// traffic is still required, or an unattributed exchange (task_id 0) selected
+// by an authorized operator; another task's exchange is never accepted.
+// Unassigned findings (task_id IS NULL) may bind only unowned exchanges.
+func (s *Store) BindAllowUnowned(ctx context.Context, findingID int64, refs []db.TrafficRef) (*db.FindingTraffic, error) {
+	if s == nil || s.DB == nil {
+		return nil, errors.New("evidence store is not initialized")
+	}
+	return s.bindBound(ctx, findingID, refs, true, 0)
+}
+
+// bindBound adds task-bound refs to a finding. callerTaskID, when positive, is
+// the only task whose finding is accepted.
+func (s *Store) bindBound(ctx context.Context, findingID int64, refs []db.TrafficRef, allowUnowned bool, callerTaskID int64) (out *db.FindingTraffic, err error) {
+	err = s.DB.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		if err := db.LockFindingEvidenceTx(tx, findingID, nil); err != nil {
+			return err
+		}
+		var taskID sql.NullInt64
+		if err := tx.QueryRow(`SELECT task_id FROM findings WHERE id=$1`, findingID).Scan(&taskID); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return db.ErrFindingNotFound
+			}
+			return err
+		}
+		ownerTaskID := int64(0)
+		if taskID.Valid {
+			if taskID.Int64 <= 0 {
+				return errors.New("finding has no owning task")
+			}
+			ownerTaskID = taskID.Int64
+		} else if !allowUnowned {
+			return errors.New("finding has no owning task")
+		}
+		if callerTaskID > 0 && ownerTaskID != callerTaskID {
+			return errFindingOfAnotherTask
+		}
+		prepared, err := s.prepareBound(ctx, ownerTaskID, refs, allowUnowned)
+		if err != nil {
+			return err
+		}
+		if err := db.AddFindingTrafficTx(tx, findingID, prepared); err != nil {
+			return err
+		}
+		out, err = db.FindingTrafficTx(tx, findingID)
+		return err
+	})
+	return
+}
+
+// TrafficExistsForTask reports whether trafficID exists in the live capture
+// and is attributed to taskID. Unowned and cross-task exchanges return false.
+func (s *Store) TrafficExistsForTask(ctx context.Context, taskID int64, trafficID string) (bool, error) {
+	if s == nil || s.Traffic == nil {
+		return false, errors.New("evidence store unavailable")
+	}
+	return s.Traffic.ExchangeExistsForTask(ctx, taskID, trafficID)
+}
+
+// RefsAttributedToTask reports whether every cited exchange exists and is
+// attributed to taskID. It lets an agent choose the strict RecordForTask path
+// when all proof is task-owned, while retaining the cross-task-safe legacy path
+// for unowned capture from operator/custom clients.
+func (s *Store) RefsAttributedToTask(ctx context.Context, taskID int64, refs []db.TrafficRef) (bool, error) {
+	if taskID <= 0 {
+		return false, nil
+	}
+	if len(refs) == 0 {
+		return true, nil
+	}
+	if s == nil || s.Traffic == nil {
+		return false, nil
+	}
+	for _, ref := range refs {
+		owner, exists, err := s.Traffic.ExchangeOwnership(ctx, ref.TrafficID)
+		if err != nil {
+			return false, err
+		}
+		if !exists || owner != taskID {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // CapturedBinding is one already-observed HTTP exchange whose request/response

@@ -203,7 +203,9 @@ func (s *Server) bindFindingTrafficTool(name string, requireAutoGate bool, descr
 			if tr, terr := s.m.pg.GetFindingTraffic(ctx, id); terr == nil && tr != nil {
 				beforeVersion = tr.Version
 			}
-			list, err := s.evidenceStore().Bind(ctx, id, args.Refs)
+			// Preserve legacy unowned capture for operator/agent-selected evidence,
+			// while refusing exchanges attributed to a different task.
+			list, err := s.evidenceStore().BindAllowUnowned(ctx, id, args.Refs)
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}

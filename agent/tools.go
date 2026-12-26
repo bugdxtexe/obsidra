@@ -81,6 +81,10 @@ func compactIntents(ns []*db.Node, parentsOf, yieldsOf map[int64][]int64) []map[
 // One ToolSet is created per planner/worker run; per-run signals live here.
 type ToolSet struct {
 	findingRecorder FindingRecorder
+	// findingExchangeReader is the report-time impact oracle seam. Nil falls
+	// back to a FindingRecorder implementing FindingExchangeReader, then to the
+	// evidence store's capture traffic.
+	findingExchangeReader FindingExchangeReader
 	// captureEnabledFn reports whether traffic capture is on for this run.
 	// Nil means "unknown" and is treated as enabled (permissive back-compat
 	// for bare tool sets); the server wires the real capture state so
@@ -354,6 +358,22 @@ func (t *ToolSet) SetEnrich(e EnrichTrigger) { t.enrich = e }
 // intent node; planner/main: the begin root). Assets created/referenced while
 // ownerNode is set are anchored to it as lineage (not visibility).
 func (t *ToolSet) SetOwnerNode(id int64) { t.ownerNode = id }
+
+// runningIntent is the intent this ToolSet works for (the worker's claimed
+// intent, set by SetOwnerNode), or 0 when the owner node is not an intent
+// (planner: the task root) or unknown. It lets record_fact link a fact to the
+// intent the worker is running when the model omits intent_id, so the fact's
+// evidence can be tied to that intent's recorded tool_result.
+func (t *ToolSet) runningIntent() int64 {
+	if t.ts == nil || t.ownerNode <= 0 {
+		return 0
+	}
+	node, err := t.ts.GetNode(t.ownerNode)
+	if err != nil || node == nil || node.Kind != db.KindIntent {
+		return 0
+	}
+	return node.ID
+}
 
 // SetWorkBase sets the data directory the run directories live in, the base of
 // ingest_bbot's confined file read.
@@ -1261,12 +1281,8 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// recent_facts: the newest window of non-folded facts (≤N; factNodes is ordered by id descending, i.e. newest first). Ones already folded into a
 	// digest and still cold (hidden) go to cold_digests and are not repeated here. Each is {id, summary, from_intent?,
 	// confidence?}; use node_detail(id) for details such as evidence. Page further back with list_facts.
-	const recentFactsCap = 20
-	recentFacts := make([]map[string]any, 0, recentFactsCap)
+	factEntries := make([]map[string]any, 0, len(factNodes))
 	for _, n := range factNodes {
-		if len(recentFacts) >= recentFactsCap {
-			break
-		}
 		if hidden(n.ID) {
 			continue // already folded into a digest and still cold - see cold_digests
 		}
@@ -1282,8 +1298,9 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				m["confidence"] = c
 			}
 		}
-		recentFacts = append(recentFacts, m)
+		factEntries = append(factEntries, m)
 	}
+	recentFacts := selectRecentFactEntries(factEntries)
 	out["recent_facts"] = recentFacts
 	out["recent_facts_total"] = len(factNodes)
 	if omitted := len(factNodes) - len(recentFacts); omitted > 0 {
@@ -1434,9 +1451,10 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	// observed canonical routes to surface top-EV multi-hop High/Critical chains.
 	if t.ts != nil {
 		var synthRoutes []db.CanonicalRoute
+		var synthInputs []db.CanonicalInput
 		var synthGates []db.CapabilityGateRow
 		if t.ts.DB() != nil && t.taskID > 0 {
-			synthRoutes, _, _, _ = t.ts.DB().ListTaskCanonicalSurface(context.Background(), t.taskID, 120)
+			synthRoutes, synthInputs, _, _ = t.ts.DB().ListTaskCanonicalSurface(context.Background(), t.taskID, 120)
 			synthGates, _ = t.ts.DB().ListCapabilityGates(context.Background(), t.taskID, 40)
 		}
 		heldCaps, reqCaps, _ := t.capabilityOverview()
@@ -1479,6 +1497,22 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 				"items": unresumed,
 				"note":  "Active Rung 1–3 chain checkpoints not yet resumed by any continuation intent. Dispatch add_intent with continuation_checkpoint_id=<checkpoint_node_id> (auto-promotes to chain_lead with _handoff/ artifact hydration).",
 			}
+		}
+		statusByNode := map[int64]string{}
+		if t.ts.DB() != nil && t.taskID > 0 {
+			statusByNode, _ = t.ts.DB().FindingStatusByNode(t.taskID)
+		}
+		if leads := SynthesizeTypedChains(TypedChainInput{
+			Facts:         factNodes,
+			Findings:      vulnNodes,
+			FindingStatus: statusByNode,
+			OpenIntents:   all,
+			History:       ChainHistory{Intents: all, YieldsOf: yieldsOf},
+			Routes:        synthRoutes,
+			Inputs:        synthInputs,
+			Room:          8,
+		}); len(leads) > 0 {
+			out["unlocked_chains"] = leads
 		}
 	}
 	return out
@@ -2683,7 +2717,20 @@ func (t *ToolSet) completionBlock() string {
 	if len(problems) > 0 {
 		return fmt.Sprintf("cannot verify completion: %s; finish or retry after the lookup recovers instead of ending the task now", strings.Join(problems, "; "))
 	}
-	return completionBlockReasonFull(open, running, cov, t.coverageDisabled, stuckHigh)
+	if msg := completionBlockReasonFull(open, running, cov, t.coverageDisabled, stuckHigh); msg != "" {
+		return msg
+	}
+	if fmsg, ferr := t.coverageFrontierBlocker(); ferr != nil {
+		return fmt.Sprintf("cannot verify proof-gated coverage frontier: %v; retry after the lookup recovers instead of ending the task now", ferr)
+	} else if fmsg != "" {
+		return fmsg
+	}
+	if bmsg, berr := t.frontierBlindSpotBlocker(); berr != nil {
+		return fmt.Sprintf("cannot verify route/auth blind spots: %v; retry after the lookup recovers instead of ending the task now", berr)
+	} else if bmsg != "" {
+		return bmsg
+	}
+	return ""
 }
 
 func (t *ToolSet) proveGoal() actool.CoreTool {
@@ -3060,6 +3107,13 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		if !bindingEnabled {
 			refs = nil
 		}
+		// The cited exchanges are read before anything is recorded
+		// (agent/impact_oracle.go): refuse only when every proof contradicts
+		// the claimed class, and otherwise keep the doubt on record.
+		impact := t.checkFindingImpact(ctx, db.RecordFindingInput{VulnClass: a.VulnClass, Name: a.Name}, refs)
+		if impact.refuse != "" {
+			return actool.Errorf(impactPrefix + impact.refuse + " The finding was NOT registered." + impactAdvice), nil
+		}
 		// Capture-off HTTP downgrade (AG-15): with capture disabled no HTTP
 		// proof can ever be recorded or verified, so an unbound HTTP finding
 		// files as needs_evidence (a candidate), never as confirmed. The
@@ -3101,12 +3155,15 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			Description: a.Description, Impact: a.Impact, Remediation: a.Remediation,
 			Conditions: a.Conditions, Controls: a.Controls, Observed: a.Observed, Inference: a.Inference, Unknowns: a.Unknowns,
 			EvidenceHintNodeID: hintID}
+		if impact.doubt != "" {
+			input.Unknowns = strings.TrimSpace(a.Unknowns + "\n" + impactPrefix + impact.doubt)
+		}
 		// Deterministic duplicate suppression runs BEFORE any write: a reworded
 		// re-verification of the same class on the same endpoint and parameter is a
 		// duplicate, and registering it again buries the canonical finding on the board.
 		if !a.ForceNew {
 			if match, dup := t.fingerprintDuplicateWithRefs(input, refs); dup {
-				return jsonResult(map[string]any{
+				dupOut := map[string]any{
 					"finding_id":                   0,
 					"duplicate_not_registered":     true,
 					"dedup_source":                 "fingerprint",
@@ -3114,7 +3171,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 					"duplicate_of_finding_node_id": match.NodeID,
 					"fingerprint":                  match.Fingerprint,
 					"note":                         "An existing finding already covers this exact vulnerability class on this endpoint and parameter. Do not re-register it: strengthen the existing finding (update_finding_report / bind_finding_traffic) or escalate it with update_finding_escalation.",
-				})
+				}
+				if impact.doubt != "" {
+					dupOut["impact_check"] = impact.doubt
+				}
+				return jsonResult(dupOut)
 			}
 		}
 		if CurrentTriageAgentEnabled() {
@@ -3132,7 +3193,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		}
 		var recorded *db.RecordedFinding
 		if t.findingRecorder != nil {
-			recorded, err = t.findingRecorder.Record(ctx, input, refs)
+			recorded, err = t.recordFinding(ctx, input, refs)
 		} else if len(refs) > 0 {
 			return actool.Errorf("traffic evidence storage is unavailable; the vulnerability was not recorded"), nil
 		} else {
@@ -3159,6 +3220,13 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			}
 			t.autoRecordCapabilities(recorded.NodeID, a.Summary, a.Evidence, a.VulnClass, "observed", true, input.AssetIDs, trefIDs)
 		}
+		if impact.doubt != "" && recorded != nil && recorded.FindingID > 0 && t.ts != nil && t.ts.DB() != nil {
+			note := impactPrefix + impact.doubt
+			if r := []rune(note); len(r) > 1000 {
+				note = string(r[:1000])
+			}
+			_, _ = t.ts.DB().RecordFindingCounterevidence(ctx, recorded.FindingID, note, t.worker)
+		}
 		t.writes.Findings++
 		// Keep the first line's node-ID contract for existing reporter triggers.
 		for i := range recorded.Traffic.Bindings {
@@ -3172,7 +3240,8 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			AcceptanceStatus  string   `json:"acceptance_status,omitempty"`
 			AcceptanceNote    string   `json:"acceptance_note,omitempty"`
 			AcceptanceWarning []string `json:"acceptance_warnings,omitempty"`
-		}{RecordedFinding: recorded, EvidenceStatus: "bound", AcceptanceWarning: acceptanceWarnings}
+			ImpactCheck       string   `json:"impact_check,omitempty"`
+		}{RecordedFinding: recorded, EvidenceStatus: "bound", AcceptanceWarning: acceptanceWarnings, ImpactCheck: impact.doubt}
 		if blocked {
 			result.AcceptanceStatus = db.FindingQuarantined
 			result.AcceptanceNote = gateNote
@@ -3212,6 +3281,7 @@ type factItem struct {
 	Detail       string            `json:"detail"`
 	Evidence     string            `json:"evidence"`   // one line of key evidence (command + key output lines) supporting the conclusion and easing later review
 	Confidence   string            `json:"confidence"` // observed (seen directly) | inferred (inferred from symptoms) | verified
+	Source       string            `json:"source"`     // target_response | tool_output | third_party_intel | operator_input | inference (default)
 	IntentID     json.RawMessage   `json:"intent_id"`
 	AssetIDs     []json.RawMessage `json:"asset_ids"`
 	ClaimKey     string            `json:"claim_key"`   // optional explicit normalized claim key for dedupe/supersession
@@ -3234,6 +3304,10 @@ func (t *ToolSet) recordOneFactResult(it factItem, defaultIntent int64) (db.Fact
 	if strings.TrimSpace(it.Summary) == "" {
 		return res, fmt.Errorf("summary cannot be empty")
 	}
+	source, err := normalizeFactSource(it.Source)
+	if err != nil {
+		return res, err
+	}
 	intent := pid(it.IntentID)
 	if intent <= 0 {
 		intent = defaultIntent
@@ -3244,41 +3318,70 @@ func (t *ToolSet) recordOneFactResult(it factItem, defaultIntent int64) (db.Fact
 			return res, fmt.Errorf("intent_id must be an intent of this task (linked-task intents are read-only)")
 		}
 	}
+	// Fact provenance / self-echo guard (ARTEX port): the declared source is
+	// only a claim, so tie every fact to an activity of THIS intent. A fact the
+	// server cannot corroborate is still stored (never dropped), but loses the
+	// authority its source and confidence implied: it is recorded as
+	// inference/inferred and marked unverified, so prove_goal refuses it even
+	// if the model labelled it observed. Text the agent wrote into a tool's
+	// input (heredoc, echo, printf, file write read back) is not an observation.
+	prov, provActivity, provNote := t.factProvenance(source, it.Evidence, intent)
+	confidence := strings.TrimSpace(it.Confidence)
+	if confidence == "" {
+		confidence = db.FactConfidenceObserved
+	}
+	if prov == factProvenanceUnverified {
+		if source == factSourceTargetResponse || source == factSourceToolOutput || source == factSourceOperatorInput {
+			source = factSourceInference
+		}
+		if strings.EqualFold(confidence, db.FactConfidenceObserved) {
+			confidence = db.FactConfidenceInferred
+		}
+	}
 	anchors := pidList(it.AssetIDs)
 	var id int64
 	if t.ts != nil && t.ts.DB() != nil {
-		conf := strings.TrimSpace(it.Confidence)
-		if conf == "" {
-			conf = db.FactConfidenceObserved
-		}
+		conf := confidence
 		// F3 (slice-3 review): agents may record observed/inferred facts only.
 		// "verified" is reserved for operator/evidence-gated writes and cannot be
 		// minted through record_fact.
 		if strings.EqualFold(conf, db.FactConfidenceVerified) {
 			return res, fmt.Errorf("confidence \"verified\" is reserved for operator/evidence-gated writes; agents may record observed or inferred facts")
 		}
-		var err error
 		res, err = t.ts.DB().RecordFactMemory(context.Background(), db.FactMemoryInput{
 			ExplorationID: t.ts.ID(), Summary: it.Summary, Detail: it.Detail, Evidence: strings.TrimSpace(it.Evidence),
-			Confidence: conf, ClaimKey: it.ClaimKey, SupersedesFactID: pid(it.Supersedes), ContradictsFactID: pid(it.Contradicts),
+			Confidence: conf, Source: source, Provenance: prov, ProvenanceNote: provNote,
+			ClaimKey: it.ClaimKey, SupersedesFactID: pid(it.Supersedes), ContradictsFactID: pid(it.Contradicts),
 			EvidenceRefs: it.EvidenceRefs, Anchors: anchors, Origin: t.worker, Priority: 5,
 		})
 		if err != nil {
 			return res, err
 		}
 		id = res.ID
+		// RecordFactMemory has no field for the cited activity id; attach it to
+		// the freshly written node (never overwrite a deduplicated existing fact).
+		if provActivity > 0 && !res.Duplicate {
+			if perr := t.ts.SetNodePayloadFields(id, map[string]any{"provenance_activity_id": provActivity}); perr != nil {
+				return res, perr
+			}
+		}
 	} else {
-		payload := map[string]any{"summary": it.Summary}
+		payload := map[string]any{"summary": it.Summary, "source": source, "provenance": prov}
 		if it.Detail != "" {
 			payload["detail"] = it.Detail
 		}
 		if e := strings.TrimSpace(it.Evidence); e != "" {
 			payload["evidence"] = e
 		}
-		if c := strings.TrimSpace(it.Confidence); c != "" {
-			payload["confidence"] = c
+		if confidence != "" {
+			payload["confidence"] = confidence
 		}
-		var err error
+		if provActivity > 0 {
+			payload["provenance_activity_id"] = provActivity
+		}
+		if provNote != "" {
+			payload["provenance_note"] = provNote
+		}
 		id, err = t.ts.AddNode(db.KindFact, payload, 5, "confirmed", t.worker, anchors)
 		if err != nil {
 			return res, err
@@ -3297,7 +3400,7 @@ func (t *ToolSet) recordOneFactResult(it factItem, defaultIntent int64) (db.Fact
 			_ = t.ts.DB().RecordObservation(context.Background(), obs)
 		}
 	}
-	t.autoRecordCapabilities(id, it.Summary, it.Detail, "", it.Confidence, false, anchors, nil)
+	t.autoRecordCapabilities(id, it.Summary, it.Detail, "", confidence, false, anchors, nil)
 	if !res.Duplicate {
 		t.writes.Facts++
 	}
@@ -3319,6 +3422,7 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 			"detail":        str("Related details of this fact: write all the observations of this exploration here"),
 			"evidence":      str("[One line of] key evidence: the command + the one or two output lines that best prove the conclusion. Keep it brief; do not paste large output (details belong in detail)."),
 			"confidence":    str("observed (seen directly in the output) | inferred (inferred from symptoms). Verified is reserved for operator/evidence-gated writes and is refused here. Negative conclusions must be labeled honestly."),
+			"source":        str("Where the evidence comes from: tool_output (a tool's own result; evidence must quote that recorded tool output verbatim), operator_input (a human operator's statement), target_response (content the target returned), third_party_intel (external OSINT/CVE data), or inference (your own reasoning; default). The server ties tool_output evidence to a recorded tool_result of the same intent and stores the fact unverified when it cannot; text you wrote into a tool's input (heredoc/echo/printf/file read-back) is not an observation."),
 			"asset_ids":     map[string]any{"type": "array", "items": map[string]any{"type": "integer"}, "description": "Related asset ids (optional, 0/1/several): which assets this fact involves"},
 			"claim_key":     str("optional normalized claim key for dedupe/supersession (defaults to the normalized summary)"),
 			"supersedes":    idp("optional prior fact id this fact supersedes (inferred writes never override observed/verified evidence; they record a conflict instead)"),
@@ -3356,6 +3460,9 @@ func (t *ToolSet) recordFact() actool.CoreTool {
 				items = []factItem{a.factItem}
 			}
 			defaultIntent := pid(a.factItem.IntentID) // top-level intent_id = batch default
+			if defaultIntent <= 0 {
+				defaultIntent = t.runningIntent()
+			}
 
 			ids := make([]int64, len(items))
 			results := make([]db.FactMemoryResult, len(items))
@@ -4247,6 +4354,7 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		t.coverageWorklist(), t.authzSweepPlan(),
 		// canonical class matrix + closeout audit: pending classes, follow-ups, gaps.
 		t.coverageMatrixTool(), t.coverageAuditTool(),
+		t.FrontierStatusTool(), t.RecordFrontierOutcomeTool(),
 		// unified research thread index (read model over existing ledgers).
 		t.threadIndex(), t.threadDetail(),
 		// program/app-family memory carried across runs (never hostname-keyed).

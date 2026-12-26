@@ -179,7 +179,15 @@ func (m *Manager) browserSessionStackOf() *browserSessionStack {
 	opts.CaptureProxyFor = func(taskID int64) *url.URL {
 		addr, _, ok := m.TaskProxy(taskID)
 		if !ok {
-			return nil
+			if m.browserCfg.captureProxy == "" {
+				if err := m.EnsureTaskCaptureProxy(taskID); err != nil {
+					log.Printf("[browser] task %d capture proxy unavailable: %v", taskID, err)
+				}
+			}
+			addr, _, ok = m.TaskProxy(taskID)
+			if !ok {
+				return nil
+			}
 		}
 		return taskProxyURLForBrowser(addr, m.browserCfg.captureProxy, m.browserCfg.docker)
 	}
@@ -1288,7 +1296,7 @@ func (s *Server) browserSessionHTTPClient(taskID int64) *http.Client {
 		}
 		if proxyRaw == "" {
 			if trafficStore := s.m.Traffic(); trafficStore != nil {
-				proxyRaw = trafficStore.ProxyAddr()
+				proxyRaw = s.captureProxyURLForTask(taskID, false)
 				caPath = trafficStore.CACertPath()
 			}
 		}

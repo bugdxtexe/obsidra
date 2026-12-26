@@ -141,7 +141,11 @@ func (s *Server) replayTraffic(w http.ResponseWriter, r *http.Request) {
 	out.Header = req.Header.Clone()
 	out.Host = req.Host
 	transport := &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}
-	if proxyAddr := s.m.ProxyAddr(); proxyAddr != "" {
+	proxyAddr := s.m.ProxyAddr()
+	if owner, exists, oerr := tr.ExchangeOwnership(r.Context(), id); oerr == nil && exists && owner > 0 {
+		proxyAddr = tr.TaskProxyURL(proxyAddr, owner, false)
+	}
+	if proxyAddr != "" {
 		if u, err := url.Parse(proxyAddr); err == nil {
 			transport.Proxy = http.ProxyURL(u)
 		}

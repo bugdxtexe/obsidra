@@ -486,6 +486,7 @@ var overviewListCaps = map[string]int{
 	"capabilities_held": 6, "recent_facts": 8, "finding_list": 6,
 	"escalation_candidates": 5, "surface_verdicts": 10,
 	"seeded_principals": 5, "our_identities": 5, "goals": 8,
+	"unlocked_chains": 8,
 }
 
 // overviewDropOrder is the order sections are sacrificed when caps alone do
@@ -500,7 +501,7 @@ var overviewDropOrder = []string{
 	"related_tasks", "task_scope", "surface_verdicts", "wildcard_host_triage",
 	"cold_digests", "capabilities_held", "auth_matrix_summary",
 	"seeded_principals", "our_identities",
-	"chain_opportunities", "transfer_opportunities",
+	"chain_opportunities", "transfer_opportunities", "unlocked_chains",
 	"canonical_surface_backlog", "coverage_ledger",
 }
 
@@ -805,6 +806,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		overview = tsx.graphOverviewData()
 	}
 	situational := renderTriggers(ts, triggers) + renderThreadIndex(tsx.threadIndexData()) + renderGraphOverview(overview) + renderPlannerHandoff(handoff)
+	passiveBlock, passiveShown := p.PassiveSignalsBlock(taskID)
+	situational += passiveBlock
+	situational += tsx.coverageFrontierBlock(newDataEnvelope())
 	// Task-level deadline / endgame mode (injected through ctx, see taskclock.go). In the endgame round, the task-timeout
 	// planner wrap-up prompt is concatenated into this round's user input as [this round's operating instruction] (along with situational), so it only makes the final
 	// goal judgment and produces no new intents.
@@ -877,7 +881,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeepSeekSearchAPIKey:  p.webSearch.DeepSeekAPIKey,
 		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
 		WebSearchProxy:        p.webSearch.Proxy,
-		BashEnv:               withTaskSandbox(p.workDir, taskID, taskDir, withUASuffix(proxyEnv(p.proxyAddr, p.proxyCACert), p.uaSuffix)), // Bash subcommands use the proxy and trust the CA by default
+		BashEnv:               withTaskSandbox(p.workDir, taskID, taskDir, withUASuffix(proxyEnvForTask(p.proxyAddr, p.proxyCACert, taskID), p.uaSuffix)), // Bash subcommands use the proxy and trust the CA by default
 		WorkingDir:            taskDir,                                                                                                     // this task's working directory <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(taskDir),
 		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
@@ -926,6 +930,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 				emit(r)
 			}
 		})
+	if err == nil && len(passiveShown) > 0 {
+		p.MarkPassiveSignalsSeen(taskID, passiveShown)
+	}
 	if expID > 0 && ts != nil && ts.DB() != nil && opts.Todos != nil {
 		if raw := marshalPlannerTodos(opts.Todos.List()); raw != "" {
 			_ = ts.DB().SetSetting(plannerTodoSettingKey(expID), raw)

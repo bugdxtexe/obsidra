@@ -290,7 +290,7 @@ func (s *Server) buildWorkbenchHTTPClient(taskID int64, jar http.CookieJar, foll
 			}
 		}
 		if proxyAddr == "" && s.m.TrafficEnabled() {
-			proxyAddr = s.m.ProxyAddr()
+			proxyAddr = s.captureProxyURLForTask(taskID, false)
 			caPath = s.m.ProxyCACert()
 		}
 	}

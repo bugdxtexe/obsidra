@@ -71,7 +71,7 @@ func (t *ToolSet) promoteIngestFinding(ctx context.Context, source string, f sca
 		Worker: t.worker,
 	}
 	if t.findingRecorder != nil {
-		_, err := t.findingRecorder.Record(ctx, input, nil)
+		_, err := t.recordFinding(ctx, input, nil)
 		return err
 	}
 	_, err := t.ts.RecordFinding(ctx, input)
