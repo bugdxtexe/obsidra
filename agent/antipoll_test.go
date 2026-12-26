@@ -92,6 +92,22 @@ func TestPollLoopDetectedOnRepeatedIdenticalErrors(t *testing.T) {
 	}
 }
 
+// MCP status pollers are not Bash/WebFetch, so the old detector reset its
+// streak on every call. Repeated identical status polls (e.g. waiting on an
+// SMS provider) must be detected even when the worker never sleeps.
+func TestPollLoopDetectedOnRepeatedMcpStatusPolls(t *testing.T) {
+	d := newPollLoopDetector()
+	var detected bool
+	for i := 0; i < 8 && !detected; i++ {
+		id := fmt.Sprintf("status-%d", i)
+		d.onToolUse(id, "mcp__grizzly-sms__get_status", `{}`)
+		detected = d.onToolResult(id, `{"status":"waiting","number":null}`, false)
+	}
+	if !detected {
+		t.Fatal("repeated identical MCP get_status polls must be detected as a poll loop")
+	}
+}
+
 func TestWorkerExecuteCancelsOnPollLoop(t *testing.T) {
 	oldAug := CurrentToolAugment()
 	oldRes := CurrentToolResolve()

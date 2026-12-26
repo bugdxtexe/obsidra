@@ -632,3 +632,74 @@ func (d *DB) SetFindingReportVersionByNodeID(ctx context.Context, nodeID int64, 
 	})
 	return
 }
+
+// SetFindingReportAndClaimVersionByNodeID atomically replaces a finding's
+// detailed report and its structured claim (conditions/controls/observed/
+// inference/unknowns), bumping evidence_version so the old cold-review packet
+// cannot be reused. The claim lives in the finding node payload; the report and
+// version live on the findings row. A claim correction is new evidence for the
+// cold reviewers, not a cosmetic edit.
+func (d *DB) SetFindingReportAndClaimVersionByNodeID(ctx context.Context, nodeID int64, report string, claim map[string]string, version *int64) (n int64, err error) {
+	if len(claim) == 0 {
+		return d.SetFindingReportVersionByNodeID(ctx, nodeID, report, version)
+	}
+	err = d.WithEvidenceTx(ctx, func(tx *sql.Tx) error {
+		var id int64
+		if qerr := tx.QueryRow(`SELECT id FROM findings WHERE node_id=$1`, nodeID).Scan(&id); qerr != nil {
+			if errors.Is(qerr, sql.ErrNoRows) {
+				return nil
+			}
+			return qerr
+		}
+		if lerr := LockFindingEvidenceTx(tx, id, version); lerr != nil {
+			return lerr
+		}
+		claimJSON, jerr := json.Marshal(claim)
+		if jerr != nil {
+			return jerr
+		}
+		res, uerr := tx.Exec(`UPDATE findings
+SET report=$2, evidence_version=evidence_version+1, report_evidence_version=evidence_version+1
+WHERE id=$1`, id, report)
+		if uerr != nil {
+			return uerr
+		}
+		n, uerr = res.RowsAffected()
+		if uerr != nil || n == 0 {
+			return uerr
+		}
+		nres, nerr := tx.Exec(`UPDATE exploration_nodes
+SET payload=jsonb_set(payload, '{claim}', $2::jsonb, true), content_version=content_version+1, updated_at=now()
+WHERE id=$1`, nodeID, string(claimJSON))
+		if nerr != nil {
+			return nerr
+		}
+		if nn, _ := nres.RowsAffected(); nn != 1 {
+			return fmt.Errorf("finding node %d claim update affected %d rows", nodeID, nn)
+		}
+		if aerr := appendFindingEventTx(ctx, tx, FindingEvent{
+			FindingID: id, Kind: "report", Actor: "system", Field: "report",
+			NewValue: fmt.Sprintf("len=%d", len(report)),
+		}); aerr != nil {
+			return aerr
+		}
+		if aerr := appendFindingEventTx(ctx, tx, FindingEvent{
+			FindingID: id, Kind: "claim", Actor: "system", Field: "claim",
+			NewValue: fmt.Sprintf("keys=%d bytes=%d", len(claim), len(claimJSON)),
+			Note:     "structured claim corrected; evidence_version bumped for cold re-review",
+		}); aerr != nil {
+			return aerr
+		}
+		had, ierr := invalidateColdBindingTx(ctx, tx, id, "structured claim updated", "system")
+		if ierr != nil {
+			return ierr
+		}
+		if had {
+			if rerr := regradeColdFindingTx(ctx, tx, id, FindingNeedsReview, "structured claim updated"); rerr != nil {
+				return rerr
+			}
+		}
+		return nil
+	})
+	return
+}

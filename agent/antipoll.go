@@ -16,6 +16,7 @@ import (
 var ErrPollLoopDetected = errors.New("polling loop detected: repeated identical read-only polls with sleep; stop polling and change approach or record what you have as a fact")
 
 const pollLoopRepeatThreshold = 3
+const pollLoopNoSleepThreshold = 6
 
 var (
 	bashSleepRe      = regexp.MustCompile(`(?i)(?:^|[;&|\s])sleep\s+[0-9]+`)
@@ -25,12 +26,13 @@ var (
 )
 
 type pollLoopDetector struct {
-	mu           sync.Mutex
-	pending      map[string]string // toolUseID -> canonical read-only poll signature
-	lastSig      string
-	lastRespHash string
-	sawSleep     bool
-	repeats      int
+	mu             sync.Mutex
+	pending        map[string]string // toolUseID -> canonical read-only poll signature
+	lastSig        string
+	lastRespHash   string
+	sawSleep       bool
+	repeats        int
+	noSleepRepeats int
 }
 
 func newPollLoopDetector() *pollLoopDetector {
@@ -79,8 +81,42 @@ func (d *pollLoopDetector) onToolUse(toolUseID, toolName, inputJSON string) {
 		d.pending[toolUseID] = "WebFetch:" + strings.TrimSpace(in.URL)
 		return
 	}
+	if isReadOnlyPollTool(toolName) {
+		d.pending[toolUseID] = "Poll:" + toolName + ":" + canonicalPollInput(inputJSON)
+		return
+	}
 	// Any other tool (record_fact, report_finding, ...) breaks the polling streak.
 	d.reset()
+}
+
+// isReadOnlyPollTool covers MCP status/balance/price pollers and the mailbox
+// reader. These tools do not use Bash, so the old detector reset the streak on
+// every one of them; a worker waiting on an SMS/email provider could therefore
+// spin hundreds of identical get_status calls.
+func isReadOnlyPollTool(name string) bool {
+	l := strings.ToLower(strings.TrimSpace(name))
+	if l == "obsidra_mail" {
+		return true
+	}
+	if !strings.HasPrefix(l, "mcp__") {
+		return false
+	}
+	for _, needle := range []string{"get_status", "get_balance", "get_prices", "get_services", "get_countries", "poll_status", "wait_status"} {
+		if strings.Contains(l, needle) {
+			return true
+		}
+	}
+	return strings.HasSuffix(l, "__status")
+}
+
+func canonicalPollInput(inputJSON string) string {
+	var v any
+	if json.Unmarshal([]byte(inputJSON), &v) == nil {
+		if b, err := json.Marshal(v); err == nil {
+			return string(b)
+		}
+	}
+	return strings.Join(strings.Fields(inputJSON), " ")
 }
 
 func (d *pollLoopDetector) onToolResult(toolUseID, output string, isError bool) bool {
@@ -104,8 +140,14 @@ func (d *pollLoopDetector) onToolResult(toolUseID, output string, isError bool) 
 	if sig == d.lastSig && respHash == d.lastRespHash {
 		if d.sawSleep {
 			d.repeats++
+			d.noSleepRepeats = 0
 			d.sawSleep = false
 			if d.repeats >= pollLoopRepeatThreshold {
+				return true
+			}
+		} else {
+			d.noSleepRepeats++
+			if d.noSleepRepeats >= pollLoopNoSleepThreshold {
 				return true
 			}
 		}
@@ -114,6 +156,7 @@ func (d *pollLoopDetector) onToolResult(toolUseID, output string, isError bool) 
 	d.lastSig = sig
 	d.lastRespHash = respHash
 	d.repeats = 1
+	d.noSleepRepeats = 1
 	d.sawSleep = false
 	return false
 }
@@ -122,5 +165,6 @@ func (d *pollLoopDetector) reset() {
 	d.lastSig = ""
 	d.lastRespHash = ""
 	d.repeats = 0
+	d.noSleepRepeats = 0
 	d.sawSleep = false
 }

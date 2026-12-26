@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -90,7 +91,7 @@ func (s *Server) toolUpdateFindingEscalation() actool.CoreTool {
 			"result":     strParam("short result summary"),
 			"hypothesis": strParam("optional updated hypothesis"),
 		}, "finding_id", "status", "evidence", "result"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				FindingID  int64  `json:"finding_id"`
 				Status     string `json:"status"`
@@ -166,7 +167,7 @@ func (s *Server) toolDismissEscalationCandidate() actool.CoreTool {
 			"finding_id": map[string]any{"type": "integer", "description": "standalone finding id from escalation_candidates"},
 			"reason":     strParam("why this candidate will not be dispatched; recorded as the escalation result"),
 		}, "finding_id", "reason"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				FindingID int64  `json:"finding_id"`
 				Reason    string `json:"reason"`
@@ -222,7 +223,7 @@ func (s *Server) toolConfirmFindingEscalation() actool.CoreTool {
 			"folded_finding_ids": map[string]any{"type": "array", "items": map[string]any{"type": "integer"},
 				"description": "standalone finding ids whose root cause is folded into this chain; each is marked duplicate so the board shows one canonical finding"},
 		}, "finding_id", "status", "evidence", "result"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
 				FindingID        int64   `json:"finding_id"`
 				Status           string  `json:"status"`
@@ -310,6 +311,23 @@ func (s *Server) toolConfirmFindingEscalation() actool.CoreTool {
 				Evidence: a.Evidence, Result: a.Result, Model: "triager",
 			}); err != nil {
 				return actool.Errorf("record confirmation: " + err.Error()), nil
+			}
+			requeued := false
+			if a.Status == db.EscalationEscalated {
+				// A confirmed chain changes the finding's report/severity, but the
+				// finding status was previously left primitive/needs_evidence. Put it
+				// back through triage + cold review so a verified escalation can
+				// actually become deliverable instead of staying noise forever.
+				requeued = s.rearmFindingTriageAfterEvidence(ctx, f.ID, "escalation")
+			}
+			if requeued {
+				a.Result = strings.TrimSpace(a.Result + " (finding re-queued for triage)")
+				if uerr := s.m.pg.UpsertFindingEscalation(&db.FindingEscalation{
+					FindingID: f.ID, Status: a.Status, FromSeverity: fromSeverity,
+					Evidence: a.Evidence, Result: a.Result, Model: "triager",
+				}); uerr != nil {
+					log.Printf("[escalation] finding %d: update requeue note: %v", f.ID, uerr)
+				}
 			}
 			return actool.Text(fmt.Sprintf("finding %d escalation confirmed=%s", f.ID, a.Status)), nil
 		})

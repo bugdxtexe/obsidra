@@ -1297,13 +1297,14 @@ duplicate_of=NULLIF($3,0), missing_evidence=$5::jsonb, triage_actor=$6, triage_a
 	return n, nil
 }
 
-// ReopenFindingForEvidence resets a finding that was waiting for more proof
-// (needs_evidence / needs_review) back to pending once new evidence is attached, so
-// the triager runs again on the new packet. The transition is guarded by the status
-// read under the row lock: pending, in_progress, confirmed, duplicate, quarantined
-// and every other state are left untouched, which keeps a repetitive binding from
-// re-arming triage in a loop. It returns the status the finding had before the reset
-// and whether this call performed it.
+// ReopenFindingForEvidence resets a finding that was waiting for more proof or
+// a higher-impact chain (needs_evidence / needs_review / primitive) back to
+// pending once new evidence or a confirmed escalation is attached, so the
+// triager runs again on the new packet. The transition is guarded by the status
+// read under the row lock: pending, in_progress, confirmed, duplicate,
+// quarantined and every other state are left untouched, which keeps a
+// repetitive binding from re-arming triage in a loop. It returns the status the
+// finding had before the reset and whether this call performed it.
 func (d *DB) ReopenFindingForEvidence(ctx context.Context, findingID int64) (from string, reopened bool, err error) {
 	if findingID <= 0 {
 		return "", false, nil
@@ -1320,7 +1321,7 @@ func (d *DB) ReopenFindingForEvidence(ctx context.Context, findingID int64) (fro
 	if err != nil {
 		return "", false, err
 	}
-	if from != FindingNeedsEvidence && from != FindingNeedsReview {
+	if from != FindingNeedsEvidence && from != FindingNeedsReview && from != FindingPrimitive {
 		return from, false, nil
 	}
 	res, err := tx.ExecContext(ctx, `UPDATE findings SET status=$2, acceptance_reason='', missing_evidence='[]'::jsonb,

@@ -69,6 +69,15 @@ VALUES(NULL,'idor','Order read','high','s','e','test','pending') RETURNING id`).
 		t.Fatalf("needs_review reopen = (%q, %v, %v), want (needs_review, true, nil)", from, reopened, err)
 	}
 
+	// A proven primitive becomes reportable when a confirmed escalation adds
+	// evidence; it must re-enter triage rather than staying primitive forever.
+	if _, err := d.SetFindingTriageWithEvidence(id, FindingPrimitive, "proven mechanic", nil, "triager", 0); err != nil {
+		t.Fatal(err)
+	}
+	if from, reopened, err := d.ReopenFindingForEvidence(ctx, id); err != nil || !reopened || from != FindingPrimitive {
+		t.Fatalf("primitive reopen = (%q, %v, %v), want (primitive, true, nil)", from, reopened, err)
+	}
+
 	// confirmed (accepted) findings are never reopened.
 	if _, err := d.Exec(`UPDATE findings SET verification_status='verified', poe_level=3, report='## report' WHERE id=$1`, id); err != nil {
 		t.Fatal(err)

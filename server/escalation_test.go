@@ -93,6 +93,45 @@ func TestTriagerConfirmsEscalation(t *testing.T) {
 	}
 }
 
+func TestConfirmedEscalationRequeuesPrimitiveFinding(t *testing.T) {
+	s, f, _ := trafficEvidenceServer(t)
+	ctx := context.Background()
+	if _, err := s.m.pg.SetFindingTriageWithEvidence(f.FindingID, db.FindingPrimitive, "proven low mechanic", nil, "triager", 0); err != nil {
+		t.Fatal(err)
+	}
+	seedEscalationCheckpoint(t, s, f.FindingID)
+	if err := s.m.pg.UpsertFindingEscalation(&db.FindingEscalation{
+		FindingID: f.FindingID, Status: db.EscalationCandidateStatus,
+		Hypothesis: "chain to cross-tenant read", FromSeverity: "low",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	workflowCall(t, ctx, s.toolConfirmFindingEscalation(), map[string]any{
+		"finding_id": f.FindingID, "status": "escalated", "severity": "high",
+		"report": "# verified chain", "evidence": "verified hop evidence", "result": "cross-tenant read",
+	}, false)
+	row, err := s.m.pg.GetFinding(f.FindingID)
+	if err != nil || row == nil {
+		t.Fatalf("reload finding: %v", err)
+	}
+	if row.Status != db.FindingPending {
+		t.Fatalf("confirmed escalation status = %q, want pending (re-queued for triage)", row.Status)
+	}
+	events, err := s.m.pg.FindingEvents(f.FindingID, 20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened := false
+	for _, ev := range events {
+		if ev.Kind == "status_change" && ev.FromStatus == db.FindingPrimitive && ev.ToStatus == db.FindingPending {
+			reopened = true
+		}
+	}
+	if !reopened {
+		t.Fatalf("primitive -> pending escalation requeue not audited: %+v", events)
+	}
+}
+
 // seedEscalationCheckpoint satisfies the hard chain-checkpoint gate on escalated
 // proposals/confirmations for task-bound findings with a valid explicit
 // checkpoint fact linked from the intent that recorded it.

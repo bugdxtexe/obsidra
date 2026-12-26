@@ -769,7 +769,7 @@ func (s *Server) rearmFindingTriageAfterEvidence(ctx context.Context, findingID 
 	}
 	// Fast path: only a finding waiting for proof can be re-armed. The guarded
 	// transition in ReopenFindingForEvidence repeats this check under the row lock.
-	if f.Status != db.FindingNeedsEvidence && f.Status != db.FindingNeedsReview {
+	if f.Status != db.FindingNeedsEvidence && f.Status != db.FindingNeedsReview && f.Status != db.FindingPrimitive {
 		return false
 	}
 	nodeID := int64(0)

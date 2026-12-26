@@ -556,13 +556,18 @@ func (s *Server) toolGetTaskNodeDetail() actool.CoreTool {
 // task-agnostic, so this host tool needs no task_id / exploration store.
 func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 	return wrTool("update_finding_report",
-		"Write/update the [detailed report] for an already registered finding (full Markdown text, replacing the old content wholesale). finding_id is the id report_finding returned (the number in \"finding recorded: <id>\"). Report shape (YesWeHack default): ## Description, ## Vulnerability discovery, ## Proof of Concept, ## Exploitation, ## Impact, plus ## Remediation / ## References only when genuinely warranted.",
+		"Write/update the [detailed report] for an already registered finding (full Markdown text, replacing the old content wholesale). finding_id is the id report_finding returned (the number in \"finding recorded: <id>\"). Report shape (YesWeHack default): ## Description, ## Vulnerability discovery, ## Proof of Concept, ## Exploitation, ## Impact, plus ## Remediation / ## References only when genuinely warranted. You may also correct the structured claim (conditions, controls, observed, inference, unknowns): pass all five when any is supplied; this bumps the evidence version and re-queues triage/cold review, so a stale claim can be fixed without re-registering the finding.",
 		objSchema(map[string]any{
 			"finding_id":       map[string]any{"type": "integer", "description": "target finding id (the id returned by report_finding)"},
 			"report":           strParam("full detailed report text, Markdown format"),
 			"evidence_version": map[string]any{"type": "integer", "description": "the evidence version returned by get_finding_traffic; prevents a report from overwriting newer evidence changes"},
 			"poe_level":        map[string]any{"type": "integer", "description": "deprecated/ignored: the host derives the proof-of-exploitation level from bound evidence (proof/verification traffic = L3, plus a baseline/negative control = L4). Bind the evidence instead of declaring a level."},
 			"evidence_quotes":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "exact lines copied from a bound proof/verification response body (get_finding_traffic). Never from memory; the server checks each one verbatim after whitespace normalization."},
+			"conditions":       strParam("optional structured claim correction: target epoch/revision, accounts/roles/principals and configuration/conditions under which the effect was observed; supply all five claim fields together"),
+			"controls":         strParam("optional structured claim correction: baseline/negative-control evidence and how it differs from the proof; supply all five claim fields together"),
+			"observed":         strParam("optional structured claim correction: raw observation/effect actually seen, separated from inference; supply all five claim fields together"),
+			"inference":        strParam("optional structured claim correction: security conclusion drawn from the observation; supply all five claim fields together"),
+			"unknowns":         strParam("optional structured claim correction: what the proof does NOT establish and open questions; supply all five claim fields together"),
 		}, "finding_id", "report"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -571,6 +576,11 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 				Report          string          `json:"report"`
 				PoELevel        *int            `json:"poe_level"`
 				EvidenceQuotes  []string        `json:"evidence_quotes"`
+				Conditions      string          `json:"conditions"`
+				Controls        string          `json:"controls"`
+				Observed        string          `json:"observed"`
+				Inference       string          `json:"inference"`
+				Unknowns        string          `json:"unknowns"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("invalid update_finding_report input: " + err.Error()), nil
@@ -582,6 +592,28 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if a.PoELevel != nil && (*a.PoELevel < 0 || *a.PoELevel > 4) {
 				return actool.Errorf(fmt.Sprintf("invalid poe_level %d (want 0-4)", *a.PoELevel)), nil
 			}
+			claim := map[string]string{
+				"conditions": strings.TrimSpace(a.Conditions), "controls": strings.TrimSpace(a.Controls),
+				"observed": strings.TrimSpace(a.Observed), "inference": strings.TrimSpace(a.Inference),
+				"unknowns": strings.TrimSpace(a.Unknowns),
+			}
+			claimProvided := false
+			for _, v := range claim {
+				if v != "" {
+					claimProvided = true
+				}
+			}
+			if claimProvided {
+				var missing []string
+				for _, k := range []string{"conditions", "controls", "observed", "inference", "unknowns"} {
+					if claim[k] == "" {
+						missing = append(missing, k)
+					}
+				}
+				if len(missing) > 0 {
+					return actool.Errorf("update_finding_report structured claim update requires all five non-empty fields; missing: " + strings.Join(missing, ", ")), nil
+				}
+			}
 			notFound := actool.Errorf(fmt.Sprintf("no finding record found for finding_id=%d (register it with report_finding first)", nodeID))
 			findingID, err := s.m.pg.FindingIDByNodeID(nodeID)
 			if errors.Is(err, sql.ErrNoRows) {
@@ -590,7 +622,12 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
-			n, err := s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, a.Report, a.EvidenceVersion)
+			var n int64
+			if claimProvided {
+				n, err = s.m.pg.SetFindingReportAndClaimVersionByNodeID(ctx, nodeID, a.Report, claim, a.EvidenceVersion)
+			} else {
+				n, err = s.m.pg.SetFindingReportVersionByNodeID(ctx, nodeID, a.Report, a.EvidenceVersion)
+			}
 			if err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
@@ -609,6 +646,16 @@ func (s *Server) toolUpdateFindingReport() actool.CoreTool {
 				msg += fmt.Sprintf(" (POE L%d)", poe)
 			} else {
 				msg += " - " + note + "\nwarning: report saved but finding is not verified. Verified requires bound proof/verification traffic plus exact quotes from those response bodies (POE is derived from bindings; declaring a level does not count)."
+			}
+			if claimProvided {
+				if f2, ferr := s.m.pg.GetFinding(findingID); ferr == nil && f2 != nil {
+					msg += fmt.Sprintf("\nstructured claim updated; evidence version bumped to %d", f2.EvidenceVersion)
+				} else {
+					msg += "\nstructured claim updated; evidence version bumped"
+				}
+				if s.rearmFindingTriageAfterEvidence(ctx, findingID, "claim") {
+					msg += "; triage re-queued"
+				}
 			}
 			return actool.Text(msg), nil
 		})
@@ -704,7 +751,7 @@ func (s *Server) seedOrchestrationTools() {
 // silently skipped the refresh, which is what made the schema-drift test fail for weeks
 // while looking "pre-existing". Bump toolSchemaRefreshVersion on every code-default
 // schema/description change.
-const toolSchemaRefreshVersion = 21 // 21: report_finding gains the required structured claim fields (conditions/controls/observed/inference/unknowns) on existing DBs; 20: set_finding_triage status enum gains primitive + check_submission_readiness gains optional readiness inputs; 19: planner gains reopen_escalation_candidate + dismiss_triage_feedback; 18: set_finding_triage gains suggested_next_test + structured CVSS v3.1 fields
+const toolSchemaRefreshVersion = 22 // 22: update_finding_report gains optional structured claim corrections; 21: report_finding gains the required structured claim fields (conditions/controls/observed/inference/unknowns) on existing DBs; 20: set_finding_triage status enum gains primitive + check_submission_readiness gains optional readiness inputs; 19: planner gains reopen_escalation_candidate + dismiss_triage_feedback; 18: set_finding_triage gains suggested_next_test + structured CVSS v3.1 fields
 
 // bump this when the schema/descriptions below change.
 func (s *Server) refreshBuiltinToolSchemas() {

@@ -8,7 +8,7 @@ import (
 	"obsidra/db"
 )
 
-const findingIDGuidance = "\n\n**Finding ID conventions**: finding_id is the standalone finding record ID; finding_node_id is the exploration node ID. The id returned by list_findings / list_task_findings / node_detail / get_task_node_detail stays the exploration node ID; read the standalone number from the finding_id in the same response. get_finding_traffic / bind_finding_traffic take the standalone finding_id. The legacy update_finding_report finding_id parameter still takes the finding_node_id. Do not pass the number on the first line of report_finding to the evidence tools, and do not guess other numbers after an ID error."
+const findingIDGuidance = "\n\n**Finding ID conventions**: finding_id is the standalone finding record ID; finding_node_id is the exploration node ID. The id returned by list_findings / list_task_findings / node_detail / get_task_node_detail stays the exploration node ID; read the standalone number from the finding_id in the same response. get_finding_traffic / bind_finding_traffic take the standalone finding_id. The legacy update_finding_report finding_id parameter still takes the finding_node_id. Do not pass the number on the first line of report_finding to the evidence tools, and do not guess other numbers after an ID error. If a finding's structured claim (conditions/controls/observed/inference/unknowns) is stale or contradicted by newer bound evidence, do not re-register the finding: call update_finding_report with the corrected report and all five claim fields; that bumps the evidence version and re-queues triage/cold review."
 
 // The server supplies the persisted setting. A missing setting/host is off.
 // Consulted at assembly and again on writes so an already-running session

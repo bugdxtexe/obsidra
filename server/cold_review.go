@@ -593,15 +593,19 @@ func callColdReader(ctx context.Context, prov llm.Provider, systemPrompt, userPr
 		suffix    string
 		timeout   time.Duration
 	}
-	// Budgets raised again after task 106's reviewer records showed the same
-	// Fireworks model still burning 5000 output tokens with no text even with
-	// Thinking disabled (llm_records 75506/75517): omitting reasoning.effort
-	// does not stop this model from reasoning. 3600 then 8192 gives the
-	// reasoning room to finish before the JSON is emitted.
+	// Budgets raised after task 106's reviewer records showed the same
+	// Fireworks model still burning output tokens with no text even with
+	// Thinking disabled (llm_records 75506/75517), and task 125 still hit
+	// max_tokens at 8192 (cold_owner invalid_response rows 210/256/204):
+	// omitting reasoning.effort does not stop this model from reasoning.
+	// Give the retry a final, larger budget so a verbose reviewer can finish
+	// its JSON instead of vetoing a complete packet.
 	attempts := []attempt{
 		{maxTokens: 3600, thinking: "disabled", effort: "low", timeout: 60 * time.Second},
 		{maxTokens: 8192, thinking: "disabled", effort: "low", timeout: 150 * time.Second,
 			suffix: "\n\nYour previous reply was not valid JSON (it was empty or truncated). Return ONLY one compact, complete JSON object on a single line: no markdown fences, no prose, no reasoning outside the JSON."},
+		{maxTokens: 16384, thinking: "disabled", effort: "low", timeout: 180 * time.Second,
+			suffix: "\n\nYour previous replies were empty or truncated. Return ONLY one compact, complete JSON object on a single line: no markdown fences, no prose, no reasoning outside the JSON. Keep the summary short and put details in the issues/objections arrays."},
 	}
 	var lastErr error
 	for _, a := range attempts {
