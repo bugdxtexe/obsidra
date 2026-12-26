@@ -76,6 +76,9 @@ func trafficURLResolverFor(tr *traffic.Traffic) func(id string) (string, bool) {
 // filters them per-agent binding. Empty/nil → no host tools this run (capture off).
 func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.CoreTool, map[string][]string), taskProxy func(taskID int64) (addr, ca string, ok bool)) {
 	agent.SetSkillRoot(skillDir)
+	agent.SetToolDeferral(func(ctx context.Context, agentKey string, tools []actool.CoreTool) []string {
+		return dynamicDeferredTools(pg, ctx, agentKey, tools)
+	})
 	agent.SetToolAugment(func(ctx context.Context, agentKey string) ([]actool.CoreTool, agent.DeferredInfo, func()) {
 		a, err := pg.GetAgentByKey(agentKey)
 		if err != nil || a == nil {

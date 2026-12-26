@@ -66,6 +66,32 @@ func AugmentTools(ctx context.Context, agentKey string, base []actool.CoreTool) 
 	// unconfigured Ghidra is never handed back to a worker by catalog injection.
 	out = dropUnconfiguredGhidraTools(out)
 	out, def.FindingGuidance = findingWorkflowTools(agentKey, out)
+	if hooks.deferral != nil && len(out) > 0 {
+		// Dynamic deferral is deliberately applied last: it only withholds
+		// schemas for tools the agent already has. Names stay advertised and
+		// unlocked, and SearchExtraTools promotes a loaded tool to a direct
+		// schema on the next turn, so capability is preserved.
+		present := make(map[string]bool, len(out))
+		for _, t := range out {
+			present[t.Name()] = true
+		}
+		seen := make(map[string]bool, len(def.Deferred))
+		for _, n := range def.Deferred {
+			seen[n] = true
+		}
+		for _, name := range hooks.deferral(ctx, agentKey, out) {
+			if name == "" || !present[name] || seen[name] {
+				continue
+			}
+			seen[name] = true
+			def.Deferred = append(def.Deferred, name)
+			def.GlobalNames = append(def.GlobalNames, name)
+			if def.Unlock == nil {
+				def.Unlock = actool.NewUnlockSet()
+			}
+			def.Unlock.Add(name)
+		}
+	}
 	for i, t := range out {
 		out[i] = guardPanic(t)
 	}
