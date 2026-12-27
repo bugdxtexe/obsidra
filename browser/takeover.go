@@ -34,15 +34,16 @@ const (
 // ControlAction is one bounded operator input delivered to the live browser
 // session. Text and raw key values must never be written to audit/logs/acks.
 type ControlAction struct {
-	Kind   string `json:"action"`
-	X      int    `json:"x,omitempty"`
-	Y      int    `json:"y,omitempty"`
-	Button string `json:"button,omitempty"`
-	Text   string `json:"text,omitempty"`
-	Key    string `json:"key,omitempty"`
-	DX     int    `json:"dx,omitempty"`
-	DY     int    `json:"dy,omitempty"`
-	URL    string `json:"url,omitempty"`
+	Kind      string `json:"action"`
+	X         int    `json:"x,omitempty"`
+	Y         int    `json:"y,omitempty"`
+	Button    string `json:"button,omitempty"`
+	Text      string `json:"text,omitempty"`
+	Key       string `json:"key,omitempty"`
+	DX        int    `json:"dx,omitempty"`
+	DY        int    `json:"dy,omitempty"`
+	URL       string `json:"url,omitempty"`
+	Modifiers int    `json:"modifiers,omitempty"`
 }
 
 // Frame is one bounded live viewport image plus page identity.
@@ -76,6 +77,9 @@ type LiveController interface {
 func ValidateControlAction(action ControlAction) error { return validateControlAction(action) }
 
 func validateControlAction(action ControlAction) error {
+	if action.Modifiers < 0 || action.Modifiers > 15 {
+		return ErrLiveControlInvalid
+	}
 	switch action.Kind {
 	case "click":
 		if action.X < 0 || action.Y < 0 || action.X > 100000 || action.Y > 100000 {
@@ -163,9 +167,12 @@ func (s *cdpSession) Control(ctx context.Context, action ControlAction) error {
 		if button == "" {
 			button = "left"
 		}
-		params := map[string]any{"x": action.X, "y": action.Y, "button": button, "clickCount": 1}
+		params := map[string]any{
+			"x": action.X, "y": action.Y, "button": button, "clickCount": 1, "modifiers": action.Modifiers,
+		}
 		if err := s.conn.call(ctx, s.sessionID, "Input.dispatchMouseEvent", map[string]any{
 			"type": "mousePressed", "x": action.X, "y": action.Y, "button": button, "clickCount": 1,
+			"modifiers": action.Modifiers,
 		}, nil); err != nil {
 			return fmt.Errorf("%w: mouse press", ErrLiveControlInvalid)
 		}
@@ -181,8 +188,8 @@ func (s *cdpSession) Control(ctx context.Context, action ControlAction) error {
 		return nil
 	case "key":
 		key := strings.TrimSpace(action.Key)
-		down := map[string]any{"type": "keyDown", "key": key}
-		up := map[string]any{"type": "keyUp", "key": key}
+		down := map[string]any{"type": "keyDown", "key": key, "modifiers": action.Modifiers}
+		up := map[string]any{"type": "keyUp", "key": key, "modifiers": action.Modifiers}
 		if code, vk, ok := cdpKeyIdentity(key); ok {
 			down["code"] = code
 			down["windowsVirtualKeyCode"] = vk
@@ -212,6 +219,16 @@ func (s *cdpSession) Control(ctx context.Context, action ControlAction) error {
 }
 
 func cdpKeyIdentity(key string) (code string, vk int, ok bool) {
+	if len(key) == 1 {
+		switch {
+		case key[0] >= 'a' && key[0] <= 'z':
+			return "Key" + strings.ToUpper(key), int(key[0] - 'a' + 'A'), true
+		case key[0] >= 'A' && key[0] <= 'Z':
+			return "Key" + key, int(key[0]), true
+		case key[0] >= '0' && key[0] <= '9':
+			return "Digit" + key, int(key[0]), true
+		}
+	}
 	switch key {
 	case "Enter":
 		return "Enter", 13, true

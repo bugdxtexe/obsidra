@@ -8,7 +8,6 @@ import {
   CompassIcon,
   HandIcon,
   HistoryIcon,
-  KeyboardIcon,
   MonitorIcon,
   MousePointerClickIcon,
   PanelRightCloseIcon,
@@ -17,10 +16,7 @@ import {
   PlayIcon,
   RefreshCwIcon,
   RotateCcwIcon,
-  ScrollTextIcon,
-  SendIcon,
   ShieldCheckIcon,
-  TypeIcon,
   WifiOffIcon,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -59,8 +55,15 @@ const RECONNECT_MAX_MS = 6000;
 const MAX_TEXT_LENGTH = 8192;
 const MAX_SCROLL_DELTA = 10000;
 
-const KEY_OPTIONS = ["Enter", "Tab", "Backspace", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"] as const;
-type KeyOption = (typeof KEY_OPTIONS)[number];
+// CDP modifier bitmask: Alt=1, Ctrl=2, Meta=4, Shift=8. The remote engine runs
+// on Linux, so Cmd shortcuts from a Mac are translated to Ctrl.
+function inputModifiers(event: { altKey: boolean; ctrlKey: boolean; metaKey: boolean; shiftKey: boolean }): number {
+  let bits = 0;
+  if (event.altKey) bits |= 1;
+  if (event.ctrlKey || event.metaKey) bits |= 2;
+  if (event.shiftKey) bits |= 8;
+  return bits;
+}
 
 type WsStatus = "idle" | "connecting" | "open" | "reconnecting" | "disconnected";
 
@@ -577,24 +580,16 @@ export function BrowserTab({ taskId }: { taskId: string }) {
   const [pendingCmd, setPendingCmd] = React.useState<PendingCommand | null>(null);
   const [lastAck, setLastAck] = React.useState<ControlAck | null>(null);
   const [controlError, setControlError] = React.useState<string | null>(null);
-  const [textInput, setTextInput] = React.useState("");
-  const [keyChoice, setKeyChoice] = React.useState<KeyOption>("Enter");
-  const [scrollDx, setScrollDx] = React.useState("0");
-  const [scrollDy, setScrollDy] = React.useState("400");
   const [urlInput, setUrlInput] = React.useState("");
 
   const [nowMs, setNowMs] = React.useState(() => Date.now());
   const [showSidePanel, setShowSidePanel] = React.useState(true);
   const [showHistory, setShowHistory] = React.useState(false);
-  const [sideTab, setSideTab] = React.useState<"controls" | "audit" | "session">("controls");
+  const [sideTab, setSideTab] = React.useState<"controls" | "audit" | "session">("audit");
   const [streamPaused, setStreamPaused] = React.useState(false);
   const [reconnectNonce, setReconnectNonce] = React.useState(0);
 
-  const textInputId = React.useId();
-  const keySelectId = React.useId();
   const urlInputId = React.useId();
-  const scrollDxId = React.useId();
-  const scrollDyId = React.useId();
 
   const taskRef = React.useRef(taskId);
   taskRef.current = taskId;
@@ -606,6 +601,10 @@ export function BrowserTab({ taskId }: { taskId: string }) {
   const pendingRef = React.useRef<PendingCommand | null>(null);
   const ackTimerRef = React.useRef<number | null>(null);
   const cmdCounterRef = React.useRef(0);
+  const lastWheelAtRef = React.useRef(0);
+  const viewportRef = React.useRef<HTMLDivElement | null>(null);
+  const viewportImageRef = React.useRef<HTMLImageElement | null>(null);
+  const inputRef = React.useRef<HTMLTextAreaElement | null>(null);
   const liveStateRef = React.useRef<BrowserTakeoverState>("agent_active");
   const refreshLeasesRef = React.useRef<
     ((options?: { manual?: boolean; signal?: AbortSignal }) => Promise<void>) | null
@@ -711,7 +710,6 @@ export function BrowserTab({ taskId }: { taskId: string }) {
     setStreamError(null);
     setLastAck(null);
     setControlError(null);
-    setTextInput("");
     setUrlInput("");
     setWsStatus("idle");
     setShowHistory(false);
@@ -972,7 +970,6 @@ export function BrowserTab({ taskId }: { taskId: string }) {
       });
       return false;
     }
-    if (pendingRef.current) return false;
     if (liveStateRef.current !== "operator_controlled") {
       setLastAck({
         id: "",
@@ -1027,9 +1024,19 @@ export function BrowserTab({ taskId }: { taskId: string }) {
   }, []);
 
   const controlled = takeoverState === "operator_controlled";
+  // Controls are only useful when this operator actually holds control. Keep
+  // read-only viewing clean: no disabled input forms in Audit/Session.
+  React.useEffect(() => {
+    if (controlled) setSideTab("controls");
+  }, [controlled]);
+  React.useEffect(() => {
+    if (!controlled && sideTab === "controls") setSideTab("audit");
+  }, [controlled, sideTab]);
   const streamOpen = wsStatus === "open";
   const inputDisabled = !controlled || !streamOpen;
-  const canSend = !inputDisabled && pendingCmd === null;
+  // Direct input is pipelined: keystrokes/clicks queue on the ordered
+  // WebSocket instead of being dropped while a previous ack is in flight.
+  const canSend = !inputDisabled;
   const frameAgeMs = frame ? Math.max(0, nowMs - frame.receivedAt) : null;
   const frameFresh =
     streamRequested &&
@@ -1039,11 +1046,55 @@ export function BrowserTab({ taskId }: { taskId: string }) {
     frameAgeMs !== null &&
     frameAgeMs <= FRAME_STALE_MS;
   const canClick = canSend && frameFresh && frame !== null;
+  const hasFrame = frame !== null;
+  const sendControlRef = React.useRef(sendControl);
+  sendControlRef.current = sendControl;
+  const controlledRef = React.useRef(controlled);
+  controlledRef.current = controlled;
+  const streamOpenRef = React.useRef(streamOpen);
+  streamOpenRef.current = streamOpen;
+
+  // React attaches wheel listeners passively at the root, so preventDefault
+  // from a synthetic onWheel cannot stop the host page from scrolling. Attach
+  // a non-passive listener directly to the viewport while a frame is mounted.
+  React.useEffect(() => {
+    const element = viewportRef.current;
+    if (!element || !hasFrame) return;
+    const onWheel = (event: WheelEvent) => {
+      if (!controlledRef.current || !streamOpenRef.current) return;
+      event.preventDefault();
+      const now = Date.now();
+      if (now - lastWheelAtRef.current < 45) return;
+      lastWheelAtRef.current = now;
+      const clamp = (value: number) => Math.max(-MAX_SCROLL_DELTA, Math.min(MAX_SCROLL_DELTA, Math.round(value)));
+      const dx = clamp(event.deltaX);
+      const dy = clamp(event.deltaY);
+      if (dx === 0 && dy === 0) return;
+      sendControlRef.current({ action: "scroll", dx, dy }, "scroll");
+    };
+    element.addEventListener("wheel", onWheel, { passive: false });
+    return () => element.removeEventListener("wheel", onWheel);
+  }, [hasFrame]);
+
+  // Keyboard and paste events live on a hidden textarea so native paste
+  // (Ctrl/Cmd+V) works, while focus stays out of the visual page chrome.
+  React.useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    if (!controlled || !streamOpen) {
+      input.blur();
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      input.focus({ preventScroll: true });
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [controlled, streamOpen, selectedLeaseId, hasFrame]);
 
   let controlsHint: string;
   if (controlled) {
     controlsHint = streamOpen
-      ? "You are the controller. Click the viewport or use the controls below; one command is in flight at a time."
+      ? "Direct control is active. Click the viewport, then type, scroll, or paste as you would in a browser."
       : "Controls are locked until the live stream is connected.";
   } else if (takeoverState === "operator_paused") {
     controlsHint = "Read-only: the agent is paused but you do not control the browser. Take over to enable input.";
@@ -1152,37 +1203,73 @@ export function BrowserTab({ taskId }: { taskId: string }) {
     }
   }
 
-  function handleSendText() {
-    if (!canSend) return;
-    if (textInput.length === 0) {
-      setControlError("Enter text to type into the page first.");
+  function handleViewportKeyDown(event: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (!controlled || !streamOpen) return;
+    if (event.nativeEvent.isComposing || event.key === "Process" || event.key === "Unidentified") return;
+    const key = event.key;
+    const special: Record<string, string> = {
+      Enter: "Enter",
+      Tab: "Tab",
+      Backspace: "Backspace",
+      Delete: "Delete",
+      Escape: "Escape",
+      Esc: "Escape",
+      ArrowUp: "ArrowUp",
+      ArrowDown: "ArrowDown",
+      ArrowLeft: "ArrowLeft",
+      ArrowRight: "ArrowRight",
+      Home: "Home",
+      End: "End",
+      PageUp: "PageUp",
+      PageDown: "PageDown",
+    };
+    const mapped = special[key];
+    const ctrlOrMeta = event.ctrlKey || event.metaKey;
+    if (ctrlOrMeta) {
+      // Let native paste land in the hidden textarea; onPaste forwards the
+      // clipboard text to the remote page.
+      if (!event.altKey && key.toLowerCase() === "v") return;
+      const shortcutKey = mapped ?? (/^[a-zA-Z0-9]$/.test(key) ? key : null);
+      if (shortcutKey) {
+        event.preventDefault();
+        sendControl({ action: "key", key: shortcutKey, modifiers: inputModifiers(event) }, `key ${shortcutKey}`);
+      }
       return;
     }
-    if (sendControl({ action: "type", text: textInput }, "type")) {
-      // Clear immediately after send; the text is never kept in history or audit state.
-      setTextInput("");
+    if (event.altKey) {
+      const shortcutKey = mapped ?? (/^[a-zA-Z0-9]$/.test(key) ? key : null);
+      if (shortcutKey) {
+        event.preventDefault();
+        sendControl({ action: "key", key: shortcutKey, modifiers: inputModifiers(event) }, `key ${shortcutKey}`);
+      }
+      return;
+    }
+    if (key.length === 1) {
+      event.preventDefault();
+      sendControl({ action: "type", text: key }, "type");
+      return;
+    }
+    if (mapped) {
+      event.preventDefault();
+      sendControl({ action: "key", key: mapped, modifiers: inputModifiers(event) || undefined }, `key ${mapped}`);
     }
   }
 
-  function handleSendKey() {
-    if (!canSend) return;
-    sendControl({ action: "key", key: keyChoice }, `key ${keyChoice}`);
+  function handleViewportPaste(event: React.ClipboardEvent<HTMLTextAreaElement>) {
+    if (!controlled || !streamOpen) return;
+    const text = event.clipboardData.getData("text").slice(0, MAX_TEXT_LENGTH);
+    event.preventDefault();
+    event.currentTarget.value = "";
+    if (!text) return;
+    sendControl({ action: "type", text }, "paste");
   }
 
-  function handleSendScroll() {
-    if (!canSend) return;
-    const dx = Number(scrollDx.trim() === "" ? "0" : scrollDx);
-    const dy = Number(scrollDy.trim() === "" ? "0" : scrollDy);
-    if (
-      !Number.isInteger(dx) ||
-      !Number.isInteger(dy) ||
-      Math.abs(dx) > MAX_SCROLL_DELTA ||
-      Math.abs(dy) > MAX_SCROLL_DELTA
-    ) {
-      setControlError(`Scroll deltas must be whole numbers between -${MAX_SCROLL_DELTA} and ${MAX_SCROLL_DELTA}.`);
-      return;
-    }
-    sendControl({ action: "scroll", dx, dy }, "scroll");
+  function handleViewportCompositionEnd(event: React.CompositionEvent<HTMLTextAreaElement>) {
+    if (!controlled || !streamOpen) return;
+    const text = (event.data || event.currentTarget.value).slice(0, MAX_TEXT_LENGTH);
+    event.currentTarget.value = "";
+    if (!text) return;
+    sendControl({ action: "type", text }, "type");
   }
 
   function handleSendNavigate() {
@@ -1212,20 +1299,41 @@ export function BrowserTab({ taskId }: { taskId: string }) {
     sendControl({ action: "navigate", url: raw }, "navigate");
   }
 
-  function handleViewportPointerDown(event: React.PointerEvent<HTMLButtonElement>) {
+  function handleViewportPointerDown(event: React.PointerEvent<HTMLDivElement>) {
     if (!canClick || !frame) return;
     if (event.button !== 0 && event.button !== 1 && event.button !== 2) return;
     event.preventDefault();
-    const rect = event.currentTarget.getBoundingClientRect();
+    inputRef.current?.focus({ preventScroll: true });
+    const image = viewportImageRef.current;
+    if (!image) return;
+    const rect = image.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) return;
-    const nx = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
-    const ny = Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height));
+    // The frame is object-contain inside the image box. Map pointer coordinates
+    // against the rendered image content, not the surrounding letterbox bars.
+    const frameAspect = frame.width / frame.height;
+    const boxAspect = rect.width / rect.height;
+    let contentWidth = rect.width;
+    let contentHeight = rect.height;
+    let offsetX = 0;
+    let offsetY = 0;
+    if (boxAspect > frameAspect) {
+      contentWidth = rect.height * frameAspect;
+      offsetX = (rect.width - contentWidth) / 2;
+    } else if (boxAspect < frameAspect) {
+      contentHeight = rect.width / frameAspect;
+      offsetY = (rect.height - contentHeight) / 2;
+    }
+    const localX = event.clientX - rect.left - offsetX;
+    const localY = event.clientY - rect.top - offsetY;
+    if (localX < 0 || localY < 0 || localX > contentWidth || localY > contentHeight) return;
+    const nx = Math.min(1, Math.max(0, localX / contentWidth));
+    const ny = Math.min(1, Math.max(0, localY / contentHeight));
     const x = Math.min(frame.width - 1, Math.max(0, Math.floor(nx * frame.width)));
     const y = Math.min(frame.height - 1, Math.max(0, Math.floor(ny * frame.height)));
     let button: "left" | "middle" | "right" = "left";
     if (event.button === 1) button = "middle";
     else if (event.button === 2) button = "right";
-    sendControl({ action: "click", x, y, button }, "click");
+    sendControl({ action: "click", x, y, button, modifiers: inputModifiers(event) }, "click");
   }
 
   const reversedEvents = React.useMemo(() => [...events].reverse(), [events]);
@@ -1235,7 +1343,15 @@ export function BrowserTab({ taskId }: { taskId: string }) {
     (selectedLease.status === "active" || selectedLease.status === "degraded") &&
     (!selectedLease.expires_at || Date.parse(selectedLease.expires_at) > nowMs);
   const sideTabs: Array<{ id: "controls" | "audit" | "session"; label: string; icon: React.ReactNode }> = [
-    { id: "controls", label: "Controls", icon: <MousePointerClickIcon className="size-3.5" aria-hidden="true" /> },
+    ...(controlled
+      ? [
+          {
+            id: "controls" as const,
+            label: "Controls",
+            icon: <MousePointerClickIcon className="size-3.5" aria-hidden="true" />,
+          },
+        ]
+      : []),
     { id: "audit", label: "Audit", icon: <HistoryIcon className="size-3.5" aria-hidden="true" /> },
     { id: "session", label: "Session", icon: <ShieldCheckIcon className="size-3.5" aria-hidden="true" /> },
   ];
@@ -1543,28 +1659,88 @@ export function BrowserTab({ taskId }: { taskId: string }) {
               </div>
             </div>
 
+            {controlled && (
+              <form
+                noValidate
+                className="flex items-center gap-1.5 border-b border-border bg-muted/30 px-3 py-1.5"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  handleSendNavigate();
+                }}
+              >
+                <CompassIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
+                <Input
+                  id={urlInputId}
+                  type="url"
+                  value={urlInput}
+                  onChange={(event) => {
+                    setUrlInput(event.target.value);
+                    if (controlError) setControlError(null);
+                  }}
+                  placeholder="Open a URL inside task scope (https://…)"
+                  aria-label="Open URL in the live browser"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  disabled={!canSend}
+                  className="h-7 flex-1 font-mono text-xs"
+                />
+                <Button
+                  type="submit"
+                  size="sm"
+                  variant="outline"
+                  className="h-7 px-2.5"
+                  disabled={!canSend || urlInput.trim().length === 0}
+                >
+                  Go
+                </Button>
+              </form>
+            )}
+            {controlled && controlError && (
+              <p className="border-b border-border px-3 py-1.5 text-xs text-rose-600 dark:text-rose-400" role="alert">
+                {controlError}
+              </p>
+            )}
+
             <div className="relative flex min-h-[360px] flex-1 items-center justify-center bg-black/90 lg:min-h-[520px]">
               {streamRequested ? (
                 frame ? (
-                  <button
-                    type="button"
-                    tabIndex={-1}
-                    disabled={!canClick}
+                  <div
+                    ref={viewportRef}
+                    role="application"
+                    aria-label={
+                      canClick
+                        ? "Live browser viewport. Click to interact; type directly with the keyboard and scroll with the mouse wheel."
+                        : "Browser viewport (not accepting clicks right now)."
+                    }
                     onPointerDown={handleViewportPointerDown}
                     onContextMenu={(event) => {
                       if (controlled) event.preventDefault();
                     }}
                     onAuxClick={(event) => event.preventDefault()}
-                    aria-label={
-                      canClick
-                        ? "Live browser viewport. Click to send a pointer click at that position."
-                        : "Browser viewport (not accepting clicks right now)."
-                    }
-                    className={cn("relative block w-full p-0", canClick ? "cursor-crosshair" : "cursor-not-allowed")}
+                    className={cn(
+                      "relative block w-full p-0 outline-none focus-within:ring-2 focus-within:ring-primary/70",
+                      canClick ? "cursor-crosshair" : "cursor-not-allowed",
+                    )}
                   >
+                    <textarea
+                      ref={inputRef}
+                      tabIndex={controlled ? 0 : -1}
+                      aria-label="Live browser keyboard input"
+                      autoComplete="off"
+                      autoCorrect="off"
+                      autoCapitalize="off"
+                      spellCheck={false}
+                      onKeyDown={handleViewportKeyDown}
+                      onPaste={handleViewportPaste}
+                      onCompositionEnd={handleViewportCompositionEnd}
+                      className="sr-only"
+                    />
                     {/* Frame data comes only from validated image/* base64 messages (see lib/takeover-ws). */}
                     {/* biome-ignore lint/performance/noImgElement: transient data-URL viewport frames cannot use next/image */}
                     <img
+                      ref={viewportImageRef}
                       src={frame.src}
                       width={frame.width}
                       height={frame.height}
@@ -1575,7 +1751,7 @@ export function BrowserTab({ taskId }: { taskId: string }) {
                         !frameFresh && "opacity-35 grayscale",
                       )}
                     />
-                  </button>
+                  </div>
                 ) : (
                   <div className="flex flex-col items-center gap-2 px-6 py-12 text-center text-xs text-muted-foreground">
                     {wsStatus === "connecting" || wsStatus === "reconnecting" ? (
@@ -1745,15 +1921,11 @@ export function BrowserTab({ taskId }: { taskId: string }) {
               </div>
 
               <div className="min-h-0 flex-1 overflow-y-auto p-3">
-                {sideTab === "controls" && (
+                {sideTab === "controls" && controlled && (
                   <div className="flex flex-col gap-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div className="flex items-center gap-2">
-                        {controlled && streamOpen ? (
-                          <Badge variant="secondary">Operator control</Badge>
-                        ) : (
-                          <Badge variant="outline">Read-only</Badge>
-                        )}
+                        <Badge variant="secondary">Direct control</Badge>
                         <span className="text-[11px] text-muted-foreground">{controlsHint}</span>
                       </div>
                       <div
@@ -1792,178 +1964,35 @@ export function BrowserTab({ taskId }: { taskId: string }) {
                         </AlertDescription>
                       </Alert>
                     )}
-
-                    <form
-                      className="flex flex-col gap-1.5 rounded-md border border-border/70 p-2.5"
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        handleSendText();
-                      }}
-                    >
-                      <label htmlFor={textInputId} className="flex items-center gap-1.5 text-xs font-medium">
-                        <TypeIcon className="size-3.5" aria-hidden="true" />
-                        Type text
-                      </label>
-                      <div className="flex items-center gap-1.5">
-                        <Input
-                          id={textInputId}
-                          type="text"
-                          value={textInput}
-                          onChange={(event) => setTextInput(event.target.value)}
-                          placeholder="Text to type into the focused page field"
-                          autoComplete="off"
-                          autoCorrect="off"
-                          autoCapitalize="off"
-                          spellCheck={false}
-                          maxLength={MAX_TEXT_LENGTH}
-                          disabled={inputDisabled}
-                          className="h-7 text-xs"
-                        />
-                        <Button type="submit" size="sm" variant="outline" disabled={!canSend || textInput.length === 0}>
-                          <SendIcon data-icon="inline-start" />
-                          Send
-                        </Button>
+                    <div className="rounded-md border border-border/70 p-3">
+                      <div className="flex items-center gap-1.5 text-xs font-medium">
+                        <MousePointerClickIcon className="size-3.5" aria-hidden="true" />
+                        Work directly in the live viewport
                       </div>
-                      <p className="text-[11px] text-muted-foreground">
-                        Sent once to the page and cleared after send; never stored or shown in the audit timeline.
+                      <ul className="mt-2 flex flex-col gap-1.5 text-[11px] leading-relaxed text-muted-foreground">
+                        <li>
+                          <span className="font-medium text-foreground">Click</span> the viewport — left, middle, or
+                          right click goes to that point on the page.
+                        </li>
+                        <li>
+                          <span className="font-medium text-foreground">Type</span> directly into the page field you
+                          clicked. Enter, Tab, Backspace, Delete, Escape, arrows, Home/End, and PageUp/PageDown are sent
+                          too, along with Ctrl/Cmd shortcuts and Shift+Tab.
+                        </li>
+                        <li>
+                          <span className="font-medium text-foreground">Scroll</span> with your mouse wheel over the
+                          viewport.
+                        </li>
+                        <li>
+                          <span className="font-medium text-foreground">Paste</span> with Ctrl+V or ⌘V into the focused
+                          page field.
+                        </li>
+                      </ul>
+                      <p className="mt-2 text-[11px] text-muted-foreground">
+                        The address bar above the viewport opens a URL inside task scope. Click the viewport again to
+                        return keyboard focus to the page.
                       </p>
-                    </form>
-
-                    <form
-                      className="flex flex-col gap-1.5 rounded-md border border-border/70 p-2.5"
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        handleSendKey();
-                      }}
-                    >
-                      <label htmlFor={keySelectId} className="flex items-center gap-1.5 text-xs font-medium">
-                        <KeyboardIcon className="size-3.5" aria-hidden="true" />
-                        Key press
-                      </label>
-                      <div className="flex items-center gap-1.5">
-                        <select
-                          id={keySelectId}
-                          value={keyChoice}
-                          onChange={(event) => setKeyChoice(event.target.value as KeyOption)}
-                          disabled={inputDisabled}
-                          className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-                        >
-                          {KEY_OPTIONS.map((key) => (
-                            <option key={key} value={key}>
-                              {key}
-                            </option>
-                          ))}
-                        </select>
-                        <Button type="submit" size="sm" variant="outline" disabled={!canSend}>
-                          <SendIcon data-icon="inline-start" />
-                          Send
-                        </Button>
-                      </div>
-                      <p className="text-[11px] text-muted-foreground">
-                        Sends a single key press to the focused page element.
-                      </p>
-                    </form>
-
-                    <form
-                      noValidate
-                      className="flex flex-col gap-1.5 rounded-md border border-border/70 p-2.5"
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        handleSendScroll();
-                      }}
-                    >
-                      <span className="flex items-center gap-1.5 text-xs font-medium">
-                        <ScrollTextIcon className="size-3.5" aria-hidden="true" />
-                        Scroll
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <label
-                          htmlFor={scrollDxId}
-                          className="flex items-center gap-1 text-[11px] text-muted-foreground"
-                        >
-                          dx
-                          <Input
-                            id={scrollDxId}
-                            type="number"
-                            inputMode="numeric"
-                            step={50}
-                            min={-MAX_SCROLL_DELTA}
-                            max={MAX_SCROLL_DELTA}
-                            value={scrollDx}
-                            onChange={(event) => setScrollDx(event.target.value)}
-                            disabled={inputDisabled}
-                            className="h-7 w-16 font-mono text-xs"
-                          />
-                        </label>
-                        <label
-                          htmlFor={scrollDyId}
-                          className="flex items-center gap-1 text-[11px] text-muted-foreground"
-                        >
-                          dy
-                          <Input
-                            id={scrollDyId}
-                            type="number"
-                            inputMode="numeric"
-                            step={50}
-                            min={-MAX_SCROLL_DELTA}
-                            max={MAX_SCROLL_DELTA}
-                            value={scrollDy}
-                            onChange={(event) => setScrollDy(event.target.value)}
-                            disabled={inputDisabled}
-                            className="h-7 w-16 font-mono text-xs"
-                          />
-                        </label>
-                        <Button type="submit" size="sm" variant="outline" disabled={!canSend} className="ml-auto">
-                          <SendIcon data-icon="inline-start" />
-                          Send
-                        </Button>
-                      </div>
-                      <p className="text-[11px] text-muted-foreground">
-                        Scrolls the page by signed deltas (whole numbers, ±{MAX_SCROLL_DELTA}).
-                      </p>
-                    </form>
-
-                    <form
-                      noValidate
-                      className="flex flex-col gap-1.5 rounded-md border border-border/70 p-2.5"
-                      onSubmit={(event) => {
-                        event.preventDefault();
-                        handleSendNavigate();
-                      }}
-                    >
-                      <label htmlFor={urlInputId} className="flex items-center gap-1.5 text-xs font-medium">
-                        <CompassIcon className="size-3.5" aria-hidden="true" />
-                        Navigate
-                      </label>
-                      <div className="flex items-center gap-1.5">
-                        <Input
-                          id={urlInputId}
-                          type="url"
-                          value={urlInput}
-                          onChange={(event) => setUrlInput(event.target.value)}
-                          placeholder="https://example.test/login"
-                          autoComplete="off"
-                          autoCorrect="off"
-                          autoCapitalize="off"
-                          spellCheck={false}
-                          disabled={inputDisabled}
-                          className="h-7 font-mono text-xs"
-                        />
-                        <Button
-                          type="submit"
-                          size="sm"
-                          variant="outline"
-                          disabled={!canSend || urlInput.trim().length === 0}
-                        >
-                          <SendIcon data-icon="inline-start" />
-                          Go
-                        </Button>
-                      </div>
-                      <p className="text-[11px] text-muted-foreground">
-                        Must stay inside the task scope. Refused navigations return an acknowledgement and never reach
-                        the browser.
-                      </p>
-                    </form>
+                    </div>
                   </div>
                 )}
 

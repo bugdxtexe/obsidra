@@ -1051,9 +1051,9 @@ func (s *Server) browserSessionOpenLease(ctx context.Context, runInfo agent.RunI
 	if gateFail, allowed := browserSessionTrafficGate("open", row, stack); !allowed {
 		return gateFail, nil
 	}
-	session, err := stack.openSession(ctx, row.id, browserSessionLeaseOwner)
-	if err != nil {
-		return browserSessionOpenError(err), nil
+	session, openFail, opened := s.browserSessionOpenForAction(ctx, "open", row, stack)
+	if !opened {
+		return openFail, nil
 	}
 	report, auditErr := browser.AuditIdentity(session)
 	if auditErr != nil {
@@ -1101,6 +1101,44 @@ func browserSessionOpenError(err error) actool.Result {
 	default:
 		return browserSessionError("open", "the browser session could not be opened")
 	}
+}
+
+// browserSessionOpenFailureMarksLeaseFailed reports whether an openSession
+// error means the lease never got a live engine. The lease row was acquired
+// before the launch; leaving it active turns it into a permanent orphan that
+// the Browser tab streams as an empty about:blank page. Marking it failed is
+// honest, frees the (task, engine, profile) unique slot, and lets the next
+// browser_session open acquire a fresh lease instead of reusing the corpse.
+func browserSessionOpenFailureMarksLeaseFailed(err error) bool {
+	return errors.Is(err, browser.ErrSupervisorLaunchFailed) ||
+		errors.Is(err, browser.ErrSupervisorUnknownEngine) ||
+		errors.Is(err, browser.ErrSupervisorNotLaunchable) ||
+		errors.Is(err, browser.ErrSidecarInvalid)
+}
+
+func (s *Server) browserSessionOpenForAction(ctx context.Context, action string, row browserLeaseRow, stack *browserSessionStack) (browser.LiveSession, actool.Result, bool) {
+	session, err := stack.openSession(ctx, row.id, browserSessionLeaseOwner)
+	if err == nil {
+		return session, actool.Result{}, true
+	}
+	if browserSessionOpenFailureMarksLeaseFailed(err) {
+		detail := fmt.Sprintf("browser engine failed to start during %s; lease marked failed", action)
+		if ferr := setBrowserLeaseStatusOwned(s.m.PG(), row.id, pgdb.BrowserLeaseStatusFailed, detail); ferr != nil {
+			log.Printf("[browser] task %d lease %d: could not mark failed after %s launch error: %v", row.taskID, row.id, action, ferr)
+		} else {
+			log.Printf("[browser] task %d lease %d: engine failed to start during %s; lease marked failed", row.taskID, row.id, action)
+		}
+		message := "the browser engine could not start; the lease was marked failed, so call browser_session open again for a fresh lease"
+		if errors.Is(err, browser.ErrSupervisorUnknownEngine) {
+			message = "the lease's engine is not registered on this deployment; the lease was marked failed, so open a fresh browser_session lease"
+		} else if errors.Is(err, browser.ErrSupervisorNotLaunchable) {
+			message = "the lease's engine has no launchable process on this server; the lease was marked failed, so open a fresh browser_session lease"
+		} else if errors.Is(err, browser.ErrSidecarInvalid) {
+			message = "the browser lease's crash custody record is invalid; the lease was marked failed, so open a fresh browser_session lease"
+		}
+		return nil, browserSessionError(action, message), false
+	}
+	return nil, browserSessionOpenError(err), false
 }
 
 func positiveIDPtr(id int64) *int64 {
@@ -1509,9 +1547,9 @@ func (s *Server) browserSessionFetchResolved(ctx context.Context, gate browser.N
 // decides), then applies an approved form fill if one was authorized.
 func (s *Server) browserSessionPerformNavigation(ctx context.Context, row browserLeaseRow, stack *browserSessionStack, gate browser.NavigationGate, target *url.URL, client *http.Client, fill map[string]string) (actool.Result, error) {
 	const action = "navigate"
-	session, err := stack.openSession(ctx, row.id, browserSessionLeaseOwner)
-	if err != nil {
-		return browserSessionOpenError(err), nil
+	session, openFail, opened := s.browserSessionOpenForAction(ctx, action, row, stack)
+	if !opened {
+		return openFail, nil
 	}
 	// Mirror the engine's authenticated cookie jar in the preflight client.
 	// A cookie-dependent redirect that only the browser sees must be gated
@@ -1730,9 +1768,9 @@ func (s *Server) browserSessionAuditIdentity(ctx context.Context, runInfo agent.
 	if gateFail, allowed := browserSessionTrafficGate(action, row, stack); !allowed {
 		return gateFail, nil
 	}
-	session, err := stack.openSession(ctx, row.id, browserSessionLeaseOwner)
-	if err != nil {
-		return browserSessionOpenError(err), nil
+	session, openFail, opened := s.browserSessionOpenForAction(ctx, action, row, stack)
+	if !opened {
+		return openFail, nil
 	}
 	report, auditErr := browser.AuditIdentity(session)
 	if auditErr != nil {
@@ -1785,9 +1823,9 @@ func (s *Server) browserSessionScreenshot(ctx context.Context, runInfo agent.Run
 	if gateFail, allowed := browserSessionTrafficGate(action, row, stack); !allowed {
 		return gateFail, nil
 	}
-	session, err := stack.openSession(ctx, row.id, browserSessionLeaseOwner)
-	if err != nil {
-		return browserSessionOpenError(err), nil
+	session, openFail, opened := s.browserSessionOpenForAction(ctx, action, row, stack)
+	if !opened {
+		return openFail, nil
 	}
 	artifact, err := stack.recorder.Capture(ctx, session, browser.CaptureScreenshot)
 	if err != nil {

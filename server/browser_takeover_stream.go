@@ -24,17 +24,18 @@ const (
 )
 
 type browserTakeoverWSMessage struct {
-	Type   string `json:"type"`
-	ID     string `json:"id,omitempty"`
-	Action string `json:"action,omitempty"`
-	X      int    `json:"x,omitempty"`
-	Y      int    `json:"y,omitempty"`
-	Button string `json:"button,omitempty"`
-	Text   string `json:"text,omitempty"`
-	Key    string `json:"key,omitempty"`
-	DX     int    `json:"dx,omitempty"`
-	DY     int    `json:"dy,omitempty"`
-	URL    string `json:"url,omitempty"`
+	Type      string `json:"type"`
+	ID        string `json:"id,omitempty"`
+	Action    string `json:"action,omitempty"`
+	X         int    `json:"x,omitempty"`
+	Y         int    `json:"y,omitempty"`
+	Button    string `json:"button,omitempty"`
+	Text      string `json:"text,omitempty"`
+	Key       string `json:"key,omitempty"`
+	DX        int    `json:"dx,omitempty"`
+	DY        int    `json:"dy,omitempty"`
+	URL       string `json:"url,omitempty"`
+	Modifiers int    `json:"modifiers,omitempty"`
 }
 
 type browserTakeoverWSWriter struct {
@@ -172,7 +173,7 @@ func (s *Server) browserTakeoverStream(w http.ResponseWriter, r *http.Request) {
 			_ = writer.send(map[string]any{"type": "ack", "id": msg.ID, "ok": false, "code": "invalid_message", "message": "control message is malformed"})
 			continue
 		}
-		action := browser.ControlAction{Kind: strings.ToLower(strings.TrimSpace(msg.Action)), X: msg.X, Y: msg.Y, Button: msg.Button, Text: msg.Text, Key: msg.Key, DX: msg.DX, DY: msg.DY, URL: msg.URL}
+		action := browser.ControlAction{Kind: strings.ToLower(strings.TrimSpace(msg.Action)), X: msg.X, Y: msg.Y, Button: msg.Button, Text: msg.Text, Key: msg.Key, DX: msg.DX, DY: msg.DY, URL: msg.URL, Modifiers: msg.Modifiers}
 		if err := browser.ValidateControlAction(action); err != nil {
 			_ = writer.send(map[string]any{"type": "ack", "id": msg.ID, "ok": false, "code": "invalid_action", "message": "control action is invalid"})
 			continue

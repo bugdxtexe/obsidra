@@ -39,9 +39,9 @@ export interface TakeoverLeaseSummary {
 
 /** Client -> server control messages. `id` is added by the caller (unique per command). */
 export type TakeoverControlPayload =
-  | { action: "click"; x: number; y: number; button?: "left" | "right" | "middle" }
+  | { action: "click"; x: number; y: number; button?: "left" | "right" | "middle"; modifiers?: number }
   | { action: "type"; text: string }
-  | { action: "key"; key: string }
+  | { action: "key"; key: string; modifiers?: number }
   | { action: "scroll"; dx: number; dy: number }
   | { action: "navigate"; url: string };
 

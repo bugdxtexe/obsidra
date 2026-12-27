@@ -190,6 +190,20 @@ type e2eEngine struct {
 	starts   int
 }
 
+type failingLaunchEngine struct {
+	name string
+}
+
+func (e *failingLaunchEngine) Name() string { return e.name }
+
+func (e *failingLaunchEngine) LaunchPlan(browser.SessionConfig) browser.LaunchSpec {
+	return browser.LaunchSpec{Command: "/nonexistent/obsidra-failing-browser-engine"}
+}
+
+func (e *failingLaunchEngine) Start(context.Context, browser.SessionConfig) (browser.Session, error) {
+	return nil, errors.New("failing launch engine must not start")
+}
+
 func (e *e2eEngine) Name() string { return e.name }
 
 func (e *e2eEngine) LaunchPlan(cfg browser.SessionConfig) browser.LaunchSpec {
@@ -894,6 +908,69 @@ func TestBrowserSessionInputValidationWithoutTaskContext(t *testing.T) {
 	out, text, isErr := callBrowserSession(t, tool, context.Background(), `{"action":"open"}`)
 	if !isErr || !strings.Contains(out.Error, "requires a task context") {
 		t.Fatalf("open without a task context = (%v, %q)", isErr, text)
+	}
+}
+
+func TestBrowserSessionOpenFailureMarksLeaseFailedClassification(t *testing.T) {
+	for _, err := range []error{
+		fmt.Errorf("%w: missing image", browser.ErrSupervisorLaunchFailed),
+		fmt.Errorf("%w: unknown engine", browser.ErrSupervisorUnknownEngine),
+		fmt.Errorf("%w: not launchable", browser.ErrSupervisorNotLaunchable),
+		fmt.Errorf("%w: invalid custody", browser.ErrSidecarInvalid),
+	} {
+		if !browserSessionOpenFailureMarksLeaseFailed(err) {
+			t.Fatalf("error %v should mark the lease failed", err)
+		}
+	}
+	for _, err := range []error{
+		fmt.Errorf("%w: another open", browser.ErrManagerOpenInProgress),
+		context.Canceled,
+		browser.ErrSupervisorShutdown,
+		browser.ErrSupervisorLeaseHeld,
+	} {
+		if browserSessionOpenFailureMarksLeaseFailed(err) {
+			t.Fatalf("error %v must not mark the lease failed", err)
+		}
+	}
+}
+
+func TestIntegrationBrowserSessionLaunchFailureFailsLease(t *testing.T) {
+	skipBrowserSessionDB(t)
+	fixture := newBrowserE2EFixture(t)
+	if err := fixture.manager.registerBrowserEngine(&failingLaunchEngine{name: "failing-engine"}); err != nil {
+		t.Fatalf("register failing engine: %v", err)
+	}
+
+	out, text, isErr := fixture.call(t, `{"action":"open","engine":"failing-engine"}`)
+	if !isErr {
+		t.Fatalf("open with failing engine unexpectedly succeeded: %s", text)
+	}
+	if out.Error == "" || !strings.Contains(out.Error, "marked failed") {
+		t.Fatalf("open error did not explain the failed lease: %s", text)
+	}
+	var status, detail string
+	if err := fixture.manager.PG().QueryRow(
+		`SELECT status,last_detail FROM browser_leases WHERE task_id=$1 AND engine=$2 ORDER BY id DESC LIMIT 1`,
+		fixture.taskID, "failing-engine").Scan(&status, &detail); err != nil {
+		t.Fatalf("read failed lease: %v", err)
+	}
+	if status != pgdb.BrowserLeaseStatusFailed || !strings.Contains(detail, "marked failed") {
+		t.Fatalf("lease after launch failure = %q / %q, want failed / marked failed", status, detail)
+	}
+
+	_, text, isErr = fixture.call(t, `{"action":"open","engine":"failing-engine"}`)
+	if !isErr {
+		t.Fatalf("second open with failing engine unexpectedly succeeded: %s", text)
+	}
+	var count, nonTerminal int
+	if err := fixture.manager.PG().QueryRow(
+		`SELECT count(*), count(*) FILTER (WHERE status NOT IN ('expired','released','failed'))
+		 FROM browser_leases WHERE task_id=$1 AND engine=$2`,
+		fixture.taskID, "failing-engine").Scan(&count, &nonTerminal); err != nil {
+		t.Fatalf("count failing-engine leases: %v", err)
+	}
+	if count != 2 || nonTerminal != 0 {
+		t.Fatalf("failing-engine leases = %d total / %d non-terminal, want 2 / 0", count, nonTerminal)
 	}
 }
 

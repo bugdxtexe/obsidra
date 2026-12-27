@@ -86,6 +86,34 @@ func TestObscuraCDPLiveControllerCapabilityFrameAndControls(t *testing.T) {
 	}
 }
 
+func TestControlModifiersAndKeyIdentity(t *testing.T) {
+	for _, modifiers := range []int{0, 1, 2, 4, 8, 15} {
+		if err := validateControlAction(ControlAction{Kind: "key", Key: "Tab", Modifiers: modifiers}); err != nil {
+			t.Fatalf("modifiers %d rejected: %v", modifiers, err)
+		}
+	}
+	for _, modifiers := range []int{-1, 16, 99} {
+		if err := validateControlAction(ControlAction{Kind: "click", X: 1, Y: 1, Modifiers: modifiers}); !errors.Is(err, ErrLiveControlInvalid) {
+			t.Fatalf("modifiers %d err = %v, want ErrLiveControlInvalid", modifiers, err)
+		}
+	}
+	cases := map[string]struct {
+		code string
+		vk   int
+	}{
+		"a":   {"KeyA", 65},
+		"Z":   {"KeyZ", 90},
+		"7":   {"Digit7", 55},
+		"Tab": {"Tab", 9},
+	}
+	for key, want := range cases {
+		code, vk, ok := cdpKeyIdentity(key)
+		if !ok || code != want.code || vk != want.vk {
+			t.Fatalf("cdpKeyIdentity(%q) = %q, %d, %v; want %q, %d, true", key, code, vk, ok, want.code, want.vk)
+		}
+	}
+}
+
 func TestCheckpointEnvelopeV2RoundTripAndV1Compatibility(t *testing.T) {
 	root := t.TempDir()
 	prov := checkpointProvenance{LeaseID: 7, TaskID: 3, Engine: ObscuraCDPEngine}
