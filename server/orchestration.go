@@ -123,6 +123,7 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolHTTPRequest(),
 		s.toolIdentityFlow(),
 		s.toolGraphQLProbe(),
+		s.toolRaceProbe(),
 		s.toolHTTPSession(),
 		s.toolDiffResponses(),
 		s.toolHiddenGemRecon(),
@@ -707,6 +708,8 @@ func (s *Server) seedOrchestrationTools() {
 			bindings = json.RawMessage(`["auto","worker","planner"]`)
 		} else if t.Name() == graphQLProbeToolName {
 			bindings = json.RawMessage(`["auto","worker","planner"]`)
+		} else if t.Name() == raceProbeToolName {
+			bindings = json.RawMessage(`["auto","worker","planner"]`)
 		}
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
 	}
@@ -728,6 +731,16 @@ func (s *Server) seedOrchestrationTools() {
 		}
 		if err := s.m.pg.SetSetting("graphql_probe_tool_v1", "true"); err != nil {
 			log.Printf("[graphql-probe] record seed flag failed: %v", err)
+		}
+	}
+	if v, _, _ := s.m.pg.GetSetting("race_probe_tool_v1"); v != "true" {
+		for _, agentKey := range []string{"worker", "planner"} {
+			if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{raceProbeToolName}); err != nil {
+				log.Printf("[race-probe] bind %s failed: %v", agentKey, err)
+			}
+		}
+		if err := s.m.pg.SetSetting("race_probe_tool_v1", "true"); err != nil {
+			log.Printf("[race-probe] record seed flag failed: %v", err)
 		}
 	}
 	for _, t := range s.platformTools() {

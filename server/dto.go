@@ -376,6 +376,7 @@ type FindingDTO struct {
 	TriageAt         string   `json:"triage_at,omitempty"`        // when it was set (RFC3339)
 	Verification     string   `json:"verification_status,omitempty"`
 	VerificationNote string   `json:"verification_note,omitempty"`
+	POELevel         int      `json:"poe_level,omitempty"`
 	DuplicateOf      string   `json:"duplicate_of,omitempty"`
 	DuplicateName    string   `json:"duplicate_of_name,omitempty"`
 	Report           string   `json:"report,omitempty"` // detailed report (Markdown); returned only by the detail endpoint, empty in lists
@@ -560,6 +561,7 @@ func findingFromDB(f *db.DBFinding, assets map[int64]*db.Asset) FindingDTO {
 		TriageAt:         f.TriageAt,
 		Verification:     f.Verification,
 		VerificationNote: f.VerificationNote,
+		POELevel:         f.POELevel,
 		TS:               rfc3339(f.CreatedAt),
 	}
 	if f.DuplicateOf > 0 {

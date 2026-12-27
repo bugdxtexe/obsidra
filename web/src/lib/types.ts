@@ -761,9 +761,36 @@ export interface Finding {
   triage_at?: string;
   verification_status?: string;
   verification_note?: string;
+  poe_level?: number;
   duplicate_of?: string;
   duplicate_of_name?: string;
   ts: string;
+}
+
+export interface FindingReceipt {
+  id: number;
+  finding_id: number;
+  artifact_url: string;
+  artifact_sha256: string;
+  command: string;
+  expected: string;
+  output_digest: string;
+  output_excerpt?: string;
+  control_ok: boolean;
+  created_by: string;
+  created_at: string;
+}
+
+export interface FindingColdReview {
+  id: number;
+  finding_id: number;
+  role: string;
+  verdict: string;
+  confidence: string;
+  duplicate_of?: number;
+  summary: string;
+  model?: string;
+  created_at: string;
 }
 
 // FindingsPage is the server-side paginated response for the findings list.

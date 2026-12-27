@@ -52,6 +52,7 @@ type DBFinding struct {
 	DuplicateOf      int64
 	Verification     string
 	VerificationNote string
+	POELevel         int
 	CreatedAt        time.Time
 	TaskDescription  string // populated via LEFT JOIN on tasks
 }
@@ -886,6 +887,7 @@ func (d *DB) GetFinding(id int64) (*DBFinding, error) {
 	if err != nil {
 		return nil, err
 	}
+	_ = d.QueryRow(`SELECT COALESCE(poe_level,0) FROM findings WHERE id=$1`, id).Scan(&f.POELevel)
 	logDiscarded(fmt.Sprintf("GetFinding asset_ids finding_id=%d", id), json.Unmarshal([]byte(aidsJSON), &f.AssetIDs))
 	logDiscarded(fmt.Sprintf("GetFinding missing_evidence finding_id=%d", id), json.Unmarshal([]byte(missingJSON), &f.MissingEvidence))
 	return f, nil

@@ -28,6 +28,7 @@ import { statusMeta } from "@/lib/status";
 import type { Finding, FindingStatus, Severity } from "@/lib/types";
 
 import { FindingLineageView } from "./lineage";
+import { FindingProofArtifacts } from "./proof-artifacts";
 
 const SEVERITIES: Severity[] = ["critical", "high", "medium", "low"];
 const FINDING_STATUSES: FindingStatus[] = [
@@ -344,6 +345,7 @@ function FindingDetailInner() {
                       {finding.triage_actor ? ` · by ${finding.triage_actor}` : ""}
                       {finding.triage_at ? ` · ${new Date(finding.triage_at).toLocaleString("en-US")}` : ""}
                       {finding.verification_status ? ` · verification: ${finding.verification_status}` : ""}
+                      {finding.poe_level ? ` · POE L${finding.poe_level}` : ""}
                     </div>
                     {reasonHeadline ? (
                       <div className="mt-1 whitespace-pre-wrap break-words text-xs leading-relaxed">
@@ -366,6 +368,8 @@ function FindingDetailInner() {
                     ) : null}
                   </div>
                 ) : null}
+
+                {finding.finding_id && <FindingProofArtifacts findingId={finding.finding_id} />}
 
                 {/* History: every recorded transition with actor and note. */}
                 {events.length > 0 ? (

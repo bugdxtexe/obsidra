@@ -54,9 +54,11 @@ import type {
   Finding,
   FindingAssetTree,
   FindingCase,
+  FindingColdReview,
   FindingDeepenResponse,
   FindingGroupsPage,
   FindingQuery,
+  FindingReceipt,
   FindingRetest,
   FindingStats,
   FindingStatus,
@@ -940,6 +942,14 @@ export const api = {
     get<{ retests: FindingRetest[] }>(`/exploration/findings/${encodeURIComponent(id)}/retests`).then((r) =>
       arr(r.retests),
     ),
+  findingReceipts: (id: string) =>
+    get<{ finding_id: number; receipts: FindingReceipt[] }>(
+      `/exploration/findings/${encodeURIComponent(id)}/receipts`,
+    ).then((r) => ({ ...r, receipts: arr(r.receipts) })),
+  findingColdReviews: (id: string) =>
+    get<{ finding_id: number; reviews: FindingColdReview[] }>(
+      `/exploration/findings/${encodeURIComponent(id)}/cold-reviews`,
+    ).then((r) => ({ ...r, reviews: arr(r.reviews) })),
   activeFindingRetests: () =>
     get<{ retests: ActiveFindingRetest[] }>("/exploration/findings/retests/active").then((r) => arr(r.retests)),
   startFindingRetest: (id: string, notes: string) =>

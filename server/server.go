@@ -1025,6 +1025,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/exploration/findings/{id}/retests", s.listFindingRetests)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/cold-review", s.runFindingColdReviewHandler)
 	mux.HandleFunc("GET /api/exploration/findings/{id}/cold-reviews", s.listFindingColdReviewsHandler)
+	mux.HandleFunc("GET /api/exploration/findings/{id}/receipts", s.findingReceiptsHandler)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/second-account-replay", s.runSecondAccountReplayHandler)
 	mux.HandleFunc("GET /api/exploration/findings/retests/active", s.listActiveFindingRetests)
 	mux.HandleFunc("POST /api/exploration/findings/{id}/retests", s.startFindingRetest)
