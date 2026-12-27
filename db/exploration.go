@@ -561,7 +561,10 @@ func (s *ExplorationStore) UpdateGoalPayload(id int64, text, vulnclass string) e
 		payload["vulnclass"] = vulnclass
 	}
 	raw, _ := json.Marshal(payload)
-	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload=$1 WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
+	// Merge instead of replacing: an edit of the human-facing text must not
+	// erase the structured proof contract (success_criteria, target,
+	// min_severity, goal_mode, coverage_min_pct, budget_max_intents).
+	res, err := s.db.Exec(`UPDATE exploration_nodes SET payload = payload || $1::jsonb WHERE id=$2 AND exploration_id=$3 AND kind='goal'`, string(raw), id, s.expID)
 	if err != nil {
 		return err
 	}

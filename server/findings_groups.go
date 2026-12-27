@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -99,6 +100,7 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, 32<<10)
 	var req struct {
 		Description string `json:"description"`
+		Mode        string `json:"mode"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		var tooLarge *http.MaxBytesError
@@ -149,7 +151,13 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 		Summary: "Manually submitted a finding exploitation intent",
 		Detail:  description,
 	}
-	intentID, audit, err := t.Store.AddFindingFollowUpIntent(id, *finding.NodeID, description, audit)
+	escalate := strings.EqualFold(strings.TrimSpace(req.Mode), "escalate")
+	var intentID int64
+	if escalate {
+		intentID, audit, err = t.Store.AddFindingEscalationIntent(id, *finding.NodeID, description, audit)
+	} else {
+		intentID, audit, err = t.Store.AddFindingFollowUpIntent(id, *finding.NodeID, description, audit)
+	}
 	if errors.Is(err, db.ErrFindingOriginUnavailable) {
 		writeErr(w, 409, "finding origin task or node is no longer available")
 		return
@@ -179,6 +187,11 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 	// emitActivity would insert a second copy and break DB/SSE correspondence.
 	s.engine.Broadcaster().Publish(t.ID, audit)
 	s.engine.touch(t.ID)
+	if escalate {
+		if escErr := s.m.pg.SetFindingEscalationStatus(id, db.EscalationRunning, "operator-created escalation intent"); escErr != nil {
+			log.Printf("[findings] escalation %d created intent %d but status could not move to running: %v", id, intentID, escErr)
+		}
+	}
 	// Admission can wake a Worker immediately. Report the persisted intent state
 	// observed at response time instead of always claiming it is still open. The
 	// task-level queued flag remains separate because a queued task intentionally

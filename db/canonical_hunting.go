@@ -64,14 +64,15 @@ type CanonicalInput struct {
 
 // TestPrincipal represents an authenticated (or role-labeled) identity in a task's pool.
 type TestPrincipal struct {
-	ID             int64             `json:"id"`
-	TaskID         int64             `json:"task_id"`
-	VaultAccountID string            `json:"vault_account_id,omitempty"`
-	RoleLabel      string            `json:"role_label"`
-	TenantLabel    string            `json:"tenant_label"`
-	PrivilegeRank  int               `json:"privilege_rank"`
-	AuthHeaders    map[string]string `json:"auth_headers,omitempty"`
-	SessionStatus  string            `json:"session_status"`
+	ID              int64             `json:"id"`
+	TaskID          int64             `json:"task_id"`
+	VaultAccountID  string            `json:"vault_account_id,omitempty"`
+	VaultAccountRef string            `json:"vault_account_ref,omitempty"`
+	RoleLabel       string            `json:"role_label"`
+	TenantLabel     string            `json:"tenant_label"`
+	PrivilegeRank   int               `json:"privilege_rank"`
+	AuthHeaders     map[string]string `json:"auth_headers,omitempty"`
+	SessionStatus   string            `json:"session_status"`
 }
 
 // ObservedObject tracks a concrete resource ID owned by a specific principal/tenant.

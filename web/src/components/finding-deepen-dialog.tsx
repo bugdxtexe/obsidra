@@ -64,7 +64,7 @@ export function FindingDeepenDialog({
     submitLock.current = true;
     setSubmitting(true);
     try {
-      const result = await api.deepenFinding(findingId, submittedText);
+      const result = await api.deepenFinding(findingId, submittedText, mode);
       toast.success(
         escalate
           ? result.queued

@@ -132,6 +132,94 @@ export interface CanonicalSurfaceData {
   };
 }
 
+export interface AuthMatrixRoleAccount {
+  id: string;
+  host: string;
+  email?: string;
+  status?: string;
+  has_live_session?: boolean;
+  lease_owner?: string;
+}
+
+export interface AuthMatrixRoleGroup {
+  role: string;
+  count: number;
+  accounts: AuthMatrixRoleAccount[];
+}
+
+export interface AuthMatrixObservedPrincipal {
+  id: number;
+  role_label: string;
+  tenant_label: string;
+  privilege_rank: number;
+  session_status: string;
+  fingerprint?: string;
+  vault_account_ref?: string;
+  host?: string;
+}
+
+export interface AuthMatrixCell {
+  cell_id: number;
+  route_id: number;
+  method: string;
+  authority: string;
+  path_template: string;
+  object_id?: number;
+  object_type?: string;
+  object_identifier?: string;
+  actor_principal_id?: number;
+  actor_role?: string;
+  actor_tenant?: string;
+  relation: string;
+  verdict: string;
+}
+
+export interface TaskAuthMatrixData {
+  task_id: number;
+  host: string;
+  requested_roles: AuthMatrixRoleGroup[];
+  observed_principals: AuthMatrixObservedPrincipal[] | null;
+  matrix: {
+    total: number;
+    untested: number;
+    enforced: number;
+    anomaly_candidate: number;
+    confirmed_bypass: number;
+    blocked_env: number;
+    by_verdict?: Record<string, number>;
+    by_relation?: Record<string, number>;
+  } | null;
+  missing_roles: string[];
+  untested_cells: AuthMatrixCell[] | null;
+  note?: string;
+}
+
+export interface TaskBudgetData {
+  budget: {
+    task_id: number;
+    max_intents: number;
+    max_cost_usd: number;
+    max_tool_calls: number;
+    max_wall_seconds: number;
+    updated_by?: string;
+    updated_at?: string;
+  } | null;
+  usage: {
+    used_intents: number;
+    used_cost_usd: number;
+    used_tool_calls: number;
+    used_wall_seconds: number;
+    exhausted: boolean;
+    exhausted_kinds?: string[];
+  };
+  effective: {
+    max_intents: number;
+    max_cost_usd: number;
+    max_tool_calls: number;
+    max_wall_seconds: number;
+  };
+}
+
 // Settlement audit recorded when a task reaches a terminal state.
 export interface TaskReview {
   task_id: number;
@@ -585,6 +673,13 @@ export interface TaskGoal {
   vulnclass?: string;
   state: string; // GoalState
   origin?: string;
+  target?: string[];
+  success_criteria?: string;
+  proof_required?: string;
+  min_severity?: string;
+  goal_mode?: string;
+  budget_max_intents?: number;
+  coverage_min_pct?: number;
   // Provenance: derived (LLM decomposition), default (targets-only) or fallback.
   source?: string;
   ts: string;

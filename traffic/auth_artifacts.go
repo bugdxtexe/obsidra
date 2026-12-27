@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -33,6 +34,31 @@ type CapturedAuthArtifact struct {
 	PrincipalLabel  string          `json:"principal_label"`
 	RoleLabel       string          `json:"role_label"`
 	ObservedIDs     []ObservedIDRef `json:"observed_ids,omitempty"`
+}
+
+// AccessAuthFingerprint derives the same short credential fingerprint used by
+// traffic principal discovery from replay credential headers. It is the bridge
+// between AuthMatrix identities and test_principals.vault_account_id; raw
+// credential values are hashed and never returned.
+func AccessAuthFingerprint(headers []AccessHeader) (fingerprint, scheme string) {
+	var b strings.Builder
+	b.WriteString("GET / HTTP/1.1\r\nHost: fingerprint.invalid\r\n")
+	for _, h := range headers {
+		name := strings.TrimSpace(h.Name)
+		if name == "" || strings.ContainsAny(h.Value, "\r\n\x00") {
+			continue
+		}
+		b.WriteString(name)
+		b.WriteString(": ")
+		b.WriteString(h.Value)
+		b.WriteString("\r\n")
+	}
+	b.WriteString("\r\n")
+	art := ExtractAuthArtifactFromExchange("fingerprint.invalid", "", "GET", "/", http.StatusOK, b.String(), nil)
+	if art == nil {
+		return "", ""
+	}
+	return art.AuthFingerprint, art.AuthScheme
 }
 
 var (

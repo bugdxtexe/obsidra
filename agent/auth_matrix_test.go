@@ -204,6 +204,42 @@ func TestAuthMatrixFindsTheMissingCheck(t *testing.T) {
 	}
 }
 
+func TestAuthMatrixRecordsCellAttribution(t *testing.T) {
+	prev := currentAuthMatrixProbeRecorder()
+	t.Cleanup(func() { SetAuthMatrixProbeRecorder(prev) })
+	var records []AuthMatrixProbeRecord
+	SetAuthMatrixProbeRecorder(func(_ context.Context, rec AuthMatrixProbeRecord) (bool, error) {
+		records = append(records, rec)
+		return true, nil
+	})
+	rt := matrixFixture()
+	out, err := runAuthMatrix(probeTestContext(), rt, 7, authMatrixInput{
+		Endpoints:  []string{"order"},
+		Identities: []authMatrixPrincipal{{Label: "bob", ExchangeID: "bob"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.MatrixRecorded == 0 || out.MatrixRecorded != len(records) {
+		t.Fatalf("matrix recorded = %d, records = %d", out.MatrixRecorded, len(records))
+	}
+	found := false
+	for _, rec := range records {
+		if rec.ActorLabel == "bob" && rec.Class == "access_gap" {
+			found = true
+			if rec.OwnerFingerprint == "" || rec.ActorFingerprint == "" || rec.ExchangeID == "" {
+				t.Fatalf("incomplete matrix record: %+v", rec)
+			}
+			if rec.SourceURL == "" || rec.Method == "" {
+				t.Fatalf("missing source attribution: %+v", rec)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("no bob access_gap record in %+v", records)
+	}
+}
+
 func TestAuthMatrixMutationsNeedConsentAndStopAfterAcceptance(t *testing.T) {
 	rt := newProbeFakeRuntime(func(c probeFakeCall) (traffic.ReplayAnswer, error) {
 		who := matrixWho(c.Plan)

@@ -32,11 +32,12 @@ type AuthMatrixSummary struct {
 }
 
 type AuthPrincipalDigest struct {
-	ID          int64  `json:"id"`
-	RoleLabel   string `json:"role_label"`
-	TenantLabel string `json:"tenant_label"`
-	Fingerprint string `json:"fingerprint"`
-	Status      string `json:"status"`
+	ID              int64  `json:"id"`
+	RoleLabel       string `json:"role_label"`
+	TenantLabel     string `json:"tenant_label"`
+	Fingerprint     string `json:"fingerprint"`
+	VaultAccountRef string `json:"vault_account_ref,omitempty"`
+	Status          string `json:"status"`
 }
 
 type ObservedObjectItem struct {
@@ -356,11 +357,11 @@ SELECT COUNT(*),
 FROM auth_matrix_cells WHERE task_id=$1`, taskID).Scan(&out.TotalCells, &out.UntestedCells, &out.AnomalyCells))
 
 	if pRows, err := d.QueryContext(ctx, `
-SELECT id, role_label, tenant_label, vault_account_id, session_status
+SELECT id, role_label, tenant_label, vault_account_id, vault_account_ref, session_status
 FROM test_principals WHERE task_id=$1 ORDER BY privilege_rank DESC, id DESC LIMIT 12`, taskID); err == nil {
 		for pRows.Next() {
 			var p AuthPrincipalDigest
-			if pRows.Scan(&p.ID, &p.RoleLabel, &p.TenantLabel, &p.Fingerprint, &p.Status) == nil {
+			if pRows.Scan(&p.ID, &p.RoleLabel, &p.TenantLabel, &p.Fingerprint, &p.VaultAccountRef, &p.Status) == nil {
 				out.Principals = append(out.Principals, p)
 			}
 		}

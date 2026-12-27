@@ -235,11 +235,18 @@ func taskNodeDTO(n *db.Node) TaskNodeDTO {
 // GoalDTO is a goal node with its payload unpacked into text/vulnclass — the shape
 // the overview "goal management" UI works with (vs TaskNodeDTO which carries raw payload JSON).
 type GoalDTO struct {
-	ID        string `json:"id"`
-	Text      string `json:"text"`
-	VulnClass string `json:"vulnclass,omitempty"`
-	State     string `json:"state"`
-	Origin    string `json:"origin,omitempty"`
+	ID               string   `json:"id"`
+	Text             string   `json:"text"`
+	VulnClass        string   `json:"vulnclass,omitempty"`
+	State            string   `json:"state"`
+	Origin           string   `json:"origin,omitempty"`
+	Target           []string `json:"target,omitempty"`
+	SuccessCriteria  string   `json:"success_criteria,omitempty"`
+	ProofRequired    string   `json:"proof_required,omitempty"`
+	MinSeverity      string   `json:"min_severity,omitempty"`
+	GoalMode         string   `json:"goal_mode,omitempty"`
+	BudgetMaxIntents int      `json:"budget_max_intents,omitempty"`
+	CoverageMinPct   float64  `json:"coverage_min_pct,omitempty"`
 	// Source says how the goal came to exist: "derived" (LLM decomposition),
 	// "default" (targets-only fallback chosen at creation) or "fallback" (derivation
 	// failed, default used). Empty for goals created before provenance was recorded.
@@ -249,19 +256,33 @@ type GoalDTO struct {
 
 func goalDTO(n *db.Node) GoalDTO {
 	var p struct {
-		Text      string `json:"text"`
-		VulnClass string `json:"vulnclass"`
-		Source    string `json:"source"`
+		Text             string   `json:"text"`
+		VulnClass        string   `json:"vulnclass"`
+		Source           string   `json:"source"`
+		Target           []string `json:"target"`
+		SuccessCriteria  string   `json:"success_criteria"`
+		ProofRequired    string   `json:"proof_required"`
+		MinSeverity      string   `json:"min_severity"`
+		GoalMode         string   `json:"goal_mode"`
+		BudgetMaxIntents int      `json:"budget_max_intents"`
+		CoverageMinPct   float64  `json:"coverage_min_pct"`
 	}
 	_ = json.Unmarshal(n.Payload, &p)
 	return GoalDTO{
-		ID:        i64s(n.ID),
-		Text:      p.Text,
-		VulnClass: p.VulnClass,
-		State:     n.State,
-		Origin:    n.Origin,
-		Source:    p.Source,
-		TS:        rfc3339(n.CreatedAt),
+		ID:               i64s(n.ID),
+		Text:             p.Text,
+		VulnClass:        p.VulnClass,
+		State:            n.State,
+		Origin:           n.Origin,
+		Target:           p.Target,
+		SuccessCriteria:  p.SuccessCriteria,
+		ProofRequired:    p.ProofRequired,
+		MinSeverity:      p.MinSeverity,
+		GoalMode:         p.GoalMode,
+		BudgetMaxIntents: p.BudgetMaxIntents,
+		CoverageMinPct:   p.CoverageMinPct,
+		Source:           p.Source,
+		TS:               rfc3339(n.CreatedAt),
 	}
 }
 

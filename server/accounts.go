@@ -6,6 +6,7 @@ import (
 	"log"
 
 	"obsidra-sdk/permission"
+	"obsidra/account"
 	"obsidra/agent"
 	"obsidra/db"
 	"obsidra/intercept"
@@ -27,6 +28,9 @@ func wireToolsWithAccounts(m *Manager) {
 		agent.SetDefaultProbeRuntime(nil)
 		agent.SetDefaultFrontierExchangeLookup(nil)
 		agent.TaskProxyURL = nil
+		agent.SetAccountRoleCoverageForTask(nil)
+		agent.SetAccountSessionSavedHook(nil)
+		agent.SetAuthMatrixProbeRecorder(nil)
 		wireTrafficURLResolver(nil)
 		wireTrafficStats(nil)
 		return
@@ -59,6 +63,15 @@ func wireToolsWithAccounts(m *Manager) {
 			return db.FrontierExchange{}, false
 		}
 		return out, true
+	})
+	agent.SetAccountRoleCoverageForTask(func(ctx context.Context, taskID int64, host string) (map[string]any, error) {
+		return m.pg.RoleCoverageForTask(ctx, taskID, host)
+	})
+	agent.SetAccountSessionSavedHook(func(ctx context.Context, taskID int64, pub account.PublicAccount, authHeader, cookie, csrf string) error {
+		return bindAccountSessionPrincipal(ctx, m, taskID, pub, authHeader, cookie)
+	})
+	agent.SetAuthMatrixProbeRecorder(func(ctx context.Context, rec agent.AuthMatrixProbeRecord) (bool, error) {
+		return recordAuthMatrixProbe(ctx, m, rec)
 	})
 	domainReg := buildDomainReg(m.Assets(), trafficURLResolver)
 	wireTools(m.pg, domainReg)

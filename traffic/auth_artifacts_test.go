@@ -39,6 +39,18 @@ func TestExtractAuthArtifactFromExchange(t *testing.T) {
 	}
 }
 
+func TestAccessAuthFingerprintMatchesCapturedCredential(t *testing.T) {
+	reqHead := "GET /v1/me HTTP/1.1\r\nHost: api.target.test\r\nAuthorization: Bearer " + "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.c2ln\r\n\r\n"
+	art := ExtractAuthArtifactFromExchange("api.target.test", "ex-1", "GET", "/v1/me", 200, reqHead, nil)
+	if art == nil || art.AuthFingerprint == "" {
+		t.Fatal("captured auth fingerprint missing")
+	}
+	fp, scheme := AccessAuthFingerprint([]AccessHeader{{Name: "Authorization", Value: "Bearer " + "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.c2ln"}})
+	if fp != art.AuthFingerprint || scheme != art.AuthScheme {
+		t.Fatalf("replay fingerprint = %q/%q, captured = %q/%q", fp, scheme, art.AuthFingerprint, art.AuthScheme)
+	}
+}
+
 func TestCapturedAuthArtifactsGzipAPIKeysAndBlob(t *testing.T) {
 	tr, _ := openTraffic(t)
 	defer tr.Close()

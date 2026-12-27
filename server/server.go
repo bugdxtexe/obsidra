@@ -1106,6 +1106,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/findings/cleanup-orphans", s.cleanupOrphanPendingFindings)
 	mux.HandleFunc("GET /api/findings/{id}/readiness", s.findingReadiness)
 	mux.HandleFunc("GET /api/tasks/{id}/finding-cases", s.taskFindingCases)
+	mux.HandleFunc("GET /api/tasks/{id}/auth-matrix", s.taskAuthMatrix)
 	mux.HandleFunc("GET /api/tasks/{id}/intel", s.taskIntel)
 	mux.HandleFunc("GET /api/tasks/{id}/files", s.taskFiles)
 	mux.HandleFunc("GET /api/tasks/{id}/files/download", s.taskFileDownload)

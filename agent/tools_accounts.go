@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"net/url"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,7 +35,7 @@ const (
 
 var accountToolActions = []string{
 	"plan", "register", "import", "list", "get", "verify", "confirm", "delete",
-	"email_check", "lease", "renew_lease", "release_lease", "lease_status", "save_session",
+	"email_check", "lease", "renew_lease", "release_lease", "lease_status", "save_session", "role_coverage",
 }
 
 type accountSessionSaver interface {
@@ -84,6 +85,16 @@ var AccountResearcherAliases func() (map[string]string, error)
 // task selected; empty means the default (HackerOne).
 var AccountAliasFamilyForTask func(taskID int64) (string, error)
 
+// AccountRoleCoverageForTask, when installed by the server, supplies the
+// observed principal and auth-matrix summary for role_coverage. Nil keeps the
+// action vault-only with an explicit note instead of inventing coverage.
+var AccountRoleCoverageForTask func(ctx context.Context, taskID int64, host string) (map[string]any, error)
+
+// AccountSessionSavedHook, when installed by the server, binds a saved vault
+// session to its traffic-observed principal. It receives secrets only in memory
+// so the server can derive the same credential fingerprint used by discovery.
+var AccountSessionSavedHook func(ctx context.Context, taskID int64, pub account.PublicAccount, authHeader, cookie, csrf string) error
+
 type accountToolDependencies struct {
 	loadVault  func() (accountVault, error)
 	loadConfig func() (account.Config, error)
@@ -103,6 +114,10 @@ type accountToolDependencies struct {
 	researcherAliases func() (map[string]string, error)
 	// aliasFamilyForTask reports the family a task selected.
 	aliasFamilyForTask func(taskID int64) (string, error)
+	// roleCoverage supplies observed principals/matrix counts for role_coverage.
+	roleCoverage func(ctx context.Context, taskID int64, host string) (map[string]any, error)
+	// sessionSaved binds a saved session to its observed principal.
+	sessionSaved func(ctx context.Context, taskID int64, pub account.PublicAccount, authHeader, cookie, csrf string) error
 }
 
 type accountToolRuntime struct {
@@ -333,6 +348,24 @@ func newObsidraTestAccountTool(deps accountToolDependencies) actool.CoreTool {
 			return fn(taskID)
 		}
 	}
+	if deps.roleCoverage == nil {
+		deps.roleCoverage = func(ctx context.Context, taskID int64, host string) (map[string]any, error) {
+			fn := CurrentAccountRoleCoverageForTask()
+			if fn == nil {
+				return nil, nil
+			}
+			return fn(ctx, taskID, host)
+		}
+	}
+	if deps.sessionSaved == nil {
+		deps.sessionSaved = func(ctx context.Context, taskID int64, pub account.PublicAccount, authHeader, cookie, csrf string) error {
+			fn := CurrentAccountSessionSavedHook()
+			if fn == nil {
+				return nil
+			}
+			return fn(ctx, taskID, pub, authHeader, cookie, csrf)
+		}
+	}
 	if deps.mailboxFor == nil {
 		deps.mailboxFor = func(cfg account.Config) account.Mailbox {
 			client := &http.Client{Timeout: 60 * time.Second}
@@ -401,7 +434,7 @@ func newObsidraTestAccountTool(deps accountToolDependencies) actool.CoreTool {
 
 	return actool.Build(actool.Spec{
 		Name:        accountToolName,
-		Description: "Manage protected test accounts and verification mail. Plan makes no requests; list and lease surfaces omit secrets; credentials and verification artifacts require explicit reveal.",
+		Description: "Manage protected test accounts and verification mail. Plan makes no requests; list, lease and role_coverage surfaces omit secrets; credentials and verification artifacts require explicit reveal. role_coverage reports requested vault roles alongside observed traffic principals and authorization-matrix counts.",
 		Schema:      obj(properties, "action"),
 		ReadOnly: func(in json.RawMessage) bool {
 			var input struct {
@@ -411,7 +444,7 @@ func newObsidraTestAccountTool(deps accountToolDependencies) actool.CoreTool {
 				return false
 			}
 			switch input.Action {
-			case "plan", "list", "get", "lease_status":
+			case "plan", "list", "get", "lease_status", "role_coverage":
 				return true
 			default:
 				return false
@@ -550,7 +583,9 @@ func (r *accountToolRuntime) dispatch(ctx context.Context, in accountToolInput) 
 	case "lease_status":
 		return r.leaseStatus(in)
 	case "save_session":
-		return r.saveSession(in)
+		return r.saveSession(ctx, in)
+	case "role_coverage":
+		return r.roleCoverage(ctx, in)
 	default:
 		return accountToolError("unknown action")
 	}
@@ -775,8 +810,8 @@ func (r *accountToolRuntime) register(ctx context.Context, in accountToolInput) 
 	if !ok || count > accountToolMaxPerCall {
 		return accountToolError("register accepts at most 2 accounts per call")
 	}
-	if len(in.Roles) > count {
-		return accountToolError("roles cannot exceed the requested account count")
+	if len(in.Roles) > 0 && len(in.Roles) != count {
+		return accountToolError("roles must match the requested account count when supplied")
 	}
 	accountRegistrationCoordinator.Lock()
 	defer accountRegistrationCoordinator.Unlock()
@@ -1127,6 +1162,92 @@ func (r *accountToolRuntime) list(ctx context.Context, in accountToolInput) (act
 	return accountToolJSON(map[string]any{
 		"accounts": filtered, "count": len(filtered),
 		"backends": r.aliasBackends(), "task": r.taskAliasSummary(ctx),
+	})
+}
+
+func (r *accountToolRuntime) roleCoverage(ctx context.Context, in accountToolInput) (actool.Result, error) {
+	vault, err := r.getVault()
+	if err != nil {
+		return accountToolError("account vault is unavailable")
+	}
+	records, err := vault.List()
+	if err != nil {
+		return accountToolVaultError(err)
+	}
+	hostFilter := ""
+	if strings.TrimSpace(in.Host) != "" || strings.TrimSpace(in.SignupURL) != "" {
+		host, ok := accountToolHost(in)
+		if !ok {
+			return accountToolError("a valid host or absolute HTTP(S) signup_url is required")
+		}
+		hostFilter = host
+	}
+	if hostFilter != "" {
+		records = accountToolFilterHost(records, hostFilter)
+	}
+	byRole := map[string][]map[string]any{}
+	for _, record := range records {
+		role := strings.TrimSpace(record.Role)
+		if role == "" {
+			role = "unassigned"
+		}
+		byRole[role] = append(byRole[role], map[string]any{
+			"id": record.ID, "host": record.Host, "email": record.Email,
+			"status": record.Status, "has_live_session": record.HasLiveSession,
+			"lease_owner": record.LeaseOwner, "task_id": record.TaskID,
+		})
+	}
+	roleNames := make([]string, 0, len(byRole))
+	for role := range byRole {
+		roleNames = append(roleNames, role)
+	}
+	sort.Strings(roleNames)
+	requested := make([]map[string]any, 0, len(roleNames))
+	for _, role := range roleNames {
+		requested = append(requested, map[string]any{
+			"role": role, "count": len(byRole[role]), "accounts": byRole[role],
+		})
+	}
+
+	var observed any
+	var matrix any
+	observedRoles := map[string]bool{}
+	note := "vault roles are requested roles; observed principals are traffic/session-attributed and matrix counts come from auth_matrix_cells."
+	taskID := RunInfoFrom(ctx).TaskID
+	if taskID > 0 && r.deps.roleCoverage != nil {
+		cov, cerr := r.deps.roleCoverage(ctx, taskID, hostFilter)
+		if cerr != nil {
+			return accountToolError("observed principal and matrix coverage could not be read")
+		}
+		if cov != nil {
+			observed = cov["observed_principals"]
+			matrix = cov["matrix"]
+			if principals, ok := cov["observed_principals"].([]map[string]any); ok {
+				for _, p := range principals {
+					if role, _ := p["role_label"].(string); strings.TrimSpace(role) != "" {
+						observedRoles[strings.ToLower(strings.TrimSpace(role))] = true
+					}
+				}
+			}
+		}
+	}
+	if observed == nil {
+		note += " Observed principal/matrix data is unavailable on this deployment or outside a task context; only vault roles are reported."
+	}
+	missingRoles := make([]string, 0)
+	for _, role := range roleNames {
+		if !observedRoles[strings.ToLower(strings.TrimSpace(role))] {
+			missingRoles = append(missingRoles, role)
+		}
+	}
+	return accountToolJSON(map[string]any{
+		"action":              "role_coverage",
+		"host":                hostFilter,
+		"requested_roles":     requested,
+		"observed_principals": observed,
+		"matrix":              matrix,
+		"missing_roles":       missingRoles,
+		"note":                note,
 	})
 }
 
@@ -1700,7 +1821,7 @@ func newAccountToolRecord(host, role, provider string) (account.Account, error) 
 	}, nil
 }
 
-func (r *accountToolRuntime) saveSession(in accountToolInput) (actool.Result, error) {
+func (r *accountToolRuntime) saveSession(ctx context.Context, in accountToolInput) (actool.Result, error) {
 	if strings.TrimSpace(in.ID) == "" {
 		return accountToolError("account id is required")
 	}
@@ -1727,7 +1848,16 @@ func (r *accountToolRuntime) saveSession(in accountToolInput) (actool.Result, er
 	if err != nil {
 		return accountToolVaultError(err)
 	}
-	return accountToolJSON(map[string]any{"account": pub})
+	out := map[string]any{"account": pub}
+	if taskID := RunInfoFrom(ctx).TaskID; taskID > 0 && r.deps.sessionSaved != nil {
+		if bindErr := r.deps.sessionSaved(ctx, taskID, pub, strings.TrimSpace(in.SessionAuthHeader), strings.TrimSpace(in.SessionCookie), strings.TrimSpace(in.SessionCSRFToken)); bindErr != nil {
+			out["principal_binding"] = "failed"
+			out["principal_binding_note"] = "session saved, but the traffic principal binding could not be recorded"
+		} else {
+			out["principal_binding"] = "attempted"
+		}
+	}
+	return accountToolJSON(out)
 }
 
 func accountToolReveal(record account.Account) map[string]any {

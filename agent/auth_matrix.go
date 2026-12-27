@@ -40,6 +40,44 @@ const authMatrixRule = "\n- Access control (IDOR, BOLA, privilege escalation): o
 const authMatrixNote = "Every class is a lead, never a finding. access_gap: this identity got the owner's content, or its mutation was accepted. public_identical: the anonymous request got the same content. denied: refused. inconclusive: see reasons. " +
 	"Before report_finding, read the exchanges with traffic_get and establish who owns the object and what each account should be allowed to do: content that every logged-in user may read is not a vulnerability, and an administrator may be entitled to it. Cite owner.exchange_id and the exchange_id of the row."
 
+// AuthMatrixProbeRecord is the non-secret attribution record for one replay
+// result. Fingerprints are the same short credential hashes used by traffic
+// principal discovery; raw credentials never leave the agent runtime.
+type AuthMatrixProbeRecord struct {
+	TaskID           int64
+	IntentID         int64
+	SourceExchangeID string
+	Method           string
+	SourceURL        string
+	OwnerFingerprint string
+	ActorFingerprint string
+	ActorLabel       string
+	ExchangeID       string
+	Status           int
+	Class            string
+	SamePercent      int
+	Reasons          []string
+}
+
+// AuthMatrixProbeRecorder persists one AuthMatrix result into the canonical
+// authorization-matrix cell. The bool reports whether a cell was written.
+type AuthMatrixProbeRecorder func(ctx context.Context, rec AuthMatrixProbeRecord) (bool, error)
+
+// SetAuthMatrixProbeRecorder installs the server-owned matrix persistence hook.
+func SetAuthMatrixProbeRecorder(fn AuthMatrixProbeRecorder) {
+	globalsMu.Lock()
+	authMatrixProbeRecorder = fn
+	globalsMu.Unlock()
+}
+
+func currentAuthMatrixProbeRecorder() AuthMatrixProbeRecorder {
+	globalsMu.RLock()
+	defer globalsMu.RUnlock()
+	return authMatrixProbeRecorder
+}
+
+var authMatrixProbeRecorder AuthMatrixProbeRecorder
+
 type authMatrixPrincipal struct {
 	Label      string                 `json:"label"`
 	ExchangeID string                 `json:"exchange_id,omitempty"`
@@ -94,12 +132,15 @@ type authMatrixRow struct {
 }
 
 type authMatrixOutput struct {
-	Origin       string            `json:"origin"`
-	Identities   map[string]string `json:"identities"`
-	RequestsSent int               `json:"requests_sent"`
-	Classes      map[string]int    `json:"classes"`
-	Stopped      string            `json:"stopped,omitempty"`
-	Endpoints    []*authMatrixRow  `json:"endpoints"`
+	Origin             string            `json:"origin"`
+	Identities         map[string]string `json:"identities"`
+	RequestsSent       int               `json:"requests_sent"`
+	Classes            map[string]int    `json:"classes"`
+	Stopped            string            `json:"stopped,omitempty"`
+	MatrixRecorded     int               `json:"matrix_recorded"`
+	MatrixSkipped      int               `json:"matrix_skipped,omitempty"`
+	MatrixRecordErrors int               `json:"matrix_record_errors,omitempty"`
+	Endpoints          []*authMatrixRow  `json:"endpoints"`
 }
 
 func authMatrixPrincipalSchema(description string, required ...any) map[string]any {
@@ -247,12 +288,62 @@ func runAuthMatrix(ctx context.Context, runtime ProbeRuntime, taskID int64, in a
 		return nil, err
 	}
 	sendAuthMatrix(ctx, runtime, taskID, out, identities, in.AllowMutations)
+	recordAuthMatrixResults(ctx, taskID, out, identities)
 	for _, row := range out.Endpoints {
 		for _, c := range row.Results {
 			out.Classes[c.Class]++
 		}
 	}
 	return out, nil
+}
+
+func recordAuthMatrixResults(ctx context.Context, taskID int64, out *authMatrixOutput, identities []authMatrixIdentity) {
+	recorder := currentAuthMatrixProbeRecorder()
+	if recorder == nil || out == nil {
+		return
+	}
+	intentID := RunInfoFrom(ctx).IntentID
+	identityFP := make(map[string]string, len(identities))
+	for _, id := range identities {
+		fp, _ := traffic.AccessAuthFingerprint(id.credentials)
+		identityFP[id.label] = fp
+	}
+	for _, row := range out.Endpoints {
+		if row == nil || row.NotSent != "" || row.source.URL == "" {
+			continue
+		}
+		ownerFP, _ := traffic.AccessAuthFingerprint(row.owner.credentials)
+		for _, cell := range row.Results {
+			if strings.TrimSpace(cell.ExchangeID) == "" || strings.TrimSpace(cell.Class) == "" {
+				out.MatrixSkipped++
+				continue
+			}
+			recorded, err := recorder(ctx, AuthMatrixProbeRecord{
+				TaskID:           taskID,
+				IntentID:         intentID,
+				SourceExchangeID: row.SourceExchangeID,
+				Method:           row.source.Method,
+				SourceURL:        row.source.URL,
+				OwnerFingerprint: ownerFP,
+				ActorFingerprint: identityFP[cell.Identity],
+				ActorLabel:       cell.Identity,
+				ExchangeID:       cell.ExchangeID,
+				Status:           cell.Status,
+				Class:            cell.Class,
+				SamePercent:      cell.SamePercent,
+				Reasons:          cell.Reasons,
+			})
+			if err != nil {
+				out.MatrixRecordErrors++
+				continue
+			}
+			if recorded {
+				out.MatrixRecorded++
+			} else {
+				out.MatrixSkipped++
+			}
+		}
+	}
 }
 
 func resolveAuthMatrixIdentity(ctx context.Context, runtime ProbeRuntime, taskID int64, origin string, p authMatrixPrincipal) (authMatrixIdentity, error) {

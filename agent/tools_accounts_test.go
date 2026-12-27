@@ -359,7 +359,7 @@ func TestObsidraTestAccountDefinitionAndPlanHaveZeroNetwork(t *testing.T) {
 	if err := json.Unmarshal(schema, &decoded); err != nil {
 		t.Fatal(err)
 	}
-	wantActions := []string{"plan", "register", "import", "list", "get", "verify", "confirm", "delete", "email_check", "lease", "renew_lease", "release_lease", "lease_status", "save_session"}
+	wantActions := []string{"plan", "register", "import", "list", "get", "verify", "confirm", "delete", "email_check", "lease", "renew_lease", "release_lease", "lease_status", "save_session", "role_coverage"}
 	if !reflect.DeepEqual(decoded.Properties.Action.Enum, wantActions) {
 		t.Fatalf("actions = %v, want %v", decoded.Properties.Action.Enum, wantActions)
 	}

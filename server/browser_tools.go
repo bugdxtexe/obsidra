@@ -80,7 +80,8 @@ const (
 var browserSessionActionSet = map[string]bool{
 	"open": true, "navigate": true, "audit_identity": true, "checkpoint": true,
 	"screenshot": true, "har": true, "pause": true, "resume": true,
-	"close": true, "status": true,
+	"close": true, "status": true, "snapshot": true, "click": true,
+	"type": true, "key": true, "fill": true, "evaluate": true,
 }
 
 // --- the browser session stack ----------------------------------------------
@@ -568,6 +569,10 @@ type browserSessionArgs struct {
 	HAR         string            `json:"har"`
 	ProfileSlot string            `json:"profile_slot"`
 	ProxyPolicy string            `json:"proxy_policy"`
+	Ref         string            `json:"ref"`
+	Text        string            `json:"text"`
+	Key         string            `json:"key"`
+	Script      string            `json:"script"`
 }
 
 // browserTools builds the synchronous browser session host tool.
@@ -582,11 +587,12 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 			"navigate is asset-gate checked before any request leaves, follows only redirects the flow rules allow (an out-of-scope redirect target is never requested and answers redirect_out_of_scope naming the host), and loads the page through the engine; "+
 			"audit_identity re-runs the identity audit, checkpoint snapshots the session state, screenshot captures SHA-addressed protected evidence with intent provenance, "+
 			"har imports an externally captured HAR into recorded traffic with deterministic ids, and pause/resume/close/status manage the lease honestly. "+
+			"snapshot returns a bounded DOM element snapshot with refs; click/type/key/fill/evaluate drive the live page through those refs (type/key/fill and mutating evaluate are sensitive and use the existing approval flow). "+
 			"Downloads and form fills are sensitive: browser_file_upload always asks for approval (the first request returns APPROVAL_REQUIRED with an operation id and never blocks a worker; after approval the same request returns a one-use authorization token and re-invoking with it performs exactly that request once; a replayed token is refused). With browser_auto_approve enabled, downloads and form fills are auto-approved like browser_evaluate. "+
 			"Returns lease, checkpoint and artifact pointers only; never page content, secrets or raw bodies. "+
 			"Only engines registered on this deployment can start; omit engine for the default, and an open error names the available engines when the requested one is missing.",
 		objSchema(map[string]any{
-			"action":       map[string]any{"type": "string", "enum": []string{"open", "navigate", "audit_identity", "checkpoint", "screenshot", "har", "pause", "resume", "close", "status"}, "description": "which operation to run"},
+			"action":       map[string]any{"type": "string", "enum": []string{"open", "navigate", "audit_identity", "checkpoint", "screenshot", "har", "pause", "resume", "close", "status", "snapshot", "click", "type", "key", "fill", "evaluate"}, "description": "which operation to run"},
 			"engine":       map[string]any{"type": "string", "description": "open only: engine to hold; omit for the deployment default (obscura-cdp). Generic aliases like playwright/chrome auto-resolve to the registered default."},
 			"profile_slot": map[string]any{"type": "string", "description": "open only: optional isolated profile slot (e.g. account-a, account-b, unauth) so Account A, Account B, and unauthenticated flows keep separate concurrent cookie/storage jars"},
 			"proxy_policy": map[string]any{"type": "string", "enum": []string{"capture-proxy", "direct"}, "description": "open only: default capture-proxy when recording is active; use direct for normal-TLS login on strict bot/Cloudflare walls. The policy is fixed for the lease lifetime — switching requires close + open (new profile, session state lost)"},
@@ -594,6 +600,10 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 			"url":          map[string]any{"type": "string", "description": "navigate only: the http or https target"},
 			"download":     map[string]any{"type": "boolean", "description": "navigate only: the request is a file download (asks for approval unless browser_auto_approve is enabled)"},
 			"fill":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "navigate only: form fields to fill after the page loads (selector -> value); auto-approved when browser_auto_approve is enabled, otherwise asks first"},
+			"ref":          map[string]any{"type": "string", "description": "click/type only: element ref from the latest snapshot, e.g. r1"},
+			"text":         map[string]any{"type": "string", "description": "type only: bounded text to insert into the focused ref"},
+			"key":          map[string]any{"type": "string", "description": "key only: Enter, Tab, Backspace, Delete, Escape, arrows, Home, End, PageUp or PageDown"},
+			"script":       map[string]any{"type": "string", "description": "evaluate only: bounded JavaScript expression; read-only payloads use the classifier, mutating payloads require approval"},
 			"token":        map[string]any{"type": "string", "description": "navigate only: the one-use authorization token an approved sensitive request returned"},
 			"har":          map[string]any{"type": "string", "description": "har only: the externally captured HAR JSON to import into recorded traffic"},
 		}, "action"),
@@ -604,7 +614,7 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 			}
 			action := strings.TrimSpace(args.Action)
 			if !browserSessionActionSet[action] {
-				return browserSessionError(action, "browser_session action must be one of open, navigate, audit_identity, checkpoint, screenshot, har, pause, resume, close or status"), nil
+				return browserSessionError(action, "browser_session action must be one of open, navigate, audit_identity, checkpoint, screenshot, har, pause, resume, close, status, snapshot, click, type, key, fill or evaluate"), nil
 			}
 			runInfo := agent.RunInfoFrom(ctx)
 			if runInfo.TaskID <= 0 {
@@ -645,8 +655,20 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 				return s.browserSessionClose(ctx, runInfo, args.LeaseID, stack)
 			case "status":
 				return s.browserSessionStatus(ctx, runInfo, args.LeaseID, stack)
+			case "snapshot":
+				return s.browserSessionDOMSnapshot(ctx, runInfo, args, stack)
+			case "click":
+				return s.browserSessionDOMClick(ctx, runInfo, args, stack)
+			case "type":
+				return s.browserSessionDOMType(ctx, runInfo, args, stack)
+			case "key":
+				return s.browserSessionDOMKey(ctx, runInfo, args, stack)
+			case "fill":
+				return s.browserSessionDOMFill(ctx, runInfo, args, stack)
+			case "evaluate":
+				return s.browserSessionDOMEvaluate(ctx, runInfo, args, stack)
 			}
-			return browserSessionError(action, "browser_session action must be one of open, navigate, audit_identity, checkpoint, screenshot, har, pause, resume, close or status"), nil
+			return browserSessionError(action, "browser_session action must be one of open, navigate, audit_identity, checkpoint, screenshot, har, pause, resume, close, status, snapshot, click, type, key, fill or evaluate"), nil
 		})
 }
 
@@ -1754,7 +1776,12 @@ func browserSessionFillExpression(fill map[string]string) string {
 	payload, _ := json.Marshal(map[string]any{"fields": fill})
 	return "(()=>{const approvedFill=" + string(payload) +
 		";let applied=0;for(const [selector,value] of Object.entries(approvedFill.fields))" +
-		"{const el=document.querySelector(selector);if(el){el.value=value;applied++;}}return applied;})()"
+		"{const el=document.querySelector(selector);if(!el){continue;}" +
+		"const proto=el instanceof HTMLTextAreaElement?HTMLTextAreaElement.prototype:el instanceof HTMLInputElement?HTMLInputElement.prototype:null;" +
+		"const desc=proto?Object.getOwnPropertyDescriptor(proto,'value'):null;" +
+		"if(desc&&desc.set){desc.set.call(el,value);}else{el.value=value;}" +
+		"el.dispatchEvent(new Event('input',{bubbles:true}));" +
+		"el.dispatchEvent(new Event('change',{bubbles:true}));applied++;}return applied;})()"
 }
 
 // --- audit_identity / checkpoint / screenshot / har ----------------------------

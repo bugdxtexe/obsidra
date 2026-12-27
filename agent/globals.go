@@ -122,6 +122,34 @@ func CurrentAccountAliasFamilyForTask() func(taskID int64) (string, error) {
 	return AccountAliasFamilyForTask
 }
 
+// SetAccountRoleCoverageForTask installs the observed principal/matrix coverage provider.
+func SetAccountRoleCoverageForTask(fn func(ctx context.Context, taskID int64, host string) (map[string]any, error)) {
+	globalsMu.Lock()
+	AccountRoleCoverageForTask = fn
+	globalsMu.Unlock()
+}
+
+// CurrentAccountRoleCoverageForTask returns the installed coverage provider.
+func CurrentAccountRoleCoverageForTask() func(ctx context.Context, taskID int64, host string) (map[string]any, error) {
+	globalsMu.RLock()
+	defer globalsMu.RUnlock()
+	return AccountRoleCoverageForTask
+}
+
+// SetAccountSessionSavedHook installs the vault-session principal binding hook.
+func SetAccountSessionSavedHook(fn func(ctx context.Context, taskID int64, pub account.PublicAccount, authHeader, cookie, csrf string) error) {
+	globalsMu.Lock()
+	AccountSessionSavedHook = fn
+	globalsMu.Unlock()
+}
+
+// CurrentAccountSessionSavedHook returns the installed session binding hook.
+func CurrentAccountSessionSavedHook() func(ctx context.Context, taskID int64, pub account.PublicAccount, authHeader, cookie, csrf string) error {
+	globalsMu.RLock()
+	defer globalsMu.RUnlock()
+	return AccountSessionSavedHook
+}
+
 // --- Vision authorizer ---
 
 // SetAuthorizeVisionAnalysis installs the vision authorizer.

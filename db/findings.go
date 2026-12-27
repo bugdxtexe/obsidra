@@ -530,6 +530,17 @@ var ErrFindingOriginUnavailable = errors.New("finding origin is no longer availa
 // The returned activity is the committed row and can be broadcast as-is without
 // calling AppendActivity again.
 func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int64, description string, audit Activity) (int64, Activity, error) {
+	return s.addFindingFollowUpIntent(findingID, findingNodeID, description, audit, false)
+}
+
+// AddFindingEscalationIntent creates the same priority-10 follow-up intent but
+// links it as a structured escalation (escalation_finding_id), so planner and
+// worker escalation gates recognize it and the candidate can be marked running.
+func (s *ExplorationStore) AddFindingEscalationIntent(findingID, findingNodeID int64, description string, audit Activity) (int64, Activity, error) {
+	return s.addFindingFollowUpIntent(findingID, findingNodeID, description, audit, true)
+}
+
+func (s *ExplorationStore) addFindingFollowUpIntent(findingID, findingNodeID int64, description string, audit Activity, escalation bool) (int64, Activity, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, Activity{}, err
@@ -605,8 +616,12 @@ func (s *ExplorationStore) AddFindingFollowUpIntent(findingID, findingNodeID int
 
 	payload := map[string]any{
 		"summary":                description,
-		"source_finding_id":      findingID,
 		"source_finding_node_id": liveNodeID,
+	}
+	if escalation {
+		payload["escalation_finding_id"] = findingID
+	} else {
+		payload["source_finding_id"] = findingID
 	}
 	if len(anchors) > 0 {
 		payload["asset_ids"] = anchors

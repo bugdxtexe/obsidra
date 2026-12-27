@@ -55,6 +55,7 @@ var untrustedTargetTools = map[string]bool{
 	"js_inventory":    true,
 	"js_deep_analyze": true,
 	"web_search":      true,
+	"browser_session": true,
 }
 
 // untrustedPlatformErrorTools are untrusted tools whose error results have been

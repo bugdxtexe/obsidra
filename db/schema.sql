@@ -2724,6 +2724,7 @@ CREATE TABLE IF NOT EXISTS test_principals (
     id               BIGSERIAL PRIMARY KEY,
     task_id          BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
     vault_account_id TEXT NOT NULL DEFAULT '',
+    vault_account_ref TEXT NOT NULL DEFAULT '',
     role_label       TEXT NOT NULL,
     tenant_label     TEXT NOT NULL DEFAULT 'default',
     privilege_rank   INT NOT NULL DEFAULT 10,
@@ -2734,6 +2735,7 @@ CREATE TABLE IF NOT EXISTS test_principals (
     created_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
     UNIQUE (task_id, tenant_label, role_label, vault_account_id)
 );
+ALTER TABLE test_principals ADD COLUMN IF NOT EXISTS vault_account_ref TEXT NOT NULL DEFAULT '';
 CREATE INDEX IF NOT EXISTS idx_test_principals_task ON test_principals(task_id, session_status);
 
 -- 4. Object Ownership & Workflow State Registry

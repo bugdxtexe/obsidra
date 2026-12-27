@@ -128,6 +128,8 @@ import type {
   TaskArchivePage,
   TaskAssetMutation,
   TaskAssetScopeMutation,
+  TaskAuthMatrixData,
+  TaskBudgetData,
   TaskCategory,
   TaskConstraint,
   TaskFileEntry,
@@ -482,6 +484,18 @@ export const api = {
   taskCoverageGraph: (id: string) => get<CoverageGraphData>(`/tasks/${id}/coverage-graph`),
   // Canonical attack-surface & input-vector matrix (routes, typed 9-location inputs, hypotheses).
   taskCanonicalSurface: (id: string) => get<CanonicalSurfaceData>(`/tasks/${id}/canonical-surface`),
+  // Role coverage + observed principals + authorization-matrix cells.
+  taskAuthMatrix: (id: string, host?: string) =>
+    get<TaskAuthMatrixData>(`/tasks/${id}/auth-matrix${host ? `?host=${encodeURIComponent(host)}` : ""}`),
+  taskBudget: (id: string) => get<TaskBudgetData>(`/tasks/${id}/budget`),
+  setTaskBudget: (id: string, body: { max_intents: number; max_cost_usd: number; reason?: string }) =>
+    put<{ budget?: unknown; usage?: unknown; effective?: unknown }>(`/tasks/${id}/budget`, {
+      max_intents: body.max_intents,
+      max_cost_usd: body.max_cost_usd,
+      max_tool_calls: 0,
+      max_wall_seconds: 0,
+      reason: body.reason ?? "",
+    }),
   // Global llm_usage aggregation (new dashboard token view): totals per profile + daily buckets.
   usageStats: (days = 365) => get<UsageStats>(`/tokens/usage?days=${days}`),
   // ---- Goal management (overview) ----
@@ -929,8 +943,8 @@ export const api = {
     post<{ retest: FindingRetest; created: boolean }>(`/exploration/findings/${encodeURIComponent(id)}/retests`, {
       notes,
     }),
-  deepenFinding: (id: string, description: string) =>
-    post<FindingDeepenResponse>(`/exploration/findings/${id}/deepen`, { description }),
+  deepenFinding: (id: string, description: string, mode: "deepen" | "escalate" = "deepen") =>
+    post<FindingDeepenResponse>(`/exploration/findings/${id}/deepen`, { description, mode }),
   intents: (task?: string) => get<TaskNode[]>(`/exploration/intents${tq(task)}`).then(arr),
   tokenStats: (task?: string) =>
     get<{ workers: TokenUsage[]; sessions: SessionTokenUsage[]; total: TokenTotal }>(

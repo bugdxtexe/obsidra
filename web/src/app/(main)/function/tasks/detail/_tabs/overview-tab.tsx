@@ -45,8 +45,10 @@ import type {
   TaskScopeRow,
 } from "@/lib/types";
 
+import { AuthMatrixCard } from "./auth-matrix-card";
 import { CanonicalSurfaceCard } from "./canonical-surface-card";
 import { ReviewIntelSection } from "./review-intel";
+import { TaskBudgetCard } from "./task-budget-card";
 
 // Compact token count (12345 → 12.3k, 2000000 → 2M).
 function fmtTokens(n: number): string {
@@ -552,6 +554,10 @@ export function OverviewTab({ taskId }: { taskId: string }) {
       <ReviewIntelSection taskId={taskId} />
       {/* Canonical route inventory, 9-location input vector matrix, and structured hypotheses. */}
       <CanonicalSurfaceCard taskId={taskId} />
+      {/* Requested vault roles vs traffic-observed principals and persisted authz cells. */}
+      <AuthMatrixCard taskId={taskId} />
+      {/* Enforced task budget caps and current planner-estimated usage. */}
+      <TaskBudgetCard taskId={taskId} />
       {/* Goals: view/add/edit/delete this task exploration goals. Add and edit notify the planner and revive the task,
           delete only notifies the planner (no revive). A goal is a final deliverable/verifiable result, not a step or recon action. */}
       <Card>
@@ -641,7 +647,24 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 ) : (
                   <div key={g.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
                     <StatusBadge domain="goal" value={g.state} />
-                    <span className="min-w-0 flex-1 break-words">{g.text}</span>
+                    <div className="min-w-0 flex-1">
+                      <div className="break-words">{g.text}</div>
+                      {g.success_criteria && (
+                        <div className="text-muted-foreground text-[11px]">Criteria: {g.success_criteria}</div>
+                      )}
+                      {(g.goal_mode || g.min_severity || g.budget_max_intents || (g.target?.length ?? 0) > 0) && (
+                        <div className="text-muted-foreground mt-0.5 flex flex-wrap gap-1.5 text-[10px]">
+                          {g.goal_mode && <span className="bg-muted rounded px-1">{g.goal_mode}</span>}
+                          {g.min_severity && <span className="bg-muted rounded px-1">min {g.min_severity}</span>}
+                          {g.budget_max_intents ? (
+                            <span className="bg-muted rounded px-1">cap {g.budget_max_intents} intents</span>
+                          ) : null}
+                          {g.target && g.target.length > 0 && (
+                            <span className="bg-muted rounded px-1">target {g.target.join(", ")}</span>
+                          )}
+                        </div>
+                      )}
+                    </div>
                     {g.vulnclass && (
                       <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
                         {g.vulnclass}
