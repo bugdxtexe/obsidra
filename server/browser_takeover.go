@@ -173,6 +173,16 @@ func browserTakeoverPathIDs(r *http.Request) (taskID, leaseID int64, ok bool) {
 	return taskID, leaseID, true
 }
 
+func browserTakeoverLeaseStreamable(row browserLeaseRow) bool {
+	if row.status != pgdb.BrowserLeaseStatusActive && row.status != pgdb.BrowserLeaseStatusDegraded {
+		return false
+	}
+	if row.expiresAt != nil && !row.expiresAt.After(time.Now()) {
+		return false
+	}
+	return true
+}
+
 func browserTakeoverEngineCaps(engine string) (storage, live bool) {
 	// Keep this aligned with the engine capability contract. Obscura CDP is
 	// the checkpoint + live-control engine; Playwright MCP currently lacks

@@ -310,8 +310,8 @@ function stateSummary(
   switch (state) {
     case "agent_active":
       return lease.takeover_eligible
-        ? "The agent has control of this browser. Pause to hold its browser actions, or take over to control the page yourself."
-        : `Takeover is unavailable: ${lease.takeover_unavailable_reason || "this lease is not eligible"}.`;
+        ? "The agent has control of this browser. The live view is read-only while the agent works; pause to hold its browser actions, or take over to control the page yourself."
+        : `The live view is read-only while the agent works. Takeover is unavailable: ${lease.takeover_unavailable_reason || "this lease is not eligible"}.`;
     case "operator_paused":
       return "The agent is paused and blocked from browser actions. The live view is read-only until you take over, resume the agent, or release the paused handoff.";
     case "operator_controlled":
@@ -637,8 +637,17 @@ export function BrowserTab({ taskId }: { taskId: string }) {
   const takeover = selectedLease?.takeover ?? null;
   const takeoverState: BrowserTakeoverState = takeover?.state ?? "agent_active";
   liveStateRef.current = takeoverState;
+  const leaseLiveEligible =
+    selectedLease !== null &&
+    (selectedLease.status === "active" || selectedLease.status === "degraded") &&
+    (!selectedLease.expires_at || Date.parse(selectedLease.expires_at) > Date.now());
+  // Agent-active leases stream read-only so the operator can watch the agent
+  // work; controls remain locked until an operator takeover is active.
   const liveStream =
-    selectedLeaseId !== null && (takeoverState === "operator_paused" || takeoverState === "operator_controlled");
+    selectedLeaseId !== null &&
+    (takeoverState === "agent_active"
+      ? leaseLiveEligible
+      : takeoverState === "operator_paused" || takeoverState === "operator_controlled");
   const selectedStateKey = selectedLease
     ? `${selectedLease.id}:${takeoverState}:${takeover?.checkpoint_status ?? "none"}:${takeover?.checkpoint_seq ?? ""}`
     : "";
@@ -713,9 +722,10 @@ export function BrowserTab({ taskId }: { taskId: string }) {
     return () => window.clearTimeout(timer);
   }, []);
 
-  // Live channel: open only while the selected lease is paused or operator-controlled.
-  // Any transition out of those states closes the socket; a closed or failed stream
-  // never leaves a frame presented as live or controls enabled.
+  // Live channel: open for the read-only agent-active view and while the
+  // selected lease is paused or operator-controlled. Transitions to
+  // releasing/interrupted/blocked/released close the socket; a closed or
+  // failed stream never leaves a frame presented as live or controls enabled.
   React.useEffect(() => {
     if (!liveStream || selectedLeaseId === null) return;
     const leaseId = selectedLeaseId;
@@ -1001,10 +1011,10 @@ export function BrowserTab({ taskId }: { taskId: string }) {
   } else if (takeoverState === "released") {
     controlsHint = "Controls are locked: this takeover has ended.";
   } else {
-    controlsHint = "Controls are locked: no operator takeover is active. Pause or take over the lease first.";
+    controlsHint = "Read-only: watching the agent live. Take over to enable input.";
   }
 
-  let liveUnavailableReason = "No takeover is active. Pause or take over the lease to open the live browser view.";
+  let liveUnavailableReason = "Live view is unavailable while this browser lease is not active or degraded.";
   if (takeoverState === "releasing") {
     liveUnavailableReason =
       "A checkpoint is being captured; the live view reopens if the transition returns to a paused takeover.";

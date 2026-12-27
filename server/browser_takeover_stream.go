@@ -75,11 +75,9 @@ func (s *Server) browserTakeoverStateEvent(ctx context.Context, taskID, leaseID 
 	view := s.browserTakeoverLeaseView(row, active, browserTakeoverActor)
 	lease := map[string]any{"id": row.id, "task_id": row.taskID, "engine": row.engine, "status": row.status}
 	ev := map[string]any{"type": "state", "takeover": view["takeover"], "lease": lease}
-	if active != nil {
-		if lc, oerr := s.browserTakeoverOpenLive(ctx, leaseID); oerr == nil {
-			if info, perr := lc.PageInfo(ctx); perr == nil {
-				ev["page"] = map[string]any{"url": info.URL, "title": info.Title}
-			}
+	if lc, oerr := s.browserTakeoverOpenLive(ctx, leaseID); oerr == nil {
+		if info, perr := lc.PageInfo(ctx); perr == nil {
+			ev["page"] = map[string]any{"url": info.URL, "title": info.Title}
 		}
 	}
 	return ev
@@ -94,7 +92,7 @@ func (s *Server) browserTakeoverStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid task or lease id")
 		return
 	}
-	_, found, err := s.browserTakeoverRow(r.Context(), taskID, leaseID)
+	row, found, err := s.browserTakeoverRow(r.Context(), taskID, leaseID)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "browser lease lookup failed")
 		return
@@ -108,13 +106,22 @@ func (s *Server) browserTakeoverStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusServiceUnavailable, "browser takeover state is unavailable")
 		return
 	}
-	if active == nil || (active.State != pgdb.BrowserTakeoverPaused && active.State != pgdb.BrowserTakeoverControlled) {
-		writeErr(w, http.StatusConflict, "no live operator takeover for this lease")
-		return
-	}
-	if active.Operator != browserTakeoverActor {
-		writeErr(w, http.StatusConflict, "lease is held by another operator")
-		return
+	if active == nil {
+		// Read-only live view while the agent works: no takeover row is
+		// required, but only an active/degraded, unexpired lease may stream.
+		if !browserTakeoverLeaseStreamable(row) {
+			writeErr(w, http.StatusConflict, "browser lease is not active for live view")
+			return
+		}
+	} else {
+		if active.State != pgdb.BrowserTakeoverPaused && active.State != pgdb.BrowserTakeoverControlled {
+			writeErr(w, http.StatusConflict, "no live operator takeover for this lease")
+			return
+		}
+		if active.Operator != browserTakeoverActor {
+			writeErr(w, http.StatusConflict, "lease is held by another operator")
+			return
+		}
 	}
 	lc, err := s.browserTakeoverOpenLive(r.Context(), leaseID)
 	if err != nil {
@@ -135,7 +142,11 @@ func (s *Server) browserTakeoverStream(w http.ResponseWriter, r *http.Request) {
 	rt.streamOpened(leaseID)
 	defer func() {
 		rt.streamClosed(leaseID)
-		s.scheduleTakeoverDisconnectRelease(taskID, leaseID, active.Operator)
+		operator := ""
+		if active != nil {
+			operator = active.Operator
+		}
+		s.scheduleTakeoverDisconnectRelease(taskID, leaseID, operator)
 	}()
 
 	ctx, cancel := context.WithCancel(r.Context())
@@ -206,7 +217,15 @@ func (s *Server) browserTakeoverFrameLoop(ctx context.Context, writer *browserTa
 				return
 			}
 		}
-		if active == nil || (active.State != pgdb.BrowserTakeoverPaused && active.State != pgdb.BrowserTakeoverControlled) {
+		if active == nil {
+			// Agent-active read-only view: keep streaming only while the lease
+			// remains active/degraded and unexpired.
+			row, found, rerr := s.browserTakeoverRow(ctx, taskID, leaseID)
+			if rerr != nil || !found || !browserTakeoverLeaseStreamable(row) {
+				_ = writer.send(map[string]any{"type": "error", "code": "lease_not_streamable", "message": "browser lease is no longer active for live view"})
+				return
+			}
+		} else if active.State != pgdb.BrowserTakeoverPaused && active.State != pgdb.BrowserTakeoverControlled {
 			continue
 		}
 		lock := s.takeoverRuntime().leaseLock(leaseID)
@@ -222,10 +241,12 @@ func (s *Server) browserTakeoverFrameLoop(ctx context.Context, writer *browserTa
 			}
 			_ = writer.send(map[string]any{"type": "error", "code": code, "message": "live frame is unavailable"})
 			if !errors.Is(ferr, browser.ErrLiveFrameTooLarge) {
-				// A live engine that cannot capture frames is an engine failure
-				// during takeover: end control through the same checkpoint and
-				// fail-closed path as a release (checkpoint failure -> blocked).
-				go s.browserTakeoverAutoRelease(context.Background(), taskID, leaseID, active.Operator, "engine_failure")
+				if active != nil {
+					// A live engine that cannot capture frames is an engine failure
+					// during takeover: end control through the same checkpoint and
+					// fail-closed path as a release (checkpoint failure -> blocked).
+					go s.browserTakeoverAutoRelease(context.Background(), taskID, leaseID, active.Operator, "engine_failure")
+				}
 				return
 			}
 			continue
@@ -301,7 +322,17 @@ func (s *Server) scheduleTakeoverDisconnectRelease(taskID, leaseID int64, operat
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		active, err := s.m.pg.BrowserTakeovers().ActiveForLease(ctx, leaseID)
-		if err != nil || active == nil || active.Operator != operator {
+		if err != nil || active == nil {
+			return
+		}
+		// A stream that opened while agent-active has no operator at open time;
+		// if takeover started while it was open, the current row owner is the
+		// disconnect owner. An explicit operator from a paused/controlled open
+		// still has to match the current row.
+		if operator == "" {
+			operator = active.Operator
+		}
+		if active.Operator != operator {
 			return
 		}
 		if active.State != pgdb.BrowserTakeoverPaused && active.State != pgdb.BrowserTakeoverControlled {

@@ -137,7 +137,7 @@ Existing lease close/expiry/teardown paths must check for a non-released takeove
 
 ### `GET /api/tasks/{taskID}/browser/leases/{leaseID}/takeover/stream` (Upgrade: websocket)
 
-Auth: session cookie or single-use stream ticket as above. Connection allowed for an authorized operator on a live lease with a non-released takeover row. `operator_paused` connections are view-only; `operator_controlled` connections from the controller may send control commands. Other connections are refused (`403`) or read-only as specified.
+Auth: session cookie or single-use stream ticket as above. Connection allowed for an authorized operator on an active/degraded, unexpired lease. With no non-released takeover row (`agent_active`) the stream is a **read-only** live view (`takeover: null` in state events; controls refused with `invalid_state` and never reach the engine). `operator_paused` connections are view-only; `operator_controlled` connections from the controller may send control commands. `releasing`, `interrupted`, `blocked`, expired/released, and unavailable leases are refused or closed.
 
 #### Server → client messages (JSON text frames)
 
@@ -234,6 +234,7 @@ Control commands update `last_activity_at` and idle deadline (capped by max dead
 
 ## Agent-Visible Contract
 
+- An authorized operator may open a read-only live stream for an agent-active lease without creating a takeover row; it must not change lease/takeover state, block agent actions, or accept controls. Only a recorded controller in `operator_controlled` may send control commands.
 - While any non-released takeover row exists, the existing agent browser tool gate must refuse browser actions for that lease with a typed error naming the takeover state and lease id. No agent browser action may reach the engine.
 - Agent status responses include `takeover_state`, `takeover_operator` (if any), and `takeover_reason`/`blocked` reason. They never include control text, secrets, frames, or checkpoint contents.
 - After a successful `released` transition, the agent's next browser action sees the restored session and current page context; after `blocked`/`interrupted`/`operator_paused`, it remains refused.

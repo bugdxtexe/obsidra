@@ -539,3 +539,42 @@ func TestBrowserTakeoverLeaseExpiryAttemptsCheckpointAndBlocksAgent(t *testing.T
 		t.Fatalf("expired lease agent gate = ok %v res %+v, want refusal", ok, res)
 	}
 }
+
+func TestBrowserTakeoverAgentActiveStreamIsReadOnly(t *testing.T) {
+	f := newBrowserTakeoverFixture(t)
+	rt := f.server.takeoverRuntime()
+	rt.mu.Lock()
+	rt.frameInterval = 15 * time.Millisecond
+	rt.disconnectWait = 0
+	rt.mu.Unlock()
+	fake := &takeoverFakeLive{page: browser.PageInfo{URL: "https://scope.test/agent", Title: "Agent working"}}
+	rt.mu.Lock()
+	rt.testLive = func(ctx context.Context, leaseID int64) (browser.LiveController, error) { return fake, nil }
+	rt.mu.Unlock()
+	httpSrv := httptest.NewServer(f.server.Handler())
+	defer httpSrv.Close()
+	wsURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http") + f.leasePath("/takeover/stream")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": []string{"Bearer " + f.token}})
+	if err != nil {
+		t.Fatalf("dial agent-active stream: %v", err)
+	}
+	defer conn.Close()
+	state := readTakeoverWS(t, conn, "state", 3*time.Second)
+	if state["takeover"] != nil {
+		t.Fatalf("agent-active state event has takeover = %#v, want nil", state["takeover"])
+	}
+	frame := readTakeoverWS(t, conn, "frame", 3*time.Second)
+	if frame["mime"] != "image/png" || frame["width"] != float64(640) || frame["data"] == "" {
+		t.Fatalf("agent-active frame = %#v", frame)
+	}
+	if err := conn.WriteJSON(map[string]any{"type": "control", "id": "ro1", "action": "click", "x": 5, "y": 6}); err != nil {
+		t.Fatalf("write control: %v", err)
+	}
+	ack := readTakeoverAck(t, conn, "ro1")
+	if ack["ok"] != false || ack["code"] != "invalid_state" {
+		t.Fatalf("agent-active control ack = %#v, want invalid_state refusal", ack)
+	}
+	if actions := fake.snapshot(); len(actions) != 0 {
+		t.Fatalf("agent-active read-only stream reached engine controls: %#v", actions)
+	}
+}

@@ -22,7 +22,7 @@ statuses. Existing installs upgrade automatically on restart.
 
 | State | Agent browser actions | Operator view | Operator control |
 |---|---|---|---|
-| agent-active (no active takeover row) | allowed by existing lease gates | none | none |
+| agent-active (no active takeover row) | allowed by existing lease gates | live view (read-only) | none |
 | `operator_paused` | refused | live view | view-only |
 | `operator_controlled` | refused | live view | controller only |
 | `releasing` | refused | no frames | none (checkpoint in progress) |
@@ -70,6 +70,15 @@ The WebSocket accepts the session cookie or a single-use `?ticket=` stream
 ticket. Unlike legacy SSE routes it does **not** accept a long-lived `?token=`
 JWT. Mutating POSTs never accept query credentials. Cross-origin browser
 WebSocket handshakes are checked against the request Host.
+
+The stream is available for an active/degraded, unexpired lease while the agent
+is working (`agent_active`, `takeover: null` state event) as a **read-only**
+view, and while the operator handoff is `operator_paused` (view-only) or
+`operator_controlled` (controller input). Control commands sent during
+`agent_active` are refused with `invalid_state`; they never reach the engine.
+Transitions to `releasing`, `interrupted`, `blocked`, or `released` close the
+stream. A stream that starts agent-active and later becomes controlled uses the
+current takeover owner for disconnect-grace auto-release.
 
 Behind a reverse proxy, forward `Upgrade`/`Connection` for this path; the
 README nginx example includes a regex location for
