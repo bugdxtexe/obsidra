@@ -20,27 +20,54 @@ export function TaskBudgetCard({ taskId }: { taskId: string }) {
   const [error, setError] = React.useState("");
   const [maxIntents, setMaxIntents] = React.useState("0");
   const [maxCost, setMaxCost] = React.useState("0");
+  // Only allow a write after a successful load for THIS task. Without this, a
+  // failed GET (or a fast task switch) leaves the default/previous values
+  // editable and Save would overwrite the task's caps with 0/0 or another task's budget.
+  const [loadedTaskId, setLoadedTaskId] = React.useState<string | null>(null);
+  const requestSeq = React.useRef(0);
 
   const load = React.useCallback(async () => {
+    const seq = ++requestSeq.current;
     setLoading(true);
     try {
       const next = await api.taskBudget(taskId);
+      if (seq !== requestSeq.current) return;
       setData(next);
       setMaxIntents(String(next.effective.max_intents || 0));
       setMaxCost(String(next.effective.max_cost_usd || 0));
       setError("");
+      setLoadedTaskId(taskId);
     } catch (cause) {
+      if (seq !== requestSeq.current) return;
+      setData(null);
+      setLoadedTaskId(null);
       setError(cause instanceof Error ? cause.message : "Could not load the task budget.");
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
   }, [taskId]);
 
   React.useEffect(() => {
+    setData(null);
+    setLoadedTaskId(null);
+    setError("");
+    setMaxIntents("0");
+    setMaxCost("0");
     void load();
+    return () => {
+      requestSeq.current += 1;
+    };
   }, [load]);
 
   const save = async () => {
+    if (loadedTaskId !== taskId || loading || !data) {
+      toast.error("Load the task budget before saving.");
+      return;
+    }
+    if (maxIntents.trim() === "" || maxCost.trim() === "") {
+      toast.error("Budget caps are required; use 0 for unlimited.");
+      return;
+    }
     const intents = Number(maxIntents);
     const cost = Number(maxCost);
     if (!Number.isInteger(intents) || intents < 0 || !Number.isFinite(cost) || cost < 0) {
@@ -129,7 +156,13 @@ export function TaskBudgetCard({ taskId }: { taskId: string }) {
               className="h-7 w-32 font-mono text-xs"
             />
           </label>
-          <Button size="sm" variant="outline" className="h-7" disabled={saving || loading} onClick={() => void save()}>
+          <Button
+            size="sm"
+            variant="outline"
+            className="h-7"
+            disabled={saving || loading || loadedTaskId !== taskId || !data}
+            onClick={() => void save()}
+          >
             {saving ? "Saving…" : "Save budget"}
           </Button>
         </div>

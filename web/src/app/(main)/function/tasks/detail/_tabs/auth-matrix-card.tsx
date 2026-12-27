@@ -15,21 +15,36 @@ export function AuthMatrixCard({ taskId }: { taskId: string }) {
   const [data, setData] = React.useState<TaskAuthMatrixData | null>(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState("");
+  const [loadedTaskId, setLoadedTaskId] = React.useState<string | null>(null);
+  const requestSeq = React.useRef(0);
 
   const load = React.useCallback(async () => {
+    const seq = ++requestSeq.current;
     setLoading(true);
     try {
-      setData(await api.taskAuthMatrix(taskId));
+      const next = await api.taskAuthMatrix(taskId);
+      if (seq !== requestSeq.current) return;
+      setData(next);
       setError("");
+      setLoadedTaskId(taskId);
     } catch (cause) {
+      if (seq !== requestSeq.current) return;
+      setData(null);
+      setLoadedTaskId(null);
       setError(cause instanceof Error ? cause.message : "Could not load the authorization matrix.");
     } finally {
-      setLoading(false);
+      if (seq === requestSeq.current) setLoading(false);
     }
   }, [taskId]);
 
   React.useEffect(() => {
+    setData(null);
+    setLoadedTaskId(null);
+    setError("");
     void load();
+    return () => {
+      requestSeq.current += 1;
+    };
   }, [load]);
 
   const matrix = data?.matrix;
@@ -37,6 +52,7 @@ export function AuthMatrixCard({ taskId }: { taskId: string }) {
   const observed = data?.observed_principals ?? [];
   const cells = data?.untested_cells ?? [];
   const missingRoles = data?.missing_roles ?? [];
+  const ready = loadedTaskId === taskId && data !== null;
 
   return (
     <Card>
@@ -54,13 +70,13 @@ export function AuthMatrixCard({ taskId }: { taskId: string }) {
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <span className="rounded-md border bg-muted/40 px-2 py-0.5 font-mono tabular-nums">
-              <strong>{requestedRoles.length}</strong> roles
+              <strong>{ready ? requestedRoles.length : "—"}</strong> roles
             </span>
             <span className="rounded-md border bg-muted/40 px-2 py-0.5 font-mono tabular-nums">
-              <strong>{observed.length}</strong> observed
+              <strong>{ready ? observed.length : "—"}</strong> observed
             </span>
             <span className="rounded-md border bg-muted/40 px-2 py-0.5 font-mono tabular-nums">
-              <strong>{matrix?.untested ?? 0}</strong> untested
+              <strong>{ready ? (matrix?.untested ?? 0) : "—"}</strong> untested
             </span>
             <Button
               size="sm"
@@ -77,7 +93,15 @@ export function AuthMatrixCard({ taskId }: { taskId: string }) {
       </CardHeader>
       <CardContent className="flex flex-col gap-3 text-xs">
         {error && <p className="text-rose-600 dark:text-rose-400">{error}</p>}
-        {data?.note && <p className="text-muted-foreground">{data.note}</p>}
+        {loading && !data && <p className="text-muted-foreground">Loading authorization matrix…</p>}
+        {!loading && error && !data && (
+          <Button size="sm" variant="outline" className="h-7 w-fit" onClick={() => void load()}>
+            Retry
+          </Button>
+        )}
+        {ready && data && (
+          <>
+            {data.note && <p className="text-muted-foreground">{data.note}</p>}
 
         {matrix && (
           <div className="flex flex-wrap items-center gap-1.5">
@@ -195,6 +219,8 @@ export function AuthMatrixCard({ taskId }: { taskId: string }) {
               ))}
             </div>
           </div>
+        )}
+          </>
         )}
       </CardContent>
     </Card>

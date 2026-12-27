@@ -369,7 +369,12 @@ function FindingDetailInner() {
                   </div>
                 ) : null}
 
-                {finding.finding_id && <FindingProofArtifacts findingId={finding.finding_id} />}
+                {finding.finding_id && (
+                  <FindingProofArtifacts
+                    findingId={finding.finding_id}
+                    refreshKey={`${finding.evidence_version ?? 0}-${finding.status}-${finding.poe_level ?? 0}`}
+                  />
+                )}
 
                 {/* History: every recorded transition with actor and note. */}
                 {events.length > 0 ? (
