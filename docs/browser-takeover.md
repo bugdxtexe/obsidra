@@ -123,11 +123,30 @@ never returned by takeover APIs.
 ## UI
 
 Task detail has a **Browser** tab (`web/src/app/(main)/function/tasks/detail/_tabs/browser-tab.tsx`)
-showing leases, eligibility, handoff state/controller/deadlines, checkpoint
-status, action buttons, a live frame viewer with pointer mapping and
-click/type/key/scroll/navigation controls, connection/stale indicators, and
-the audit timeline. The UI reflects the authoritative server state after each
-action and reconnect.
+built as a streaming console in the same shape as the mobile **Device** tab:
+
+- **Header bar:** one lease selector (active/degraded leases first, newest
+  first), lease status chip, handoff state badge, primary handoff actions
+  (`Take over`, `Pause`, `Release & resume`, `Release`, `Resume`, recovery),
+  `Sync (n)`, `History (n)`, and `Hide Panel`.
+- **Always-present stage:** the Live browser card renders even when no frame
+  is available, with honest states for connecting/reconnecting, stream error,
+  paused stream, expired/ended lease, and no active browser session. Stream
+  pause/resume and reconnect controls sit in the stage header; the bottom
+  status strip shows page title, URL, frame dimensions, and lease expiry.
+- **Read-only agent view:** an active agent lease streams frames read-only
+  without takeover; controls remain locked until `Take over`.
+- **Side workbench:** collapsible panel with `Controls`, `Audit`, and
+  `Session` tabs (typed text/key/scroll/navigate, audit timeline, lease and
+  takeover/checkpoint metadata).
+- **History drawer:** expired/released/ended leases are grouped behind
+  `History (n)` instead of crowding the live selector; selecting one shows
+  why it cannot stream and how a fresh session appears.
+- **Selection behavior:** active leases auto-select on load; existing
+  selection is preserved while it still exists.
+
+The UI reflects the authoritative server state after each action and
+reconnect; typed secrets are never placed in audit or UI history.
 
 ## Verification
 

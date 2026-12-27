@@ -11,6 +11,8 @@ import {
   KeyboardIcon,
   MonitorIcon,
   MousePointerClickIcon,
+  PanelRightCloseIcon,
+  PanelRightOpenIcon,
   PauseIcon,
   PlayIcon,
   RefreshCwIcon,
@@ -295,6 +297,29 @@ function actionAvailability(
   }
 }
 
+function headerActionKinds(state: BrowserTakeoverState): ActionKind[] {
+  switch (state) {
+    case "agent_active":
+      return ["takeover", "pause"];
+    case "operator_paused":
+      return ["takeover", "resume", "release"];
+    case "operator_controlled":
+      return ["release_resume", "release"];
+    case "interrupted":
+    case "blocked":
+      return ["recover_resume", "recover_release"];
+    default:
+      return [];
+  }
+}
+
+function isLeaseStreamable(lease: BrowserLeaseView): boolean {
+  if (lease.status !== "active" && lease.status !== "degraded") return false;
+  if (lease.expires_at && Date.parse(lease.expires_at) <= Date.now()) return false;
+  const state = lease.takeover?.state ?? "agent_active";
+  return state === "agent_active" || state === "operator_paused" || state === "operator_controlled";
+}
+
 function primaryAction(state: BrowserTakeoverState): ActionKind | null {
   if (state === "agent_active" || state === "operator_paused") return "takeover";
   if (state === "operator_controlled") return "release_resume";
@@ -559,6 +584,11 @@ export function BrowserTab({ taskId }: { taskId: string }) {
   const [urlInput, setUrlInput] = React.useState("");
 
   const [nowMs, setNowMs] = React.useState(() => Date.now());
+  const [showSidePanel, setShowSidePanel] = React.useState(true);
+  const [showHistory, setShowHistory] = React.useState(false);
+  const [sideTab, setSideTab] = React.useState<"controls" | "audit" | "session">("controls");
+  const [streamPaused, setStreamPaused] = React.useState(false);
+  const [reconnectNonce, setReconnectNonce] = React.useState(0);
 
   const textInputId = React.useId();
   const keySelectId = React.useId();
@@ -594,9 +624,11 @@ export function BrowserTab({ taskId }: { taskId: string }) {
         setLeases(res.leases);
         setLoadError(null);
         setLastLoadedAt(Date.now());
-        setSelectedLeaseId((prev) =>
-          prev !== null && res.leases.some((lease) => lease.id === prev) ? prev : (res.leases[0]?.id ?? null),
-        );
+        setSelectedLeaseId((prev) => {
+          if (prev !== null && res.leases.some((lease) => lease.id === prev)) return prev;
+          const preferred = res.leases.find((lease) => isLeaseStreamable(lease));
+          return preferred?.id ?? res.leases[0]?.id ?? null;
+        });
       } catch (error) {
         if (options?.signal?.aborted || seq !== leasesSeqRef.current || taskRef.current !== taskId) return;
         setLoadError(errorMessage(error, "Failed to load browser leases"));
@@ -637,10 +669,7 @@ export function BrowserTab({ taskId }: { taskId: string }) {
   const takeover = selectedLease?.takeover ?? null;
   const takeoverState: BrowserTakeoverState = takeover?.state ?? "agent_active";
   liveStateRef.current = takeoverState;
-  const leaseLiveEligible =
-    selectedLease !== null &&
-    (selectedLease.status === "active" || selectedLease.status === "degraded") &&
-    (!selectedLease.expires_at || Date.parse(selectedLease.expires_at) > Date.now());
+  const leaseLiveEligible = selectedLease !== null && isLeaseStreamable(selectedLease);
   // Agent-active leases stream read-only so the operator can watch the agent
   // work; controls remain locked until an operator takeover is active.
   const liveStream =
@@ -648,6 +677,12 @@ export function BrowserTab({ taskId }: { taskId: string }) {
     (takeoverState === "agent_active"
       ? leaseLiveEligible
       : takeoverState === "operator_paused" || takeoverState === "operator_controlled");
+  const streamRequested = liveStream && !streamPaused;
+  const orderedLeases = React.useMemo(
+    () => [...leases].sort((a, b) => Number(isLeaseStreamable(b)) - Number(isLeaseStreamable(a)) || b.id - a.id),
+    [leases],
+  );
+  const historyLeases = React.useMemo(() => leases.filter((lease) => !isLeaseStreamable(lease)), [leases]);
   const selectedStateKey = selectedLease
     ? `${selectedLease.id}:${takeoverState}:${takeover?.checkpoint_status ?? "none"}:${takeover?.checkpoint_seq ?? ""}`
     : "";
@@ -679,6 +714,9 @@ export function BrowserTab({ taskId }: { taskId: string }) {
     setTextInput("");
     setUrlInput("");
     setWsStatus("idle");
+    setShowHistory(false);
+    setStreamPaused(false);
+    setReconnectNonce(0);
     // usePolling keeps its interval across a task change; fetch the new task's leases now.
     if (taskChanged) void refreshLeasesRef.current?.();
   }, [taskId]);
@@ -727,7 +765,7 @@ export function BrowserTab({ taskId }: { taskId: string }) {
   // releasing/interrupted/blocked/released close the socket; a closed or
   // failed stream never leaves a frame presented as live or controls enabled.
   React.useEffect(() => {
-    if (!liveStream || selectedLeaseId === null) return;
+    if (!streamRequested || selectedLeaseId === null) return;
     const leaseId = selectedLeaseId;
     let stopped = false;
     let socket: WebSocket | null = null;
@@ -919,7 +957,7 @@ export function BrowserTab({ taskId }: { taskId: string }) {
       setControlError(null);
       setWsStatus("idle");
     };
-  }, [liveStream, selectedLeaseId, taskId]);
+  }, [streamRequested, selectedLeaseId, taskId, reconnectNonce]);
 
   const sendControl = React.useCallback((payload: TakeoverControlPayload, actionLabel: string): boolean => {
     const socket = wsRef.current;
@@ -994,7 +1032,12 @@ export function BrowserTab({ taskId }: { taskId: string }) {
   const canSend = !inputDisabled && pendingCmd === null;
   const frameAgeMs = frame ? Math.max(0, nowMs - frame.receivedAt) : null;
   const frameFresh =
-    liveStream && streamOpen && frame !== null && frameHealthy && frameAgeMs !== null && frameAgeMs <= FRAME_STALE_MS;
+    streamRequested &&
+    streamOpen &&
+    frame !== null &&
+    frameHealthy &&
+    frameAgeMs !== null &&
+    frameAgeMs <= FRAME_STALE_MS;
   const canClick = canSend && frameFresh && frame !== null;
 
   let controlsHint: string;
@@ -1187,36 +1230,18 @@ export function BrowserTab({ taskId }: { taskId: string }) {
 
   const reversedEvents = React.useMemo(() => [...events].reverse(), [events]);
   const primaryKind = selectedLease ? primaryAction(takeoverState) : null;
+  const leaseHasActiveStatus =
+    selectedLease !== null &&
+    (selectedLease.status === "active" || selectedLease.status === "degraded") &&
+    (!selectedLease.expires_at || Date.parse(selectedLease.expires_at) > nowMs);
+  const sideTabs: Array<{ id: "controls" | "audit" | "session"; label: string; icon: React.ReactNode }> = [
+    { id: "controls", label: "Controls", icon: <MousePointerClickIcon className="size-3.5" aria-hidden="true" /> },
+    { id: "audit", label: "Audit", icon: <HistoryIcon className="size-3.5" aria-hidden="true" /> },
+    { id: "session", label: "Session", icon: <ShieldCheckIcon className="size-3.5" aria-hidden="true" /> },
+  ];
 
   return (
     <div className="flex flex-col gap-4">
-      {/* Workspace header bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
-        <div className="flex min-w-0 items-center gap-2">
-          <MonitorIcon className="size-4 shrink-0 text-muted-foreground" />
-          <div className="min-w-0">
-            <p className="text-sm font-medium">Browser takeover</p>
-            <p className="text-xs text-muted-foreground">
-              Pause the agent's browser, take live control, and hand it back with a verified checkpoint.
-            </p>
-          </div>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-          {lastLoadedAt !== null && <span className="font-mono tabular-nums">Updated {fmtClock(lastLoadedAt)}</span>}
-          <span className="hidden sm:inline">Auto-refresh {LEASE_POLL_MS / 1000}s</span>
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            onClick={() => void refreshLeases({ manual: true })}
-            disabled={refreshing}
-          >
-            {refreshing ? <Spinner data-icon="inline-start" /> : <RefreshCwIcon data-icon="inline-start" />}
-            Refresh
-          </Button>
-        </div>
-      </div>
-
       {loadError && (
         <Alert variant="destructive">
           <CircleAlertIcon />
@@ -1245,603 +1270,821 @@ export function BrowserTab({ taskId }: { taskId: string }) {
         </Alert>
       )}
 
+      {/* Console header bar: one selected lease, its state, and the primary actions. */}
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card px-3 py-2">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <MonitorIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+          <select
+            aria-label="Select browser lease"
+            value={selectedLeaseId ?? ""}
+            onChange={(event) => {
+              const next = Number(event.target.value);
+              if (Number.isFinite(next) && next > 0) {
+                setSelectedLeaseId(next);
+                setShowHistory(false);
+              }
+            }}
+            disabled={leases.length === 0}
+            className="h-8 max-w-[min(100%,340px)] rounded-md border border-input bg-background px-2 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {selectedLeaseId === null && (
+              <option value="">{leases.length === 0 ? "No browser leases" : "Select lease"}</option>
+            )}
+            {orderedLeases.map((lease) => {
+              const state: BrowserTakeoverState = lease.takeover?.state ?? "agent_active";
+              return (
+                <option key={lease.id} value={lease.id}>
+                  {`Lease #${lease.id} · ${safeLabel(lease.engine || "unknown", 24)} · ${lease.status} · ${STATE_LABELS[state]}`}
+                </option>
+              );
+            })}
+          </select>
+          {selectedLease && (
+            <>
+              <span
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-md border px-2 py-1 font-mono text-[11px]",
+                  leaseHasActiveStatus
+                    ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-300 shadow-[0_0_12px_-2px_rgb(0_255_163/0.45)]"
+                    : "border-border bg-muted/40 text-muted-foreground",
+                )}
+              >
+                <span
+                  className={cn(
+                    "size-1.5 rounded-full",
+                    leaseHasActiveStatus
+                      ? "bg-emerald-400 shadow-[0_0_8px_rgb(0_255_163/0.9)]"
+                      : "bg-muted-foreground/60",
+                  )}
+                />
+                {safeLabel(selectedLease.status, 32)}
+              </span>
+              <TakeoverStateBadge state={takeoverState} />
+            </>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {selectedLease &&
+            headerActionKinds(takeoverState).map((kind) => {
+              const meta = ACTION_BUTTONS.find((entry) => entry.kind === kind);
+              const availability = actionAvailability(kind, takeoverState, selectedLease);
+              let reason = availability.reason;
+              if (busyAction !== null && busyAction !== kind) reason = "Another action is still in progress.";
+              return (
+                <ActionButton
+                  key={kind}
+                  label={ACTION_LABELS[kind]}
+                  icon={meta?.icon}
+                  onClick={() => void runAction(kind)}
+                  enabled={availability.enabled && busyAction === null}
+                  busy={busyAction === kind}
+                  reason={reason}
+                  primary={primaryKind === kind && availability.enabled}
+                />
+              );
+            })}
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className="h-8 gap-1 px-2 text-xs"
+            onClick={() => {
+              void refreshLeases({ manual: true });
+              if (selectedLease) void refreshEvents(selectedLease.id, { silent: events.length > 0 });
+            }}
+            disabled={refreshing}
+            title="Refresh leases and audit events"
+          >
+            <RefreshCwIcon className={cn("size-3.5", refreshing && "animate-spin")} />
+            Sync ({leases.length})
+          </Button>
+          {historyLeases.length > 0 && (
+            <Button
+              type="button"
+              size="sm"
+              variant={showHistory ? "secondary" : "outline"}
+              className="h-8 gap-1.5 px-2.5 text-xs"
+              onClick={() => setShowHistory((value) => !value)}
+              aria-expanded={showHistory}
+              title="Show expired and ended browser leases"
+            >
+              <HistoryIcon className="size-3.5" />
+              History ({historyLeases.length})
+            </Button>
+          )}
+          {selectedLease && (
+            <Button
+              type="button"
+              size="sm"
+              variant={showSidePanel ? "secondary" : "outline"}
+              className="h-8 gap-1.5 px-2.5 text-xs"
+              aria-expanded={showSidePanel}
+              onClick={() => setShowSidePanel((value) => !value)}
+              title="Show or hide the Controls, Audit, and Session panel"
+            >
+              {showSidePanel ? (
+                <PanelRightCloseIcon className="size-3.5" />
+              ) : (
+                <PanelRightOpenIcon className="size-3.5" />
+              )}
+              {showSidePanel ? "Hide Panel" : "Controls & Audit"}
+            </Button>
+          )}
+          {lastLoadedAt !== null && (
+            <span className="hidden font-mono text-[10px] text-muted-foreground xl:inline">
+              Updated {fmtClock(lastLoadedAt)}
+            </span>
+          )}
+        </div>
+      </div>
+
+      {showHistory && (
+        <div className="rounded-lg border border-border bg-card p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-medium">Lease history</h2>
+              <p className="text-xs text-muted-foreground">
+                Expired and ended leases stay inspectable here; a fresh live view appears when the agent opens a new
+                browser session.
+              </p>
+            </div>
+            <Button type="button" size="sm" variant="ghost" onClick={() => setShowHistory(false)}>
+              Close
+            </Button>
+          </div>
+          <div className="mt-2 grid gap-2 sm:grid-cols-2">
+            {historyLeases.map((lease) => {
+              const state: BrowserTakeoverState = lease.takeover?.state ?? "agent_active";
+              return (
+                <button
+                  key={lease.id}
+                  type="button"
+                  onClick={() => {
+                    setSelectedLeaseId(lease.id);
+                    setShowHistory(false);
+                  }}
+                  className="flex flex-col gap-1 rounded-md border border-border/70 bg-background/40 px-2.5 py-2 text-left transition-colors hover:border-primary/40 hover:bg-accent/40"
+                >
+                  <span className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-semibold">Lease #{lease.id}</span>
+                    <LeaseStatusBadge status={lease.status} />
+                  </span>
+                  <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <TakeoverStateBadge state={state} />
+                    <span className="font-mono">{safeLabel(lease.engine || "unknown", 24)}</span>
+                  </span>
+                  <span className="text-[11px] text-muted-foreground">
+                    {lease.takeover_unavailable_reason
+                      ? safeLabel(lease.takeover_unavailable_reason, 140)
+                      : `Expires ${fmtLocal(lease.expires_at)}`}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {loading && leases.length === 0 ? (
-        <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-border bg-card p-10 text-center text-muted-foreground">
+        <div className="flex min-h-[360px] flex-col items-center justify-center gap-2 rounded-lg border border-border bg-card p-10 text-center text-muted-foreground">
           <Spinner className="size-4" />
           <p className="text-sm">Loading browser leases…</p>
         </div>
       ) : leases.length === 0 ? (
         loadError ? null : (
-          <div className="flex flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-card p-10 text-center">
+          <div className="flex min-h-[360px] flex-col items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-card p-10 text-center">
             <MonitorIcon className="size-5 text-muted-foreground" />
             <p className="text-sm font-medium">No browser leases for this task</p>
             <p className="max-w-md text-xs text-muted-foreground">
-              A lease appears here when the agent opens a browser session. Only active leases from an engine with
-              checkpoint and live-control support can be taken over.
+              The live browser console appears here when the agent opens a browser session. A lease is created by the
+              agent&apos;s <code className="font-mono">browser_session open</code> action.
             </p>
           </div>
         )
-      ) : (
-        <div className="grid gap-4 xl:grid-cols-[minmax(240px,300px)_minmax(0,1fr)]">
-          {/* Lease list */}
-          <aside className="flex min-w-0 flex-col gap-2" aria-label="Browser leases">
-            <h2 className="px-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">
-              Leases ({leases.length})
-            </h2>
-            <div className="flex flex-col gap-2">
-              {leases.map((lease) => {
-                const leaseState: BrowserTakeoverState = lease.takeover?.state ?? "agent_active";
-                const active = lease.id === selectedLeaseId;
-                return (
-                  <button
-                    key={lease.id}
-                    type="button"
-                    onClick={() => setSelectedLeaseId(lease.id)}
-                    aria-pressed={active}
-                    className={cn(
-                      "flex w-full flex-col gap-1.5 rounded-lg border bg-card px-3 py-2 text-left transition-colors hover:border-primary/40 hover:bg-accent/40",
-                      active
-                        ? "border-primary/60 bg-accent/50 shadow-[0_0_14px_-6px_rgb(168_85_247/0.6)]"
-                        : "border-border",
-                    )}
-                  >
-                    <span className="flex items-center justify-between gap-2">
-                      <span className="font-mono text-xs font-semibold">Lease #{lease.id}</span>
-                      <TakeoverStateBadge state={leaseState} />
-                    </span>
-                    <span className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono">
-                        {safeLabel(lease.engine || "unknown engine", 40)}
-                      </span>
-                      <LeaseStatusBadge status={lease.status} />
-                      {lease.profile_slot && (
-                        <span className="truncate font-mono">{safeLabel(lease.profile_slot, 40)}</span>
-                      )}
-                    </span>
-                    <span className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground">
-                      <span>Expires {fmtLocal(lease.expires_at)}</span>
-                      {lease.takeover?.controller && <span>Controller {safeLabel(lease.takeover.controller, 40)}</span>}
-                    </span>
-                    {!lease.takeover_eligible && leaseState === "agent_active" && lease.takeover_unavailable_reason && (
-                      <span className="text-[11px] text-amber-700 dark:text-amber-300">
-                        Not eligible: {safeLabel(lease.takeover_unavailable_reason, 140)}
-                      </span>
-                    )}
-                  </button>
-                );
-              })}
-            </div>
-          </aside>
-
-          {/* Selected lease detail */}
-          {selectedLease ? (
-            <section className="flex min-w-0 flex-col gap-4">
-              {/* State + actions */}
-              <div className="rounded-lg border border-border bg-card p-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="flex min-w-0 flex-col gap-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-sm font-semibold">Lease #{selectedLease.id}</h2>
-                      <TakeoverStateBadge state={takeoverState} />
-                      <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[11px] text-muted-foreground">
-                        {safeLabel(selectedLease.engine || "unknown engine", 40)}
-                      </span>
-                      <LeaseStatusBadge status={selectedLease.status} />
-                    </div>
-                    <p className="text-xs text-muted-foreground">
-                      Task #{selectedLease.task_id}
-                      {typeof selectedLease.intent_id === "number" ? ` · Intent #${selectedLease.intent_id}` : ""}
-                      {" · "}Profile slot{" "}
-                      <code className="font-mono">{safeLabel(selectedLease.profile_slot || "—", 48)}</code>
-                      {" · "}Proxy policy{" "}
-                      <code className="font-mono">{safeLabel(selectedLease.proxy_policy || "—", 48)}</code>
-                    </p>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    {ACTION_BUTTONS.map(({ kind, icon }) => {
-                      const availability = actionAvailability(kind, takeoverState, selectedLease);
-                      let reason = availability.reason;
-                      if (busyAction !== null && busyAction !== kind) reason = "Another action is still in progress.";
-                      return (
-                        <ActionButton
-                          key={kind}
-                          label={ACTION_LABELS[kind]}
-                          icon={icon}
-                          onClick={() => void runAction(kind)}
-                          enabled={availability.enabled && busyAction === null}
-                          busy={busyAction === kind}
-                          reason={reason}
-                          primary={primaryKind === kind && availability.enabled}
-                        />
-                      );
-                    })}
-                  </div>
-                </div>
-
-                <p className="mt-2 text-xs text-muted-foreground">
-                  {stateSummary(takeoverState, selectedLease, takeover)}
-                </p>
-
-                {actionError && (
-                  <Alert variant="destructive" className="mt-3">
-                    <CircleAlertIcon />
-                    <AlertTitle>Action failed</AlertTitle>
-                    <AlertDescription>{actionError}</AlertDescription>
-                  </Alert>
-                )}
-
-                <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 sm:grid-cols-3 lg:grid-cols-4">
-                  <InfoCell label="Expires">{fmtLocal(selectedLease.expires_at)}</InfoCell>
-                  <InfoCell label="Capabilities">
-                    storage state {selectedLease.capabilities?.storage_state === true ? "yes" : "no"} · live control{" "}
-                    {selectedLease.capabilities?.live_control === true ? "yes" : "no"}
-                  </InfoCell>
-                  <InfoCell label="Takeover eligible">
-                    {selectedLease.takeover_eligible ? (
-                      "Yes"
-                    ) : (
-                      <span className="text-amber-700 dark:text-amber-300">
-                        No — {safeLabel(selectedLease.takeover_unavailable_reason || "not eligible", 140)}
-                      </span>
-                    )}
-                  </InfoCell>
-                  <InfoCell label="Latest checkpoint">
-                    {selectedLease.latest_checkpoint_seq > 0 ? `#${selectedLease.latest_checkpoint_seq}` : "None"}
-                  </InfoCell>
-                  {takeover && (
-                    <>
-                      <InfoCell label="Operator">{safeLabel(takeover.operator || "—", 48)}</InfoCell>
-                      <InfoCell label="Controller">{safeLabel(takeover.controller || "—", 48)}</InfoCell>
-                      <InfoCell label="Started">{fmtLocal(takeover.started_at)}</InfoCell>
-                      <InfoCell label="Last activity">{fmtLocal(takeover.last_activity_at)}</InfoCell>
-                      <InfoCell label="Idle deadline">
-                        {fmtLocal(takeover.idle_deadline_at)}{" "}
-                        <span className="font-mono text-[11px] text-muted-foreground">
-                          ({fmtRemaining(takeover.idle_deadline_at, nowMs)})
-                        </span>
-                      </InfoCell>
-                      <InfoCell label="Max deadline">
-                        {fmtLocal(takeover.max_deadline_at)}{" "}
-                        <span className="font-mono text-[11px] text-muted-foreground">
-                          ({fmtRemaining(takeover.max_deadline_at, nowMs)})
-                        </span>
-                      </InfoCell>
-                      <InfoCell label="Checkpoint">
-                        <CheckpointBadge status={takeover.checkpoint_status} />
-                      </InfoCell>
-                      {typeof takeover.checkpoint_seq === "number" && (
-                        <InfoCell label="Checkpoint seq">#{takeover.checkpoint_seq}</InfoCell>
-                      )}
-                      {takeover.ended_at && <InfoCell label="Ended">{fmtLocal(takeover.ended_at)}</InfoCell>}
-                      {takeover.end_reason && (
-                        <InfoCell label="End reason">{safeLabel(takeover.end_reason, 64)}</InfoCell>
-                      )}
-                      {takeover.checkpoint_error && (
-                        <InfoCell label="Checkpoint error" tone="danger">
-                          {safeLabel(takeover.checkpoint_error, 200)}
-                        </InfoCell>
-                      )}
-                    </>
-                  )}
-                </dl>
-              </div>
-
-              {/* Live view */}
-              <div className="overflow-hidden rounded-lg border border-border bg-card">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <MonitorIcon className="size-4 shrink-0 text-muted-foreground" />
-                    <h2 className="text-sm font-medium">Live view</h2>
+      ) : selectedLease ? (
+        <div className={cn("grid grid-cols-1 gap-4", showSidePanel && "lg:grid-cols-12")}>
+          {/* Main stage */}
+          <div
+            className={cn(
+              "flex min-w-0 flex-col overflow-hidden rounded-lg border bg-card",
+              controlled ? "border-amber-500/50" : "border-border",
+              showSidePanel ? "lg:col-span-7 xl:col-span-8" : "mx-auto w-full max-w-5xl",
+            )}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
+              <div className="flex min-w-0 flex-col gap-0.5">
+                <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
+                  <span className="inline-flex items-center gap-1.5">
+                    <MonitorIcon className="size-4 text-muted-foreground" aria-hidden="true" />
+                    Live browser
+                  </span>
+                  <span className="rounded border border-border bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                    {safeLabel(selectedLease.engine || "unknown", 32)}
+                  </span>
+                  {liveStream && !streamPaused ? (
                     <ConnectionBadge live={liveStream} status={wsStatus} fresh={frameFresh} />
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-muted-foreground">
-                    {frame && (
-                      <span className="font-mono tabular-nums">
-                        frame #{frame.seq} · {frame.width}×{frame.height}
-                      </span>
-                    )}
-                    {frame && frameAgeMs !== null && (
-                      <span className="font-mono tabular-nums">
-                        {frameFresh ? "live" : "stale"} · {Math.round(frameAgeMs / 1000)}s ago
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="flex flex-col gap-0.5 border-b border-border px-3 py-2 text-xs">
-                  <span className="truncate font-medium" title={page?.title || undefined}>
-                    {page?.title ? safeLabel(page.title, 200) : frame ? "(untitled page)" : "No page yet"}
-                  </span>
-                  <span className="truncate font-mono text-[11px] text-muted-foreground" title={page?.url || undefined}>
-                    {page?.url ? safeLabel(page.url, 500) : "—"}
-                  </span>
-                </div>
-
-                {liveStream ? (
-                  <div className="relative flex min-h-48 items-center justify-center bg-black/90">
-                    {frame ? (
-                      <button
-                        type="button"
-                        tabIndex={-1}
-                        disabled={!canClick}
-                        onPointerDown={handleViewportPointerDown}
-                        onContextMenu={(event) => {
-                          if (controlled) event.preventDefault();
-                        }}
-                        onAuxClick={(event) => event.preventDefault()}
-                        aria-label={
-                          canClick
-                            ? "Live browser viewport. Click to send a pointer click at that position."
-                            : "Browser viewport (not accepting clicks right now)."
-                        }
-                        className={cn(
-                          "relative block w-full p-0",
-                          canClick ? "cursor-crosshair" : "cursor-not-allowed",
-                        )}
-                      >
-                        {/* Frame data comes only from validated image/* base64 messages (see lib/takeover-ws). */}
-                        {/* biome-ignore lint/performance/noImgElement: transient data-URL viewport frames cannot use next/image */}
-                        <img
-                          src={frame.src}
-                          width={frame.width}
-                          height={frame.height}
-                          alt={frameFresh ? "Live browser viewport" : "Last captured browser frame (stale)"}
-                          draggable={false}
-                          className={cn("block h-auto w-full select-none", !frameFresh && "opacity-35 grayscale")}
-                        />
-                      </button>
-                    ) : (
-                      <div className="flex flex-col items-center gap-2 px-6 py-12 text-center text-xs text-muted-foreground">
-                        {wsStatus === "connecting" || wsStatus === "reconnecting" ? (
-                          <>
-                            <Spinner className="size-4" />
-                            <p>
-                              {wsStatus === "connecting"
-                                ? "Connecting to the live stream…"
-                                : "Reconnecting to the live stream…"}
-                            </p>
-                          </>
-                        ) : wsStatus === "open" ? (
-                          <>
-                            <Spinner className="size-4" />
-                            <p>Waiting for the first live frame…</p>
-                          </>
-                        ) : (
-                          <>
-                            <WifiOffIcon className="size-4" />
-                            <p>
-                              The live stream is disconnected. The viewport reopens automatically after reconnecting.
-                            </p>
-                          </>
-                        )}
-                      </div>
-                    )}
-                    {frame && viewportOverlay && (
-                      <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/45 p-4">
-                        <div
-                          className={cn(
-                            "flex items-center gap-2 rounded-md border bg-background/95 px-3 py-1.5 text-xs font-medium shadow-lg",
-                            viewportOverlay.tone === "warn"
-                              ? "border-amber-400/50 text-amber-700 dark:text-amber-300"
-                              : "border-sky-400/50 text-sky-700 dark:text-sky-300",
-                          )}
-                        >
-                          {viewportOverlay.tone === "info" ? (
-                            <Spinner className="size-3.5" />
-                          ) : (
-                            <WifiOffIcon className="size-3.5" />
-                          )}
-                          {viewportOverlay.text}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <div className="flex flex-col items-center gap-2 px-6 py-12 text-center">
-                    <WifiOffIcon className="size-4 text-muted-foreground" />
-                    <p className="max-w-md text-xs text-muted-foreground">{liveUnavailableReason}</p>
-                  </div>
-                )}
-
-                <div className="flex flex-col gap-2 border-t border-border px-3 py-2">
-                  {liveStream && streamError && (
-                    <Alert variant="destructive">
-                      <CircleAlertIcon />
-                      <AlertTitle>Stream error ({safeLabel(streamError.code, 48)})</AlertTitle>
-                      <AlertDescription>{safeLabel(streamError.message, 300)}</AlertDescription>
-                    </Alert>
-                  )}
-                  {liveStream && frameFresh && (
-                    <p className="text-[11px] text-muted-foreground">
-                      Click the viewport to send a left, middle, or right pointer click mapped to the frame's pixel
-                      coordinates.
-                    </p>
-                  )}
-                  {liveStream && !frameFresh && (
-                    <p className="text-[11px] text-amber-700 dark:text-amber-300">
-                      {wsStatus === "open"
-                        ? "The viewport is not live: waiting for a fresh frame from the browser engine."
-                        : "The viewport is not live while the stream is disconnected."}
-                    </p>
-                  )}
-                </div>
-              </div>
-
-              {/* Controls */}
-              <div className="rounded-lg border border-border bg-card p-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-sm font-medium">Controls</h2>
-                    {controlled && streamOpen ? (
-                      <Badge variant="secondary">Operator control</Badge>
-                    ) : (
-                      <Badge variant="outline">Read-only</Badge>
-                    )}
-                  </div>
-                  <div
-                    className="flex items-center gap-2 text-[11px] text-muted-foreground"
-                    role="status"
-                    aria-live="polite"
-                  >
-                    {pendingCmd && (
-                      <span className="inline-flex items-center gap-1.5">
-                        <Spinner className="size-3" />
-                        Waiting for acknowledgement ({safeLabel(pendingCmd.action, 32)})…
-                      </span>
-                    )}
-                    {!pendingCmd && lastAck?.ok && (
-                      <span className="text-emerald-700 dark:text-emerald-300">
-                        Last command acknowledged: {safeLabel(lastAck.action, 32)}
-                      </span>
-                    )}
-                  </div>
-                </div>
-                <p className="mt-1 text-xs text-muted-foreground">{controlsHint}</p>
-                {controlError && (
-                  <p className="mt-1 text-xs text-rose-600 dark:text-rose-400" role="alert">
-                    {controlError}
-                  </p>
-                )}
-                {lastAck && !lastAck.ok && (
-                  <Alert variant="destructive" className="mt-2">
-                    <CircleAlertIcon />
-                    <AlertTitle>
-                      Command refused
-                      {safeLabel(lastAck.action, 32) !== "—" ? ` (${safeLabel(lastAck.action, 32)})` : ""}
-                      {lastAck.code ? ` · ${safeLabel(lastAck.code, 48)}` : ""}
-                    </AlertTitle>
-                    <AlertDescription>
-                      {safeLabel(lastAck.message || "The browser refused the command.", 300)}
-                    </AlertDescription>
-                  </Alert>
-                )}
-
-                <div className="mt-3 grid gap-3 sm:grid-cols-2">
-                  {/* Type text */}
-                  <form
-                    className="flex flex-col gap-1.5 rounded-md border border-border/70 p-2.5"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      handleSendText();
-                    }}
-                  >
-                    <label htmlFor={textInputId} className="flex items-center gap-1.5 text-xs font-medium">
-                      <TypeIcon className="size-3.5" aria-hidden="true" />
-                      Type text
-                    </label>
-                    <div className="flex items-center gap-1.5">
-                      <Input
-                        id={textInputId}
-                        type="text"
-                        value={textInput}
-                        onChange={(event) => setTextInput(event.target.value)}
-                        placeholder="Text to type into the focused page field"
-                        autoComplete="off"
-                        autoCorrect="off"
-                        autoCapitalize="off"
-                        spellCheck={false}
-                        maxLength={MAX_TEXT_LENGTH}
-                        disabled={inputDisabled}
-                        className="h-7 text-xs"
-                      />
-                      <Button type="submit" size="sm" variant="outline" disabled={!canSend || textInput.length === 0}>
-                        <SendIcon data-icon="inline-start" />
-                        Send
-                      </Button>
-                    </div>
-                    <p className="text-[11px] text-muted-foreground">
-                      Sent once to the page and cleared after send; never stored or shown in the audit timeline.
-                    </p>
-                  </form>
-
-                  {/* Key press */}
-                  <form
-                    className="flex flex-col gap-1.5 rounded-md border border-border/70 p-2.5"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      handleSendKey();
-                    }}
-                  >
-                    <label htmlFor={keySelectId} className="flex items-center gap-1.5 text-xs font-medium">
-                      <KeyboardIcon className="size-3.5" aria-hidden="true" />
-                      Key press
-                    </label>
-                    <div className="flex items-center gap-1.5">
-                      <select
-                        id={keySelectId}
-                        value={keyChoice}
-                        onChange={(event) => setKeyChoice(event.target.value as KeyOption)}
-                        disabled={inputDisabled}
-                        className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
-                      >
-                        {KEY_OPTIONS.map((key) => (
-                          <option key={key} value={key}>
-                            {key}
-                          </option>
-                        ))}
-                      </select>
-                      <Button type="submit" size="sm" variant="outline" disabled={!canSend}>
-                        <SendIcon data-icon="inline-start" />
-                        Send
-                      </Button>
-                    </div>
-                    <p className="text-[11px] text-muted-foreground">
-                      Sends a single key press to the focused page element.
-                    </p>
-                  </form>
-
-                  {/* Scroll */}
-                  <form
-                    noValidate
-                    className="flex flex-col gap-1.5 rounded-md border border-border/70 p-2.5"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      handleSendScroll();
-                    }}
-                  >
-                    <span className="flex items-center gap-1.5 text-xs font-medium">
-                      <ScrollTextIcon className="size-3.5" aria-hidden="true" />
-                      Scroll
+                  ) : (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                      {liveStream && streamPaused ? "Stream paused" : "Stream closed"}
                     </span>
-                    <div className="flex items-center gap-1.5">
-                      <label htmlFor={scrollDxId} className="flex items-center gap-1 text-[11px] text-muted-foreground">
-                        dx
-                        <Input
-                          id={scrollDxId}
-                          type="number"
-                          inputMode="numeric"
-                          step={50}
-                          min={-MAX_SCROLL_DELTA}
-                          max={MAX_SCROLL_DELTA}
-                          value={scrollDx}
-                          onChange={(event) => setScrollDx(event.target.value)}
-                          disabled={inputDisabled}
-                          className="h-7 w-20 font-mono text-xs"
-                        />
-                      </label>
-                      <label htmlFor={scrollDyId} className="flex items-center gap-1 text-[11px] text-muted-foreground">
-                        dy
-                        <Input
-                          id={scrollDyId}
-                          type="number"
-                          inputMode="numeric"
-                          step={50}
-                          min={-MAX_SCROLL_DELTA}
-                          max={MAX_SCROLL_DELTA}
-                          value={scrollDy}
-                          onChange={(event) => setScrollDy(event.target.value)}
-                          disabled={inputDisabled}
-                          className="h-7 w-20 font-mono text-xs"
-                        />
-                      </label>
-                      <Button type="submit" size="sm" variant="outline" disabled={!canSend} className="ml-auto">
-                        <SendIcon data-icon="inline-start" />
-                        Send
-                      </Button>
-                    </div>
-                    <p className="text-[11px] text-muted-foreground">
-                      Scrolls the page by the signed deltas (whole numbers, ±{MAX_SCROLL_DELTA}).
-                    </p>
-                  </form>
-
-                  {/* Navigate */}
-                  <form
-                    noValidate
-                    className="flex flex-col gap-1.5 rounded-md border border-border/70 p-2.5"
-                    onSubmit={(event) => {
-                      event.preventDefault();
-                      handleSendNavigate();
-                    }}
-                  >
-                    <label htmlFor={urlInputId} className="flex items-center gap-1.5 text-xs font-medium">
-                      <CompassIcon className="size-3.5" aria-hidden="true" />
-                      Navigate
-                    </label>
-                    <div className="flex items-center gap-1.5">
-                      <Input
-                        id={urlInputId}
-                        type="url"
-                        value={urlInput}
-                        onChange={(event) => setUrlInput(event.target.value)}
-                        placeholder="https://example.test/login"
-                        autoComplete="off"
-                        autoCorrect="off"
-                        autoCapitalize="off"
-                        spellCheck={false}
-                        disabled={inputDisabled}
-                        className="h-7 font-mono text-xs"
-                      />
-                      <Button
-                        type="submit"
-                        size="sm"
-                        variant="outline"
-                        disabled={!canSend || urlInput.trim().length === 0}
-                      >
-                        <SendIcon data-icon="inline-start" />
-                        Go
-                      </Button>
-                    </div>
-                    <p className="text-[11px] text-muted-foreground">
-                      Must stay inside the task scope. Refused navigations return an acknowledgement and never reach the
-                      browser.
-                    </p>
-                  </form>
+                  )}
+                  {takeoverState === "agent_active" && liveStream && (
+                    <span className="rounded border border-border bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                      Read-only
+                    </span>
+                  )}
                 </div>
+                <p className="font-mono text-[10px] text-muted-foreground">
+                  Lease #{selectedLease.id}
+                  {typeof selectedLease.intent_id === "number" ? ` · Intent #${selectedLease.intent_id}` : ""}
+                  {" · "}Profile {safeLabel(selectedLease.profile_slot || "—", 48)}
+                  {" · "}Proxy {safeLabel(selectedLease.proxy_policy || "—", 48)}
+                </p>
               </div>
-
-              {/* Audit timeline */}
-              <div className="rounded-lg border border-border bg-card">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <HistoryIcon className="size-4 shrink-0 text-muted-foreground" />
-                    <h2 className="text-sm font-medium">Audit timeline</h2>
-                    {events.length > 0 && (
-                      <span className="text-[11px] text-muted-foreground">
-                        {events.length} {events.length === 1 ? "event" : "events"} · newest first
-                      </span>
-                    )}
-                    {eventsLoading && <Spinner className="size-3.5 text-muted-foreground" />}
-                  </div>
+              <div className="flex items-center gap-1">
+                {frame && liveStream && !streamPaused && (
+                  <span className="hidden font-mono text-[10px] text-muted-foreground sm:inline">
+                    frame #{frame.seq} · {frame.width}×{frame.height}
+                  </span>
+                )}
+                {liveStream && (
                   <Button
                     type="button"
                     size="sm"
                     variant="ghost"
-                    onClick={() => void refreshEvents(selectedLease.id, { silent: events.length > 0 })}
-                    disabled={eventsLoading}
+                    className="h-7 px-1.5"
+                    onClick={() => {
+                      setStreamPaused((value) => !value);
+                      setStreamError(null);
+                    }}
+                    title={streamPaused ? "Resume live stream" : "Pause stream (stops frame capture)"}
+                    aria-label={streamPaused ? "Resume live stream" : "Pause stream"}
                   >
-                    <RefreshCwIcon data-icon="inline-start" />
-                    Refresh
+                    {streamPaused ? <PlayIcon className="size-3.5" /> : <PauseIcon className="size-3.5" />}
+                  </Button>
+                )}
+                {liveStream && !streamPaused && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-7 gap-1 px-2 font-mono text-[10px]"
+                    onClick={() => {
+                      setStreamError(null);
+                      setReconnectNonce((value) => value + 1);
+                    }}
+                    title="Reconnect the live stream"
+                  >
+                    <RotateCcwIcon className="size-3.5" />
+                    Reconnect
+                  </Button>
+                )}
+              </div>
+            </div>
+
+            <div className="relative flex min-h-[360px] flex-1 items-center justify-center bg-black/90 lg:min-h-[520px]">
+              {streamRequested ? (
+                frame ? (
+                  <button
+                    type="button"
+                    tabIndex={-1}
+                    disabled={!canClick}
+                    onPointerDown={handleViewportPointerDown}
+                    onContextMenu={(event) => {
+                      if (controlled) event.preventDefault();
+                    }}
+                    onAuxClick={(event) => event.preventDefault()}
+                    aria-label={
+                      canClick
+                        ? "Live browser viewport. Click to send a pointer click at that position."
+                        : "Browser viewport (not accepting clicks right now)."
+                    }
+                    className={cn("relative block w-full p-0", canClick ? "cursor-crosshair" : "cursor-not-allowed")}
+                  >
+                    {/* Frame data comes only from validated image/* base64 messages (see lib/takeover-ws). */}
+                    {/* biome-ignore lint/performance/noImgElement: transient data-URL viewport frames cannot use next/image */}
+                    <img
+                      src={frame.src}
+                      width={frame.width}
+                      height={frame.height}
+                      alt={frameFresh ? "Live browser viewport" : "Last captured browser frame (stale)"}
+                      draggable={false}
+                      className={cn(
+                        "block max-h-[70vh] w-full select-none object-contain",
+                        !frameFresh && "opacity-35 grayscale",
+                      )}
+                    />
+                  </button>
+                ) : (
+                  <div className="flex flex-col items-center gap-2 px-6 py-12 text-center text-xs text-muted-foreground">
+                    {wsStatus === "connecting" || wsStatus === "reconnecting" ? (
+                      <>
+                        <Spinner className="size-4" />
+                        <p>
+                          {wsStatus === "connecting"
+                            ? "Connecting to the live stream…"
+                            : "Reconnecting to the live stream…"}
+                        </p>
+                      </>
+                    ) : wsStatus === "open" ? (
+                      <>
+                        <Spinner className="size-4" />
+                        <p>Waiting for the first live frame…</p>
+                      </>
+                    ) : (
+                      <>
+                        <WifiOffIcon className="size-4" />
+                        <p>The live stream is disconnected.</p>
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          onClick={() => {
+                            setStreamError(null);
+                            setReconnectNonce((value) => value + 1);
+                          }}
+                        >
+                          <RotateCcwIcon data-icon="inline-start" />
+                          Reconnect
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                )
+              ) : liveStream && streamPaused ? (
+                <div className="flex flex-col items-center gap-3 px-6 py-12 text-center text-xs text-muted-foreground">
+                  <PauseIcon className="size-6 opacity-50" />
+                  <p className="text-sm font-medium text-foreground">Stream paused</p>
+                  <p>No frames are being requested while paused. Resume to see the agent&apos;s live page.</p>
+                  <Button type="button" size="sm" onClick={() => setStreamPaused(false)}>
+                    <PlayIcon data-icon="inline-start" />
+                    Resume stream
                   </Button>
                 </div>
-                <div className="max-h-[420px] overflow-y-auto px-3 py-2">
-                  {eventsError && (
-                    <Alert variant="destructive" className="mb-2">
-                      <CircleAlertIcon />
-                      <AlertTitle>Could not load audit events</AlertTitle>
-                      <AlertDescription>{eventsError}</AlertDescription>
-                    </Alert>
+              ) : (
+                <div className="flex flex-col items-center gap-2 px-6 py-12 text-center">
+                  <WifiOffIcon className="size-5 text-muted-foreground" />
+                  {!leaseHasActiveStatus ? (
+                    <>
+                      <p className="text-sm font-medium text-foreground">
+                        Lease #{selectedLease.id} is {safeLabel(selectedLease.status, 32)}
+                      </p>
+                      <p className="max-w-md text-xs text-muted-foreground">
+                        {selectedLease.takeover_unavailable_reason
+                          ? safeLabel(selectedLease.takeover_unavailable_reason, 180)
+                          : liveUnavailableReason}
+                      </p>
+                      <p className="max-w-md text-xs text-muted-foreground">
+                        Expired leases are kept in history. A fresh live view appears when the agent opens a new browser
+                        session.
+                      </p>
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-sm font-medium text-foreground">Live view unavailable</p>
+                      <p className="max-w-md text-xs text-muted-foreground">{liveUnavailableReason}</p>
+                    </>
                   )}
-                  {events.length === 0 && !eventsLoading && !eventsError && (
-                    <p className="py-4 text-center text-xs text-muted-foreground">
-                      No takeover events recorded for this lease yet.
-                    </p>
-                  )}
-                  {events.length === 0 && eventsLoading && (
-                    <p className="py-4 text-center text-xs text-muted-foreground">Loading audit events…</p>
-                  )}
-                  <ol className="flex flex-col gap-1.5">
-                    {reversedEvents.map((event) => (
-                      <AuditEventRow key={event.id} event={event} />
-                    ))}
-                  </ol>
+                  <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void refreshLeases({ manual: true })}
+                      disabled={refreshing}
+                    >
+                      {refreshing ? <Spinner data-icon="inline-start" /> : <RefreshCwIcon data-icon="inline-start" />}
+                      Refresh leases
+                    </Button>
+                    {historyLeases.length > 0 && (
+                      <Button type="button" size="sm" variant="ghost" onClick={() => setShowHistory(true)}>
+                        <HistoryIcon data-icon="inline-start" />
+                        View history
+                      </Button>
+                    )}
+                  </div>
                 </div>
-              </div>
-            </section>
-          ) : (
-            <div className="flex items-center justify-center rounded-lg border border-dashed border-border bg-card p-10 text-xs text-muted-foreground">
-              Select a lease to inspect its takeover state.
+              )}
+
+              {frame && viewportOverlay && streamRequested && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/45 p-4">
+                  <div
+                    className={cn(
+                      "flex items-center gap-2 rounded-md border bg-background/95 px-3 py-1.5 text-xs font-medium shadow-lg",
+                      viewportOverlay.tone === "warn"
+                        ? "border-amber-400/50 text-amber-700 dark:text-amber-300"
+                        : "border-sky-400/50 text-sky-700 dark:text-sky-300",
+                    )}
+                  >
+                    {viewportOverlay.tone === "info" ? (
+                      <Spinner className="size-3.5" />
+                    ) : (
+                      <WifiOffIcon className="size-3.5" />
+                    )}
+                    {viewportOverlay.text}
+                  </div>
+                </div>
+              )}
             </div>
+
+            {/* Honest bottom status strip, like the mobile Device stage. */}
+            <div className="flex items-center justify-between gap-2 border-t border-border px-3 py-1.5 font-mono text-[10px] text-muted-foreground">
+              <span className="min-w-0 truncate" title={page?.url || undefined}>
+                {page?.title ? safeLabel(page.title, 200) : frame ? "(untitled page)" : "No page yet"}
+              </span>
+              <span className="hidden min-w-0 max-w-[45%] truncate md:inline" title={page?.url || undefined}>
+                {page?.url ? safeLabel(page.url, 500) : "—"}
+              </span>
+              <span className="shrink-0">
+                {frame ? `${frame.width}×${frame.height}` : "—"} · exp {fmtRemaining(selectedLease.expires_at, nowMs)}
+              </span>
+            </div>
+
+            {streamError && liveStream && (
+              <div className="px-3 pb-3">
+                <Alert variant="destructive">
+                  <CircleAlertIcon />
+                  <AlertTitle>Stream error ({safeLabel(streamError.code, 48)})</AlertTitle>
+                  <AlertDescription>{safeLabel(streamError.message, 300)}</AlertDescription>
+                </Alert>
+              </div>
+            )}
+            {actionError && (
+              <div className="px-3 pb-3">
+                <Alert variant="destructive">
+                  <CircleAlertIcon />
+                  <AlertTitle>Action failed</AlertTitle>
+                  <AlertDescription>{actionError}</AlertDescription>
+                </Alert>
+              </div>
+            )}
+          </div>
+
+          {/* Collapsible side workbench: Controls / Audit / Session. */}
+          {showSidePanel && (
+            <aside className="flex min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-card lg:col-span-5 lg:max-h-[calc(100vh-11rem)] xl:col-span-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
+                <div className="flex items-center gap-1">
+                  {sideTabs.map((tab) => (
+                    <Button
+                      key={tab.id}
+                      type="button"
+                      size="sm"
+                      variant={sideTab === tab.id ? "secondary" : "ghost"}
+                      className="h-7 gap-1.5 px-2 text-xs"
+                      onClick={() => setSideTab(tab.id)}
+                      aria-pressed={sideTab === tab.id}
+                    >
+                      {tab.icon}
+                      {tab.label}
+                    </Button>
+                  ))}
+                </div>
+                <span className="font-mono text-[10px] text-muted-foreground">Lease #{selectedLease.id}</span>
+              </div>
+
+              <div className="min-h-0 flex-1 overflow-y-auto p-3">
+                {sideTab === "controls" && (
+                  <div className="flex flex-col gap-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        {controlled && streamOpen ? (
+                          <Badge variant="secondary">Operator control</Badge>
+                        ) : (
+                          <Badge variant="outline">Read-only</Badge>
+                        )}
+                        <span className="text-[11px] text-muted-foreground">{controlsHint}</span>
+                      </div>
+                      <div
+                        className="flex items-center gap-2 text-[11px] text-muted-foreground"
+                        role="status"
+                        aria-live="polite"
+                      >
+                        {pendingCmd && (
+                          <span className="inline-flex items-center gap-1.5">
+                            <Spinner className="size-3" />
+                            Waiting for acknowledgement ({safeLabel(pendingCmd.action, 32)})…
+                          </span>
+                        )}
+                        {!pendingCmd && lastAck?.ok && (
+                          <span className="text-emerald-700 dark:text-emerald-300">
+                            Last command acknowledged: {safeLabel(lastAck.action, 32)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    {controlError && (
+                      <p className="text-xs text-rose-600 dark:text-rose-400" role="alert">
+                        {controlError}
+                      </p>
+                    )}
+                    {lastAck && !lastAck.ok && (
+                      <Alert variant="destructive">
+                        <CircleAlertIcon />
+                        <AlertTitle>
+                          Command refused
+                          {safeLabel(lastAck.action, 32) !== "—" ? ` (${safeLabel(lastAck.action, 32)})` : ""}
+                          {lastAck.code ? ` · ${safeLabel(lastAck.code, 48)}` : ""}
+                        </AlertTitle>
+                        <AlertDescription>
+                          {safeLabel(lastAck.message || "The browser refused the command.", 300)}
+                        </AlertDescription>
+                      </Alert>
+                    )}
+
+                    <form
+                      className="flex flex-col gap-1.5 rounded-md border border-border/70 p-2.5"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        handleSendText();
+                      }}
+                    >
+                      <label htmlFor={textInputId} className="flex items-center gap-1.5 text-xs font-medium">
+                        <TypeIcon className="size-3.5" aria-hidden="true" />
+                        Type text
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <Input
+                          id={textInputId}
+                          type="text"
+                          value={textInput}
+                          onChange={(event) => setTextInput(event.target.value)}
+                          placeholder="Text to type into the focused page field"
+                          autoComplete="off"
+                          autoCorrect="off"
+                          autoCapitalize="off"
+                          spellCheck={false}
+                          maxLength={MAX_TEXT_LENGTH}
+                          disabled={inputDisabled}
+                          className="h-7 text-xs"
+                        />
+                        <Button type="submit" size="sm" variant="outline" disabled={!canSend || textInput.length === 0}>
+                          <SendIcon data-icon="inline-start" />
+                          Send
+                        </Button>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        Sent once to the page and cleared after send; never stored or shown in the audit timeline.
+                      </p>
+                    </form>
+
+                    <form
+                      className="flex flex-col gap-1.5 rounded-md border border-border/70 p-2.5"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        handleSendKey();
+                      }}
+                    >
+                      <label htmlFor={keySelectId} className="flex items-center gap-1.5 text-xs font-medium">
+                        <KeyboardIcon className="size-3.5" aria-hidden="true" />
+                        Key press
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <select
+                          id={keySelectId}
+                          value={keyChoice}
+                          onChange={(event) => setKeyChoice(event.target.value as KeyOption)}
+                          disabled={inputDisabled}
+                          className="h-7 min-w-0 flex-1 rounded-md border border-input bg-background px-2 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
+                        >
+                          {KEY_OPTIONS.map((key) => (
+                            <option key={key} value={key}>
+                              {key}
+                            </option>
+                          ))}
+                        </select>
+                        <Button type="submit" size="sm" variant="outline" disabled={!canSend}>
+                          <SendIcon data-icon="inline-start" />
+                          Send
+                        </Button>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        Sends a single key press to the focused page element.
+                      </p>
+                    </form>
+
+                    <form
+                      noValidate
+                      className="flex flex-col gap-1.5 rounded-md border border-border/70 p-2.5"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        handleSendScroll();
+                      }}
+                    >
+                      <span className="flex items-center gap-1.5 text-xs font-medium">
+                        <ScrollTextIcon className="size-3.5" aria-hidden="true" />
+                        Scroll
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <label
+                          htmlFor={scrollDxId}
+                          className="flex items-center gap-1 text-[11px] text-muted-foreground"
+                        >
+                          dx
+                          <Input
+                            id={scrollDxId}
+                            type="number"
+                            inputMode="numeric"
+                            step={50}
+                            min={-MAX_SCROLL_DELTA}
+                            max={MAX_SCROLL_DELTA}
+                            value={scrollDx}
+                            onChange={(event) => setScrollDx(event.target.value)}
+                            disabled={inputDisabled}
+                            className="h-7 w-16 font-mono text-xs"
+                          />
+                        </label>
+                        <label
+                          htmlFor={scrollDyId}
+                          className="flex items-center gap-1 text-[11px] text-muted-foreground"
+                        >
+                          dy
+                          <Input
+                            id={scrollDyId}
+                            type="number"
+                            inputMode="numeric"
+                            step={50}
+                            min={-MAX_SCROLL_DELTA}
+                            max={MAX_SCROLL_DELTA}
+                            value={scrollDy}
+                            onChange={(event) => setScrollDy(event.target.value)}
+                            disabled={inputDisabled}
+                            className="h-7 w-16 font-mono text-xs"
+                          />
+                        </label>
+                        <Button type="submit" size="sm" variant="outline" disabled={!canSend} className="ml-auto">
+                          <SendIcon data-icon="inline-start" />
+                          Send
+                        </Button>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        Scrolls the page by signed deltas (whole numbers, ±{MAX_SCROLL_DELTA}).
+                      </p>
+                    </form>
+
+                    <form
+                      noValidate
+                      className="flex flex-col gap-1.5 rounded-md border border-border/70 p-2.5"
+                      onSubmit={(event) => {
+                        event.preventDefault();
+                        handleSendNavigate();
+                      }}
+                    >
+                      <label htmlFor={urlInputId} className="flex items-center gap-1.5 text-xs font-medium">
+                        <CompassIcon className="size-3.5" aria-hidden="true" />
+                        Navigate
+                      </label>
+                      <div className="flex items-center gap-1.5">
+                        <Input
+                          id={urlInputId}
+                          type="url"
+                          value={urlInput}
+                          onChange={(event) => setUrlInput(event.target.value)}
+                          placeholder="https://example.test/login"
+                          autoComplete="off"
+                          autoCorrect="off"
+                          autoCapitalize="off"
+                          spellCheck={false}
+                          disabled={inputDisabled}
+                          className="h-7 font-mono text-xs"
+                        />
+                        <Button
+                          type="submit"
+                          size="sm"
+                          variant="outline"
+                          disabled={!canSend || urlInput.trim().length === 0}
+                        >
+                          <SendIcon data-icon="inline-start" />
+                          Go
+                        </Button>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">
+                        Must stay inside the task scope. Refused navigations return an acknowledgement and never reach
+                        the browser.
+                      </p>
+                    </form>
+                  </div>
+                )}
+
+                {sideTab === "audit" && (
+                  <div className="flex flex-col gap-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <HistoryIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />
+                        <h2 className="text-sm font-medium">Audit timeline</h2>
+                        {events.length > 0 && (
+                          <span className="text-[11px] text-muted-foreground">
+                            {events.length} {events.length === 1 ? "event" : "events"} · newest first
+                          </span>
+                        )}
+                        {eventsLoading && <Spinner className="size-3.5 text-muted-foreground" />}
+                      </div>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        onClick={() => void refreshEvents(selectedLease.id, { silent: events.length > 0 })}
+                        disabled={eventsLoading}
+                      >
+                        <RefreshCwIcon data-icon="inline-start" />
+                        Refresh
+                      </Button>
+                    </div>
+                    {eventsError && (
+                      <Alert variant="destructive">
+                        <CircleAlertIcon />
+                        <AlertTitle>Could not load audit events</AlertTitle>
+                        <AlertDescription>{eventsError}</AlertDescription>
+                      </Alert>
+                    )}
+                    {events.length === 0 && !eventsLoading && !eventsError && (
+                      <p className="py-4 text-center text-xs text-muted-foreground">
+                        No takeover events recorded for this lease yet.
+                      </p>
+                    )}
+                    {events.length === 0 && eventsLoading && (
+                      <p className="py-4 text-center text-xs text-muted-foreground">Loading audit events…</p>
+                    )}
+                    <ol className="flex flex-col gap-1.5">
+                      {reversedEvents.map((event) => (
+                        <AuditEventRow key={event.id} event={event} />
+                      ))}
+                    </ol>
+                  </div>
+                )}
+
+                {sideTab === "session" && (
+                  <div className="flex flex-col gap-3">
+                    <div>
+                      <h2 className="text-sm font-medium">Lease #{selectedLease.id}</h2>
+                      <p className="mt-1 text-xs text-muted-foreground">
+                        {stateSummary(takeoverState, selectedLease, takeover)}
+                      </p>
+                    </div>
+                    <dl className="grid grid-cols-2 gap-x-4 gap-y-2">
+                      <InfoCell label="Expires">{fmtLocal(selectedLease.expires_at)}</InfoCell>
+                      <InfoCell label="Capabilities">
+                        storage state {selectedLease.capabilities?.storage_state === true ? "yes" : "no"} · live control{" "}
+                        {selectedLease.capabilities?.live_control === true ? "yes" : "no"}
+                      </InfoCell>
+                      <InfoCell label="Takeover eligible">
+                        {selectedLease.takeover_eligible ? (
+                          "Yes"
+                        ) : (
+                          <span className="text-amber-700 dark:text-amber-300">
+                            No — {safeLabel(selectedLease.takeover_unavailable_reason || "not eligible", 140)}
+                          </span>
+                        )}
+                      </InfoCell>
+                      <InfoCell label="Latest checkpoint">
+                        {selectedLease.latest_checkpoint_seq > 0 ? `#${selectedLease.latest_checkpoint_seq}` : "None"}
+                      </InfoCell>
+                      {takeover && (
+                        <>
+                          <InfoCell label="Operator">{safeLabel(takeover.operator || "—", 48)}</InfoCell>
+                          <InfoCell label="Controller">{safeLabel(takeover.controller || "—", 48)}</InfoCell>
+                          <InfoCell label="Started">{fmtLocal(takeover.started_at)}</InfoCell>
+                          <InfoCell label="Last activity">{fmtLocal(takeover.last_activity_at)}</InfoCell>
+                          <InfoCell label="Idle deadline">
+                            {fmtLocal(takeover.idle_deadline_at)}{" "}
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              ({fmtRemaining(takeover.idle_deadline_at, nowMs)})
+                            </span>
+                          </InfoCell>
+                          <InfoCell label="Max deadline">
+                            {fmtLocal(takeover.max_deadline_at)}{" "}
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              ({fmtRemaining(takeover.max_deadline_at, nowMs)})
+                            </span>
+                          </InfoCell>
+                          <InfoCell label="Checkpoint">
+                            <CheckpointBadge status={takeover.checkpoint_status} />
+                          </InfoCell>
+                          {typeof takeover.checkpoint_seq === "number" && (
+                            <InfoCell label="Checkpoint seq">#{takeover.checkpoint_seq}</InfoCell>
+                          )}
+                          {takeover.ended_at && <InfoCell label="Ended">{fmtLocal(takeover.ended_at)}</InfoCell>}
+                          {takeover.end_reason && (
+                            <InfoCell label="End reason">{safeLabel(takeover.end_reason, 64)}</InfoCell>
+                          )}
+                          {takeover.checkpoint_error && (
+                            <InfoCell label="Checkpoint error" tone="danger">
+                              {safeLabel(takeover.checkpoint_error, 200)}
+                            </InfoCell>
+                          )}
+                        </>
+                      )}
+                    </dl>
+                  </div>
+                )}
+              </div>
+            </aside>
           )}
+        </div>
+      ) : (
+        <div className="flex min-h-[320px] items-center justify-center rounded-lg border border-dashed border-border bg-card p-10 text-xs text-muted-foreground">
+          Select a lease to open the live browser console.
         </div>
       )}
     </div>
