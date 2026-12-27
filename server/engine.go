@@ -1220,15 +1220,18 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 				break drain
 			}
 		}
-		planner, _ := e.snapshotFor(t)
-		if planner == nil {
-			return // idle until LLM configured
-		}
+		// Pause/delete are in-memory checks: evaluate them before the
+		// DB-backed resolver so a paused task never queries agents just to
+		// discover it should not plan.
 		if e.IsPaused(t.ID) {
 			return // user-paused: don't plan
 		}
 		if e.IsDeleting(t.ID) {
 			return
+		}
+		planner, _ := e.snapshotFor(t)
+		if planner == nil {
+			return // idle until LLM configured
 		}
 		// terminal task (goals all met → done, or failed): the run is over. A
 		// resume/nudge — e.g. auto-resume of the active task on restart — must NOT
@@ -1351,13 +1354,11 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 			return
 		default:
 		}
-		_, worker := e.snapshotFor(t)
-		if worker == nil {
-			if sleepCtx(ctx, 1500*time.Millisecond) {
-				return
-			}
-			continue
-		}
+		// Pause and delete are in-memory checks and must run before snapshotFor:
+		// the production resolver is DB-backed (taskRuntimeAvailable ->
+		// agentBindingProvider -> effectiveProfileForAgent -> GetAgentByKey), so
+		// resolving first made every paused worker goroutine query the agents
+		// table once a second while it only needed to sleep.
 		if e.IsPaused(t.ID) {
 			if sleepCtx(ctx, 1000*time.Millisecond) {
 				return
@@ -1366,6 +1367,13 @@ func (e *Engine) workerLoop(ctx context.Context, t *Task, name string) {
 		}
 		if e.IsDeleting(t.ID) {
 			return
+		}
+		_, worker := e.snapshotFor(t)
+		if worker == nil {
+			if sleepCtx(ctx, 1500*time.Millisecond) {
+				return
+			}
+			continue
 		}
 		if e.isSettling(t.ID) {
 			if sleepCtx(ctx, 1000*time.Millisecond) {
