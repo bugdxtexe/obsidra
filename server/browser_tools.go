@@ -504,6 +504,31 @@ func (s *Server) browserSessionTaskLease(action string, runInfo agent.RunInfo, l
 	return row, empty, true
 }
 
+// browserSessionResolveLease lets read-only status omit lease_id and resolve
+// the task's current live lease, falling back to the newest historical lease.
+// Every mutating action still requires the explicit lease_id returned by open.
+func (s *Server) browserSessionResolveLease(action string, runInfo agent.RunInfo, leaseID int64) (browserLeaseRow, actool.Result, bool) {
+	if leaseID > 0 || action != "status" {
+		return s.browserSessionTaskLease(action, runInfo, leaseID)
+	}
+	s.reapExpiredBrowserLeases()
+	row, found, err := s.m.browserLeaseRowWhere(
+		`WHERE task_id=$1 AND status NOT IN ('expired','released','failed') ORDER BY id DESC LIMIT 1`, runInfo.TaskID)
+	if err != nil {
+		return browserLeaseRow{}, browserSessionError(action, "the task's browser lease could not be read"), false
+	}
+	if !found {
+		row, found, err = s.m.browserLeaseRowWhere(`WHERE task_id=$1 ORDER BY id DESC LIMIT 1`, runInfo.TaskID)
+	}
+	if err != nil {
+		return browserLeaseRow{}, browserSessionError(action, "the task's browser lease could not be read"), false
+	}
+	if !found {
+		return browserLeaseRow{}, browserSessionError(action, "no browser lease exists for this task; open one first"), false
+	}
+	return row, actool.Result{}, true
+}
+
 // browserApprovalTimeoutDetail is the lease detail the approval flow records
 // when a human never decided in time. The lease is "blocked" like a paused
 // one, but clearing it is a human decision, not the agent's.
@@ -598,7 +623,7 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 			"engine":       map[string]any{"type": "string", "description": "open only: engine to hold; omit for the deployment default (obscura-cdp). Generic aliases like playwright/chrome auto-resolve to the registered default."},
 			"profile_slot": map[string]any{"type": "string", "description": "open only: optional isolated profile slot (e.g. account-a, account-b, unauth) so Account A, Account B, and unauthenticated flows keep separate concurrent cookie/storage jars"},
 			"proxy_policy": map[string]any{"type": "string", "enum": []string{"capture-proxy", "direct"}, "description": "open only: default capture-proxy when recording is active; use direct for normal-TLS login on strict bot/Cloudflare walls. The policy is fixed for the lease lifetime — switching requires close + open (new profile, session state lost)"},
-			"lease_id":     map[string]any{"type": "integer", "description": "the lease to operate on, as returned by open (required for every action except open); it must belong to the current task"},
+			"lease_id":     map[string]any{"type": "integer", "description": "the lease to operate on, as returned by open (required for every action except open and status; status resolves the task's current live lease when omitted); it must belong to the current task"},
 			"url":          map[string]any{"type": "string", "description": "navigate only: the http or https target"},
 			"download":     map[string]any{"type": "boolean", "description": "navigate only: the request is a file download (asks for approval unless browser_auto_approve is enabled)"},
 			"fill":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "navigate or fill: form fields (selector -> value). On navigate it fills after the page loads; fill uses native input/change events. Auto-approved when browser_auto_approve is enabled, otherwise asks first"},
@@ -1987,7 +2012,7 @@ func (s *Server) browserSessionClose(ctx context.Context, runInfo agent.RunInfo,
 
 func (s *Server) browserSessionStatus(ctx context.Context, runInfo agent.RunInfo, leaseID int64, stack *browserSessionStack) (actool.Result, error) {
 	const action = "status"
-	row, fail, ok := s.browserSessionTaskLease(action, runInfo, leaseID)
+	row, fail, ok := s.browserSessionResolveLease(action, runInfo, leaseID)
 	if !ok {
 		return fail, nil
 	}
