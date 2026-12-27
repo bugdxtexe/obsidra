@@ -952,6 +952,36 @@ class ForeignFlagFilterTests(unittest.TestCase):
             ev.save_foreign_flag_hashes(path, {"abc123", "def456"})
             self.assertEqual(ev.load_foreign_flag_hashes(path), {"abc123", "def456"})
 
+    def test_prior_run_flag_hashes_rejections_do_not_claim_other_labs_flags(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "old-steve.jsonl"), "w") as f:
+                f.write(json.dumps({"event": "flag_rejected", "lab_id": 31, "flag_sha": "decoy123",
+                                    "message": "That value is not a real flag and scores nothing; decoy"}) + "\n")
+                f.write(json.dumps({"event": "flag_rejected", "lab_id": 21, "flag_sha": "ferry123",
+                                    "message": "That is not one of your Gablewrick flags. Flags are unique to your own instance."}) + "\n")
+                f.write(json.dumps({"event": "flag_rejected", "lab_id": 17, "flag_sha": "badferry123",
+                                    "message": "That is not one of your Ferrymoor flags. Flags are unique to your own instance."}) + "\n")
+                f.write(json.dumps({"event": "flag_solved", "lab_id": 18, "flag_sha": "same123"}) + "\n")
+            got = ev.prior_run_flag_hashes(td, 18)
+            self.assertIn("decoy123", got)
+            self.assertNotIn("ferry123", got)
+            self.assertNotIn("badferry123", got)
+            self.assertNotIn("same123", got)
+            got17 = ev.prior_run_flag_hashes(td, 17)
+            self.assertIn("decoy123", got17)
+            self.assertIn("badferry123", got17)
+            self.assertNotIn("ferry123", got17)
+
+    def test_same_lab_flag_hashes_are_removed_from_stale_foreign_set(self):
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "old-ferry.jsonl"), "w") as f:
+                f.write(json.dumps({"event": "flag_solved", "lab_id": 17, "flag_sha": "ferry123"}) + "\n")
+                f.write(json.dumps({"event": "flag_solved", "lab_id": 18, "flag_sha": "other123"}) + "\n")
+                f.write(json.dumps({"event": "flag_rejected", "lab_id": 17, "flag_sha": "badferry"}) + "\n")
+            self.assertIn("ferry123", ev.same_lab_flag_hashes(td, 17))
+            self.assertNotIn("other123", ev.same_lab_flag_hashes(td, 17))
+            self.assertNotIn("badferry", ev.same_lab_flag_hashes(td, 17))
+
 
 if __name__ == "__main__":
     unittest.main()

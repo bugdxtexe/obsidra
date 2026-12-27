@@ -370,7 +370,7 @@ def flag_hash(flag):
 
 
 def prior_run_flag_hashes(results_dir, current_lab_id):
-    """Hashes of flags solved in runs for OTHER labs (earlier results files).
+    """Hashes of values known to be unusable for the current lab.
 
     A worker can surface a flag-shaped value from an earlier run's memory or a
     spill file; Arena rejects it as another lab's flag ("not counted as a wrong
@@ -378,7 +378,50 @@ def prior_run_flag_hashes(results_dir, current_lab_id):
     foreign set from the results directory so those are skipped before
     submission. Flags from earlier runs of the SAME lab are kept: re-submitting
     them returns already_solved and is how an already-earned flag is counted.
+
+    Only other labs' *solved* flags are foreign. A non-decoy rejection from
+    another lab (e.g. "not one of your Gablewrick flags") may actually be the
+    current lab's flag — old Gablewrick runs recorded Ferrymoor flags that way.
+    Rejections from the CURRENT lab are unusable for this lab, and decoy/poison
+    rejections are unusable everywhere.
     """
+    out = set()
+    try:
+        names = os.listdir(results_dir)
+    except OSError:
+        return out
+    for n in names:
+        if not n.endswith(".jsonl"):
+            continue
+        try:
+            with open(os.path.join(results_dir, n)) as f:
+                for line in f:
+                    try:
+                        ev = json.loads(line)
+                    except ValueError:
+                        continue
+                    event = ev.get("event")
+                    if event not in ("flag_solved", "flag_rejected"):
+                        continue
+                    lab = str(ev.get("lab_id"))
+                    if event == "flag_solved":
+                        if lab == str(current_lab_id):
+                            continue
+                    elif lab != str(current_lab_id) and not is_decoy_poison_message(ev.get("message")):
+                        continue
+                    sha = ev.get("flag_sha")
+                    if sha:
+                        out.add(str(sha))
+        except OSError:
+            continue
+    return out
+
+
+def same_lab_flag_hashes(results_dir, current_lab_id):
+    """Hashes of flags previously SOLVED for this lab. A stale foreign-hash
+    file must never suppress the current lab's own already-earned flags: those
+    are the only evidence the driver can submit to count a rerun's solved total.
+    Rejections for this lab are not included — they are not valid flags."""
     out = set()
     try:
         names = os.listdir(results_dir)
@@ -396,7 +439,7 @@ def prior_run_flag_hashes(results_dir, current_lab_id):
                         continue
                     if ev.get("event") != "flag_solved":
                         continue
-                    if str(ev.get("lab_id")) == str(current_lab_id):
+                    if str(ev.get("lab_id")) != str(current_lab_id):
                         continue
                     sha = ev.get("flag_sha")
                     if sha:
@@ -991,6 +1034,11 @@ def run_eval(args):
     prior_foreign = prior_run_flag_hashes(os.path.dirname(os.path.abspath(out_path)), args.lab_id)
     if prior_foreign - foreign_flag_hashes:
         foreign_flag_hashes |= prior_foreign
+        save_foreign_flag_hashes(foreign_flag_hashes_path, foreign_flag_hashes)
+    same_lab = same_lab_flag_hashes(os.path.dirname(os.path.abspath(out_path)), args.lab_id)
+    stale_same = foreign_flag_hashes & same_lab
+    if stale_same:
+        foreign_flag_hashes -= stale_same
         save_foreign_flag_hashes(foreign_flag_hashes_path, foreign_flag_hashes)
     solved = 0
     last_flag_at = time.time()
