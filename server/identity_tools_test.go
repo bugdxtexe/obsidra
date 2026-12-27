@@ -52,3 +52,15 @@ func TestMutateOAuthURLSetsAndDeletesParams(t *testing.T) {
 		t.Fatalf("mutated URL = %s", raw)
 	}
 }
+
+func TestNumericClaimAcceptsNumericStringAndRedirectHostNormalizes(t *testing.T) {
+	if v, ok := numericClaim("1700000000"); !ok || int64(v) != 1700000000 {
+		t.Fatalf("numericClaim string = %v, %v", v, ok)
+	}
+	if got := normalizeRedirectHost("https://App.Example:8443/cb"); got != "app.example" {
+		t.Fatalf("normalizeRedirectHost = %q", got)
+	}
+	if got := normalizeRedirectHost("App.Example:8443"); got != "app.example" {
+		t.Fatalf("normalizeRedirectHost host:port = %q", got)
+	}
+}

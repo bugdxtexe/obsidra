@@ -5,7 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -159,9 +161,29 @@ func numericClaim(v any) (float64, bool) {
 	case json.Number:
 		f, err := n.Float64()
 		return f, err == nil
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		return f, err == nil
 	default:
 		return 0, false
 	}
+}
+
+func normalizeRedirectHost(raw string) string {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	if raw == "" {
+		return ""
+	}
+	if strings.Contains(raw, "://") {
+		if u, err := url.Parse(raw); err == nil {
+			return strings.Trim(strings.ToLower(u.Hostname()), "[]")
+		}
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		return strings.Trim(strings.ToLower(host), "[]")
+	}
+	return strings.Trim(raw, "[]")
 }
 
 func mutateOAuthURL(baseURL string, mutation map[string]string) (string, error) {
@@ -209,7 +231,7 @@ func (s *Server) runOAuthProbe(ctx context.Context, taskID int64, a identityFlow
 	}
 	allowed := map[string]bool{}
 	for _, h := range a.AllowedRedirectHosts {
-		if h = strings.ToLower(strings.TrimSpace(h)); h != "" {
+		if h = normalizeRedirectHost(h); h != "" {
 			allowed[h] = true
 		}
 	}

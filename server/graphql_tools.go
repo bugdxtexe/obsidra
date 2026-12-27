@@ -213,7 +213,9 @@ func parseGraphQLIntrospection(body string) (map[string]any, error) {
 			continue
 		}
 		if len(typ.InputFields) > 0 {
-			inputTypes = append(inputTypes, typ.Name)
+			if len(inputTypes) < 100 {
+				inputTypes = append(inputTypes, typ.Name)
+			}
 		}
 		kind := "query"
 		if typ.Name == mutationName {

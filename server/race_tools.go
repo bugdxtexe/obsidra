@@ -74,6 +74,9 @@ func (s *Server) toolRaceProbe() actool.CoreTool {
 			if action != "burst" && action != "sequence" {
 				return actool.Errorf("race_probe: action must be burst or sequence"), nil
 			}
+			if a.Repeat < 0 || a.Concurrency < 0 {
+				return actool.Errorf("race_probe: repeat and concurrency must not be negative"), nil
+			}
 			reqs, err := normalizeRaceRequests(a, action)
 			if err != nil {
 				return actool.Errorf("race_probe: " + err.Error()), nil
