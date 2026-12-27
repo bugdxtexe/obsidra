@@ -26,6 +26,7 @@ import (
 // authorization in every production context, even under ModeBypass.
 var matrixSensitiveActions = []string{
 	"browser_evaluate", "browser_run_code_unsafe",
+	"browser_click",
 	"browser_fill_form", "browser_type", "browser_press_key", "browser_select_option",
 	"browser_file_upload", "browser_drop",
 	"browser_cookie_set", "browser_cookie_delete", "browser_cookie_clear",

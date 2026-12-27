@@ -943,6 +943,11 @@ func (s *Server) mobileUIActionWith(ctx context.Context, adb mobileADB, in Mobil
 		if err := validateMobileUIOpenURL(req.URL); err != nil {
 			return nil, err
 		}
+		if n, perr := strconv.ParseInt(strings.TrimSpace(taskID), 10, 64); perr == nil && n > 0 {
+			if err := s.checkTaskURL(n, req.URL); err != nil {
+				return nil, fmt.Errorf("open_url target refused: %w", err)
+			}
+		}
 	}
 	for _, p := range []*int{in.X, in.Y, in.ToX, in.ToY} {
 		if p != nil && (*p < 0 || *p > 1000) {

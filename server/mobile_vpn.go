@@ -743,7 +743,22 @@ func (s *Server) toolMobileVPN() actool.CoreTool {
 				}
 				return jsonResult(out)
 			case "status":
-				return jsonResult(s.mobileVPNStatus(serial, a.SessionID))
+				st := s.mobileVPNStatus(serial, a.SessionID)
+				if tid := runctx.From(ctx).TaskID; tid > 0 {
+					want := strconv.FormatInt(tid, 10)
+					if list, ok := st["sessions"].([]any); ok {
+						filtered := make([]any, 0, len(list))
+						for _, item := range list {
+							m, _ := item.(map[string]any)
+							owner, _ := m["task_id"].(string)
+							if owner == "" || owner == want {
+								filtered = append(filtered, item)
+							}
+						}
+						st["sessions"] = filtered
+					}
+				}
+				return jsonResult(st)
 			default:
 				return actool.Errorf(fmt.Sprintf("unknown action %q (use start|stop|status)", a.Action)), nil
 			}

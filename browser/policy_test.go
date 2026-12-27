@@ -265,6 +265,7 @@ func TestSensitiveBrowserActionsMatchVerifiedPlaywright083List(t *testing.T) {
 		// code execution (evaluate class)
 		"browser_evaluate", "browser_run_code_unsafe",
 		// form/type/press/select interaction classes
+		"browser_click",
 		"browser_fill_form", "browser_type", "browser_press_key", "browser_select_option",
 		// file transfer in either direction (the 0.0.83 download class)
 		"browser_file_upload", "browser_drop",
@@ -304,7 +305,7 @@ func TestOrdinaryBrowserActionsPerPlanRuling(t *testing.T) {
 	// ordinary too. Borderline calls are ledger-recorded in the task report.
 	ordinary := []string{
 		ToolNavigate, "browser_navigate_back",
-		"browser_click", "browser_drag", "browser_hover", "browser_handle_dialog",
+		"browser_drag", "browser_hover", "browser_handle_dialog",
 		ToolScreenshot, "browser_snapshot", "browser_tabs",
 		"browser_resize", "browser_close", "browser_console_messages", "browser_find",
 		"browser_emulate_media", "browser_wait_for",

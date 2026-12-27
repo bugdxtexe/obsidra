@@ -276,6 +276,9 @@ var sensitiveBrowserActions = map[string]bool{
 	"browser_evaluate":        true,
 	"browser_run_code_unsafe": true,
 	// form/type/press/select interaction classes
+	// browser_click is included because a click can navigate or submit with no
+	// URL in its arguments, so the scope gate cannot pre-check its destination.
+	"browser_click":         true,
 	"browser_fill_form":     true,
 	"browser_type":          true,
 	"browser_press_key":     true,

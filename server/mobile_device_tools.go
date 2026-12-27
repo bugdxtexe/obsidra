@@ -57,10 +57,13 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 				return actool.Errorf("invalid input"), nil
 			}
 			taskID := strings.TrimSpace(a.TaskID)
-			if taskID == "" {
-				if tid := runctx.From(ctx).TaskID; tid > 0 {
-					taskID = strconv.FormatInt(tid, 10)
+			runTask := runctx.From(ctx).TaskID
+			if runTask > 0 {
+				expected := strconv.FormatInt(runTask, 10)
+				if taskID != "" && taskID != expected {
+					return actool.Errorf(fmt.Sprintf("task_id %q does not match the current task context %s", taskID, expected)), nil
 				}
+				taskID = expected
 			}
 			if taskID == "" {
 				return actool.Errorf("task_id is required when called outside a task context"), nil
@@ -256,10 +259,14 @@ func (s *Server) toolMobileShutdownDevice() actool.CoreTool {
 				return actool.Errorf("serial is required"), nil
 			}
 			taskID := strings.TrimSpace(a.TaskID)
-			if taskID == "" {
-				if tid := runctx.From(ctx).TaskID; tid > 0 {
-					taskID = strconv.FormatInt(tid, 10)
+			if runTask := runctx.From(ctx).TaskID; runTask > 0 {
+				expected := strconv.FormatInt(runTask, 10)
+				if taskID != "" && taskID != expected {
+					return actool.Errorf(fmt.Sprintf("task_id %q does not match the current task context %s", taskID, expected)), nil
 				}
+				taskID = expected
+			} else if taskID == "" {
+				return actool.Errorf("task context or task_id is required to shut down a device"), nil
 			}
 			// Stop any companion VPN before releasing the device; the device-agent
 			// cleanup also force-stops the companion, but stopping here waits for

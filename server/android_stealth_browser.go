@@ -910,6 +910,15 @@ func (s *Server) RunAndroidStealthBrowse(ctx context.Context, req AndroidStealth
 	if taskRef == "" {
 		taskRef = "stealth-browse"
 	}
+	if runTask := runctx.From(ctx).TaskID; runTask > 0 {
+		if err := s.checkTaskURL(runTask, targetURL); err != nil {
+			return nil, fmt.Errorf("android_stealth_browse target refused: %w", err)
+		}
+	} else if n, perr := strconv.ParseInt(taskRef, 10, 64); perr == nil && n > 0 {
+		if err := s.checkTaskURL(n, targetURL); err != nil {
+			return nil, fmt.Errorf("android_stealth_browse target refused: %w", err)
+		}
+	}
 
 	// Lease a real cloud phone directly via device_agent WITHOUT ProxyPort so
 	// outbound web traffic uses the pad's own clean mobile/ISP IP.
