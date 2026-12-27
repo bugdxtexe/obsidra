@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -307,6 +308,42 @@ func TestBrowserSensitiveCallFilterMapsDecisionsToVerdicts(t *testing.T) {
 	})
 	if verdict := filter(t.Context(), "browser", "browser_type", json.RawMessage(`{}`)); !verdict.Sensitive || verdict.Allowed || !strings.Contains(verdict.Reason, "rejected by operator") {
 		t.Fatalf("denied verdict = %+v, want the rejection to fail closed", verdict)
+	}
+}
+
+func TestBrowserSensitiveCallFilterScopesNavigateURLsAndNormalizesPrefix(t *testing.T) {
+	priorNav := BrowserNavigationCheck
+	priorAuth := CurrentAuthorizeBrowserAction()
+	t.Cleanup(func() {
+		SetBrowserNavigationCheck(priorNav)
+		SetAuthorizeBrowserAction(priorAuth)
+	})
+	SetBrowserNavigationCheck(func(_ context.Context, rawURL string) error {
+		if strings.Contains(rawURL, "allowed.example") {
+			return nil
+		}
+		return fmt.Errorf("host is outside scope")
+	})
+	filter := BrowserSensitiveCallFilter()
+	if verdict := filter(t.Context(), "browser", "browser_navigate", json.RawMessage(`{"url":"https://allowed.example/x"}`)); verdict.Sensitive {
+		t.Fatalf("allowed navigate verdict = %+v, want pass", verdict)
+	}
+	if verdict := filter(t.Context(), "browser", "browser_navigate", json.RawMessage(`{"url":"https://evil.example/x"}`)); !verdict.Sensitive || verdict.Allowed {
+		t.Fatalf("out-of-scope navigate verdict = %+v, want refusal", verdict)
+	}
+	if verdict := filter(t.Context(), "browser", "browser_navigate", json.RawMessage(`{}`)); !verdict.Sensitive || verdict.Allowed {
+		t.Fatalf("URL-less navigate verdict = %+v, want refusal", verdict)
+	}
+	// The stdio wrapper passes the prefixed name; it must still match the
+	// sensitive-action vocabulary (and reach the authorizer with the bare name).
+	var gotAction string
+	SetAuthorizeBrowserAction(func(_ context.Context, action string, _ json.RawMessage) browser.ActionDecision {
+		gotAction = action
+		return browser.ActionDenied("denied")
+	})
+	verdict := filter(t.Context(), "browser", "mcp__browser__browser_evaluate", json.RawMessage(`{}`))
+	if !verdict.Sensitive || verdict.Allowed || gotAction != "browser_evaluate" {
+		t.Fatalf("prefixed evaluate verdict = %+v action=%q, want denied with bare action", verdict, gotAction)
 	}
 }
 

@@ -3,6 +3,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"strings"
 )
 
 // AuthMatrixUntestedCell is one planned-but-untested authorization cell joined
@@ -33,6 +34,13 @@ type AuthMatrixUntestedCell struct {
 // predicate: a stale row must never tell a worker to replay another task's
 // route.
 func (d *DB) ListUntestedAuthMatrixCells(ctx context.Context, taskID int64, limit int) ([]AuthMatrixUntestedCell, error) {
+	return d.ListUntestedAuthMatrixCellsForHost(ctx, taskID, "", limit)
+}
+
+// ListUntestedAuthMatrixCellsForHost is the host-filtered form: the predicate
+// runs in SQL before LIMIT, so ?host=B cannot be starved by 12 cells belonging
+// to other hosts.
+func (d *DB) ListUntestedAuthMatrixCellsForHost(ctx context.Context, taskID int64, host string, limit int) ([]AuthMatrixUntestedCell, error) {
 	if d == nil || taskID <= 0 {
 		return nil, nil
 	}
@@ -52,8 +60,9 @@ JOIN canonical_routes r ON r.id = c.route_id AND r.task_id = c.task_id
 LEFT JOIN observed_objects o ON o.id = c.object_id AND o.task_id = c.task_id
 LEFT JOIN test_principals p ON p.id = c.actor_principal_id AND p.task_id = c.task_id
 WHERE c.task_id = $1 AND c.verdict = 'untested'
+  AND ($3 = '' OR lower(r.authority) = lower($3))
 ORDER BY (c.object_id IS NULL), c.id
-LIMIT $2`, taskID, limit)
+LIMIT $2`, taskID, limit, strings.TrimSpace(host))
 	if err != nil {
 		return nil, err
 	}

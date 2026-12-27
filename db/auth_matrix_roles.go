@@ -64,6 +64,9 @@ func (d *DB) BindVaultPrincipal(ctx context.Context, taskID int64, host, vaultRe
 UPDATE test_principals
 SET vault_account_ref=$3,
     auth_headers = auth_headers || $4::jsonb,
+    role_label = $5,
+    tenant_label = $6,
+    privilege_rank = $7,
     session_status='active',
     last_verified_at=now()
 WHERE id = (
@@ -72,7 +75,7 @@ WHERE id = (
     ORDER BY id
     LIMIT 1
 )
-RETURNING id`, taskID, authFP, vaultRef, string(meta)).Scan(&id)
+RETURNING id`, taskID, authFP, vaultRef, string(meta), role, principalLabel, authPrincipalRank(role)).Scan(&id)
 	if err == sql.ErrNoRows {
 		err = tx.QueryRowContext(ctx, `
 INSERT INTO test_principals

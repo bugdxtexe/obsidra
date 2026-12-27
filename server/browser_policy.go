@@ -289,9 +289,28 @@ func digestHex(b []byte) string {
 func wireBrowserPolicy(m *Manager) {
 	if m == nil || m.pg == nil {
 		agent.SetAuthorizeBrowserAction(nil)
+		agent.SetBrowserNavigationCheck(nil)
 		mcphttp.SetSensitiveCallFilter(nil)
 		return
 	}
+	agent.SetBrowserNavigationCheck(func(ctx context.Context, rawURL string) error {
+		ri := agent.RunInfoFrom(ctx)
+		if ri.TaskID <= 0 {
+			return fmt.Errorf("task context is required to authorize browser navigation")
+		}
+		u, err := url.Parse(strings.TrimSpace(rawURL))
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return fmt.Errorf("navigation requires a valid http(s) URL")
+		}
+		decision, derr := m.BrowserNavigationGate(ri.TaskID).Check(ctx, u, browser.KindNavigation)
+		if derr != nil {
+			return fmt.Errorf("navigation authorization failed: %w", derr)
+		}
+		if !decision.Allowed {
+			return fmt.Errorf("host %s is outside this task's authorized scope (%s)", u.Hostname(), decision.Outcome)
+		}
+		return nil
+	})
 	// The nested-MCP filter is installed unconditionally: with no
 	// authorizer behind it every sensitive browser tool call fails closed.
 	mcphttp.SetSensitiveCallFilter(agent.BrowserSensitiveCallFilter())

@@ -919,6 +919,10 @@ SET status = 'expired',
     last_detail = CASE WHEN COALESCE(last_detail, '') = '' THEN 'expired on backend restart' ELSE last_detail END,
     updated_at = now()
 WHERE status IN ('active', 'awaiting_approval', 'degraded')
+  AND NOT EXISTS (
+      SELECT 1 FROM browser_takeovers t
+      WHERE t.lease_id = browser_leases.id AND t.state <> 'released'
+  )
 RETURNING id`)
 	if err != nil {
 		log.Printf("[browser] startup lease reconciliation failed: %v", err)

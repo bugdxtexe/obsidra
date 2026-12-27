@@ -5,8 +5,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-
-	"obsidra/db"
 )
 
 // taskAuthMatrix returns the operator-facing role coverage and authorization
@@ -87,18 +85,9 @@ func (s *Server) taskAuthMatrix(w http.ResponseWriter, r *http.Request) {
 			missing = append(missing, role)
 		}
 	}
-	cells, cerr := s.m.pg.ListUntestedAuthMatrixCells(r.Context(), taskID, 12)
+	cells, cerr := s.m.pg.ListUntestedAuthMatrixCellsForHost(r.Context(), taskID, host, 12)
 	if cerr != nil {
 		cells = nil
-	}
-	if host != "" && len(cells) > 0 {
-		filtered := make([]db.AuthMatrixUntestedCell, 0, len(cells))
-		for _, cell := range cells {
-			if cellHost, ok := vaultHost(cell.Authority); ok && cellHost == host {
-				filtered = append(filtered, cell)
-			}
-		}
-		cells = filtered
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"task_id":             taskID,

@@ -120,9 +120,17 @@ func (t *ToolSet) SelectSkillsForIntentWithFeedback(ctx context.Context, vulnCla
 	feedback := map[string]float64{}
 	fallback := false
 	var rawDB *db.DB
+	// Routing decisions and the usage ledger must use the same agent key.
+	// Workers run under slot labels (work#1..work#8) while Skill calls are
+	// metered under the canonical agent key ("worker"); keeping work#N here
+	// made decision_id linkage and feedback adjustments never match.
+	agentKey := strings.TrimSpace(t.worker)
+	if strings.HasPrefix(agentKey, "work#") {
+		agentKey = "worker"
+	}
 	if t != nil && t.ts != nil && t.ts.DB() != nil {
 		rawDB = t.ts.DB()
-		f, ferr := rawDB.SkillFeedbackAdjustmentsChecked(ctx, t.worker)
+		f, ferr := rawDB.SkillFeedbackAdjustmentsChecked(ctx, agentKey)
 		if ferr != nil {
 			// F9: a feedback read error is an explicit base-relevance fallback.
 			fallback = true
@@ -135,7 +143,7 @@ func (t *ToolSet) SelectSkillsForIntentWithFeedback(ctx context.Context, vulnCla
 	if rawDB != nil && t.ts != nil {
 		ctxKey := strings.TrimSpace(vulnClass) + " " + strings.TrimSpace(summary)
 		dec, err := rawDB.RecordSkillRoutingDecision(ctx, db.SkillRoutingDecisionInput{
-			TaskID: t.taskID, ExplorationID: t.ts.ID(), AgentKey: t.worker,
+			TaskID: t.taskID, ExplorationID: t.ts.ID(), AgentKey: agentKey,
 			Context: ctxKey, ContextFingerprint: db.SkillContextFingerprint(ctxKey),
 			Selected: detail, Rejected: rejected,
 		})

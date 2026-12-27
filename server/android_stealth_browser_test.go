@@ -163,7 +163,7 @@ func TestHostSharesOrgRootWithScopeBlocksThirdPartyVendors(t *testing.T) {
 			t.Errorf("expected %q to match org scope %v", allow, scope)
 		}
 	}
-	for _, deny := range []string{"js.stripe.com", "api.moonpay.com", "www.ruyabank.ae", "filscan.io", "aiot-rpc-usa.aqara.com"} {
+	for _, deny := range []string{"js.stripe.com", "api.moonpay.com", "www.ruyabank.ae", "filscan.io", "aiot-rpc-usa.aqara.com", "plasma.evil.example", "foo.plasma.evil.example", "notplasma.io"} {
 		if hostSharesOrgRootWithScope(deny, scope) {
 			t.Errorf("expected third-party host %q to be blocked from auto-declaration", deny)
 		}

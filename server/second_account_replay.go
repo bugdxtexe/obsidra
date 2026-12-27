@@ -514,7 +514,7 @@ func (s *Server) toolRecordSecondAccountReplay() actool.CoreTool {
 	return wrTool("record_second_account_replay",
 		"Host-executed second-account replay for a finding with bound proof traffic: the host re-sends the recorded proof request with a DIFFERENT host-observed principal's session header and records a finding_receipts row + clean_replay cold review only when the replayed response has the explicitly expected status AND the expected victim-specific marker. Requirements: second_principal_id must name an active test_principals row in this task whose captured credential fingerprint matches auth_value (the credential must be recorded in task traffic); its credential must differ from the recorded proof request's credential; the finding must have a bound baseline negative-control binding and the marker must be absent from that baseline response; expected_status must be supplied explicitly; expected_marker must be >=8 chars. The auth value is never stored. second_account is a display label and must differ from the finding writer.",
 		objSchema(map[string]any{
-			"finding_id":          strParam("standalone finding id"),
+			"finding_id":          map[string]any{"type": "integer", "description": "standalone finding id"},
 			"proof_traffic_id":    strParam("optional: bound proof traffic id; defaults to the first proof/verification binding"),
 			"auth_header":         strParam("auth header name to replace: Authorization (default), Cookie, X-API-Key, X-Auth-Token, X-Session-Token"),
 			"auth_value":          strParam("second-account session value; used only for the outbound replay, never stored or logged"),

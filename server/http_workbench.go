@@ -329,16 +329,40 @@ func (s *Server) buildWorkbenchHTTPClient(taskID int64, jar http.CookieJar, foll
 		}
 		tr.TLSClientConfig = tlsCfg
 	}
+	if proxyAddr == "" {
+		// Direct dial: validate the resolved address at connect time to close the
+		// check-time / dial-time DNS-rebinding window. Proxied dials reach the
+		// proxy, so redirect/initial URL checks remain the enforcement layer.
+		tr.DialContext = netguard.ValidatingDialContext(nil)
+	}
 
 	client := &http.Client{
 		Transport: tr,
 		Jar:       jar,
 		Timeout:   timeout,
 	}
-	if !followRedirects {
-		client.CheckRedirect = func(*http.Request, []*http.Request) error {
+	client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+		if !followRedirects {
 			return http.ErrUseLastResponse
 		}
+		if len(via) >= 10 {
+			return fmt.Errorf("refusing more than 10 redirects")
+		}
+		if req.URL == nil || req.URL.Hostname() == "" {
+			return fmt.Errorf("refusing redirect without a destination host")
+		}
+		scheme := strings.ToLower(req.URL.Scheme)
+		if scheme != "http" && scheme != "https" {
+			return fmt.Errorf("refusing redirect to unsupported scheme %q", req.URL.Scheme)
+		}
+		if req.URL.User != nil {
+			return fmt.Errorf("refusing redirect with embedded credentials")
+		}
+		if len(via) > 0 && via[len(via)-1].URL != nil &&
+			strings.EqualFold(via[len(via)-1].URL.Scheme, "https") && scheme != "https" {
+			return fmt.Errorf("refusing HTTPS to %s redirect downgrade", scheme)
+		}
+		return s.checkTaskURL(taskID, req.URL.String())
 	}
 	return client
 }
@@ -359,8 +383,8 @@ func (s *Server) executeWorkbenchHTTP(ctx context.Context, taskID int64, reqIn s
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return nil, errors.New("url must be a valid http:// or https:// URL")
 	}
-	if err := netguard.Policy(rawURL); err != nil {
-		return nil, fmt.Errorf("blocked by SSRF/network guard: %w", err)
+	if err := s.checkTaskURL(taskID, rawURL); err != nil {
+		return nil, err
 	}
 	method := strings.ToUpper(strings.TrimSpace(reqIn.Method))
 	if method == "" {

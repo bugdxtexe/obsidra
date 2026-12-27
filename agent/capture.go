@@ -128,7 +128,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			lastTool.done(ev.ToolResult.ToolUseID)
 			auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
 			rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
-				IsError: ev.ToolResult.IsError, Summary: firstLine(out, 200), Detail: out})
+				IsError: ev.ToolResult.IsError, Summary: toolResultSummary(out, ev.ToolResult.IsError, 200), Detail: out})
 		case harness.KindText:
 			addDelta("text", ev.Text)
 		case harness.KindThinking:
@@ -214,6 +214,41 @@ func firstLine(s string, max int) string {
 		s = string([]rune(s)[:max]) + "…"
 	}
 	return s
+}
+
+// toolResultSummary produces the short activity summary for a tool result.
+// Untrusted target output is fenced and error payloads often start with a
+// markdown heading, so a raw firstLine would hide the actual error behind
+// "<UNTRUSTED_TARGET_DATA ...>" or "### Error". Strip the fence for the summary
+// (the full fenced body remains in Detail), prefer a structured error field,
+// and skip heading-only lines so the trace shows the real failure reason.
+func toolResultSummary(s string, isError bool, max int) string {
+	body := strings.TrimSpace(s)
+	if i := strings.Index(body, untrustedOpenPrefix); i >= 0 {
+		if gt := strings.Index(body[i:], ">"); gt >= 0 {
+			body = strings.TrimSpace(body[i+gt+1:])
+		}
+	}
+	if i := strings.Index(body, untrustedCloseTag); i >= 0 {
+		body = strings.TrimSpace(body[:i])
+	}
+	if isError {
+		var payload struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal([]byte(body), &payload) == nil && strings.TrimSpace(payload.Error) != "" {
+			return firstLine(payload.Error, max)
+		}
+		for _, line := range strings.Split(body, "\n") {
+			line = strings.TrimSpace(line)
+			line = strings.TrimSpace(strings.TrimLeft(line, "#"))
+			if line == "" || strings.EqualFold(line, "error") {
+				continue
+			}
+			return firstLine(line, max)
+		}
+	}
+	return firstLine(body, max)
 }
 
 // learnAccountSecrets rebuilds the account-secret redaction set from a full

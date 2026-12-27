@@ -27,6 +27,12 @@ var AuthorizeBrowserAction BrowserActionAuthorizer
 
 var browserActionMu sync.RWMutex
 
+// BrowserNavigationCheck, when installed, authorizes an ordinary nested-MCP
+// browser navigation URL against the task's BrowserNavigationGate. It exists
+// because browser_navigate/browser_tabs are not sensitive actions and would
+// otherwise bypass the scope gate entirely.
+var BrowserNavigationCheck func(ctx context.Context, rawURL string) error
+
 // SetAuthorizeBrowserAction installs (or clears) the browser action
 // authorizer.
 func SetAuthorizeBrowserAction(fn BrowserActionAuthorizer) {
@@ -41,6 +47,18 @@ func CurrentAuthorizeBrowserAction() BrowserActionAuthorizer {
 	browserActionMu.RLock()
 	defer browserActionMu.RUnlock()
 	return AuthorizeBrowserAction
+}
+
+func SetBrowserNavigationCheck(fn func(ctx context.Context, rawURL string) error) {
+	browserActionMu.Lock()
+	BrowserNavigationCheck = fn
+	browserActionMu.Unlock()
+}
+
+func currentBrowserNavigationCheck() func(ctx context.Context, rawURL string) error {
+	browserActionMu.RLock()
+	defer browserActionMu.RUnlock()
+	return BrowserNavigationCheck
 }
 
 // resolveBrowserActionAuthorizer snapshots the hook and falls back to a
@@ -67,14 +85,38 @@ func resolveBrowserActionAuthorizer() BrowserActionAuthorizer {
 // holds in every permission mode and for deferred tool calls.
 func BrowserSensitiveCallFilter() mcphttp.SensitiveCallFilter {
 	return func(ctx context.Context, _ string, tool string, arguments json.RawMessage) mcphttp.SensitiveCallVerdict {
-		if !browser.SensitiveAction(tool) {
+		// mcphttp passes the bare tool name; the stdio wrapper passes the
+		// prefixed mcp__<server>__<tool> name. Normalize so both paths match
+		// the browser policy vocabulary.
+		bare := tool
+		if strings.HasPrefix(bare, "mcp__") {
+			if parts := strings.SplitN(bare, "__", 3); len(parts) == 3 && parts[2] != "" {
+				bare = parts[2]
+			}
+		}
+		// Scope-check URL-bearing ordinary browser tools before they are sent.
+		if check := currentBrowserNavigationCheck(); check != nil {
+			var args struct {
+				URL string `json:"url"`
+			}
+			_ = json.Unmarshal(arguments, &args)
+			rawURL := strings.TrimSpace(args.URL)
+			if rawURL != "" {
+				if err := check(ctx, rawURL); err != nil {
+					return mcphttp.SensitiveCallVerdict{Sensitive: true, Allowed: false, Reason: "browser navigation refused: " + err.Error()}
+				}
+			} else if bare == "browser_navigate" {
+				return mcphttp.SensitiveCallVerdict{Sensitive: true, Allowed: false, Reason: "browser_navigate requires a target url authorized for this task"}
+			}
+		}
+		if !browser.SensitiveAction(bare) {
 			return mcphttp.SensitiveCallVerdict{}
 		}
-		decision := resolveBrowserActionAuthorizer()(ctx, tool, arguments)
+		decision := resolveBrowserActionAuthorizer()(ctx, bare, arguments)
 		if decision.Allowed {
 			return mcphttp.SensitiveCallVerdict{Sensitive: true, Allowed: true}
 		}
-		reason := fmt.Sprintf("browser tool %s was not authorized: %s", tool, decision.Message)
+		reason := fmt.Sprintf("browser tool %s was not authorized: %s", bare, decision.Message)
 		if strings.Contains(strings.ToLower(decision.Message), "no lease") ||
 			strings.Contains(strings.ToLower(decision.Message), "lease is released") {
 			// Task-2540 postmortem: the model that had just called an
@@ -86,7 +128,7 @@ func BrowserSensitiveCallFilter() mcphttp.SensitiveCallFilter {
 		}
 		if decision.Outcome == browser.OutcomeApprovalRequired {
 			reason = fmt.Sprintf("APPROVAL_REQUIRED: browser tool %s needs explicit approval (operation %s); the call was not sent",
-				tool, decision.OperationID)
+				bare, decision.OperationID)
 		}
 		return mcphttp.SensitiveCallVerdict{Sensitive: true, Allowed: false, Reason: strings.TrimSpace(reason)}
 	}

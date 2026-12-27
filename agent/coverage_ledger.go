@@ -269,6 +269,9 @@ func (t *ToolSet) coverageMatrixForTask() *db.CoverageMatrix {
 	if err != nil || l == nil {
 		return nil
 	}
+	if t.ts == nil || t.ts.DB() == nil {
+		return nil
+	}
 	m := db.BuildCoverageMatrix(l.Entries)
 	routes, inputs, examined, err := t.ts.DB().ListTaskCanonicalSurfaceAll(context.Background(), t.taskID)
 	if err == nil {
@@ -360,8 +363,11 @@ func (t *ToolSet) coverageAuditTool() actool.CoreTool {
 				return actool.Errorf("no coverage ledger is available for this task"), nil
 			}
 			l, err := t.as.CoverageLedger(t.taskID)
-			if err != nil || l == nil {
+			if err != nil {
 				return actool.Errorf("reading the coverage ledger: " + err.Error()), nil
+			}
+			if l == nil {
+				return actool.Errorf("no coverage ledger is available for this task"), nil
 			}
 			m := t.coverageMatrixForTask()
 			if m == nil {

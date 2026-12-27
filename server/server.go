@@ -112,6 +112,8 @@ type Server struct {
 
 	// huntMemoryGCInterval overrides the reaper cadence in tests; 0 = the package default.
 	huntMemoryGCInterval time.Duration
+	// llmRecordsGCInterval overrides the llm_records reaper cadence in tests.
+	llmRecordsGCInterval time.Duration
 	// chatCancel holds the cancel func for each in-flight conversation run (keyed by
 	// convBusyKey), so a manual stop can abort JUST that session's agent run. Set/
 	// cleared alongside chatBusy under chatMu. Aborting a run does NOT touch the P3
@@ -360,6 +362,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools, m.TaskProxy) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		s.seedDefaultSkillVisibility()                               // one-time: every library skill becomes invocable by a hunting agent
 		s.seedMobileSkillVisibility()                                // mobile/Android skill shipped after the library seed
+		s.reconcileSkillVisibility()                                 // drop deleted skills; backfill newly added ones
 		s.warnUnenabledSkills()                                      // a skill file nobody enabled is invisible, not just quiet
 		wireToolsWithAccounts(m)                                     // domain catalog plus account-action authorization through the real approval workflow
 		wireVisionApproval(m)                                        // every analyze_image call is approved before image bytes leave
@@ -376,6 +379,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		go s.evidenceStore().RunGC(s.ctx)
 		go s.reconcileProviderCosts()         // one-shot: fill any missing OpenRouter charge from the provider's generation record
 		go s.runHuntMemoryGC(s.ctx)           // hunt memory is a prior, not a record: pruned by age and volume
+		go s.runLLMRecordsGC(s.ctx)           // llm_records holds full bodies; prune by age and row cap
 		go s.runDreamer(s.ctx)                // P1-16 dreamer consolidation; OBSIDRA_DREAMER=off|shadow|on (off = no passes claimed)
 		go s.runRSIScheduler(s.ctx)           // US7: idempotent scheduled capability snapshots (pause-aware)
 		go s.runRSICriticSweeper(s.ctx)       // US6: automatic critic triggers (retest downgrade/post-accept evidence; pause-aware)
@@ -1008,6 +1012,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerPrograms(mux)
 	s.registerOOB(mux)
 	s.registerHuntMemory(mux)
+	s.registerLLMRecords(mux)
 	s.registerEvPriors(mux)
 	s.registerNoise(mux)
 

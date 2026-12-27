@@ -98,12 +98,8 @@ var mobilePentestSkills = []string{
 	"android-pentesting",
 	"mobile-app-reversing",
 	"android-dast-sast",
-	"android-exported-components",
 	"mobile-runtime-instrumentation",
 	"mobile-api",
-	"mobile-deep-link-hijacking",
-	"mobile-local-storage",
-	"mobile-webview-security",
 	"recon-mobile-apps",
 	"ios-testing",
 }

@@ -390,7 +390,7 @@ var evalBlockedMembers = map[string]bool{
 	"insertAdjacentElement": true, "insertAdjacentText": true,
 	"removeChild": true, "replaceChild": true, "remove": true,
 	"setAttribute": true, "removeAttribute": true, "toggleAttribute": true,
-	"click": true, "submit": true, "dispatchEvent": true, "addEventListener": true,
+	"click": true, "submit": true, "requestSubmit": true, "dispatchEvent": true, "addEventListener": true,
 	"removeEventListener": true, "setItem": true, "removeItem": true, "clear": true,
 	"write": true, "writeln": true,
 	"postMessage": true, "send": true, "connect": true, "defineProperty": true,
@@ -593,6 +593,13 @@ func (c *evalClassifier) checkAssignmentTarget(opIdx int) {
 				}
 				return
 			}
+			// Bare assignment to a global (location = "...", document = ...)
+			// is a navigation/mutation primitive, not a plain-local write.
+			// A declared local of the same name is exempt via c.plain.
+			if !c.plain[tk.text] && (evalGlobalRoots[tk.text] || evalBlockedIdents[tk.text]) {
+				c.flag("assignment to global " + tk.text)
+				return
+			}
 			if c.toks[opIdx].text == "=" {
 				// A declaration initializer (= after const/let/var) creates
 				// the plain local; it does not invalidate it.
@@ -616,8 +623,14 @@ func (c *evalClassifier) checkAssignmentTarget(opIdx int) {
 			isMember = true
 			j--
 		default:
+			if isMember {
+				c.flag("member assignment on expression")
+			}
 			return
 		}
+	}
+	if isMember {
+		c.flag("member assignment on expression")
 	}
 }
 

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -152,6 +151,40 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 		Detail:  description,
 	}
 	escalate := strings.EqualFold(strings.TrimSpace(req.Mode), "escalate")
+	priorEscalationStatus := ""
+	if escalate {
+		esc, escErr := s.m.pg.GetFindingEscalation(id)
+		if escErr != nil {
+			writeErr(w, 500, escErr.Error())
+			return
+		}
+		if esc != nil {
+			priorEscalationStatus = esc.Status
+			switch esc.Status {
+			case db.EscalationEscalated:
+				writeErr(w, http.StatusConflict, "escalation is already confirmed; it cannot be re-proposed")
+				return
+			case db.EscalationNotEscalatable:
+				writeErr(w, http.StatusConflict, "escalation is marked not_escalatable; reopen it before creating another escalation intent")
+				return
+			case db.EscalationNotEvaluated:
+				if err := s.m.pg.SetFindingEscalationStatus(id, db.EscalationCandidateStatus, "operator requested escalation"); err != nil {
+					writeErr(w, http.StatusConflict, "escalation status could not move to candidate: "+err.Error())
+					return
+				}
+				priorEscalationStatus = db.EscalationCandidateStatus
+			}
+		} else {
+			if err := s.m.pg.UpsertFindingEscalation(&db.FindingEscalation{
+				FindingID: id, Status: db.EscalationCandidateStatus,
+				Evidence: "operator-created escalation intent",
+			}); err != nil {
+				writeErr(w, 500, "could not create escalation record: "+err.Error())
+				return
+			}
+			priorEscalationStatus = db.EscalationCandidateStatus
+		}
+	}
 	var intentID int64
 	if escalate {
 		intentID, audit, err = t.Store.AddFindingEscalationIntent(id, *finding.NodeID, description, audit)
@@ -175,10 +208,24 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
+	if escalate {
+		if escErr := s.m.pg.SetFindingEscalationStatus(id, db.EscalationRunning, "operator-created escalation intent"); escErr != nil {
+			if rollbackErr := t.Store.DiscardOpenIntent(intentID); rollbackErr != nil {
+				escErr = errors.Join(escErr, fmt.Errorf("discard escalation intent %d: %w", intentID, rollbackErr))
+			}
+			writeErr(w, http.StatusConflict, "escalation status could not move to running: "+escErr.Error())
+			return
+		}
+	}
 	queued, err := s.admitTask(t, "resume")
 	if err != nil {
 		if rollbackErr := t.Store.DiscardOpenIntent(intentID); rollbackErr != nil {
 			err = errors.Join(err, fmt.Errorf("discard follow-up intent %d: %w", intentID, rollbackErr))
+		}
+		if escalate && priorEscalationStatus != "" {
+			if rerr := s.m.pg.SetFindingEscalationStatus(id, priorEscalationStatus, "escalation intent admission failed"); rerr != nil {
+				err = errors.Join(err, fmt.Errorf("restore escalation status: %w", rerr))
+			}
 		}
 		writeErr(w, 500, err.Error())
 		return
@@ -187,11 +234,6 @@ func (s *Server) deepenFinding(w http.ResponseWriter, r *http.Request) {
 	// emitActivity would insert a second copy and break DB/SSE correspondence.
 	s.engine.Broadcaster().Publish(t.ID, audit)
 	s.engine.touch(t.ID)
-	if escalate {
-		if escErr := s.m.pg.SetFindingEscalationStatus(id, db.EscalationRunning, "operator-created escalation intent"); escErr != nil {
-			log.Printf("[findings] escalation %d created intent %d but status could not move to running: %v", id, intentID, escErr)
-		}
-	}
 	// Admission can wake a Worker immediately. Report the persisted intent state
 	// observed at response time instead of always claiming it is still open. The
 	// task-level queued flag remains separate because a queued task intentionally

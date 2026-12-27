@@ -760,6 +760,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedPlannerEscalationReopen()
 	s.seedPlannerTriageFeedbackTools()
 	s.unbindGoalMetDefault()
+	s.reconcileInventoryBindings()
 	s.reseedGoalsPrompt()             // goals prompt gains the "extract operating constraints" step -> append a new default version on old DBs (one-shot)
 	s.reseedGoalsPromptNoDefaultCap() // goals prompt: no invented 12-intent cap + explicit goal_mode (one-shot, marker-gated)
 	s.reseedPromptsDeCTF()            // de-CTF wording: stale seeded planner/goals/auto prompts + triager lead-to-finding paragraph (one-shot, marker-gated)
@@ -790,7 +791,7 @@ func (s *Server) seedOrchestrationTools() {
 // silently skipped the refresh, which is what made the schema-drift test fail for weeks
 // while looking "pre-existing". Bump toolSchemaRefreshVersion on every code-default
 // schema/description change.
-const toolSchemaRefreshVersion = 24 // 24: browser_session status resolves the current lease when lease_id is omitted; new browser DOM/walk actions; 23: record_fact gains source provenance; new ARTEX-inspired tools (traffic_signals/object_flow/diff_identity/blind_diff, probes/AuthMatrix, coverage_frontier, ingest_source_surface); 22: update_finding_report gains optional structured claim corrections; 21: report_finding gains the required structured claim fields (conditions/controls/observed/inference/unknowns) on existing DBs; 20: set_finding_triage status enum gains primitive + check_submission_readiness gains optional readiness inputs; 19: planner gains reopen_escalation_candidate + dismiss_triage_feedback; 18: set_finding_triage gains suggested_next_test + structured CVSS v3.1 fields
+const toolSchemaRefreshVersion = 25 // 25: refresh stale builtin coverage/authz/evidence/goal schemas (prove_goal exhausted, record_coverage wordlist_run, coverage_matrix include_details, etc.) and second_account_replay integer finding_id; 24: browser_session status resolves the current lease when lease_id is omitted; new browser DOM/walk actions; 23: record_fact gains source provenance; new ARTEX-inspired tools (traffic_signals/object_flow/diff_identity/blind_diff, probes/AuthMatrix, coverage_frontier, ingest_source_surface); 22: update_finding_report gains optional structured claim corrections; 21: report_finding gains the required structured claim fields (conditions/controls/observed/inference/unknowns) on existing DBs; 20: set_finding_triage status enum gains primitive + check_submission_readiness gains optional readiness inputs; 19: planner gains reopen_escalation_candidate + dismiss_triage_feedback; 18: set_finding_triage gains suggested_next_test + structured CVSS v3.1 fields
 
 // bump this when the schema/descriptions below change.
 func (s *Server) refreshBuiltinToolSchemas() {
@@ -824,6 +825,14 @@ func (s *Server) refreshBuiltinToolSchemas() {
 	//     input_id/terminal_cause. Old seeded schemas would hide the parameters from the
 	//     model, leaving the guard with no inputs.
 	refreshBuiltin := map[string]bool{"goal_met": true, "insert_assets": true, "list_facts": true, "add_intent": true, "upsert_hypothesis": true, "obsidra_test_account": true, "set_goals": true, "report_finding": true,
+		// v25: coverage/authz/evidence/goal schemas that drifted while SeedTool
+		// stayed first-insert-only (e.g. prove_goal's exhausted flag and
+		// record_coverage's nested wordlist_run/traffic_ids).
+		"coverage_matrix": true, "prove_goal": true, "record_coverage": true, "propose_hypothesis": true,
+		"kill_work": true, "list_findings": true, "node_detail": true, "add_hint": true,
+		"coverage_audit": true, "coverage_frontier": true, "coverage_worklist": true,
+		"record_frontier_coverage": true, "set_surface_verdict": true, "mark_classes_inapplicable": true,
+		"list_untested_assets": true,
 		// v17: add_intent gained model_ref/kind and upsert_hypothesis gained
 		// terminal_cause needs_source (6315b46), and the threat-model /
 		// assumption ledger descriptions were made target-agnostic (94fea01).

@@ -270,11 +270,34 @@ func hostSharesOrgRootWithScope(candidate string, scopeSuffixes []string) bool {
 		}
 		// Extract primary label of scope domain (e.g. "plasma" from "plasma.to",
 		// "lguplus" from "lguplus.co.kr") and allow sibling TLDs / subdomains of
-		// that same brand (>= 5 chars to avoid generic matches).
+		// that same brand (>= 5 chars to avoid generic matches). The brand
+		// label must be the registrable-domain label followed only by a TLD
+		// (or a known two-label ccTLD such as co.uk); a mere substring match
+		// let chase.evil.example pass for a chase.com scope.
 		baseLabel := strings.Split(s, ".")[0]
-		if len(baseLabel) >= 5 && strings.Contains(c, baseLabel) {
-			return true
+		if len(baseLabel) >= 5 {
+			labels := strings.Split(c, ".")
+			for i, label := range labels {
+				if label != baseLabel && !strings.HasPrefix(label, baseLabel+"-") {
+					continue
+				}
+				tail := labels[i+1:]
+				if len(tail) == 1 {
+					return true
+				}
+				if len(tail) == 2 && isSecondLevelTLDPrefix(tail[0]) && len(tail[1]) == 2 {
+					return true
+				}
+			}
 		}
+	}
+	return false
+}
+
+func isSecondLevelTLDPrefix(label string) bool {
+	switch label {
+	case "co", "com", "net", "org", "gov", "edu", "ac":
+		return true
 	}
 	return false
 }

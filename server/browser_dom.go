@@ -85,7 +85,18 @@ func browserRefInfoJS(ref string) string {
   el.scrollIntoView({block: 'center', inline: 'center'});
   const r = el.getBoundingClientRect();
   if (r.width <= 0 || r.height <= 0) return {ok: false, error: 'not_visible'};
-  return {ok: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), tag: String(el.tagName || '').toLowerCase()};
+  let href = '';
+  try {
+    const a = el.closest ? el.closest('a[href]') : null;
+    if (a && typeof a.href === 'string') href = a.href;
+    else if (typeof el.href === 'string') href = el.href;
+  } catch (_) {}
+  let formAction = '';
+  try {
+    const f = el.form || (el.closest ? el.closest('form') : null);
+    if (f && typeof f.action === 'string') formAction = f.action;
+  } catch (_) {}
+  return {ok: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), tag: String(el.tagName || '').toLowerCase(), href: href, form_action: formAction};
 })()`, quoted)
 }
 
@@ -131,6 +142,13 @@ func browserSnapshotValue(ctx context.Context, session browser.LiveSession) (map
 }
 
 func browserSessionClickRef(ctx context.Context, row browserLeaseRow, session browser.LiveSession, ref string) (actool.Result, error) {
+	return browserSessionClickRefChecked(ctx, row, session, ref, nil)
+}
+
+// browserSessionClickRefChecked performs a click and, when checkURL is supplied,
+// verifies the link/form destination before dispatch and the resulting page URL
+// afterwards against the task's BrowserNavigationGate.
+func browserSessionClickRefChecked(ctx context.Context, row browserLeaseRow, session browser.LiveSession, ref string, checkURL func(string) (actool.Result, bool)) (actool.Result, error) {
 	ref = strings.TrimSpace(ref)
 	if !browserRefPattern.MatchString(ref) {
 		return browserSessionError("click", "click requires a snapshot ref such as r1"), nil
@@ -140,11 +158,13 @@ func browserSessionClickRef(ctx context.Context, row browserLeaseRow, session br
 		return browserSessionError("click", "the target ref could not be resolved"), nil
 	}
 	var info struct {
-		OK    bool   `json:"ok"`
-		X     int    `json:"x"`
-		Y     int    `json:"y"`
-		Tag   string `json:"tag"`
-		Error string `json:"error"`
+		OK         bool   `json:"ok"`
+		X          int    `json:"x"`
+		Y          int    `json:"y"`
+		Tag        string `json:"tag"`
+		Href       string `json:"href"`
+		FormAction string `json:"form_action"`
+		Error      string `json:"error"`
 	}
 	if err := json.Unmarshal(raw, &info); err != nil || !info.OK {
 		reason := "stale_ref"
@@ -153,12 +173,29 @@ func browserSessionClickRef(ctx context.Context, row browserLeaseRow, session br
 		}
 		return browserSessionError("click", "the target ref is not clickable ("+reason+"); take a fresh snapshot"), nil
 	}
+	beforeURL, _ := browserSessionCurrentURL(ctx, session)
+	if checkURL != nil {
+		for _, target := range []string{info.Href, info.FormAction} {
+			if u, perr := url.Parse(strings.TrimSpace(target)); perr == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" {
+				if gateFail, allowed := checkURL(target); !allowed {
+					return gateFail, nil
+				}
+			}
+		}
+	}
 	lc, ok := session.(browser.LiveController)
 	if !ok {
 		return browserSessionError("click", "the engine does not support input dispatch"), nil
 	}
 	if err := lc.Control(ctx, browser.ControlAction{Kind: "click", X: info.X, Y: info.Y, Button: "left"}); err != nil {
 		return browserSessionError("click", "the engine could not dispatch the click"), nil
+	}
+	if checkURL != nil {
+		if afterURL, err := browserSessionCurrentURL(ctx, session); err == nil && afterURL != beforeURL {
+			if gateFail, allowed := checkURL(afterURL); !allowed {
+				return gateFail, nil
+			}
+		}
 	}
 	return browserSessionJSON(map[string]any{
 		"action": "click", "status": "performed", "lease_id": row.id,
@@ -201,6 +238,26 @@ func browserSessionCurrentURL(ctx context.Context, session browser.LiveSession) 
 	return href, nil
 }
 
+// browserSessionCheckNavigationURL verifies a post-action or click destination
+// against the same task-scoped navigation gate used by browser_session navigate.
+func browserSessionCheckNavigationURL(ctx context.Context, action string, gate browser.NavigationGate, rawURL string) (actool.Result, bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return browserSessionError(action, "the navigation destination is not a valid http(s) URL"), false
+	}
+	if gate == nil {
+		return browserSessionError(action, "the browser navigation policy is unavailable, so the action was refused"), false
+	}
+	decision, derr := gate.Check(ctx, u, browser.KindNavigation)
+	if derr != nil {
+		return browserSessionError(action, "the navigation destination could not be authorized"), false
+	}
+	if !decision.Allowed {
+		return browserSessionError(action, fmt.Sprintf("navigation to %s is outside this task's authorized scope (%s)", u.Hostname(), decision.Outcome)), false
+	}
+	return actool.Result{}, true
+}
+
 func (s *Server) browserSessionAuthorizeInteractive(ctx context.Context, runInfo agent.RunInfo, row browserLeaseRow, stack *browserSessionStack, action, requestURL string, fill map[string]string, token string) (actool.Result, bool) {
 	result, performed, done := s.browserSessionAuthorize(ctx, runInfo, row, stack, action, requestURL, fill, token)
 	if done || !performed {
@@ -236,7 +293,10 @@ func (s *Server) browserSessionDOMClick(ctx context.Context, runInfo agent.RunIn
 	if !opened {
 		return openFail, nil
 	}
-	return browserSessionClickRef(ctx, row, session, args.Ref)
+	gate := s.m.BrowserNavigationGate(runInfo.TaskID)
+	return browserSessionClickRefChecked(ctx, row, session, args.Ref, func(raw string) (actool.Result, bool) {
+		return browserSessionCheckNavigationURL(ctx, "click", gate, raw)
+	})
 }
 
 func (s *Server) browserSessionDOMType(ctx context.Context, runInfo agent.RunInfo, args browserSessionArgs, stack *browserSessionStack) (actool.Result, error) {
@@ -405,9 +465,16 @@ func (s *Server) browserSessionDOMEvaluate(ctx context.Context, runInfo agent.Ru
 			return authFail, nil
 		}
 	}
+	beforeURL, _ := browserSessionCurrentURL(ctx, session)
 	raw, err := session.Evaluate(ctx, script)
 	if err != nil {
 		return browserSessionError("evaluate", "the script raised an exception in the page"), nil
+	}
+	if afterURL, uerr := browserSessionCurrentURL(ctx, session); uerr == nil && afterURL != beforeURL {
+		gate := s.m.BrowserNavigationGate(runInfo.TaskID)
+		if gateFail, allowed := browserSessionCheckNavigationURL(ctx, "evaluate", gate, afterURL); !allowed {
+			return gateFail, nil
+		}
 	}
 	var value any
 	if err := json.Unmarshal(raw, &value); err != nil {

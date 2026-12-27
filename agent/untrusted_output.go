@@ -232,15 +232,13 @@ func WrapUntrustedTargetData(source, raw string) string {
 	if strings.TrimSpace(raw) == "" {
 		return raw
 	}
-	// Already wrapped (idempotent).
-	if strings.Contains(raw, untrustedOpenPrefix) && strings.Contains(raw, untrustedCloseTag) {
-		return raw
-	}
 	signals := DetectPromptInjection(raw)
 	risk := RiskForSignals(signals)
-	// Neutralize any attempt by hostile target content to prematurely close the fence.
-	safeBody := strings.ReplaceAll(raw, untrustedCloseTag, "</UNTRUSTED_TARGET_DATA_ESCAPED>")
-	safeBody = strings.ReplaceAll(safeBody, strings.ToLower(untrustedCloseTag), "</untrusted_target_data_escaped>")
+	// Neutralize any attempt by hostile target content to open or close the
+	// fence. Never trust content that merely contains both markers: only the
+	// wrapper below may emit the real boundary. Matching is case-insensitive so
+	// mixed-case tag variants cannot smuggle a boundary through.
+	safeBody := escapeUntrustedFenceMarkers(raw)
 
 	src := strings.TrimSpace(source)
 	if src == "" {
@@ -257,4 +255,14 @@ func WrapUntrustedTargetData(source, raw string) string {
 	}
 	fmt.Fprintf(&b, "<UNTRUSTED_TARGET_DATA source=%q risk=%q>\n%s\n%s", src, risk, safeBody, untrustedCloseTag)
 	return b.String()
+}
+
+var (
+	untrustedCloseTagRE = regexp.MustCompile(`(?i)</UNTRUSTED_TARGET_DATA>`)
+	untrustedOpenTagRE  = regexp.MustCompile(`(?i)<UNTRUSTED_TARGET_DATA`)
+)
+
+func escapeUntrustedFenceMarkers(raw string) string {
+	s := untrustedCloseTagRE.ReplaceAllString(raw, "</UNTRUSTED_TARGET_DATA_ESCAPED>")
+	return untrustedOpenTagRE.ReplaceAllString(s, "<UNTRUSTED_TARGET_DATA_ESCAPED")
 }

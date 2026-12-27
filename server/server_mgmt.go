@@ -23,6 +23,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"gopkg.in/yaml.v3"
+
 	"obsidra-sdk/llm"
 	"obsidra-sdk/skill"
 	"obsidra/agent"
@@ -854,17 +856,62 @@ func (s *Server) pgUpdateTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Description string          `json:"description"`
+		Description *string         `json:"description"`
 		Schema      json.RawMessage `json:"schema"`
-		Agents      []string        `json:"agents"`
-		Enabled     bool            `json:"enabled"`
+		Agents      *[]string       `json:"agents"`
+		Enabled     *bool           `json:"enabled"`
 	}
 	if err := decode(r, &body); err != nil {
 		writeDecodeError(w, err, "")
 		return
 	}
-	agents, _ := json.Marshal(body.Agents)
-	if err := pg.UpdateTool(key, body.Description, body.Schema, agents, body.Enabled); err != nil {
+	// Preserve omitted fields: a partial PUT must not wipe agent bindings (the
+	// old non-pointer Agents/Enabled marshaled nil to JSON null and false) or
+	// silently disable a tool.
+	desc := cur.Description
+	if body.Description != nil {
+		desc = *body.Description
+	}
+	schema := cur.Schema
+	if len(body.Schema) > 0 && string(bytes.TrimSpace(body.Schema)) != "null" {
+		schema = body.Schema
+	}
+	agentsList := cur.Agents
+	if body.Agents != nil {
+		seen := map[string]bool{}
+		clean := make([]string, 0, len(*body.Agents))
+		for _, raw := range *body.Agents {
+			agentKey := strings.TrimSpace(raw)
+			if agentKey == "" {
+				writeErr(w, 400, "agent keys must not be empty")
+				return
+			}
+			if seen[agentKey] {
+				continue
+			}
+			seen[agentKey] = true
+			a, aerr := pg.GetAgentByKey(agentKey)
+			if aerr != nil {
+				writeErr(w, 500, aerr.Error())
+				return
+			}
+			if a == nil {
+				writeErr(w, 400, "unknown agent key: "+agentKey)
+				return
+			}
+			clean = append(clean, agentKey)
+		}
+		agentsList = clean
+	}
+	enabled := cur.Enabled
+	if body.Enabled != nil {
+		enabled = *body.Enabled
+	}
+	if agentsList == nil {
+		agentsList = []string{}
+	}
+	agents, _ := json.Marshal(agentsList)
+	if err := pg.UpdateTool(key, desc, schema, agents, enabled); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
@@ -899,8 +946,17 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 		if t.Name() != key {
 			continue
 		}
+		agents := autoAgents
+		switch t.Name() {
+		case "bind_finding_traffic":
+			agents = json.RawMessage(`["reporter"]`)
+		case renderEvidenceScreenshotToolName:
+			agents = json.RawMessage(`["auto","reporter","triager","worker"]`)
+		case identityFlowToolName, graphQLProbeToolName, raceProbeToolName:
+			agents = json.RawMessage(`["auto","worker","planner"]`)
+		}
 		schema, _ := json.Marshal(t.InputSchema())
-		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, autoAgents); err != nil {
+		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, agents); err != nil {
 			writeErr(w, 500, err.Error())
 			return
 		}
@@ -1161,6 +1217,18 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "description is required")
 		return
 	}
+	if err := validateSkillFrontmatterText("description", body.Description); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if err := validateSkillFrontmatterText("license", body.License); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
+	if err := validateSkillFrontmatterText("compatibility", body.Compatibility); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	skillPath := filepath.Join(s.skillDir, body.Name)
 	if _, err := os.Stat(skillPath); err == nil {
 		writeErr(w, 409, "skill already exists")
@@ -1177,16 +1245,16 @@ func (s *Server) fsCreateSkill(w http.ResponseWriter, r *http.Request) {
 	var sb strings.Builder
 	sb.WriteString("---\n")
 	fmt.Fprintf(&sb, "name: %s\n", body.Name)
-	fmt.Fprintf(&sb, "description: %s\n", body.Description)
+	fmt.Fprintf(&sb, "description: %s\n", yamlScalar(body.Description))
 	if body.License != "" {
-		fmt.Fprintf(&sb, "license: %s\n", body.License)
+		fmt.Fprintf(&sb, "license: %s\n", yamlScalar(body.License))
 	}
 	if body.Compatibility != "" {
-		fmt.Fprintf(&sb, "compatibility: %s\n", body.Compatibility)
+		fmt.Fprintf(&sb, "compatibility: %s\n", yamlScalar(body.Compatibility))
 	}
 	// mcps: MCP servers this skill unlocks on load (skill-gated deferred tools).
 	if mcps := cleanStrs(body.MCPs); len(mcps) > 0 {
-		fmt.Fprintf(&sb, "mcps: %s\n", strings.Join(mcps, ", "))
+		fmt.Fprintf(&sb, "mcps: %s\n", yamlScalar(strings.Join(mcps, ", ")))
 	}
 	sb.WriteString("---\n")
 	if strings.TrimSpace(body.Instructions) != "" {
@@ -1226,6 +1294,24 @@ func (s *Server) fsUpdateSkillMeta(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err, "")
 		return
 	}
+	if body.Description != nil {
+		if strings.TrimSpace(*body.Description) == "" {
+			writeErr(w, 400, "description must not be empty")
+			return
+		}
+		if err := validateSkillFrontmatterText("description", *body.Description); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
+	for field, value := range map[string]*string{"license": body.License, "compatibility": body.Compatibility} {
+		if value != nil {
+			if err := validateSkillFrontmatterText(field, *value); err != nil {
+				writeErr(w, 400, err.Error())
+				return
+			}
+		}
+	}
 	skillMD := filepath.Join(s.skillDir, name, "SKILL.md")
 	raw, err := os.ReadFile(skillMD)
 	if err != nil {
@@ -1263,13 +1349,16 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 		return nil, fmt.Errorf("SKILL.md frontmatter is not closed")
 	}
 	// Collect existing key → value from frontmatter (preserve unknown keys)
-	type kv struct{ k, v string }
+	type kv struct {
+		k, v  string
+		quote bool
+	}
 	var pairs []kv
 	for _, l := range lines[1:fmEnd] {
 		if idx := strings.IndexByte(l, ':'); idx >= 0 {
-			pairs = append(pairs, kv{strings.TrimSpace(l[:idx]), strings.TrimSpace(l[idx+1:])})
+			pairs = append(pairs, kv{strings.TrimSpace(l[:idx]), strings.TrimSpace(l[idx+1:]), false})
 		} else if strings.TrimSpace(l) != "" {
-			pairs = append(pairs, kv{"", l}) // preserve non-key lines verbatim
+			pairs = append(pairs, kv{"", l, false}) // preserve non-key lines verbatim
 		}
 	}
 	// Apply updates (nil pointer = no change)
@@ -1280,10 +1369,11 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 		for i, p := range pairs {
 			if p.k == key {
 				pairs[i].v = strings.TrimSpace(*val)
+				pairs[i].quote = true
 				return
 			}
 		}
-		pairs = append(pairs, kv{key, strings.TrimSpace(*val)})
+		pairs = append(pairs, kv{key, strings.TrimSpace(*val), true})
 	}
 	applyStr("description", description)
 	applyStr("license", license)
@@ -1299,7 +1389,7 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 		}
 		pairs = filtered
 		if len(cleaned) > 0 {
-			pairs = append(pairs, kv{"mcps", strings.Join(cleaned, ", ")})
+			pairs = append(pairs, kv{"mcps", strings.Join(cleaned, ", "), true})
 		}
 	}
 	// Reconstruct
@@ -1308,6 +1398,8 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 	for _, p := range pairs {
 		if p.k == "" {
 			sb.WriteString(p.v)
+		} else if p.quote {
+			fmt.Fprintf(&sb, "%s: %s", p.k, yamlScalar(p.v))
 		} else {
 			fmt.Fprintf(&sb, "%s: %s", p.k, p.v)
 		}
@@ -1319,6 +1411,35 @@ func rewriteSkillFrontmatter(content []byte, mcps *[]string, description, licens
 		sb.WriteString(strings.Join(lines[fmEnd+1:], "\n"))
 	}
 	return []byte(sb.String()), nil
+}
+
+// validateSkillFrontmatterText rejects values that would break out of a
+// single-line YAML scalar (newlines, document markers, NUL/control bytes).
+func validateSkillFrontmatterText(field, value string) error {
+	value = strings.TrimSpace(value)
+	if strings.ContainsAny(value, "\r\n\x00") || strings.Contains(value, "---") {
+		return fmt.Errorf("%s must be a single line without NUL/control bytes or '---'", field)
+	}
+	return nil
+}
+
+// yamlScalar serializes one frontmatter string safely. Values containing ': ',
+// '#', quotes, or other YAML syntax are quoted by yaml.v3 instead of being
+// written raw (which made the SDK parser silently drop the frontmatter).
+func yamlScalar(value string) string {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return `""`
+	}
+	raw, err := yaml.Marshal(value)
+	if err != nil {
+		return strconv.Quote(value)
+	}
+	out := strings.TrimSpace(string(raw))
+	if strings.Contains(out, "\n") {
+		return strconv.Quote(value)
+	}
+	return out
 }
 
 // zip-upload safety caps (defeat zip bombs / runaway archives).

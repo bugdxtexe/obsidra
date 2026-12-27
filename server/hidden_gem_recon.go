@@ -1401,7 +1401,8 @@ func (s *Server) reconActionIntelPivot(ctx context.Context, taskID int64, domain
 	if pageForIcon == "" && domain != "" {
 		pageForIcon = "https://" + domain + "/"
 	}
-	faviconURL, faviconHash, faviconMD5 := fetchFaviconHashes(ctx, client, pageForIcon, s.taskUserAgent(taskID))
+	faviconURL, faviconHash, faviconMD5 := fetchFaviconHashes(ctx, client, pageForIcon, s.taskUserAgent(taskID),
+		func(raw string) error { return s.checkTaskURL(taskID, raw) })
 
 	// 2. Passive multi-provider pivots using Obsidra's already-configured 7 recon API keys!
 	providerHits := map[string]any{}
@@ -1579,8 +1580,8 @@ func (s *Server) reconActionVhostAndCNAME(ctx context.Context, taskID int64, tar
 	if targetURL == "" || rootDomain == "" {
 		return nil, errors.New("target_url and root_domain are required for action=vhost_and_cname")
 	}
-	if err := netguard.Policy(targetURL); err != nil {
-		return nil, fmt.Errorf("blocked by SSRF/network guard: %w", err)
+	if err := s.checkTaskURL(taskID, targetURL); err != nil {
+		return nil, err
 	}
 	if len(prefixes) == 0 {
 		prefixes = defaultVhostPrefixes
@@ -1764,6 +1765,7 @@ func (s *Server) toolHiddenGemRecon() actool.CoreTool {
 			"js_urls":             map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional extra .js URLs to probe for .js.map sourcemaps (for cloud_and_maps)"},
 			"ports":               strParam("Optional comma-separated ports for ports_and_tls (default: 8080,8443,8000,8008,8888,9000,9090,9443,3000,4000,5000,7001,7443,10443)"),
 			"target_url":          strParam("Full http(s) URL (for intel_pivot favicon fetch, vhost_and_cname IP/ALB endpoint, or specs_and_history base_url)"),
+			"base_url":            strParam("Alias for target_url; accepted by specs_and_history as the base URL to probe"),
 			"org_query":           strParam("Optional organization/brand search term for Postman Public Network (for intel_pivot)"),
 			"prefixes":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional custom vhost prefixes for vhost_and_cname"},
 			"max_candidates":      map[string]any{"type": "integer", "description": "Max permutation candidates for permute (default 1200, max 2500)"},

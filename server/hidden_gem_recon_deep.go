@@ -98,9 +98,9 @@ func discoverFaviconURLFromHTML(pageURL, htmlBody string) string {
 	return fallback
 }
 
-func fetchFaviconHashes(ctx context.Context, client *http.Client, pageURL, userAgent string) (iconURL string, mmh3Hash *int32, md5Hex string) {
+func fetchFaviconHashes(ctx context.Context, client *http.Client, pageURL, userAgent string, checkURL func(string) error) (iconURL string, mmh3Hash *int32, md5Hex string) {
 	pageURL = strings.TrimSpace(pageURL)
-	if pageURL == "" || netguard.Policy(pageURL) != nil {
+	if pageURL == "" || checkURL == nil || checkURL(pageURL) != nil {
 		return "", nil, ""
 	}
 	// First inspect HTML for <link rel="icon"> so modern SPAs with hashed icon paths work.
@@ -130,7 +130,7 @@ func fetchFaviconHashes(ctx context.Context, client *http.Client, pageURL, userA
 		tryList = append(tryList, defaultIcon)
 	}
 	for _, uStr := range tryList {
-		if netguard.Policy(uStr) != nil {
+		if checkURL(uStr) != nil {
 			continue
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, uStr, nil)
@@ -754,7 +754,7 @@ func (s *Server) reconActionEstatePivot(ctx context.Context, taskID int64, rootD
 
 	// 1. Single passive GET -> CSP domains + GTM/GA4/UA IDs
 	var cspDomains, gtmIDs, ga4IDs, uaIDs, awIDs []string
-	if netguard.Policy(targetURL) == nil {
+	if s.checkTaskURL(taskID, targetURL) == nil {
 		if req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil); err == nil {
 			req.Header.Set("User-Agent", ua)
 			if resp, rerr := httpClient.Do(req); rerr == nil {
