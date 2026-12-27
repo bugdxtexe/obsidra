@@ -81,7 +81,15 @@ The first real-engine attempt failed with `endpoint is unavailable: dial tcp 127
 - **Single operator identity**: existing auth has one operator JWT subject (`obsidra`); second-controller conflict is enforced/tested with distinct operator strings at store level, not two real logged-in accounts.
 - **Live frame format**: bounded PNG base64 JSON; UI parser also accepts JPEG/WebP; no JPEG negotiation.
 - **Close lease**: optional `close_lease` on release closes engine/releases lease after verified checkpoint; API-tested, not a dedicated Browser-tab button. Agent `browser_session close` is refused while a takeover row is active.
-- **Deployment**: commit/push/deploy status is recorded in the final implementation report; this file is committed before deployment and may be followed by a deployment-record commit.
+- **Deployment**: feature commit `3882e60` was pushed to `origin/main` and deployed to `research` (`obsidra-obsidra-1`); see Deployment Record below. The push fast-forwarded `origin/main` from `7e3d3a1` and also carried the pre-existing local commit `5d1414a` (`fix(stealth): remove ARTEX detection signatures`, authored by another local committer) that was already on `main`; no unrelated working-tree changes were staged by this feature.
+
+## Deployment Record
+
+- **Feature commit**: `3882e60 feat(browser): add lease-scoped operator takeover`; pushed to `origin/main` (`7e3d3a1..3882e60`).
+- **Deploy command**: `./scripts/deploy-remote.sh dist/obsidra-linux-amd64/obsidra` after `OBSIDRA_SKIP_FRONTEND=1 OBSIDRA_SKIP_NPM_CI=1 ./build.sh --target linux/amd64` with the freshly built static frontend synced to the ignored embed directory.
+- **Deployed binary SHA-256**: `223457df4516a0be7e2c729c41384a5c0a281f5dfe58747e767b94d2bb2dc3f4` (matches local binary).
+- **Remote verification**: `GET http://127.0.0.1:9087/api/health` returned `{"ok":true,"service":"obsidra","version":"backup-pre-thread-index-20261225-26-g3882e60-dirty"}`; remote `/app/obsidra` hash matches; remote PostgreSQL has `browser_takeovers` and `browser_takeover_events`; backup path `/home/research/obsidra-incoming/obsidra.backup-20261227T092159Z`; deploy script reported health 200.
+- **Note**: the binary version suffix is `dirty` because pre-existing unrelated working-tree test/bench changes were present; only feature files were committed and the deployed binary was built from `3882e60` production sources.
 
 ## Cleanup
 
