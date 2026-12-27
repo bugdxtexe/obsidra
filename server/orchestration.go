@@ -121,6 +121,8 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolAndroidStealthBrowse(),
 		s.toolObsidraMail(),
 		s.toolHTTPRequest(),
+		s.toolIdentityFlow(),
+		s.toolGraphQLProbe(),
 		s.toolHTTPSession(),
 		s.toolDiffResponses(),
 		s.toolHiddenGemRecon(),
@@ -701,8 +703,32 @@ func (s *Server) seedOrchestrationTools() {
 			bindings = json.RawMessage(`["reporter"]`)
 		} else if t.Name() == renderEvidenceScreenshotToolName {
 			bindings = json.RawMessage(`["auto","reporter","triager","worker"]`)
+		} else if t.Name() == identityFlowToolName {
+			bindings = json.RawMessage(`["auto","worker","planner"]`)
+		} else if t.Name() == graphQLProbeToolName {
+			bindings = json.RawMessage(`["auto","worker","planner"]`)
 		}
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
+	}
+	if v, _, _ := s.m.pg.GetSetting("identity_flow_tool_v1"); v != "true" {
+		for _, agentKey := range []string{"worker", "planner"} {
+			if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{identityFlowToolName}); err != nil {
+				log.Printf("[identity-flow] bind %s failed: %v", agentKey, err)
+			}
+		}
+		if err := s.m.pg.SetSetting("identity_flow_tool_v1", "true"); err != nil {
+			log.Printf("[identity-flow] record seed flag failed: %v", err)
+		}
+	}
+	if v, _, _ := s.m.pg.GetSetting("graphql_probe_tool_v1"); v != "true" {
+		for _, agentKey := range []string{"worker", "planner"} {
+			if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{graphQLProbeToolName}); err != nil {
+				log.Printf("[graphql-probe] bind %s failed: %v", agentKey, err)
+			}
+		}
+		if err := s.m.pg.SetSetting("graphql_probe_tool_v1", "true"); err != nil {
+			log.Printf("[graphql-probe] record seed flag failed: %v", err)
+		}
 	}
 	for _, t := range s.platformTools() {
 		schema, _ := json.Marshal(t.InputSchema())
