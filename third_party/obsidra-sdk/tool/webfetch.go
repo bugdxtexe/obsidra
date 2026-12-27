@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/url"
@@ -105,7 +104,9 @@ func resolveWebFetchUserAgent(explicit string, pool []string) string {
 		return explicit
 	}
 	if len(pool) > 0 {
-		return pool[rand.IntN(len(pool))]
+		// Keep one stable identity across fetches. Per-request UA rotation
+		// matches the ARTEX web-scan diversity signature.
+		return pool[0]
 	}
 	if userAgent, ok := os.LookupEnv("OBSIDRA_HTTP_USER_AGENT"); ok {
 		return userAgent

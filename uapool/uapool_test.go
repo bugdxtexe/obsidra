@@ -49,3 +49,12 @@ func TestPickReturnsPoolMember(t *testing.T) {
 		}
 	}
 }
+
+func TestPickIsStable(t *testing.T) {
+	first := Pick()
+	for i := 0; i < 100; i++ {
+		if got := Pick(); got != first {
+			t.Fatalf("Pick() rotated from %q to %q; target-facing UA rotation matches the ARTEX web-scan diversity signature", first, got)
+		}
+	}
+}

@@ -32,6 +32,7 @@ import (
 	actool "obsidra-sdk/tool"
 	"obsidra/agent"
 	"obsidra/netguard"
+	"obsidra/requestpolicy"
 	"obsidra/runctx"
 )
 
@@ -885,7 +886,7 @@ func loadChaosIndex(ctx context.Context, client *http.Client) ([]chaosIndexEntry
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", "Obsidra-ReconHunter/1.0")
+	req.Header.Set("User-Agent", requestpolicy.ResolveAssessmentUserAgent(""))
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
@@ -1221,7 +1222,7 @@ func queryTHCEndpoint(ctx context.Context, client *http.Client, baseURL string, 
 			cancel()
 			break
 		}
-		req.Header.Set("User-Agent", "Obsidra-ReconHunter/1.0")
+		req.Header.Set("User-Agent", requestpolicy.ResolveAssessmentUserAgent(""))
 		resp, err := client.Do(req)
 		if err != nil {
 			cancel()
@@ -1345,7 +1346,7 @@ func queryPostmanPublicNetwork(ctx context.Context, client *http.Client, query s
 		return nil
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36")
+	req.Header.Set("User-Agent", requestpolicy.ResolveAssessmentUserAgent(""))
 	cctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	resp, err := client.Do(req.WithContext(cctx))
@@ -1502,7 +1503,7 @@ func probeVhostOne(ctx context.Context, client *http.Client, targetURL, hostHead
 	}
 	req.Host = hostHeader
 	if strings.TrimSpace(userAgent) == "" {
-		userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36"
+		userAgent = requestpolicy.ResolveAssessmentUserAgent("")
 	}
 	req.Header.Set("User-Agent", userAgent)
 	resp, err := client.Do(req)

@@ -25,6 +25,7 @@ import (
 
 	"obsidra/agent"
 	"obsidra/netguard"
+	"obsidra/requestpolicy"
 )
 
 func sanitizeUntrustedShortText(s string) string {
@@ -705,7 +706,7 @@ func queryRapidDNS(ctx context.Context, client *http.Client, rootDomain string) 
 	if err != nil {
 		return nil
 	}
-	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36")
+	req.Header.Set("User-Agent", requestpolicy.ResolveAssessmentUserAgent(""))
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil

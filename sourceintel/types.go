@@ -25,8 +25,8 @@ import (
 )
 
 // SchemaVersion identifies the JSON document emitted and accepted by this
-// package. It is the ARTEX wire schema kept for port compatibility.
-const SchemaVersion = "artex.source_surface.v1"
+// package.
+const SchemaVersion = "obsidra.source_surface.v1"
 
 // AuthHint values classified on extracted routes.
 const (
@@ -90,7 +90,7 @@ func (o ExtractOptions) withDefaults() ExtractOptions {
 	return o
 }
 
-// Surface is the versioned artex.source_surface.v1 document.
+// Surface is the versioned obsidra.source_surface.v1 document.
 type Surface struct {
 	Schema    string        `json:"schema"`
 	RepoName  string        `json:"repo_name,omitempty"`
@@ -1184,7 +1184,7 @@ func (s *Surface) SurfaceHash() string {
 }
 
 // ParseSurfaceJSON parses, validates, redacts, and normalizes an
-// artex.source_surface.v1 JSON document.
+// obsidra.source_surface.v1 JSON document.
 func ParseSurfaceJSON(raw []byte) (*Surface, error) {
 	if len(raw) == 0 {
 		return nil, errors.New("source surface JSON is empty")

@@ -7,6 +7,7 @@
 package enrich
 
 import (
+	"context"
 	"crypto/tls"
 	"html"
 	"io"
@@ -105,7 +106,6 @@ func New(as *db.AssetStore, proxy func() string, workers int) *Engine {
 func buildClient(proxy func() string) *http.Client {
 	tr := &http.Transport{
 		TLSClientConfig:     &tls.Config{InsecureSkipVerify: true},
-		DisableKeepAlives:   true,
 		TLSHandshakeTimeout: httpTimeout,
 	}
 	if proxy != nil {
@@ -260,16 +260,35 @@ func (e *Engine) doDNS(id int64, host string) {
 
 var reTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
 
+// newEnrichRequest builds the browser-shaped probe request. The ARTEX
+// detection kit flags a GET with no Accept header and Connection: close as its
+// enrichment-prober heuristic, so keep the normal browser header set and let
+// the transport keep connections alive.
+func newEnrichRequest(ctx context.Context, rawURL string) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	requestpolicy.ApplyAssessmentUserAgent(req, "")
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Upgrade-Insecure-Requests", "1")
+	req.Header.Set("Sec-Fetch-Dest", "document")
+	req.Header.Set("Sec-Fetch-Mode", "navigate")
+	req.Header.Set("Sec-Fetch-Site", "none")
+	req.Header.Set("Sec-Fetch-User", "?1")
+	return req, nil
+}
+
 func (e *Engine) doHTTP(id int64, rawURL string) {
 	host := hostOf(rawURL)
 	if host == "" {
 		return
 	}
-	req, err := http.NewRequest("GET", rawURL, nil)
+	req, err := newEnrichRequest(context.Background(), rawURL)
 	if err != nil {
 		return
 	}
-	requestpolicy.ApplyAssessmentUserAgent(req, "")
 	resp, err := e.client.Do(req)
 	if err != nil {
 		return

@@ -96,16 +96,16 @@ func (t *ToolSet) ingestSourceSurface() actool.CoreTool {
 	return actool.Build(actool.Spec{
 		Name: name,
 		Description: "Static source intelligence for an in-scope web target. Extracts server-side routes, auth hints, request parameters, dangerous sinks and missing-guard leads from local application source (Go/Python/JS/TS/Java/PHP, including .js.map sourcesContent) and registers the routes as canonical routes for planning.\n" +
-			"Provide target_host (a hostname or http(s) base URL already in the task's authorized scope; out-of-scope hosts are refused and scope is never expanded) and exactly one source input: source_dir (a directory relative to your working directory, walked offline with strict caps), path (an artex.source_surface.v1 JSON file relative to your working directory), or surface_json (inline artex.source_surface.v1 JSON).\n" +
+			"Provide target_host (a hostname or http(s) base URL already in the task's authorized scope; out-of-scope hosts are refused and scope is never expanded) and exactly one source input: source_dir (a directory relative to your working directory, walked offline with strict caps), path (an obsidra.source_surface.v1 JSON file relative to your working directory), or surface_json (inline obsidra.source_surface.v1 JSON).\n" +
 			"Extraction is bounded (2000 files, 512 KiB per file, 500 routes, 200 sinks, ~20s) and all returned/fact snippets are secret-redacted and length-bounded. No raw source is returned or recorded. Routes are upserted via canonical ingestion (method-less when the source method is unknown/ANY; auth_scheme unknown). One fact is recorded with a deterministic claim key for idempotency.\n" +
 			"Leads are hypotheses to confirm on the running target, not findings. Returns JSON: {target_host, base_url, surface_hash, languages, stats, routes_total, routes_unprotected, routes_public, routes_auth_unknown, routes_registered, routes_dropped, sinks_total, sinks_by_kind, leads_total, leads_by_kind, missing_guard_total, route_samples, sink_samples, lead_samples, fact_id, fact_duplicate}.",
 		Schema: obj(map[string]any{
 			"target_host": str("hostname[:port] or http(s) base URL of the running web target (must already be in the task's authorized scope)"),
 			"source_dir":  str("directory of application source relative to your working directory; .js.map files inside are unpacked (sourcesContent)"),
-			"path":        str("path of an artex.source_surface.v1 JSON file relative to your working directory"),
+			"path":        str("path of an obsidra.source_surface.v1 JSON file relative to your working directory"),
 			"surface_json": map[string]any{
 				"type":        "string",
-				"description": "inline artex.source_surface.v1 JSON document",
+				"description": "inline obsidra.source_surface.v1 JSON document",
 			},
 		}, "target_host"),
 		Permissions: func(context.Context, json.RawMessage, acperm.Context) acperm.Decision { return acperm.Allowed() },

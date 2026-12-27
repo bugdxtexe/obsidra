@@ -346,7 +346,7 @@ PLACEHOLDER_KEY = "changeme"
 
 	// Verify ParseSurfaceJSON ALSO redacts externally provided unredacted JSON.
 	externalJSON := `{
-		"schema": "artex.source_surface.v1",
+		"schema": "obsidra.source_surface.v1",
 		"repo_name": "ext",
 		"sinks": [
 			{"kind": "hardcoded_secret", "file": "cfg.js", "line": 3, "symbol": "jwt_secret", "snippet": "const jwt_secret = \"superSecretProdJwtSigningKey_998877\""},
@@ -489,7 +489,7 @@ def check():
 
 	// ParseSurfaceJSON must also fail closed for hardcoded_secret with unusual/unmatched syntax.
 	ext := `{
-		"schema": "artex.source_surface.v1",
+		"schema": "obsidra.source_surface.v1",
 		"sinks": [
 			{"kind": "hardcoded_secret", "file": "cfg/` + awsInFile + `.go", "line": 1, "symbol": "raw", "snippet": "RAW_UNQUOTED_SECRET_VALUE_9999"}
 		]

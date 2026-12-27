@@ -27,6 +27,7 @@ import (
 	actool "obsidra-sdk/tool"
 	"obsidra/agent"
 	"obsidra/netguard"
+	"obsidra/requestpolicy"
 	"obsidra/runctx"
 )
 
@@ -258,7 +259,7 @@ func (st *httpWorkbenchStore) lookupResponse(taskID int64, id string) *recordedH
 // --- Native HTTP execution routed through task's MITM/WARP capture proxy ----
 
 func (s *Server) taskUserAgent(taskID int64) string {
-	ua := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+	ua := requestpolicy.ResolveAssessmentUserAgent("")
 	if s != nil && s.m != nil && taskID > 0 {
 		if t, ok := s.m.Task(strconv.FormatInt(taskID, 10)); ok && t != nil {
 			if suf := strings.TrimSpace(resolveTaskUASuffix(s.m.pg, t.Description)); suf != "" {
@@ -267,6 +268,18 @@ func (s *Server) taskUserAgent(taskID int64) string {
 		}
 	}
 	return ua
+}
+
+// applyWorkbenchBrowserHeaders fills the ordinary browser headers an agent
+// request commonly omits. They are defaults only: explicit session/request
+// headers always win.
+func applyWorkbenchBrowserHeaders(req *http.Request) {
+	if strings.TrimSpace(req.Header.Get("Accept")) == "" {
+		req.Header.Set("Accept", "*/*")
+	}
+	if strings.TrimSpace(req.Header.Get("Accept-Language")) == "" {
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	}
 }
 
 func (s *Server) buildWorkbenchHTTPClient(taskID int64, jar http.CookieJar, followRedirects bool, timeout time.Duration) *http.Client {
@@ -408,6 +421,7 @@ func (s *Server) executeWorkbenchHTTP(ctx context.Context, taskID int64, reqIn s
 			httpReq.Header.Set(k, v)
 		}
 	}
+	applyWorkbenchBrowserHeaders(httpReq)
 	if httpReq.Header.Get("User-Agent") == "" {
 		httpReq.Header.Set("User-Agent", s.taskUserAgent(taskID))
 	}

@@ -24,6 +24,7 @@ import (
 	"obsidra/agent"
 	"obsidra/db"
 	"obsidra/netguard"
+	"obsidra/requestpolicy"
 )
 
 const (
@@ -476,7 +477,7 @@ func runGoHTTPBatch(ctx context.Context, client *http.Client, forceScheme string
 				if err != nil {
 					continue
 				}
-				req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; ObsidraTriage/1.0)")
+				req.Header.Set("User-Agent", requestpolicy.ResolveAssessmentUserAgent(""))
 				resp, err := localClient.Do(req)
 				if err != nil {
 					continue

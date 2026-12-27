@@ -192,7 +192,7 @@ func (w *Worker) wireNotifyCallbacks(ctx context.Context, tsx *ToolSet) {
 // session identity. Keep this helper public so the Worker message API and UI
 // can refer to exactly the conversation that will be resumed.
 func WorkerSessionID(explorationID, intentID int64) string {
-	return fmt.Sprintf("exp%d-worker-i%d", explorationID, intentID)
+	return fmt.Sprintf("obsidra-exp%d-intent%d", explorationID, intentID)
 }
 
 const workerChatMarkerPrefix = "<!-- OBSIDRA_WORKER_CHAT:"

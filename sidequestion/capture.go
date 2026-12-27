@@ -27,7 +27,7 @@ func (p Parent) Key() string {
 		return fmt.Sprintf("conv-%d", p.ConversationID)
 	}
 	if p.IntentID > 0 {
-		return fmt.Sprintf("task-%d-exp-%d-worker-i%d", p.TaskID, p.ExplorationID, p.IntentID)
+		return fmt.Sprintf("obsidra-task-%d-exp-%d-intent-%d", p.TaskID, p.ExplorationID, p.IntentID)
 	}
 	return fmt.Sprintf("task-%d-exp-%d-main", p.TaskID, p.ExplorationID)
 }

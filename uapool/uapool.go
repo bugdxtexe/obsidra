@@ -1,11 +1,8 @@
-// Package uapool is the browser user-agent pool used for outbound assessment
-// traffic. A single fixed agent string is a fingerprint: every request from the
-// platform looks identical regardless of target. The pool keeps ordinary, current
-// mainstream browser identities aligned with requestpolicy.DefaultAssessmentUserAgent
-// so requests look indistinguishable from everyday consumer traffic.
+// Package uapool holds browser user-agent identities for outbound assessment
+// traffic. Target-facing clients use one stable identity per run (Pick) so
+// their behavior does not match per-request UA rotation heuristics; All remains
+// available for callers that need the broader catalogue.
 package uapool
-
-import "math/rand/v2"
 
 var pool = []string{
 	// Chrome on Windows.
@@ -48,5 +45,8 @@ func All() []string {
 	return out
 }
 
-// Pick returns a random agent from the pool.
-func Pick() string { return pool[rand.IntN(len(pool))] }
+// Pick returns the stable target-facing identity. The pool remains available
+// for callers that need alternatives, but normal assessment traffic uses one
+// consistent browser identity per run rather than rotating User-Agents on
+// every request (UA rotation plus path breadth is an automated-scan signature).
+func Pick() string { return pool[0] }

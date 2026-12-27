@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ulikunitz/xz"
+	"obsidra/requestpolicy"
 )
 
 // Frida lifecycle hardening (ported from Biaz internal/device/frida.go +
@@ -419,7 +420,7 @@ func resolveFridaBinary(ctx context.Context, cacheRoot, version, arch string) (s
 		if e != nil {
 			return nil, e
 		}
-		req.Header.Set("User-Agent", "Obsidra-Frida-Environment/1")
+		req.Header.Set("User-Agent", requestpolicy.ResolveAssessmentUserAgent(""))
 		if accept != "" {
 			req.Header.Set("Accept", accept)
 		}

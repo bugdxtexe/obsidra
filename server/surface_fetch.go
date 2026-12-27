@@ -13,6 +13,7 @@ import (
 
 	"obsidra/agent"
 	"obsidra/netguard"
+	"obsidra/requestpolicy"
 )
 
 var surfaceFetchCheckURL = func(ctx context.Context, rawURL string) error {
@@ -90,7 +91,7 @@ func configureSurfaceFetch(m *Manager) {
 		if err != nil {
 			return 0, "", nil, nil, err
 		}
-		req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+		req.Header.Set("User-Agent", requestpolicy.ResolveAssessmentUserAgent(""))
 		req.Header.Set("Accept", "*/*")
 		for k, v := range extra {
 			req.Header.Set(k, v)

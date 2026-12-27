@@ -152,7 +152,7 @@ func readDirFromRoot(root *os.Root, dirRel string) ([]os.DirEntry, error) {
 }
 
 // ExtractDir walks root offline with strict caps and os.Root symlink escape
-// rejection to produce a deterministic artex.source_surface.v1 document.
+// rejection to produce a deterministic obsidra.source_surface.v1 document.
 func ExtractDir(root string, opts ExtractOptions) (*Surface, error) {
 	if strings.TrimSpace(root) == "" {
 		return nil, errors.New("root directory is required")
@@ -183,7 +183,7 @@ func ExtractDir(root string, opts ExtractOptions) (*Surface, error) {
 
 // ExtractRoot walks an already-opened os.Root handle offline with strict caps,
 // bounded in-memory candidate retention, and symlink confinement to produce a
-// deterministic artex.source_surface.v1 document.
+// deterministic obsidra.source_surface.v1 document.
 func ExtractRoot(root *os.Root, opts ExtractOptions) (*Surface, error) {
 	if root == nil {
 		return nil, errors.New("root handle is required")
