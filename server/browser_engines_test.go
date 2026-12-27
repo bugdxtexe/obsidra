@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"obsidra/browser"
+	pgdb "obsidra/db"
 )
 
 // A fresh deployment used to answer every browser_session open with "engine ...
@@ -112,5 +113,16 @@ func TestConfiguredDeploymentRegistersItsEngines(t *testing.T) {
 	// The unconfigured engine keeps the honest typed error.
 	if _, registered := stack.engineNamed("playwright-mcp"); registered {
 		t.Fatal("unexpected registration")
+	}
+}
+
+func TestEngineEndpointLeavesLocalDockerDiscoveryToLauncher(t *testing.T) {
+	lease := pgdb.BrowserLease{ID: 7}
+	spec := browser.LaunchSpec{Port: 9222}
+	if got := engineEndpoint("")(lease, spec); got != "" {
+		t.Fatalf("engineEndpoint(no shared network) = %q, want empty so launcher-discovered endpoint is adopted", got)
+	}
+	if got := engineEndpoint("obsidra_default")(lease, spec); got != "http://obsidra-engine-7:9222" {
+		t.Fatalf("engineEndpoint(shared network) = %q", got)
 	}
 }

@@ -1321,6 +1321,111 @@ export interface BrowserImportResult {
   intent_id: number;
 }
 
+// ---- browser takeover (task detail → Browser tab) ----
+
+/** States a persisted takeover row can be in (specs/003-browser-takeover). */
+export type BrowserTakeoverRowState =
+  | "operator_paused"
+  | "operator_controlled"
+  | "releasing"
+  | "interrupted"
+  | "blocked"
+  | "released";
+
+/** Handoff state shown by the UI: a lease with no takeover row is agent-active. */
+export type BrowserTakeoverState = "agent_active" | BrowserTakeoverRowState;
+
+export type BrowserTakeoverCheckpointStatus = "none" | "pending" | "verified" | "failed";
+
+/** Actions accepted by POST /api/tasks/{taskId}/browser/leases/{leaseId}/recover. */
+export type BrowserTakeoverRecoveryAction = "release" | "resume" | "release_and_resume";
+
+export interface BrowserTakeoverView {
+  id: number;
+  lease_id: number;
+  task_id: number;
+  operator: string;
+  state: BrowserTakeoverRowState;
+  /** Current controller; empty unless state is operator_controlled. */
+  controller: string;
+  started_at: string;
+  last_activity_at: string;
+  idle_deadline_at: string;
+  max_deadline_at: string;
+  ended_at?: string;
+  end_reason?: string;
+  checkpoint_seq?: number;
+  checkpoint_status: BrowserTakeoverCheckpointStatus;
+  checkpoint_error?: string;
+}
+
+export interface BrowserLeaseCapabilities {
+  storage_state: boolean;
+  live_control: boolean;
+}
+
+/** One browser lease plus its current takeover row (null while the agent is active). */
+export interface BrowserLeaseView {
+  id: number;
+  task_id: number;
+  intent_id?: number;
+  engine: string;
+  status: string;
+  proxy_policy?: string;
+  profile_path: string;
+  profile_slot: string;
+  artifact_root: string;
+  expires_at: string | null;
+  capabilities: BrowserLeaseCapabilities;
+  takeover_eligible: boolean;
+  takeover_unavailable_reason: string;
+  latest_checkpoint_seq: number;
+  takeover: BrowserTakeoverView | null;
+}
+
+export interface BrowserTakeoverListResponse {
+  leases: BrowserLeaseView[];
+}
+
+/** GET .../takeover returns the same lease view as one entry of the lease list. */
+export type BrowserTakeoverStatusResponse = BrowserLeaseView;
+
+/**
+ * Response of the state-changing POSTs. A checkpoint failure can carry `error`
+ * together with `takeover.state="blocked"`; the UI re-reads the lease list after
+ * every action so the rendered state stays authoritative.
+ */
+export interface BrowserTakeoverActionResponse {
+  takeover: BrowserTakeoverView;
+  lease: BrowserLeaseView;
+  checkpoint_seq?: number;
+  checkpoint_status?: BrowserTakeoverCheckpointStatus;
+  agent_active?: boolean;
+  error?: string;
+}
+
+/**
+ * One audit event. Deliberately omits the backend `metadata` blob: the UI renders
+ * only these explicit safe fields so unexpected content can never reach the page.
+ */
+export interface BrowserTakeoverEvent {
+  id: number;
+  takeover_id: number;
+  lease_id: number;
+  task_id: number;
+  actor: string;
+  event: string;
+  prior_state?: string;
+  new_state?: string;
+  reason?: string;
+  outcome?: string;
+  created_at: string;
+}
+
+export interface BrowserTakeoverEventsResponse {
+  events: BrowserTakeoverEvent[];
+}
+
 // ---- LLM config ----
 export interface LLMProfile {
   id: string;

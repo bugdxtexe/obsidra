@@ -247,6 +247,19 @@ func (s *Server) authLogout(w http.ResponseWriter, r *http.Request) {
 // for this route. Long-lived JWTs in URLs leak to logs/history, so query
 // credentials are restricted to the streaming endpoints that cannot set
 // headers (EventSource/<img>/H.264); everything else uses header or cookie.
+// isBrowserTakeoverStreamPath matches exactly
+// /api/tasks/{task}/browser/leases/{lease}/takeover/stream. Only this GET
+// stream route accepts a single-use ticket; state-changing POSTs never accept
+// query credentials, and the long-lived JWT is never accepted in its query.
+func isBrowserTakeoverStreamPath(p string) bool {
+	if !strings.HasPrefix(p, "/api/tasks/") || !strings.HasSuffix(p, "/takeover/stream") {
+		return false
+	}
+	rest := strings.TrimPrefix(p, "/api/tasks/")
+	parts := strings.Split(rest, "/")
+	return len(parts) == 6 && parts[0] != "" && parts[1] == "browser" && parts[2] == "leases" && parts[3] != "" && parts[4] == "takeover" && parts[5] == "stream"
+}
+
 func isStreamPath(p string) bool {
 	switch p {
 	case "/api/exploration/activity/stream",
@@ -254,6 +267,9 @@ func isStreamPath(p string) bool {
 		"/api/mobile/device/stream",
 		"/api/mobile/device/h264",
 		"/api/mobile/device/screenshot":
+		return true
+	}
+	if isBrowserTakeoverStreamPath(p) {
 		return true
 	}
 	// Only the GET /api/side-questions/{requestID}/events stream route takes
@@ -342,7 +358,10 @@ func extractToken(r *http.Request) string {
 				return tok
 			}
 		}
-		if q := r.URL.Query().Get("token"); q != "" {
+		if q := r.URL.Query().Get("token"); q != "" && !isBrowserTakeoverStreamPath(r.URL.Path) {
+			// Legacy ?token= remains for older SSE streams, but never for the
+			// browser takeover WebSocket: it accepts only cookie/Bearer or a
+			// single-use ticket.
 			return q
 		}
 	}

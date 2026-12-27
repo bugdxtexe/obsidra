@@ -54,6 +54,7 @@ import type { LLMProfile, Task } from "@/lib/types";
 
 import { AssetsTab } from "./_tabs/assets-tab";
 import { BroadcastTab } from "./_tabs/broadcast-tab";
+import { BrowserTab } from "./_tabs/browser-tab";
 import { CoverageGraphTab } from "./_tabs/coverage-graph-tab";
 import { DeviceTab } from "./_tabs/device-tab";
 import { FilesTab } from "./_tabs/files-tab";
@@ -76,6 +77,7 @@ const TABS = [
   { value: "coverage", label: "Coverage" },
   { value: "intercept", label: "Intercepts" },
   { value: "device", label: "Device" },
+  { value: "browser", label: "Browser" },
   { value: "files", label: "Files" },
 ];
 
@@ -740,6 +742,9 @@ function TaskDetailInner() {
         </TabsContent>
         <TabsContent value="device" className="mt-0">
           <DeviceTab taskId={id} taskStatus={task.status} onTaskControlChanged={load} />
+        </TabsContent>
+        <TabsContent value="browser" className="mt-0">
+          <BrowserTab taskId={id} />
         </TabsContent>
         <TabsContent value="files" className="mt-0">
           <FilesTab taskId={id} />

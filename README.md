@@ -294,13 +294,33 @@ The frontend and the API/SSE are both served by the same backend port (`:8787` b
 
 SSE connections authenticate with the HttpOnly session cookie. The console opens every `EventSource` with credentials and never puts the JWT or a ticket in the stream URL, so the browser's own cookie handling (including automatic reconnect) is the credential path. In development, `next dev` on `:5173` connects directly to the backend on `:8787`; the server allows credentialed CORS for the exact origins in `OBSIDRA_CORS_ORIGINS` (comma-separated, e.g. `https://console.example.com`; unset defaults to `http://localhost:5173` and `http://127.0.0.1:5173`; setting it replaces the defaults; an empty value disables the cross-origin allowlist). Allowed origins are echoed exactly with `Access-Control-Allow-Credentials: true`; arbitrary origins are never reflected.
 
-SSE is a long-lived connection with continuous pushes, so the reverse proxy **must disable buffering**, otherwise the browser connects but never receives events (the activity stream spins forever). Nginx example:
+SSE is a long-lived connection with continuous pushes, so the reverse proxy **must disable buffering**, otherwise the browser connects but never receives events (the activity stream spins forever). Browser takeover also opens a same-origin WebSocket at `/api/tasks/{taskID}/browser/leases/{leaseID}/takeover/stream`; the proxy must forward `Upgrade` and `Connection` for that path (the generic SSE `Connection ""` setting is not enough). Nginx example:
 
 ```nginx
+# http context: map the WebSocket upgrade header for takeover streams
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
 server {
     listen 443 ssl;
     server_name your.domain.com;
     # ssl_certificate / ssl_certificate_key ...
+
+    # Browser takeover live view/control WebSocket (cookie or single-use ticket).
+    # Regex location wins over the generic location / below.
+    location ~ ^/api/tasks/[^/]+/browser/leases/[^/]+/takeover/stream$ {
+        proxy_pass http://127.0.0.1:8787;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+        proxy_read_timeout 3600s;
+        proxy_buffering off;
+        proxy_cache off;
+    }
 
     location / {
         proxy_pass http://127.0.0.1:8787;
@@ -317,7 +337,7 @@ server {
 }
 ```
 
-> Set `NEXT_PUBLIC_SSE_BASE` **at build time** only when SSE must come from an origin different from the page (e.g. a separate same-site subdomain); the variable is baked into the static bundle by `next build` and setting it while the container runs has no effect. Add the console page origin to `OBSIDRA_CORS_ORIGINS` so the credentialed `EventSource` is allowed. The session cookie is `SameSite=Lax`, so the SSE origin must be same-site with the console (same scheme and registrable domain; port may differ); cross-site SSE is not supported by the cookie-authenticated console client. `/api/auth/sse-ticket` and stream-only `?ticket=`/`?token=` query auth remain available for non-browser clients but are not used by the bundled console.
+> Set `NEXT_PUBLIC_SSE_BASE` **at build time** only when SSE must come from an origin different from the page (e.g. a separate same-site subdomain); the variable is baked into the static bundle by `next build` and setting it while the container runs has no effect. Add the console page origin to `OBSIDRA_CORS_ORIGINS` so the credentialed `EventSource` is allowed. The session cookie is `SameSite=Lax`, so the SSE origin must be same-site with the console (same scheme and registrable domain; port may differ); cross-site SSE is not supported by the cookie-authenticated console client. `/api/auth/sse-ticket` and stream-only `?ticket=`/`?token=` query auth remain available for legacy SSE routes for non-browser clients but are not used by the bundled console. The browser takeover WebSocket accepts the session cookie or a single-use `?ticket=` but never a long-lived `?token=` JWT in the query.
 
 > **Login throttling behind this proxy:** set `OBSIDRA_TRUSTED_PROXIES` to the proxy's address (e.g. `127.0.0.1/32` for the same-host nginx above) and have the proxy send `proxy_set_header X-Forwarded-For $remote_addr;`. The login and change-password limiters then key on the real client; without it they key on the proxy's address (everyone shares one bucket) and the header is ignored. A direct loopback caller may still run first-run setup without the setup token, but a request arriving *through* this proxy carries the public `Host` and must present the token printed on the server console — paste it into the **Setup token** field on the first-run setup page.
 

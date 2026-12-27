@@ -196,3 +196,78 @@ test("every curated api route has an explicit mock handler (no silent fallback)"
   });
   assert.deepEqual(missing, [], "add a mock handler in lib/mock/handler.ts for each missing route");
 });
+
+const TAKEOVER_CONTRACT = [
+  ["listBrowserLeases", "GET", "/tasks/t-browser-list/browser/leases", null],
+  ["getBrowserTakeover", "GET", "/tasks/t-browser-status/browser/leases/317/takeover", null],
+  ["listBrowserTakeoverEvents", "GET", "/tasks/t-browser-events/browser/leases/317/takeover/events?limit=50", null],
+  ["startBrowserTakeover", "POST", "/tasks/t-browser-start/browser/leases/317/takeover", "{}"],
+  ["pauseBrowserTakeover", "POST", "/tasks/t-browser-pause/browser/leases/317/pause", "{}"],
+  ["releaseBrowserTakeover", "POST", "/tasks/t-browser-release/browser/leases/317/release", '{"resume_agent":true}'],
+  ["resumeBrowserTakeover", "POST", "/tasks/t-browser-resume/browser/leases/317/resume", "{}"],
+  ["recoverBrowserTakeover", "POST", "/tasks/t-browser-recover/browser/leases/317/recover", '{"action":"release"}'],
+];
+
+test("every curated browser takeover api route has an explicit mock handler", async () => {
+  const missing = [];
+  await withLenient(undefined, async () => {
+    for (const [apiName, method, path, body] of TAKEOVER_CONTRACT) {
+      // Actions that require a live handoff are set up through the same mock
+      // routes so the contract exercises realistic state rather than a fake
+      // success on a missing takeover.
+      if (apiName === "releaseBrowserTakeover" || apiName === "resumeBrowserTakeover") {
+        await mockHandle("POST", path.replace(/\/(release|resume)$/, "/takeover"), "{}");
+      }
+      try {
+        await mockHandle(method, path, body ?? null);
+      } catch (error) {
+        missing.push(`api.${apiName} (${method} ${path}): ${error.message}`);
+      }
+    }
+  });
+  assert.deepEqual(missing, [], "add a mock handler in lib/mock/handler.ts for each missing takeover route");
+});
+
+test("browser takeover mock flows mirror pause, control, checkpoint release, resume, and recovery", async () => {
+  await withLenient(undefined, async () => {
+    const task = "t-browser-flow";
+    const base = `/tasks/${task}/browser/leases/317`;
+    const initial = await mockHandle("GET", `/tasks/${task}/browser/leases`, null);
+    assert.equal(initial.leases.length, 1);
+    assert.equal(initial.leases[0].takeover, null);
+    assert.equal(initial.leases[0].takeover_eligible, true);
+    assert.deepEqual(initial.leases[0].capabilities, { storage_state: true, live_control: true });
+
+    const paused = await mockHandle("POST", `${base}/pause`, "{}");
+    assert.equal(paused.takeover.state, "operator_paused");
+    assert.equal(paused.lease.takeover_eligible, true);
+    const controlled = await mockHandle("POST", `${base}/takeover`, "{}");
+    assert.equal(controlled.takeover.state, "operator_controlled");
+    assert.equal(controlled.takeover.controller, "obsidra");
+
+    const releaseOnly = await mockHandle("POST", `${base}/release`, '{"resume_agent":false}');
+    assert.equal(releaseOnly.takeover.state, "operator_paused");
+    assert.equal(releaseOnly.agent_active, false);
+    assert.equal(releaseOnly.checkpoint_status, "verified");
+    assert.ok(releaseOnly.checkpoint_seq > 4);
+
+    const resumed = await mockHandle("POST", `${base}/resume`, "{}");
+    assert.equal(resumed.takeover.state, "released");
+    assert.equal(resumed.agent_active, true);
+    const after = await mockHandle("GET", `/tasks/${task}/browser/leases`, null);
+    assert.equal(after.leases[0].takeover, null);
+
+    const events = await mockHandle("GET", `${base}/takeover/events?limit=50`, null);
+    assert.ok(events.events.some((event) => event.event === "checkpoint_verified"));
+    assert.ok(events.events.some((event) => event.event === "operator_paused"));
+    assert.ok(events.events.every((event) => !("metadata" in event)));
+
+    const recover = await mockHandle(
+      "POST",
+      "/tasks/t-browser-recover-flow/browser/leases/317/recover",
+      '{"action":"release"}',
+    );
+    assert.equal(recover.takeover.state, "operator_paused");
+    assert.equal(recover.agent_active, false);
+  });
+});

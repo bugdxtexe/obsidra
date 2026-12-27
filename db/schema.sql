@@ -4172,3 +4172,56 @@ CREATE TABLE IF NOT EXISTS coverage_frontier (
 );
 CREATE INDEX IF NOT EXISTS idx_coverage_frontier_task_state ON coverage_frontier(task_id, state);
 CREATE INDEX IF NOT EXISTS idx_coverage_frontier_task_risk ON coverage_frontier(task_id, risk_area, state);
+
+-- =====================================================================
+-- Lease-scoped operator browser takeover (schema v80).
+-- A non-released row blocks agent browser actions for its lease and holds
+-- the explicit operator handoff state. released rows are terminal history.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS browser_takeovers (
+    id                  BIGSERIAL PRIMARY KEY,
+    lease_id            BIGINT NOT NULL REFERENCES browser_leases(id) ON DELETE CASCADE,
+    task_id             BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    operator            TEXT NOT NULL,
+    state               TEXT NOT NULL
+                        CHECK (state IN ('operator_paused','operator_controlled','releasing','interrupted','blocked','released')),
+    started_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_activity_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    idle_deadline_at    TIMESTAMPTZ NOT NULL,
+    max_deadline_at     TIMESTAMPTZ NOT NULL,
+    ended_at            TIMESTAMPTZ,
+    end_reason          TEXT NOT NULL DEFAULT '',
+    checkpoint_seq      INTEGER,
+    checkpoint_status   TEXT NOT NULL DEFAULT 'none'
+                        CHECK (checkpoint_status IN ('none','pending','verified','failed')),
+    checkpoint_error    TEXT NOT NULL DEFAULT '',
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_browser_takeovers_active
+    ON browser_takeovers(lease_id) WHERE state <> 'released';
+CREATE INDEX IF NOT EXISTS idx_browser_takeovers_task_lease
+    ON browser_takeovers(task_id, lease_id, state);
+CREATE INDEX IF NOT EXISTS idx_browser_takeovers_idle
+    ON browser_takeovers(state, idle_deadline_at) WHERE state <> 'released';
+CREATE INDEX IF NOT EXISTS idx_browser_takeovers_max
+    ON browser_takeovers(state, max_deadline_at) WHERE state <> 'released';
+
+CREATE TABLE IF NOT EXISTS browser_takeover_events (
+    id           BIGSERIAL PRIMARY KEY,
+    takeover_id  BIGINT NOT NULL REFERENCES browser_takeovers(id) ON DELETE CASCADE,
+    lease_id     BIGINT NOT NULL,
+    task_id      BIGINT NOT NULL,
+    actor        TEXT NOT NULL,
+    event        TEXT NOT NULL,
+    prior_state  TEXT NOT NULL DEFAULT '',
+    new_state    TEXT NOT NULL DEFAULT '',
+    reason       TEXT NOT NULL DEFAULT '',
+    outcome      TEXT NOT NULL DEFAULT '',
+    metadata     JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_browser_takeover_events_takeover
+    ON browser_takeover_events(takeover_id, id);
+CREATE INDEX IF NOT EXISTS idx_browser_takeover_events_task_lease
+    ON browser_takeover_events(task_id, lease_id, id);

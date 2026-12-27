@@ -24,6 +24,12 @@ import type {
   BatchControlItem,
   BrowserImportExchange,
   BrowserImportResult,
+  BrowserLeaseView,
+  BrowserTakeoverActionResponse,
+  BrowserTakeoverEventsResponse,
+  BrowserTakeoverListResponse,
+  BrowserTakeoverRecoveryAction,
+  BrowserTakeoverStatusResponse,
   CanonicalSurfaceData,
   ChatAttachment,
   ChatBridge,
@@ -281,6 +287,11 @@ function interceptPageQuery(page: number, size: number, filter: InterceptApprova
   if (filter.status) query.set("status", filter.status);
   if (filter.decision_source) query.set("decision_source", filter.decision_source);
   return query.toString();
+}
+
+// Task-scoped browser takeover lease path shared by the Browser tab methods.
+function browserLeasePath(taskId: string, leaseId: number): string {
+  return `/tasks/${encodeURIComponent(taskId)}/browser/leases/${encodeURIComponent(String(leaseId))}`;
 }
 
 export const api = {
@@ -1899,6 +1910,34 @@ export const api = {
     linkCompany: (id: number | string, body: { company_id?: number; create_name?: string; import_scope?: boolean }) =>
       post<ProgramCompanyResult>(`/programs/${id}/company`, body),
   },
+  // ---- browser takeover (task detail → Browser tab) ----
+  // All routes are task/lease scoped and authenticated by the existing session
+  // (Bearer header or HttpOnly cookie). State changes are POSTs with an empty or
+  // bounded JSON body; callers re-read the lease list after every action so the
+  // rendered state stays authoritative.
+  listBrowserLeases: (taskId: string) =>
+    get<BrowserTakeoverListResponse>(`/tasks/${encodeURIComponent(taskId)}/browser/leases`).then((r) => ({
+      leases: arr(r.leases),
+    })),
+  getBrowserTakeover: (taskId: string, leaseId: number) =>
+    get<BrowserTakeoverStatusResponse>(`${browserLeasePath(taskId, leaseId)}/takeover`),
+  startBrowserTakeover: (taskId: string, leaseId: number) =>
+    post<BrowserTakeoverActionResponse>(`${browserLeasePath(taskId, leaseId)}/takeover`, {}),
+  pauseBrowserTakeover: (taskId: string, leaseId: number) =>
+    post<BrowserTakeoverActionResponse>(`${browserLeasePath(taskId, leaseId)}/pause`, {}),
+  releaseBrowserTakeover: (taskId: string, leaseId: number, resumeAgent: boolean) =>
+    post<BrowserTakeoverActionResponse>(`${browserLeasePath(taskId, leaseId)}/release`, { resume_agent: resumeAgent }),
+  resumeBrowserTakeover: (taskId: string, leaseId: number) =>
+    post<BrowserTakeoverActionResponse>(`${browserLeasePath(taskId, leaseId)}/resume`, {}),
+  recoverBrowserTakeover: (taskId: string, leaseId: number, action: BrowserTakeoverRecoveryAction) =>
+    post<BrowserTakeoverActionResponse>(`${browserLeasePath(taskId, leaseId)}/recover`, { action }),
+  listBrowserTakeoverEvents: (taskId: string, leaseId: number, limit = 50) => {
+    const bounded = Math.min(200, Math.max(1, Math.trunc(limit)));
+    return get<BrowserTakeoverEventsResponse>(
+      `${browserLeasePath(taskId, leaseId)}/takeover/events?limit=${encodeURIComponent(String(bounded))}`,
+    ).then((r) => ({ events: arr(r.events) }));
+  },
+
   // ---- live mobile & cloud device control plane ----
   mobile: {
     devices: () =>

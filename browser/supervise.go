@@ -636,6 +636,39 @@ func (ss *supervisedSession) SetStorageState(ctx context.Context, state []byte) 
 	return inner.SetStorageState(ctx, state)
 }
 
+func (ss *supervisedSession) CaptureFrame(ctx context.Context) (Frame, error) {
+	inner, err := ss.liveSession()
+	if err != nil {
+		return Frame{}, err
+	}
+	if lc, ok := inner.(LiveController); ok {
+		return lc.CaptureFrame(ctx)
+	}
+	return Frame{}, ErrLiveControlUnsupported
+}
+
+func (ss *supervisedSession) Control(ctx context.Context, action ControlAction) error {
+	inner, err := ss.liveSession()
+	if err != nil {
+		return err
+	}
+	if lc, ok := inner.(LiveController); ok {
+		return lc.Control(ctx, action)
+	}
+	return ErrLiveControlUnsupported
+}
+
+func (ss *supervisedSession) PageInfo(ctx context.Context) (PageInfo, error) {
+	inner, err := ss.liveSession()
+	if err != nil {
+		return PageInfo{}, err
+	}
+	if lc, ok := inner.(LiveController); ok {
+		return lc.PageInfo(ctx)
+	}
+	return PageInfo{}, ErrLiveControlUnsupported
+}
+
 // Close terminates this session and its whole process group, removes the
 // crash-custody sidecar (no process is left to recover), and closes Done.
 // The lease's status is its owner's decision, not the supervisor's.

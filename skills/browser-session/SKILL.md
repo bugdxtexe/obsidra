@@ -56,6 +56,27 @@ Actions and what they really do:
   state, including a dead engine and the pending operation id while an
   approval waits.
 
+
+## Operator takeover (live view/control)
+
+A task's browser lease can be handed to an authorized operator for human-only
+steps (sign-in, CAPTCHA, MFA, payment confirmation). Takeover is available
+only for active/degraded Obscura CDP leases with storage-state checkpoints;
+Playwright MCP is ineligible. The agent's `browser_session` actions are
+refused while a takeover row is paused, controlled, releasing, interrupted,
+or blocked; `browser_session status` reports `takeover_state`,
+`takeover_operator`, and `takeover_reason`.
+
+Use the task detail **Browser** tab (or the `/api/tasks/{id}/browser/leases`
+API) to pause, take over, release, release-and-resume, resume, or recover an
+interrupted/blocked handoff. Release always attempts a protected checkpoint
+(v2 envelope with page URL and takeover provenance) before the agent can act;
+a failed checkpoint leaves the lease blocked. Disconnect, idle/max timeout,
+lease expiry, engine failure, and service restart never silently return a
+lease to agent control. Live frames are transient, and raw operator input is
+never written to audit records, logs, acknowledgements, or UI history. See
+the repository documentation under `docs/` for states, endpoints, and limitations.
+
 ## The gate, in the shape the agent will meet it
 
 - **Agent-initiated navigation** must be inside the task's asset scope. Out

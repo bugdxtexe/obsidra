@@ -452,6 +452,7 @@ type fakeCDPServer struct {
 	createdTarget bool
 	closedTarget  bool
 	closedConn    bool
+	inputCalls    []map[string]any
 }
 
 func newFakeCDPServer(t *testing.T, bearer string, openVersionAuth bool) *fakeCDPServer {
@@ -582,6 +583,11 @@ func (f *fakeCDPServer) handleWebSocket(w http.ResponseWriter, r *http.Request) 
 			f.respond(conn, req.ID, map[string]any{"result": map[string]any{"type": "object", "value": f.state.evaluateValue(expr)}})
 		case "Page.captureScreenshot":
 			f.respond(conn, req.ID, map[string]any{"data": base64.StdEncoding.EncodeToString(f.state.png)})
+		case "Input.dispatchMouseEvent", "Input.insertText", "Input.dispatchKeyEvent":
+			f.mu.Lock()
+			f.inputCalls = append(f.inputCalls, map[string]any{"method": req.Method, "params": req.Params})
+			f.mu.Unlock()
+			f.respond(conn, req.ID, map[string]any{})
 		case "Storage.getCookies":
 			cookies := make([]any, 0)
 			for _, cookie := range f.state.getCookies() {

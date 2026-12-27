@@ -403,7 +403,9 @@ type cdpSession struct {
 }
 
 // Capabilities reports what the CDP surface really provides.
-func (s *cdpSession) Capabilities() Capabilities { return Capabilities{StorageState: true} }
+func (s *cdpSession) Capabilities() Capabilities {
+	return Capabilities{StorageState: true, LiveControl: true}
+}
 
 // ConfiguredUA reports the wire user agent this session applied, which is
 // the value the identity audit compares against navigator.userAgent.

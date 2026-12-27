@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased — Lease-scoped browser takeover (feature 003-browser-takeover)
+
+Additive schema v80 (`browser_takeovers`, `browser_takeover_events`); existing `browser_leases` statuses unchanged. New authenticated operator API and WebSocket live view/control for Obscura CDP leases, with explicit `operator_paused` / `operator_controlled` / `releasing` / `interrupted` / `blocked` / `released` handoff states, per-lease serialization, single-controller DB constraint, task-scoped operator navigation gate, bounded transient frames, secret-free audit metadata, protected checkpoint v2 (page URL + takeover provenance, v1-compatible), fail-closed checkpoint/release/resume paths, disconnect/idle/max/lease-expiry/engine-failure/restart recovery, and the task-detail Browser tab. Playwright MCP is ineligible until it exposes storage-state checkpoints and live control. Also fixed local (no shared Docker network) engine endpoint discovery so the launcher's ephemeral published port is adopted, added takeover mock fixtures/contract tests, and documented nginx `Upgrade`/`Connection` forwarding for the takeover WebSocket. Real Obscura + Browser-tab click-through evidence is recorded in `specs/003-browser-takeover/verification.md`; external CAPTCHA/MFA/payment providers were not exercised. See `docs/browser-takeover.md`.
+
 ## Unreleased — RSI remaining backlog (feature 001-rsi-remaining-backlog)
 
 Additive evolution-plane work. Existing scope-gate semantics are unchanged; existing installs upgrade by restarting (schema migrates automatically: v62 audit foundation, v63 benchmark evidence, …).

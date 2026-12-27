@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -64,6 +65,10 @@ type ManagerOptions struct {
 	// checkpoints are pruned on every write, so a long session cannot fill
 	// the shared data volume one file per navigation.
 	CheckpointRetention int
+	// CheckpointURLAllowed optionally applies the task's navigation scope
+	// policy to the page URL recorded in a checkpoint before restore navigates
+	// there. Nil keeps the http(s)-only validation (used by unit tests).
+	CheckpointURLAllowed func(db.BrowserLease, string) bool
 }
 
 // defaultCheckpointRetention bounds checkpoint files per lease when
@@ -113,7 +118,9 @@ type SessionStatus struct {
 const (
 	checkpointDirName = "checkpoints"
 	// checkpointVersion is the current checkpoint envelope schema version.
-	checkpointVersion = 1
+	// Version 2 adds optional page URL and operator/takeover provenance; the
+	// reader still accepts version 1 files.
+	checkpointVersion = 2
 )
 
 // checkpointEnvelope is one checkpoint on disk: provenance plus the storage
@@ -130,6 +137,20 @@ type checkpointEnvelope struct {
 	Seq          int             `json:"seq"`
 	CreatedAt    time.Time       `json:"created_at"`
 	StorageState json.RawMessage `json:"storage_state"`
+	// PageURL is the current page at capture time (optional; v2+). Restore
+	// navigates here only after validating an allowed http(s) URL.
+	PageURL string `json:"page_url,omitempty"`
+	// TakeoverID/Operator identify an operator takeover-originated checkpoint.
+	TakeoverID int64  `json:"takeover_id,omitempty"`
+	Operator   string `json:"operator,omitempty"`
+}
+
+// CheckpointMeta optionally tags a checkpoint with operator takeover
+// provenance and an explicit page URL. Zero values preserve legacy behavior.
+type CheckpointMeta struct {
+	PageURL    string
+	TakeoverID int64
+	Operator   string
 }
 
 // Manager opens resumable sessions per lease.
@@ -388,7 +409,7 @@ func (m *Manager) launchAndRestore(ctx context.Context, lease db.BrowserLease) (
 // An engine that cannot import storage state while a checkpoint exists fails
 // typed: that case is never silently skipped.
 func (m *Manager) restoreCheckpoint(ctx context.Context, entry *managedSession) (seq int, note string, err error) {
-	seq, state, skipped, err := newestCheckpoint(entry.lease.ArtifactRoot, checkpointProvenance{
+	seq, envelope, skipped, err := newestCheckpointEnvelope(entry.lease.ArtifactRoot, checkpointProvenance{
 		LeaseID: entry.lease.ID,
 		TaskID:  entry.lease.TaskID,
 		Engine:  entry.lease.Engine,
@@ -407,8 +428,20 @@ func (m *Manager) restoreCheckpoint(ctx context.Context, entry *managedSession) 
 		return 0, "", fmt.Errorf("%w: checkpoint %d exists but engine %q cannot import storage state",
 			ErrStorageStateUnsupported, seq, entry.lease.Engine)
 	}
-	if err := entry.inner.SetStorageState(ctx, state); err != nil {
+	if err := entry.inner.SetStorageState(ctx, envelope.StorageState); err != nil {
 		return 0, "", fmt.Errorf("%w: checkpoint %d: %w", ErrManagerCheckpointImport, seq, err)
+	}
+	if pageURL := strings.TrimSpace(envelope.PageURL); pageURL != "" {
+		u, perr := url.Parse(pageURL)
+		if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
+			return 0, "", fmt.Errorf("%w: checkpoint %d has an invalid page URL", ErrManagerCheckpointImport, seq)
+		}
+		if m.opts.CheckpointURLAllowed != nil && !m.opts.CheckpointURLAllowed(entry.lease, pageURL) {
+			return 0, "", fmt.Errorf("%w: checkpoint %d page URL is outside the task scope", ErrManagerCheckpointImport, seq)
+		}
+		if nerr := entry.inner.Navigate(ctx, pageURL); nerr != nil {
+			return 0, "", fmt.Errorf("%w: checkpoint %d page restore: %v", ErrManagerCheckpointImport, seq, nerr)
+		}
 	}
 	if len(skipped) > 0 {
 		return seq, fmt.Sprintf("skipped unreadable checkpoint(s) %v; resumed from checkpoint %d", skipped, seq), nil
@@ -423,19 +456,30 @@ func (m *Manager) restoreCheckpoint(ctx context.Context, entry *managedSession) 
 // an engine without storage-state support fails with the typed unsupported
 // error instead of writing a checkpoint that pretends to hold state.
 func (m *Manager) Checkpoint(ctx context.Context, leaseID int64) (int, error) {
+	return m.CheckpointWithMeta(ctx, leaseID, CheckpointMeta{})
+}
+
+// CheckpointWithMeta captures a checkpoint with optional operator takeover
+// provenance and page URL. It uses the same protected writer and retention as
+// Checkpoint.
+func (m *Manager) CheckpointWithMeta(ctx context.Context, leaseID int64, meta CheckpointMeta) (int, error) {
 	m.mu.Lock()
 	entry, held := m.opens[leaseID]
 	m.mu.Unlock()
 	if !held {
 		return 0, fmt.Errorf("%w: lease %d", ErrManagerSessionNotOpen, leaseID)
 	}
-	return m.takeCheckpoint(ctx, entry)
+	return m.takeCheckpointWithMeta(ctx, entry, meta)
 }
 
 // takeCheckpoint is the one checkpoint writer, shared by explicit calls,
 // navigation batches and the timer. ckptMu serializes checkpoints per lease
 // and makes the on-disk sequence allocation race-free.
 func (m *Manager) takeCheckpoint(ctx context.Context, entry *managedSession) (int, error) {
+	return m.takeCheckpointWithMeta(ctx, entry, CheckpointMeta{})
+}
+
+func (m *Manager) takeCheckpointWithMeta(ctx context.Context, entry *managedSession, meta CheckpointMeta) (int, error) {
 	entry.ckptMu.Lock()
 	defer entry.ckptMu.Unlock()
 
@@ -458,6 +502,14 @@ func (m *Manager) takeCheckpoint(ctx context.Context, entry *managedSession) (in
 	if err != nil {
 		return 0, err
 	}
+	pageURL := strings.TrimSpace(meta.PageURL)
+	if pageURL == "" {
+		if lc, ok := entry.inner.(LiveController); ok {
+			if info, ierr := lc.PageInfo(ctx); ierr == nil {
+				pageURL = strings.TrimSpace(info.URL)
+			}
+		}
+	}
 	envelope := checkpointEnvelope{
 		Version:      checkpointVersion,
 		LeaseID:      entry.lease.ID,
@@ -466,6 +518,9 @@ func (m *Manager) takeCheckpoint(ctx context.Context, entry *managedSession) (in
 		Seq:          seq,
 		CreatedAt:    time.Now().UTC(),
 		StorageState: json.RawMessage(state),
+		PageURL:      pageURL,
+		TakeoverID:   meta.TakeoverID,
+		Operator:     strings.TrimSpace(meta.Operator),
 	}
 	if err := writeCheckpointFile(entry.lease.ArtifactRoot, envelope); err != nil {
 		return 0, err
@@ -568,6 +623,27 @@ func (ms *managedSession) StorageState(ctx context.Context) ([]byte, error) {
 }
 func (ms *managedSession) SetStorageState(ctx context.Context, state []byte) error {
 	return ms.inner.SetStorageState(ctx, state)
+}
+
+func (ms *managedSession) CaptureFrame(ctx context.Context) (Frame, error) {
+	if lc, ok := ms.inner.(LiveController); ok {
+		return lc.CaptureFrame(ctx)
+	}
+	return Frame{}, ErrLiveControlUnsupported
+}
+
+func (ms *managedSession) Control(ctx context.Context, action ControlAction) error {
+	if lc, ok := ms.inner.(LiveController); ok {
+		return lc.Control(ctx, action)
+	}
+	return ErrLiveControlUnsupported
+}
+
+func (ms *managedSession) PageInfo(ctx context.Context) (PageInfo, error) {
+	if lc, ok := ms.inner.(LiveController); ok {
+		return lc.PageInfo(ctx)
+	}
+	return PageInfo{}, ErrLiveControlUnsupported
 }
 
 // Navigate delegates to the supervised session and, once a navigation batch
@@ -761,9 +837,9 @@ func readCheckpointFile(root string, seq int, expected ...checkpointProvenance) 
 	if err := json.Unmarshal(raw, &envelope); err != nil {
 		return checkpointEnvelope{}, fmt.Errorf("%w: checkpoint %d is not valid JSON: %v", ErrManagerCheckpoint, seq, err)
 	}
-	if envelope.Version != checkpointVersion {
-		return checkpointEnvelope{}, fmt.Errorf("%w: checkpoint %d has version %d, want %d",
-			ErrManagerCheckpoint, seq, envelope.Version, checkpointVersion)
+	if envelope.Version != 1 && envelope.Version != checkpointVersion {
+		return checkpointEnvelope{}, fmt.Errorf("%w: checkpoint %d has unsupported version %d",
+			ErrManagerCheckpoint, seq, envelope.Version)
 	}
 	if envelope.Seq != seq {
 		return checkpointEnvelope{}, fmt.Errorf("%w: checkpoint file %d carries sequence %d",
@@ -792,20 +868,28 @@ func readCheckpointFile(root string, seq int, expected ...checkpointProvenance) 
 // newestCheckpoint walks the checkpoint sequences from newest to oldest and
 // returns the first readable one whose provenance matches want, recording
 // the sequences it rejected or skipped.
-func newestCheckpoint(root string, expected ...checkpointProvenance) (seq int, state []byte, skipped []int, err error) {
+func newestCheckpointEnvelope(root string, expected ...checkpointProvenance) (seq int, envelope checkpointEnvelope, skipped []int, err error) {
 	seqs, err := checkpointSequences(root)
 	if err != nil {
-		return 0, nil, nil, err
+		return 0, checkpointEnvelope{}, nil, err
 	}
 	for i := len(seqs) - 1; i >= 0; i-- {
-		envelope, readErr := readCheckpointFile(root, seqs[i], expected...)
+		env, readErr := readCheckpointFile(root, seqs[i], expected...)
 		if readErr != nil {
 			skipped = append(skipped, seqs[i])
 			continue
 		}
-		return envelope.Seq, envelope.StorageState, skipped, nil
+		return env.Seq, env, skipped, nil
 	}
-	return 0, nil, skipped, nil
+	return 0, checkpointEnvelope{}, skipped, nil
+}
+
+func newestCheckpoint(root string, expected ...checkpointProvenance) (seq int, state []byte, skipped []int, err error) {
+	seq, env, skipped, err := newestCheckpointEnvelope(root, expected...)
+	if err != nil {
+		return 0, nil, skipped, err
+	}
+	return seq, env.StorageState, skipped, nil
 }
 
 // writeCheckpointFile stores one checkpoint atomically (a 0600 temporary

@@ -200,7 +200,13 @@ func engineEndpoint(network string) func(lease pgdb.BrowserLease, spec browser.L
 		if network != "" {
 			return fmt.Sprintf("http://obsidra-engine-%d:%d", lease.ID, port)
 		}
-		return fmt.Sprintf("http://127.0.0.1:%d", port)
+		// With no shared Docker network the container launcher publishes an
+		// ephemeral loopback port and reports the real endpoint via
+		// LiveProcess.Endpoint(); leave cfg.Endpoint empty so the supervisor
+		// adopts that discovered endpoint instead of dialing the container's
+		// internal default port on the host. Local process engines keep their
+		// backend default endpoint when this is empty.
+		return ""
 	}
 }
 

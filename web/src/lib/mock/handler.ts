@@ -15,6 +15,10 @@ import type {
   ArchiveBatchItem,
   Asset,
   BatchControlItem,
+  BrowserLeaseView,
+  BrowserTakeoverActionResponse,
+  BrowserTakeoverEvent,
+  BrowserTakeoverView,
   Company,
   CompanyScopeRule,
   Conversation,
@@ -54,6 +58,266 @@ const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
+
+// -- Browser takeover mock state (specs/003-browser-takeover) ------------------
+// One deterministic live-capable Obscura lease per task. HTTP state transitions
+// mirror the backend contract; the live WebSocket is not emulated (the tab shows
+// its honest disconnected/stale state in mock mode).
+interface MockBrowserTakeoverState {
+  lease: BrowserLeaseView;
+  takeover: BrowserTakeoverView | null;
+  events: BrowserTakeoverEvent[];
+  checkpointSeq: number;
+  takeoverSeq: number;
+  eventSeq: number;
+}
+
+const mockBrowserTakeovers = new Map<string, MockBrowserTakeoverState>();
+
+function mockBrowserTaskID(taskID: string): number {
+  const n = Number(taskID);
+  return Number.isFinite(n) && n > 0 ? n : 1;
+}
+
+function mockBrowserTakeoverKey(taskID: string, leaseID: number): string {
+  return `${taskID}:${leaseID}`;
+}
+
+function mockBrowserTakeoverNow(offsetMinutes = 0): string {
+  return new Date(Date.now() + offsetMinutes * 60_000).toISOString();
+}
+
+function mockBrowserLeaseState(taskID: string, leaseID = 317): MockBrowserTakeoverState {
+  const key = mockBrowserTakeoverKey(taskID, leaseID);
+  const existing = mockBrowserTakeovers.get(key);
+  if (existing) return existing;
+  const state: MockBrowserTakeoverState = {
+    lease: {
+      id: leaseID,
+      task_id: mockBrowserTaskID(taskID),
+      engine: "obscura-cdp",
+      status: "active",
+      profile_slot: "signup-a",
+      profile_path: "/mock/profiles/signup-a",
+      artifact_root: "/mock/artifacts",
+      expires_at: mockBrowserTakeoverNow(120),
+      capabilities: { storage_state: true, live_control: true },
+      takeover_eligible: true,
+      takeover_unavailable_reason: "",
+      latest_checkpoint_seq: 4,
+      takeover: null,
+    },
+    takeover: null,
+    events: [],
+    checkpointSeq: 4,
+    takeoverSeq: 12,
+    eventSeq: 0,
+  };
+  if (taskID.startsWith("t-browser-recover")) {
+    state.takeover = {
+      id: state.takeoverSeq,
+      lease_id: leaseID,
+      task_id: state.lease.task_id,
+      operator: "obsidra",
+      state: "blocked",
+      controller: "",
+      started_at: new Date().toISOString(),
+      last_activity_at: new Date().toISOString(),
+      idle_deadline_at: mockBrowserTakeoverNow(15),
+      max_deadline_at: mockBrowserTakeoverNow(60),
+      checkpoint_status: "failed",
+      checkpoint_error: "checkpoint capture or verification failed",
+    };
+  }
+  mockBrowserTakeovers.set(key, state);
+  return state;
+}
+
+function mockBrowserLeaseView(state: MockBrowserTakeoverState): BrowserLeaseView {
+  return {
+    ...state.lease,
+    takeover: state.takeover,
+    takeover_eligible:
+      !state.takeover || (state.takeover.state === "operator_paused" && state.takeover.operator === "obsidra"),
+    takeover_unavailable_reason:
+      state.takeover && state.takeover.state !== "operator_paused"
+        ? `lease is in takeover state ${state.takeover.state}`
+        : "",
+    latest_checkpoint_seq: state.checkpointSeq,
+  };
+}
+
+function mockBrowserEvent(
+  state: MockBrowserTakeoverState,
+  actor: string,
+  event: string,
+  prior: string,
+  next: string,
+  reason: string,
+  outcome: string,
+): void {
+  if (!state.takeover) return;
+  state.eventSeq += 1;
+  state.events.push({
+    id: state.eventSeq,
+    takeover_id: state.takeover.id,
+    lease_id: state.lease.id,
+    task_id: state.lease.task_id,
+    actor,
+    event,
+    prior_state: prior,
+    new_state: next,
+    reason,
+    outcome,
+    created_at: new Date().toISOString(),
+  });
+}
+
+function mockBrowserTakeoverStart(
+  state: MockBrowserTakeoverState,
+  next: "operator_paused" | "operator_controlled",
+): BrowserTakeoverActionResponse {
+  if (state.takeover && state.takeover.operator !== "obsidra") throw new Error("lease is held by another operator");
+  if (state.takeover && state.takeover.state !== "operator_paused")
+    throw new Error(`lease is already in takeover state ${state.takeover.state}`);
+  const prior = state.takeover?.state ?? "agent_active";
+  if (!state.takeover) {
+    state.takeoverSeq += 1;
+    state.takeover = {
+      id: state.takeoverSeq,
+      lease_id: state.lease.id,
+      task_id: state.lease.task_id,
+      operator: "obsidra",
+      state: next,
+      controller: next === "operator_controlled" ? "obsidra" : "",
+      started_at: new Date().toISOString(),
+      last_activity_at: new Date().toISOString(),
+      idle_deadline_at: mockBrowserTakeoverNow(15),
+      max_deadline_at: mockBrowserTakeoverNow(60),
+      checkpoint_status: "none",
+    };
+  } else {
+    state.takeover.state = next;
+    state.takeover.controller = next === "operator_controlled" ? "obsidra" : "";
+    state.takeover.last_activity_at = new Date().toISOString();
+    state.takeover.idle_deadline_at = mockBrowserTakeoverNow(15);
+  }
+  mockBrowserEvent(
+    state,
+    "obsidra",
+    next === "operator_controlled" ? "takeover_started" : "operator_paused",
+    prior,
+    next,
+    "",
+    "ok",
+  );
+  return { takeover: state.takeover, lease: mockBrowserLeaseView(state) };
+}
+
+function mockBrowserTakeoverRelease(
+  state: MockBrowserTakeoverState,
+  resumeAgent: boolean,
+  recovery = false,
+): BrowserTakeoverActionResponse {
+  if (!state.takeover) throw new Error("no active takeover for lease");
+  const allowed =
+    state.takeover.state === "operator_paused" ||
+    state.takeover.state === "operator_controlled" ||
+    (recovery && (state.takeover.state === "blocked" || state.takeover.state === "interrupted"));
+  if (!allowed) throw new Error(`cannot release from ${state.takeover.state}`);
+  const prior = state.takeover.state;
+  state.takeover.state = "releasing";
+  state.takeover.checkpoint_status = "pending";
+  state.takeover.checkpoint_error = "";
+  mockBrowserEvent(
+    state,
+    "obsidra",
+    "release_requested",
+    prior,
+    "releasing",
+    resumeAgent ? "operator_resume" : "operator_release",
+    "pending",
+  );
+  state.checkpointSeq += 1;
+  state.takeover.checkpoint_seq = state.checkpointSeq;
+  state.takeover.checkpoint_status = "verified";
+  state.takeover.last_activity_at = new Date().toISOString();
+  mockBrowserEvent(
+    state,
+    "obsidra",
+    "checkpoint_verified",
+    "releasing",
+    resumeAgent ? "released" : "operator_paused",
+    "",
+    "ok",
+  );
+  if (resumeAgent) {
+    state.takeover.state = "released";
+    state.takeover.controller = "";
+    state.takeover.ended_at = new Date().toISOString();
+    state.takeover.end_reason = "operator_resume";
+    mockBrowserEvent(state, "obsidra", "state_changed", "releasing", "released", "operator_resume", "ok");
+  } else {
+    state.takeover.state = "operator_paused";
+    state.takeover.controller = "";
+    state.takeover.end_reason = "operator_release";
+    mockBrowserEvent(state, "obsidra", "state_changed", "releasing", "operator_paused", "operator_release", "ok");
+  }
+  const responseTakeover = state.takeover;
+  const response: BrowserTakeoverActionResponse = {
+    takeover: responseTakeover,
+    lease: mockBrowserLeaseView(state),
+    checkpoint_seq: state.checkpointSeq,
+    checkpoint_status: "verified",
+    agent_active: resumeAgent,
+  };
+  if (resumeAgent) state.takeover = null;
+  return response;
+}
+
+function mockBrowserTakeoverRecover(state: MockBrowserTakeoverState, action: string): BrowserTakeoverActionResponse {
+  if (!state.takeover) throw new Error("no active takeover for lease");
+  if (state.takeover.state !== "blocked" && state.takeover.state !== "interrupted")
+    throw new Error(`recover requires interrupted or blocked, got ${state.takeover.state}`);
+  if (action !== "release" && action !== "resume" && action !== "release_and_resume")
+    throw new Error("recover action must be release, resume, or release_and_resume");
+  return mockBrowserTakeoverRelease(state, action !== "release", true);
+}
+
+function mockBrowserTakeoverRoute(
+  m: string,
+  seg: string[],
+  q: URLSearchParams,
+  b: Record<string, unknown>,
+): unknown | undefined {
+  if (seg[0] !== "tasks" || seg[2] !== "browser" || seg[3] !== "leases") return undefined;
+  const taskID = seg[1];
+  if (!taskID) return undefined;
+  // GET /tasks/{id}/browser/leases
+  if (seg.length === 4 && m === "GET") {
+    return { leases: [mockBrowserLeaseView(mockBrowserLeaseState(taskID))] };
+  }
+  if (seg.length < 6 || !seg[4]) return undefined;
+  if (!["takeover", "pause", "release", "resume", "recover"].includes(seg[5])) return undefined;
+  const leaseID = Number(seg[4]);
+  if (!Number.isFinite(leaseID) || leaseID <= 0) throw new Error("invalid lease id");
+  const state = mockBrowserLeaseState(taskID, leaseID);
+  // GET /leases/{leaseID}/takeover
+  if (seg.length === 6 && seg[5] === "takeover" && m === "GET") return mockBrowserLeaseView(state);
+  // GET /leases/{leaseID}/takeover/events
+  if (seg.length === 7 && seg[5] === "takeover" && seg[6] === "events" && m === "GET") {
+    const limit = Math.min(200, Math.max(1, Number(q.get("limit")) || 50));
+    return { events: state.events.slice(-limit) };
+  }
+  if (seg.length === 6 && m === "POST") {
+    if (seg[5] === "takeover") return mockBrowserTakeoverStart(state, "operator_controlled");
+    if (seg[5] === "pause") return mockBrowserTakeoverStart(state, "operator_paused");
+    if (seg[5] === "release") return mockBrowserTakeoverRelease(state, b.resume_agent === true);
+    if (seg[5] === "resume") return mockBrowserTakeoverRelease(state, true);
+    if (seg[5] === "recover") return mockBrowserTakeoverRecover(state, String(b.action ?? ""));
+  }
+  return undefined;
+}
 
 // -- Linked traffic evidence (finding traffic) -------------------------------------
 // The backend stores request/response snapshots in a separate evidence table; the frontend detail page renders them with FindingTrafficPanel.
@@ -1023,6 +1287,9 @@ export async function mockHandle<T>(method: string, rawPath: string, body?: Body
 function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Record<string, unknown>): unknown {
   const rsiResponse = mockRsiRoute(m, path, seg, q, b);
   if (rsiResponse !== undefined) return rsiResponse;
+
+  const browserTakeoverResponse = mockBrowserTakeoverRoute(m, seg, q, b);
+  if (browserTakeoverResponse !== undefined) return browserTakeoverResponse;
 
   const task = q.get("task") ?? undefined;
 

@@ -97,6 +97,7 @@ type browserSessionStack struct {
 	sup      *browser.Supervisor
 	mgr      *browser.Manager
 	recorder *browser.EvidenceRecorder
+	pg       *pgdb.DB
 
 	// engines is the snapshot of the Manager's registered engines the
 	// supervisor was built over; the set is fixed once the stack starts.
@@ -193,10 +194,20 @@ func (m *Manager) browserSessionStackOf() *browserSessionStack {
 	if m.browserCfg.configured() {
 		sup.UseLauncher(m.browserLauncherFor(m.browserCfg))
 	}
+	mgrOpts := browser.DefaultManagerOptions()
+	mgrOpts.CheckpointURLAllowed = func(lease pgdb.BrowserLease, raw string) bool {
+		target, perr := url.Parse(raw)
+		if perr != nil || target.Host == "" {
+			return false
+		}
+		decision, derr := m.BrowserNavigationGate(lease.TaskID).Check(context.Background(), target, browser.KindNavigation)
+		return derr == nil && decision.Allowed
+	}
 	st := &browserSessionStack{
 		sup:          sup,
-		mgr:          browser.NewManager(leases, sup),
+		mgr:          browser.NewManagerWithOptions(leases, sup, mgrOpts),
 		recorder:     browser.NewEvidenceRecorder(browserStackImporter(m), func(artifact browser.Artifact) error { return m.browserEvidenceAnchor(artifact) }),
+		pg:           m.pg,
 		engines:      engines,
 		handles:      map[int64]browser.LiveSession{},
 		authAsks:     map[string]browserSessionAuthRequest{},
@@ -263,7 +274,7 @@ func (st *browserSessionStack) engineNamed(name string) (browser.Backend, bool) 
 // graceful stop leaves no engine behind; an abrupt death is the documented
 // crash path the sidecar custody sweeps on the next start).
 func (st *browserSessionStack) shutdown() {
-	if st == nil {
+	if st == nil || st.sup == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -507,6 +518,15 @@ func browserSessionTrafficGate(action string, row browserLeaseRow, stack *browse
 	if row.expiresAt != nil && !row.expiresAt.After(time.Now()) {
 		return browserSessionError(action, "the browser lease has expired; open a fresh one"), false
 	}
+	if stack != nil && stack.pg != nil {
+		tk, err := stack.pg.BrowserTakeovers().ActiveForLease(context.Background(), row.id)
+		if err != nil {
+			return browserSessionError(action, "the browser takeover state could not be verified; the action was refused"), false
+		}
+		if tk != nil {
+			return browserSessionError(action, fmt.Sprintf("browser lease %d is held by operator takeover state %s; the agent cannot act until the operator releases or resumes it", row.id, tk.State)), false
+		}
+	}
 	switch row.status {
 	case pgdb.BrowserLeaseStatusActive, pgdb.BrowserLeaseStatusDegraded:
 		return actool.Result{}, true
@@ -597,6 +617,13 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 			if stack == nil {
 				return browserSessionError(action, "browser_session storage is unavailable"), nil
 			}
+			// Serialize agent browser actions with operator takeover/control for
+			// the same lease. status is read-only and never waits on the lock.
+			if args.LeaseID > 0 && action != "status" {
+				lock := s.takeoverRuntime().leaseLock(args.LeaseID)
+				lock.Lock()
+				defer lock.Unlock()
+			}
 			switch action {
 			case "open":
 				return s.browserSessionOpen(ctx, runInfo, args, stack)
@@ -667,8 +694,17 @@ func (s *Server) seedBrowserTools() {
 		log.Printf("[browser] bind browser_session to worker failed: %v", err)
 	}
 	s.reconcileStaleBrowserLeasesOnStartup()
+	// A takeover row that survived a process restart is never silently
+	// returned to agent-active; mark it interrupted so explicit recovery is
+	// required. Existing lease expiry reconciliation remains authoritative.
+	if n, err := s.m.PG().BrowserTakeovers().MarkInterrupted(context.Background(), "service_restart"); err != nil {
+		log.Printf("[browser] takeover restart reconciliation failed: %v", err)
+	} else if n > 0 {
+		log.Printf("[browser] marked %d active takeover(s) interrupted after service restart", n)
+	}
 	if s.ctx != nil {
 		go s.reapOrphanBrowserEnginesLoop()
+		go s.browserTakeoverWatchdog(s.ctx)
 	}
 }
 
@@ -739,6 +775,15 @@ func (s *Server) stopBrowserEngineLeases(ids []int64) {
 	stack := s.m.browserSessionStackOf()
 	var orphanIDs []int64
 	for _, id := range ids {
+		// An expired lease with a paused/controlled operator handoff is owned
+		// by the takeover watchdog: it must checkpoint and close the handoff
+		// first. Do not tear the engine down underneath that checkpoint.
+		if s.m != nil && s.m.pg != nil {
+			if active, aerr := s.m.pg.BrowserTakeovers().ActiveForLease(context.Background(), id); aerr == nil && active != nil &&
+				(active.State == pgdb.BrowserTakeoverPaused || active.State == pgdb.BrowserTakeoverControlled) {
+				continue
+			}
+		}
 		if stack != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			if err := stack.closeSession(ctx, id); err != nil {
@@ -1802,6 +1847,11 @@ func (s *Server) browserSessionPauseResume(ctx context.Context, runInfo agent.Ru
 	if !ok {
 		return fail, nil
 	}
+	if tk, terr := s.m.PG().BrowserTakeovers().ActiveForLease(ctx, row.id); terr != nil {
+		return browserSessionError(action, "the browser takeover state could not be verified; the action was refused"), nil
+	} else if tk != nil {
+		return browserSessionError(action, fmt.Sprintf("browser lease %d is held by operator takeover state %s; the agent cannot %s it", row.id, tk.State, verb)), nil
+	}
 	switch row.status {
 	case pgdb.BrowserLeaseStatusAwaitingApproval:
 		// The approval flow owns this transition; pause and resume must not
@@ -1845,6 +1895,11 @@ func (s *Server) browserSessionClose(ctx context.Context, runInfo agent.RunInfo,
 	if !ok {
 		return fail, nil
 	}
+	if tk, terr := s.m.PG().BrowserTakeovers().ActiveForLease(ctx, row.id); terr != nil {
+		return browserSessionError(action, "the browser takeover state could not be verified; close was refused"), nil
+	} else if tk != nil {
+		return browserSessionError(action, fmt.Sprintf("browser lease %d is held by operator takeover state %s; the operator must release it before the agent can close it", row.id, tk.State)), nil
+	}
 	// Stop the engine session this process holds, then release the row.
 	if err := stack.closeSession(ctx, row.id); err != nil {
 		return browserSessionError(action, "the browser session could not be closed"), nil
@@ -1877,14 +1932,24 @@ func (s *Server) browserSessionStatus(ctx context.Context, runInfo agent.RunInfo
 		}
 	}
 	artifacts, lastAnchor := browserManifestSummary(row.artifactRoot)
-	return browserSessionJSON(map[string]any{
+	takeover := map[string]any{"takeover_state": "agent_active", "takeover_operator": "", "takeover_reason": ""}
+	if tk, terr := s.m.PG().BrowserTakeovers().ActiveForLease(ctx, row.id); terr != nil {
+		takeover = map[string]any{"takeover_state": "unknown", "takeover_operator": "", "takeover_reason": "takeover state could not be verified"}
+	} else if tk != nil {
+		takeover = map[string]any{"takeover_state": tk.State, "takeover_operator": tk.Operator, "takeover_reason": tk.EndReason}
+	}
+	body := map[string]any{
 		"action": action, "lease_id": row.id,
 		"lease": map[string]any{
 			"status": row.status, "awaiting_operation": row.awaiting, "engine": row.engine,
 		},
 		"session":  session,
 		"evidence": map[string]any{"artifacts": artifacts, "last_anchor_status": lastAnchor},
-	}, false)
+	}
+	for k, v := range takeover {
+		body[k] = v
+	}
+	return browserSessionJSON(body, false)
 }
 
 // --- the evidence manifest (read-only summary) ----------------------------------

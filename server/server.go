@@ -81,6 +81,11 @@ type Server struct {
 	// free slots off the same snapshot and over-promote past the limit.
 	concMu sync.Mutex
 
+	// browser takeover runtime: per-lease operation locks and active stream
+	// counts; initialized lazily by takeoverRuntime().
+	takeoverOnce sync.Once
+	takeoverRT   *browserTakeoverRuntime
+
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
 	// llmProv is the fully-decorated global provider (recorder + failover chain)
@@ -881,6 +886,7 @@ func (s *Server) chatAgentRef() *agent.ChatAgent {
 
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	s.registerBrowserTakeoverRoutes(mux)
 	s.registerSideRoutes(mux)
 
 	// Auth routes — exempt from JWT check (handled in requireAuth)

@@ -92,6 +92,10 @@ type Capabilities struct {
 	// and checkpoints stay Obscura-only for v1 rather than silently
 	// breaking.
 	StorageState bool
+	// LiveControl is true only when the engine serves the optional
+	// LiveController surface (bounded frames + operator input). Takeover is
+	// eligible only when both StorageState and LiveControl are true.
+	LiveControl bool
 }
 
 // SessionConfig carries everything one Start call needs. The bearers are
