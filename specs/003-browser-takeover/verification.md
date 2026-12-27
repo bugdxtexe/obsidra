@@ -20,7 +20,7 @@
 | Go build | `go build ./...` | **PASS**, exit 0 |
 | Go vet | `go vet ./...` | **PASS**, exit 0 |
 | Full all-package Go tests | `go test ./... -count=1` | **PASS**, exit 0 (all test-bearing packages ok; no test files for `cmd/checkprofile`, `cmd/retro`, `runctx`) |
-| Takeover-focused tests with PostgreSQL | `OBSIDRA_PG_DSN=…/obsidra_takeover_verify go test ./browser ./db ./server -run 'Takeover\|LiveControl\|Checkpoint' -count=1 -v` | **PASS**, exit 0 — 13 browser, 6 db, 14 server matched tests passed |
+| Takeover-focused tests with PostgreSQL | `OBSIDRA_PG_DSN=…/obsidra_takeover_verify go test ./browser ./db ./server -run 'Takeover\|LiveControl\|Checkpoint' -count=1 -v` | **PASS**, exit 0 — 13 browser, 6 db, 15 server matched tests passed (including agent-active read-only stream) |
 | Race detector | `OBSIDRA_PG_DSN=… go test -race ./browser ./server -run 'Takeover\|LiveControl' -count=1` | **PASS**, exit 0 |
 | Frontend lint/check | `cd web && npm run check` | **PASS**, exit 0 — 0 errors (428 pre-existing warnings, 1073 infos; diagnostics limit configured) |
 | Frontend typecheck | `cd web && npx tsc --noEmit` | **PASS**, exit 0 |
@@ -34,7 +34,7 @@ Browser: `TestManagerCheckpointRetentionPrunesOldest`, `TestManagerCheckpointWri
 
 Database: `TestBrowserTakeoverStateMachineAndAudit`, `TestBrowserTakeoverRestartInterruptsActiveRows`, `TestBrowserTakeoverSanitizeMetadataAndValidation`, `TestBrowserTakeoverConcurrentStartHasSingleController` plus existing checkpoint tests.
 
-Server: `TestBrowserTakeoverStreamAuthPathAndTicketScope`, `TestBrowserTakeoverAgentGateBlocksEveryNonReleasedState`, `TestBrowserTakeoverGateFailsClosedWhenStateCannotBeRead`, `TestBrowserTakeoverHTTPAuthListStatusEventsAndFailurePaths`, `TestBrowserTakeoverActionMetadataAndScopeHelper`, `TestBrowserTakeoverLiveControlEndToEndAndCheckpointRelease`, `TestBrowserTakeoverPauseReleaseResumeRecoveryAndTimeout`, `TestBrowserTakeoverPausedStreamIsViewOnly`, `TestBrowserTakeoverDisconnectAndEngineFailureFailClosed`, `TestBrowserTakeoverCloseLeaseRequiresCheckpoint`, `TestBrowserTakeoverLeaseExpiryAttemptsCheckpointAndBlocksAgent` plus existing checkpoint tests.
+Server: `TestBrowserTakeoverStreamAuthPathAndTicketScope`, `TestBrowserTakeoverAgentGateBlocksEveryNonReleasedState`, `TestBrowserTakeoverGateFailsClosedWhenStateCannotBeRead`, `TestBrowserTakeoverHTTPAuthListStatusEventsAndFailurePaths`, `TestBrowserTakeoverActionMetadataAndScopeHelper`, `TestBrowserTakeoverLiveControlEndToEndAndCheckpointRelease`, `TestBrowserTakeoverPauseReleaseResumeRecoveryAndTimeout`, `TestBrowserTakeoverPausedStreamIsViewOnly`, `TestBrowserTakeoverDisconnectAndEngineFailureFailClosed`, `TestBrowserTakeoverCloseLeaseRequiresCheckpoint`, `TestBrowserTakeoverLeaseExpiryAttemptsCheckpointAndBlocksAgent`, `TestBrowserTakeoverAgentActiveStreamIsReadOnly` plus existing checkpoint tests.
 
 ## Real Obscura + Browser-tab Click-Through Evidence
 
@@ -50,6 +50,10 @@ Server: `TestBrowserTakeoverStreamAuthPathAndTicketScope`, `TestBrowserTakeoverA
 ### Real-engine gap found and fixed
 
 The first real-engine attempt failed with `endpoint is unavailable: dial tcp 127.0.0.1:9222: connect: connection refused`: with no shared Docker network, the launcher publishes an ephemeral loopback port, but `engineEndpoint` pre-filled `127.0.0.1:9222`, so the supervisor ignored the launcher-discovered endpoint. Fixed `server/browser_engines.go` to leave `cfg.Endpoint` empty when `OBSIDRA_BROWSER_NETWORK` is unset (the supervisor then adopts `LiveProcess.Endpoint()`); added `TestEngineEndpointLeavesLocalDockerDiscoveryToLauncher`. After the fix, the real engine launched and the full click-through above passed. Shared-network deployments still dial `http://obsidra-engine-<leaseID>:<port>`.
+
+### Agent-active read-only live view
+
+After the initial click-through, the operator UI still showed `Stream closed` for agent-active leases. The stream now opens for an active/degraded, unexpired lease even when there is no takeover row (`takeover: null` state event), streams bounded frames read-only, and rejects any control command with `invalid_state` without calling the engine. The Browser tab opens the WebSocket for `agent_active` as well as `operator_paused`/`operator_controlled`, displays frames read-only with controls locked, and shows `Read-only: watching the agent live. Take over to enable input.` when agent-active. `TestBrowserTakeoverAgentActiveStreamIsReadOnly` verifies state/frame receipt and control refusal with zero engine control actions; fresh Go build/vet/all-package tests, PostgreSQL-backed takeover tests, race tests, frontend check, typecheck, static build, and 351 node tests all pass after this change.
 
 ## Reverse Proxy and Mock Gap Remediation
 
@@ -78,6 +82,7 @@ The first real-engine attempt failed with `endpoint is unavailable: dial tcp 127
 - **Pinned Obscura DOMStorage**: real checkpoint captured the authentication cookie and page URL but localStorage was empty because pinned Obscura lacks the DOMStorage domain (the existing backend records this honestly and treats cookies as the auth state).
 - **Reverse proxy**: README/docs nginx WebSocket upgrade config is updated, but no nginx instance was available to run `nginx -t` or exercise the WebSocket through a proxy.
 - **Mock mode**: takeover HTTP fixtures/flows are covered by node tests; the WebSocket live view is not emulated in mock mode and the Browser tab shows its honest disconnected/stale state.
+- **Read-only live view E2E**: the new agent-active read-only stream is covered by a real PostgreSQL/WebSocket server test and frontend typecheck/build; it was not re-clicked through in the real-Obscura UI session after the change (the earlier real-Obscura UI click-through covered takeover/pause/control/release).
 - **Single operator identity**: existing auth has one operator JWT subject (`obsidra`); second-controller conflict is enforced/tested with distinct operator strings at store level, not two real logged-in accounts.
 - **Live frame format**: bounded PNG base64 JSON; UI parser also accepts JPEG/WebP; no JPEG negotiation.
 - **Close lease**: optional `close_lease` on release closes engine/releases lease after verified checkpoint; API-tested, not a dedicated Browser-tab button. Agent `browser_session close` is refused while a takeover row is active.
