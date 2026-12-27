@@ -1570,42 +1570,62 @@ func (r *accountToolRuntime) lease(in accountToolInput) (actool.Result, error) {
 	if err != nil {
 		return accountToolError("account vault is unavailable")
 	}
-	ids := in.requestedIDs()
-	if len(ids) == 0 {
+	requestedIDs := in.requestedIDs()
+	explicit := len(requestedIDs) > 0
+	slots := in.Slots
+	if slots == 0 {
+		slots = 1
+	}
+	if slots < 0 {
+		return accountToolError("slots must be positive")
+	}
+	candidateIDs := requestedIDs
+	if !explicit {
 		records, err := vault.List()
 		if err != nil {
 			return accountToolVaultError(err)
-		}
-		slots := in.Slots
-		if slots == 0 {
-			slots = 1
-		}
-		if slots < 0 {
-			return accountToolError("slots must be positive")
 		}
 		now := r.deps.now()
 		for _, record := range accountToolFilterHost(records, in.Host) {
 			if record.LeaseOwner != "" && record.LeaseOwner != in.Owner && now.Before(record.LeaseExpiresAt) {
 				continue
 			}
-			ids = append(ids, record.ID)
-			if len(ids) == slots {
-				break
-			}
+			candidateIDs = append(candidateIDs, record.ID)
 		}
 	}
-	leased := make([]account.PublicAccount, 0, len(ids))
-	completedIDs := make([]string, 0, len(ids))
-	for _, id := range ids {
+	leased := make([]account.PublicAccount, 0, len(candidateIDs))
+	completedIDs := make([]string, 0, len(candidateIDs))
+	failedIDs := make([]string, 0)
+	failures := make([]map[string]string, 0)
+	for _, id := range candidateIDs {
 		record, err := vault.Acquire(id, in.Owner, ttl)
 		if err != nil {
-			return accountToolPartialJSON(map[string]any{
-				"partial": true, "accounts": leased, "completed_ids": completedIDs,
-				"count": len(completedIDs), "error": "lease operation was incomplete",
-			})
+			failedIDs = append(failedIDs, id)
+			failures = append(failures, map[string]string{"id": id, "error": accountToolVaultMessage(err)})
+			continue
 		}
 		leased = append(leased, record)
 		completedIDs = append(completedIDs, record.ID)
+		if !explicit && len(leased) >= slots {
+			break
+		}
+	}
+	if !explicit && len(leased) >= slots {
+		return accountToolJSON(map[string]any{"accounts": leased, "count": len(leased), "skipped_ids": failedIDs})
+	}
+	if len(leased) == 0 {
+		reason := "no available account could be leased"
+		if len(failures) > 0 {
+			reason += ": " + failures[0]["error"]
+		}
+		return accountToolError(reason)
+	}
+	if len(failedIDs) > 0 {
+		return accountToolPartialJSON(map[string]any{
+			"partial": true, "accounts": leased, "completed_ids": completedIDs,
+			"failed_ids": failedIDs, "failures": failures,
+			"count": len(completedIDs), "error": "lease operation was incomplete",
+		})
 	}
 	return accountToolJSON(map[string]any{"accounts": leased, "count": len(leased)})
 }

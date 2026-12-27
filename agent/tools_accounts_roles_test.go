@@ -73,6 +73,39 @@ func TestObsidraTestAccountRegisterRejectsPartialRolesList(t *testing.T) {
 	}
 }
 
+func TestObsidraTestAccountLeaseRetriesNextCandidateAfterRace(t *testing.T) {
+	vault := newFakeAccountVault(
+		account.Account{ID: "a1", Host: "target.example", Role: "admin", Status: "verified"},
+		account.Account{ID: "a2", Host: "target.example", Role: "viewer", Status: "verified"},
+	)
+	vault.acquireErrAt = 1
+	vault.acquireErr = account.ErrLeaseHeld
+	tool := newObsidraTestAccountTool(accountToolDependencies{
+		loadVault: func() (accountVault, error) { return vault, nil },
+	})
+	ctx := WithRunInfo(context.Background(), RunInfo{TaskID: 7, IntentID: 9})
+	result, err := tool.Call(ctx, json.RawMessage(`{"action":"lease","host":"target.example","slots":1}`), nil)
+	if err != nil || result.IsError {
+		t.Fatalf("lease retry failed: err=%v result=%s", err, result.Flatten())
+	}
+	var out struct {
+		Count      int      `json:"count"`
+		SkippedIDs []string `json:"skipped_ids"`
+		Accounts   []struct {
+			ID string `json:"id"`
+		} `json:"accounts"`
+	}
+	if err := json.Unmarshal([]byte(result.Flatten()), &out); err != nil {
+		t.Fatalf("decode lease result: %v", err)
+	}
+	if out.Count != 1 || len(out.Accounts) != 1 || out.Accounts[0].ID != "a2" {
+		t.Fatalf("lease result = %s", result.Flatten())
+	}
+	if len(out.SkippedIDs) != 1 || out.SkippedIDs[0] != "a1" {
+		t.Fatalf("skipped ids = %v, want [a1]", out.SkippedIDs)
+	}
+}
+
 func int64ToString(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
