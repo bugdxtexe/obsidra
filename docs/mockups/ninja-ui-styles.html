@@ -1,0 +1,154 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:1600px;height:1010px;overflow:hidden;background:#07070a;font-family:-apple-system,"SF Pro Text","Helvetica Neue",Arial,sans-serif}
+  .stage{width:1600px;height:1010px;padding:26px 28px;display:flex;flex-direction:column;gap:16px;background:
+     radial-gradient(1200px 500px at 15% -10%, #1b1b24 0%, transparent 60%),
+     radial-gradient(900px 500px at 95% 110%, #1a0f12 0%, transparent 60%), #07070a;}
+  .top{display:flex;align-items:baseline;justify-content:space-between;color:#e9e6df}
+  .top h1{font-size:20px;letter-spacing:.34em;font-weight:800;text-transform:uppercase}
+  .top h1 b{color:#e5383b}
+  .top span{font:500 12px/1 "Menlo",monospace;color:#7c7c88;letter-spacing:.14em}
+  .row{display:flex;gap:18px;flex:1;min-height:0}
+  .card{flex:1;border-radius:2px;overflow:hidden;display:flex;flex-direction:column;position:relative;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
+  .card .wm{position:absolute;right:-14px;top:8px;font-size:190px;line-height:1;font-family:"Hiragino Mincho ProN","Songti SC",serif;font-weight:900;color:var(--wm);pointer-events:none;letter-spacing:-10px}
+  .hd{padding:16px 18px 10px;display:flex;justify-content:space-between;align-items:flex-start;position:relative;z-index:2}
+  .hd .num{font:700 11px/1 "Menlo",monospace;letter-spacing:.22em;color:var(--accent)}
+  .hd h2{font-size:26px;font-weight:900;letter-spacing:.06em;margin-top:6px;text-transform:uppercase;font-family:var(--disp)}
+  .hd small{display:block;margin-top:5px;font:500 11px/1.5 "Menlo",monospace;color:var(--dim);letter-spacing:.06em}
+  .chip{font:700 10px/1 "Menlo",monospace;letter-spacing:.16em;padding:5px 8px;border:1px solid var(--accent);color:var(--accent);background:var(--accentbg);text-transform:uppercase;white-space:nowrap}
+  .tabs{display:flex;gap:2px;padding:0 18px;border-bottom:1px solid var(--line);position:relative;z-index:2}
+  .tabs i{font:600 10.5px/1 "Menlo",monospace;letter-spacing:.1em;padding:9px 9px 8px;color:var(--dim);font-style:normal;text-transform:uppercase;border-bottom:2px solid transparent}
+  .tabs i.on{color:var(--fg);border-bottom-color:var(--accent)}
+  .body{padding:14px 18px;display:flex;flex-direction:column;gap:11px;position:relative;z-index:2;flex:1}
+  .sess{display:flex;gap:9px;align-items:center}
+  .dot{width:7px;height:7px;border-radius:50%;background:var(--accent);box-shadow:0 0 10px var(--accent)}
+  .sess b{font:700 11px/1 "Menlo",monospace;letter-spacing:.08em}
+  .sess em{font:500 10px/1 "Menlo",monospace;color:var(--dim);font-style:normal;margin-left:auto}
+  .term{border:1px solid var(--line);background:var(--term);padding:11px 12px;font:500 11.5px/1.75 "Menlo",monospace;color:var(--code)}
+  .term .k{color:var(--accent)} .term .g{color:var(--dim)} .term .y{color:var(--gold)}
+  .finding{border-left:3px solid var(--accent);background:var(--accentbg);padding:10px 12px}
+  .finding b{font:800 11px/1 "Menlo",monospace;letter-spacing:.12em;color:var(--accent);text-transform:uppercase}
+  .finding p{font-size:13px;line-height:1.45;margin-top:5px;color:var(--fg)}
+  .finding small{display:block;margin-top:4px;font:500 10px/1 "Menlo",monospace;color:var(--dim);letter-spacing:.06em}
+  .bars{display:flex;flex-direction:column;gap:6px}
+  .bar{display:flex;align-items:center;gap:8px;font:600 10px/1 "Menlo",monospace;color:var(--dim);letter-spacing:.08em}
+  .bar .track{flex:1;height:6px;background:var(--track);position:relative;overflow:hidden}
+  .bar .fill{position:absolute;inset:0;width:var(--w);background:var(--accent)}
+  .bar .fill.g{background:var(--gold)}
+  .input{margin-top:auto;border:1px solid var(--line);padding:10px 12px;display:flex;justify-content:space-between;align-items:center;font:500 11px/1 "Menlo",monospace;color:var(--dim);letter-spacing:.05em}
+  .input span:last-child{color:var(--accent);font-weight:800}
+  .leads{border:1px solid var(--line);padding:9px 11px;display:flex;flex-direction:column;gap:6px}
+  .lh{font:700 10px/1 "Menlo",monospace;letter-spacing:.16em;color:var(--accent)}
+  .lh span{color:var(--dim);font-weight:500;letter-spacing:.06em;margin-left:6px}
+  .lead{display:flex;align-items:center;gap:8px;font:500 11px/1.2 "Menlo",monospace;color:var(--fg)}
+  .lead i{width:6px;height:6px;border-radius:50%;background:var(--dim);flex:none}
+  .lead i.on{background:var(--accent);box-shadow:0 0 8px var(--accent)}
+  .lead i.off{background:transparent;border:1px solid var(--dim)}
+  .lead em{margin-left:auto;font-style:normal;font-size:9.5px;letter-spacing:.1em;color:var(--dim);text-transform:uppercase}
+  .cells{display:flex;flex-direction:column;gap:6px}
+  .cl{font:700 10px/1 "Menlo",monospace;letter-spacing:.16em;color:var(--dim)}
+  .grid{display:grid;grid-template-columns:repeat(22,1fr);gap:4px}
+  .grid b{display:block;height:11px;background:var(--track)}
+  .grid b.n{background:var(--track)}
+  .grid b.a{background:var(--accent)}
+  .grid b.g{background:var(--gold)}
+  .grid b.d{background:var(--dim);opacity:.45}
+  .grid b.o{border:1px solid var(--accent);background:transparent}
+  .foot{padding:11px 18px 14px;border-top:1px solid var(--line);display:flex;align-items:center;gap:10px;position:relative;z-index:2}
+  .sw{display:flex;gap:5px}
+  .sw i{width:16px;height:16px;display:block;border:1px solid rgba(255,255,255,.14)}
+  .foot p{font:500 10.5px/1.45 "Menlo",monospace;color:var(--dim);letter-spacing:.02em}
+  /* 01 SHINOBI INK */
+  .ink{--bg:#0b0b0e;--fg:#ece6d9;--dim:#8d8677;--line:#26221d;--accent:#e5383b;--accentbg:rgba(229,56,59,.09);--gold:#c9a227;--term:#08080a;--code:#cfc8b8;--track:#1d1a16;--wm:rgba(236,230,217,.05);--disp:"Hiragino Mincho ProN","Songti SC",Georgia,serif}
+  /* 02 CYBER NINJA */
+  .cyber{--bg:#05060b;--fg:#e8f6ff;--dim:#5d7391;--line:#12233a;--accent:#ff2d55;--accentbg:rgba(255,45,85,.08);--gold:#22d3ee;--term:#04050a;--code:#9fb6cf;--track:#0d1726;--wm:rgba(34,211,238,.06);--disp:"Menlo","SF Mono",monospace}
+  .cyber .hd h2{letter-spacing:.02em;font-weight:800;font-size:24px}
+  .cyber .finding{border-left:3px solid var(--accent);box-shadow:-6px 0 0 -3px #22d3ee inset}
+  /* 03 SHADOW OPS */
+  .shadow{--bg:#0d100e;--fg:#e6e9e3;--dim:#7b857d;--line:#20261f;--accent:#d4af37;--accentbg:rgba(212,175,55,.07);--gold:#7fb069;--term:#0a0c0a;--code:#b9c0b6;--track:#181d17;--wm:rgba(212,175,55,.05);--disp:"Menlo","SF Mono",monospace}
+  .shadow .hd h2{font-weight:700;letter-spacing:.22em;font-size:21px}
+</style></head><body>
+<div class="stage">
+  <div class="top"><h1>OBSIDRA <b>//</b> NINJA UI — THREE DIRECTIONS</h1><span>same screens · only tokens change · pick one → preset ships as a theme</span></div>
+  <div class="row">
+
+    <!-- 01 -->
+    <div class="card ink">
+      <div class="wm">忍</div>
+      <div class="hd"><div><div class="num">01 / SHINOBI INK</div><h2>Ink &amp; Vermillion</h2><small>sumi-e black · 朱 red · bone white · gold seal</small></div><div class="chip">high · confirmed</div></div>
+      <div class="tabs"><i class="on">Sessions</i><i>Overview</i><i>Findings</i><i>Coverage</i><i>Traffic</i></div>
+      <div class="body">
+        <div class="sess"><span class="dot"></span><b>WORKER #30577</b><em>live · 03:41</em></div>
+        <div class="term"><span class="k">POST</span> /api/v1/imports/bundles <span class="g">→</span> 200<br><span class="g">//</span> unsigned SignedPart applied<br><span class="y">receipt</span> BBCTF{9064…6593} <span class="g">✓</span></div>
+        <div class="finding"><b>Finding 349 — Auth bypass</b><p>XML Signature Wrapping in the signed portability bundle import.</p><small>CVSS 7.7 · HIGH · evidence bound ×3</small></div>
+        <div class="bars">
+          <div class="bar"><span>COVERAGE</span><span class="track"><span class="fill" style="--w:62%"></span></span><span>29/47</span></div>
+          <div class="bar"><span>DEPTH</span><span class="track"><span class="fill g" style="--w:38%"></span></span><span>4 leads</span></div>
+        </div>
+        <div class="leads">
+          <div class="lh">LEADS <span>// open 2 · acted 1</span></div>
+          <div class="lead"><i class="on"></i><span>delivery-vector hunt · finding 353</span><em>acted</em></div>
+          <div class="lead"><i></i><span>post-mutation consumer sweep</span><em>running</em></div>
+          <div class="lead"><i class="off"></i><span>federation peer identity · refuted</span><em>closed</em></div>
+        </div>
+        <div class="cells"><span class="cl">COVERAGE MAP</span><div class="grid"><b class="n"></b><b class="n"></b><b class="d"></b><b class="a"></b><b class="n"></b><b class="g"></b><b class="o"></b><b class="d"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="a"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="d"></b><b class="n"></b><b class="g"></b><b class="n"></b><b class="a"></b><b class="d"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="g"></b><b class="d"></b><b class="o"></b><b class="n"></b><b class="a"></b><b class="n"></b><b class="d"></b><b class="g"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="d"></b><b class="n"></b><b class="a"></b><b class="g"></b><b class="n"></b><b class="d"></b><b class="n"></b></div></div>
+        <div class="input"><span>steer worker #30577 — “bank the receipt, try the foreign ref”</span><span>↵</span></div>
+      </div>
+      <div class="foot"><div class="sw"><i style="background:#0b0b0e"></i><i style="background:#e5383b"></i><i style="background:#c9a227"></i><i style="background:#ece6d9"></i></div><p>sharp corners 2px · mincho display · red seal badges · quiet, cinematic</p></div>
+    </div>
+
+    <!-- 02 -->
+    <div class="card cyber">
+      <div class="wm">影</div>
+      <div class="hd"><div><div class="num">02 / CYBER NINJA</div><h2>SHADOW_RUN</h2><small>void black · neon crimson · electric cyan · glitch grid</small></div><div class="chip">high · confirmed</div></div>
+      <div class="tabs"><i class="on">Sessions</i><i>Overview</i><i>Findings</i><i>Coverage</i><i>Traffic</i></div>
+      <div class="body">
+        <div class="sess"><span class="dot"></span><b>WORKER #30577</b><em>live · 03:41</em></div>
+        <div class="term"><span class="k">POST</span> /api/v1/imports/bundles <span class="g">→</span> 200<br><span class="g">//</span> unsigned SignedPart applied<br><span class="y">receipt</span> BBCTF{9064…6593} <span class="g">✓</span></div>
+        <div class="finding"><b>Finding 349 — Auth bypass</b><p>XML Signature Wrapping in the signed portability bundle import.</p><small>CVSS 7.7 · HIGH · evidence bound ×3</small></div>
+        <div class="bars">
+          <div class="bar"><span>COVERAGE</span><span class="track"><span class="fill" style="--w:62%"></span></span><span>29/47</span></div>
+          <div class="bar"><span>DEPTH</span><span class="track"><span class="fill g" style="--w:38%"></span></span><span>4 leads</span></div>
+        </div>
+        <div class="leads">
+          <div class="lh">LEADS <span>// open 2 · acted 1</span></div>
+          <div class="lead"><i class="on"></i><span>delivery-vector hunt · finding 353</span><em>acted</em></div>
+          <div class="lead"><i></i><span>post-mutation consumer sweep</span><em>running</em></div>
+          <div class="lead"><i class="off"></i><span>federation peer identity · refuted</span><em>closed</em></div>
+        </div>
+        <div class="cells"><span class="cl">COVERAGE MAP</span><div class="grid"><b class="n"></b><b class="n"></b><b class="d"></b><b class="a"></b><b class="n"></b><b class="g"></b><b class="o"></b><b class="d"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="a"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="d"></b><b class="n"></b><b class="g"></b><b class="n"></b><b class="a"></b><b class="d"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="g"></b><b class="d"></b><b class="o"></b><b class="n"></b><b class="a"></b><b class="n"></b><b class="d"></b><b class="g"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="d"></b><b class="n"></b><b class="a"></b><b class="g"></b><b class="n"></b><b class="d"></b><b class="n"></b></div></div>
+        <div class="input"><span>steer worker #30577 — “bank the receipt, try the foreign ref”</span><span>↵</span></div>
+      </div>
+      <div class="foot"><div class="sw"><i style="background:#05060b"></i><i style="background:#ff2d55"></i><i style="background:#22d3ee"></i><i style="background:#e8f6ff"></i></div><p>mono everything · 0px corners · cyan hairline glow · loud, terminal, arcade</p></div>
+    </div>
+
+    <!-- 03 -->
+    <div class="card shadow">
+      <div class="wm">闇</div>
+      <div class="hd"><div><div class="num">03 / SHADOW OPS</div><h2>Night Raid</h2><small>night moss · antique gold · steel · tactical HUD</small></div><div class="chip">high · confirmed</div></div>
+      <div class="tabs"><i class="on">Sessions</i><i>Overview</i><i>Findings</i><i>Coverage</i><i>Traffic</i></div>
+      <div class="body">
+        <div class="sess"><span class="dot"></span><b>WORKER #30577</b><em>live · 03:41</em></div>
+        <div class="term"><span class="k">POST</span> /api/v1/imports/bundles <span class="g">→</span> 200<br><span class="g">//</span> unsigned SignedPart applied<br><span class="y">receipt</span> BBCTF{9064…6593} <span class="g">✓</span></div>
+        <div class="finding"><b>Finding 349 — Auth bypass</b><p>XML Signature Wrapping in the signed portability bundle import.</p><small>CVSS 7.7 · HIGH · evidence bound ×3</small></div>
+        <div class="bars">
+          <div class="bar"><span>COVERAGE</span><span class="track"><span class="fill" style="--w:62%"></span></span><span>29/47</span></div>
+          <div class="bar"><span>DEPTH</span><span class="track"><span class="fill g" style="--w:38%"></span></span><span>4 leads</span></div>
+        </div>
+        <div class="leads">
+          <div class="lh">LEADS <span>// open 2 · acted 1</span></div>
+          <div class="lead"><i class="on"></i><span>delivery-vector hunt · finding 353</span><em>acted</em></div>
+          <div class="lead"><i></i><span>post-mutation consumer sweep</span><em>running</em></div>
+          <div class="lead"><i class="off"></i><span>federation peer identity · refuted</span><em>closed</em></div>
+        </div>
+        <div class="cells"><span class="cl">COVERAGE MAP</span><div class="grid"><b class="n"></b><b class="n"></b><b class="d"></b><b class="a"></b><b class="n"></b><b class="g"></b><b class="o"></b><b class="d"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="a"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="d"></b><b class="n"></b><b class="g"></b><b class="n"></b><b class="a"></b><b class="d"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="g"></b><b class="d"></b><b class="o"></b><b class="n"></b><b class="a"></b><b class="n"></b><b class="d"></b><b class="g"></b><b class="n"></b><b class="n"></b><b class="n"></b><b class="d"></b><b class="n"></b><b class="a"></b><b class="g"></b><b class="n"></b><b class="d"></b><b class="n"></b></div></div>
+        <div class="input"><span>steer worker #30577 — “bank the receipt, try the foreign ref”</span><span>↵</span></div>
+      </div>
+      <div class="foot"><div class="sw"><i style="background:#0d100e"></i><i style="background:#d4af37"></i><i style="background:#7fb069"></i><i style="background:#e6e9e3"></i></div><p>wide tracking caps · gold = only accent · calm, military, low-noise</p></div>
+    </div>
+
+  </div>
+</div>
+</body></html>

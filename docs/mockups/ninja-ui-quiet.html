@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<style>
+  *{box-sizing:border-box;margin:0;padding:0}
+  html,body{width:1600px;height:1010px;overflow:hidden;background:#09090a;font-family:-apple-system,"SF Pro Text","Helvetica Neue",Arial,sans-serif}
+  .stage{width:1600px;height:1010px;padding:34px 40px 30px;display:flex;flex-direction:column;gap:20px;background:#09090a}
+  .top{display:flex;align-items:baseline;justify-content:space-between}
+  .top h1{font-size:15px;letter-spacing:.32em;font-weight:600;color:#d9d4c8;text-transform:uppercase}
+  .top span{font:500 11px/1 "Menlo",monospace;color:#5b5850;letter-spacing:.14em}
+  .row{display:flex;gap:26px;flex:1;min-height:0}
+  .card{flex:1;background:var(--bg);border:1px solid var(--line);border-radius:3px;display:flex;flex-direction:column;overflow:hidden}
+  .hd{padding:30px 34px 22px;display:flex;align-items:baseline;justify-content:space-between;border-bottom:1px solid var(--line)}
+  .hd .nm{font-size:21px;font-weight:600;letter-spacing:.04em;color:var(--fg);font-family:var(--disp)}
+  .hd .tag{font:600 10px/1 "Menlo",monospace;letter-spacing:.22em;color:var(--accent);text-transform:uppercase}
+  .sub{padding:18px 34px 0;font:500 11px/1.5 "Menlo",monospace;color:var(--dim);letter-spacing:.04em}
+  .body{padding:30px 34px 30px;display:flex;flex-direction:column;gap:30px;flex:1}
+  .task{display:flex;flex-direction:column;gap:8px}
+  .task .t1{font-size:13px;color:var(--dim);letter-spacing:.02em}
+  .task .t2{font-size:26px;color:var(--fg);font-weight:500;letter-spacing:-.01em}
+  .task .t3{font:500 11px/1 "Menlo",monospace;color:var(--dim);letter-spacing:.06em;margin-top:2px}
+  .line{height:1px;background:var(--line);width:100%}
+  .finding{display:flex;gap:14px;align-items:flex-start}
+  .finding .bar{width:2px;align-self:stretch;background:var(--accent);flex:none}
+  .finding .tx b{font:600 12px/1.4 "Menlo",monospace;letter-spacing:.08em;color:var(--fg);text-transform:uppercase}
+  .finding .tx p{font-size:14px;line-height:1.55;color:var(--dim);margin-top:5px}
+  .row2{display:flex;gap:26px}
+  .stat{flex:1;display:flex;flex-direction:column;gap:7px}
+  .stat span{font:500 10px/1 "Menlo",monospace;letter-spacing:.18em;color:var(--dim);text-transform:uppercase}
+  .stat b{font-size:19px;font-weight:500;color:var(--fg);letter-spacing:-.01em}
+  .stat .track{height:2px;background:var(--track);margin-top:2px}
+  .stat .fill{height:2px;background:var(--accent);width:var(--w)}
+  .list{display:flex;flex-direction:column;gap:0}
+  .it{display:flex;align-items:center;gap:12px;padding:11px 0;border-bottom:1px solid var(--line);font-size:13px;color:var(--fg)}
+  .it:last-child{border-bottom:none}
+  .it em{margin-left:auto;font-style:normal;font:500 10px/1 "Menlo",monospace;letter-spacing:.14em;color:var(--dim);text-transform:uppercase}
+  .it i{width:4px;height:4px;border-radius:50%;background:var(--dim);flex:none}
+  .it i.on{background:var(--accent)}
+  .prompt{margin-top:auto;display:flex;align-items:center;gap:10px;font:500 12px/1 "Menlo",monospace;color:var(--dim);letter-spacing:.02em}
+  .prompt b{color:var(--accent);font-weight:600}
+  .foot{padding:16px 34px;border-top:1px solid var(--line);display:flex;align-items:center;gap:14px}
+  .sw{display:flex;gap:6px}
+  .sw i{width:12px;height:12px;border-radius:2px;display:block}
+  .foot p{font:500 10.5px/1 "Menlo",monospace;color:var(--dim);letter-spacing:.06em}
+  /* A — quiet ink */
+  .a{--bg:#0d0d0f;--fg:#e9e4d8;--dim:#7d786d;--line:#1f1e1c;--accent:#d64541;--track:#1c1b19;--disp:"Hiragino Mincho ProN","Songti SC",Georgia,serif}
+  /* B — mono night */
+  .b{--bg:#0a0b0d;--fg:#dfe3e6;--dim:#6c7480;--line:#181c21;--accent:#c9a227;--track:#14181d;--disp:"Menlo","SF Mono",monospace}
+</style></head><body>
+<div class="stage">
+  <div class="top"><h1>OBSIDRA — QUIET NINJA</h1><span>less ink · one accent · hairline rules · no watermark</span></div>
+  <div class="row">
+    <div class="card a">
+      <div class="hd"><div class="nm">Shinobi</div><div class="tag">finding · high</div></div>
+      <div class="sub">TARNBLISSET · HARD · TASK 114 · 02:41:08</div>
+      <div class="body">
+        <div class="task">
+          <div class="t1">Confirmed</div>
+          <div class="t2">XML Signature Wrapping in the bundle import</div>
+          <div class="t3">POST /api/v1/imports/bundles · CVSS 7.7</div>
+        </div>
+        <div class="line"></div>
+        <div class="finding"><div class="bar"></div><div class="tx"><b>worker #30577</b><p>Unsigned SignedPart applied; receipt bound to the finding as evidence.</p></div></div>
+        <div class="row2">
+          <div class="stat"><span>Coverage</span><b>29 / 47</b><div class="track"><div class="fill" style="--w:62%"></div></div></div>
+          <div class="stat"><span>Depth</span><b>4 leads</b><div class="track"><div class="fill" style="--w:34%"></div></div></div>
+        </div>
+        <div class="list">
+          <div class="it"><i class="on"></i>Delivery-vector hunt · finding 353<em>acted</em></div>
+          <div class="it"><i></i>Post-mutation consumer sweep<em>running</em></div>
+          <div class="it"><i></i>Federation peer identity<em>closed</em></div>
+        </div>
+        <div class="prompt"><b>›</b> steer worker #30577 — “bank the receipt, try the foreign ref”</div>
+      </div>
+      <div class="foot"><div class="sw"><i style="background:#0d0d0f;border:1px solid #26241f"></i><i style="background:#d64541"></i><i style="background:#e9e4d8"></i><i style="background:#7d786d"></i></div><p>sumi black · one vermillion accent · mincho display · 3px corners</p></div>
+    </div>
+    <div class="card b">
+      <div class="hd"><div class="nm">SHADOW</div><div class="tag">finding · high</div></div>
+      <div class="sub">TARNBLISSET · HARD · TASK 114 · 02:41:08</div>
+      <div class="body">
+        <div class="task">
+          <div class="t1">Confirmed</div>
+          <div class="t2">XML Signature Wrapping in the bundle import</div>
+          <div class="t3">POST /api/v1/imports/bundles · CVSS 7.7</div>
+        </div>
+        <div class="line"></div>
+        <div class="finding"><div class="bar"></div><div class="tx"><b>worker #30577</b><p>Unsigned SignedPart applied; receipt bound to the finding as evidence.</p></div></div>
+        <div class="row2">
+          <div class="stat"><span>Coverage</span><b>29 / 47</b><div class="track"><div class="fill" style="--w:62%"></div></div></div>
+          <div class="stat"><span>Depth</span><b>4 leads</b><div class="track"><div class="fill" style="--w:34%"></div></div></div>
+        </div>
+        <div class="list">
+          <div class="it"><i class="on"></i>Delivery-vector hunt · finding 353<em>acted</em></div>
+          <div class="it"><i></i>Post-mutation consumer sweep<em>running</em></div>
+          <div class="it"><i></i>Federation peer identity<em>closed</em></div>
+        </div>
+        <div class="prompt"><b>›</b> steer worker #30577 — “bank the receipt, try the foreign ref”</div>
+      </div>
+      <div class="foot"><div class="sw"><i style="background:#0a0b0d;border:1px solid #22262b"></i><i style="background:#c9a227"></i><i style="background:#dfe3e6"></i><i style="background:#6c7480"></i></div><p>night black · antique gold · all mono · 2px corners · zero glow</p></div>
+    </div>
+  </div>
+</div>
+</body></html>

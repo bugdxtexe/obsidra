@@ -72,3 +72,10 @@ skills-lock.json
 # one-off operator helpers built locally
 /addprofile
 /checkprofile
+
+# local agent/tooling state (not project content)
+.dsh/
+.specify/
+
+# separate project checkout nested in this working tree (has its own .git)
+/mosaic/
