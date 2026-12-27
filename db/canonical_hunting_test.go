@@ -77,6 +77,28 @@ func TestPlanAuthMatrixCellsForRoute(t *testing.T) {
 	}
 }
 
+func TestPlanAuthMatrixCellsForRouteWithoutObjectUsesRoles(t *testing.T) {
+	route := CanonicalRoute{ID: 11, TaskID: 1, Authority: "api.example.com", Method: "POST", PathTemplate: "/v2/admin/users"}
+	principals := []TestPrincipal{
+		{ID: 201, TaskID: 1, TenantLabel: "member@example.test", RoleLabel: "member", PrivilegeRank: 10, SessionStatus: "active"},
+		{ID: 202, TaskID: 1, TenantLabel: "guest@example.test", RoleLabel: "guest", PrivilegeRank: 5, SessionStatus: "active"},
+		{ID: 203, TaskID: 1, TenantLabel: "admin@example.test", RoleLabel: "admin", PrivilegeRank: 90, SessionStatus: "active"},
+	}
+	cells := PlanAuthMatrixCells(route, nil, principals)
+	relations := map[string]bool{}
+	for _, c := range cells {
+		relations[c.Relation] = true
+	}
+	for _, want := range []string{"same_tenant_peer", "lower_role", "higher_role", "unauthenticated"} {
+		if !relations[want] {
+			t.Fatalf("route-only matrix cells missing relation %q: %+v", want, cells)
+		}
+	}
+	if relations["cross_tenant"] {
+		t.Fatalf("route-only cells must not infer cross-tenant from principal labels: %+v", cells)
+	}
+}
+
 func TestEvaluateDifferentialVerdictDistinguishesBypassFromSoft404AndEnforced(t *testing.T) {
 	baselineBody := []byte(`{"id":9001,"owner_email":"victim@alpha.example","ssn_last4":"4829","total_usd":1450.00}`)
 	negControlBody := []byte(`{"error":"not_found","message":"invoice does not exist"}`)

@@ -78,3 +78,17 @@ func TestBrowserSessionFillExpressionDispatchesInputEvents(t *testing.T) {
 		t.Fatalf("fill expression missing native input dispatch: %s", expr)
 	}
 }
+
+func TestSnapshotLinksExtractsOnlyAnchors(t *testing.T) {
+	links := snapshotLinks(map[string]any{
+		"elements": []any{
+			map[string]any{"tag": "a", "href": "https://app.test/a"},
+			map[string]any{"tag": "button", "text": "Submit"},
+			map[string]any{"tag": "a", "href": "https://app.test/b"},
+			map[string]any{"tag": "a"},
+		},
+	})
+	if len(links) != 2 || links[0] != "https://app.test/a" || links[1] != "https://app.test/b" {
+		t.Fatalf("links = %v", links)
+	}
+}

@@ -13,7 +13,7 @@ const browserModeGuidance = `
 
 ### Browser / JS / UI mode (ACTIVE — SPA-like target detected)
 The target's observed surface includes HTML/JS/SPA signals. Do not treat curl-only HTTP probing as complete:
-- Use browser_session (open -> navigate -> screenshot/har/audit_identity) to load real pages, follow redirects, and exercise UI-only flows. Browser-discovered network calls and state are first-class evidence.
+- Use browser_session (open -> navigate -> snapshot -> click/type/key/fill/evaluate -> screenshot/har/audit_identity) to load real pages, follow redirects, and exercise UI-only flows; walk is a bounded read-only same-origin link crawl. Browser-discovered network calls and state are first-class evidence.
 - Dispatch a bounded worker intent for JS bundles: js_pipeline (source=traffic or source=run), then js_inventory, js_read, js_search and js_deep_analyze are worker-bound tools. Mine hidden APIs, feature flags, client-side auth guards, redirect allowlists, DOM XSS/DOM sinks, postMessage handlers and OAuth/SSO flows; the planner reads the returned facts/traffic and feeds discovered routes into the canonical surface.
 - Add browser/JS-discovered routes, parameters and state transitions to the canonical surface and test them like any other surface; do not let a curl-only habit miss client-side and UI-flow bugs.
 - Keep the browser/JS findings in the same evidence discipline: bind captured traffic or record facts with exact file/URL/line references.

@@ -251,8 +251,73 @@ RETURNING id, (xmax = 0)`,
 		if len(targetObjIDs) > 0 {
 			cellsPlanned = d.planMatrixCellsForHost(ctx, taskID, host, targetObjIDs)
 		}
+		cellsPlanned += d.planRouteMatrixCellsForHost(ctx, taskID, host)
 	}
 	return principalsAdded, objectsAdded, cellsPlanned, nil
+}
+
+// planRouteMatrixCellsForHost plans role-only cells for state-changing and
+// privileged routes that do not carry an object id. Object-backed planning
+// alone leaves BFLA/collection/export/report routes invisible to the matrix.
+func (d *DB) planRouteMatrixCellsForHost(ctx context.Context, taskID int64, host string) int {
+	pRows, err := d.QueryContext(ctx, `
+SELECT id, task_id, vault_account_id, role_label, tenant_label, privilege_rank, session_status
+FROM test_principals WHERE task_id = $1 AND session_status = 'active'
+ORDER BY privilege_rank DESC, last_verified_at DESC NULLS LAST, id DESC LIMIT 12`, taskID)
+	if err != nil {
+		return 0
+	}
+	var principals []TestPrincipal
+	for pRows.Next() {
+		var p TestPrincipal
+		if pRows.Scan(&p.ID, &p.TaskID, &p.VaultAccountID, &p.RoleLabel, &p.TenantLabel, &p.PrivilegeRank, &p.SessionStatus) == nil {
+			principals = append(principals, p)
+		}
+	}
+	pRows.Close()
+	if len(principals) == 0 {
+		return 0
+	}
+	rRows, err := d.QueryContext(ctx, `
+SELECT DISTINCT r.id, r.task_id, r.authority, r.method, r.path_template
+FROM canonical_routes r
+WHERE r.task_id = $1
+  AND split_part(lower(r.authority), ':', 1) = lower($2)
+  AND (
+    upper(r.method) IN ('POST','PUT','PATCH','DELETE')
+    OR r.path_template ~* '(admin|internal|private|billing|payment|export|report|search|invite|role|account|graphql)'
+  )
+ORDER BY r.id DESC LIMIT 20`, taskID, stripHostPort(host))
+	if err != nil {
+		return 0
+	}
+	var routes []CanonicalRoute
+	for rRows.Next() {
+		var r CanonicalRoute
+		if rRows.Scan(&r.ID, &r.TaskID, &r.Authority, &r.Method, &r.PathTemplate) == nil {
+			routes = append(routes, r)
+		}
+	}
+	rRows.Close()
+	planned := 0
+	for _, r := range routes {
+		for _, cell := range PlanAuthMatrixCells(r, nil, principals) {
+			if cell.Relation == "owner" {
+				continue
+			}
+			res, ierr := d.ExecContext(ctx, `
+INSERT INTO auth_matrix_cells (task_id, route_id, object_id, actor_principal_id, relation, verdict)
+VALUES ($1::bigint, $2::bigint, NULL, $3::bigint, $4::text, 'untested')
+ON CONFLICT (route_id, COALESCE(object_id, 0), COALESCE(actor_principal_id, 0), relation) DO NOTHING`,
+				taskID, cell.RouteID, cell.ActorPrincipalID, cell.Relation)
+			if ierr == nil {
+				if n, _ := res.RowsAffected(); n > 0 {
+					planned++
+				}
+			}
+		}
+	}
+	return planned
 }
 
 func (d *DB) planMatrixCellsForHost(ctx context.Context, taskID int64, host string, objectIDs []int64) int {

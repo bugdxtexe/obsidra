@@ -270,6 +270,7 @@ func PlanAuthMatrixCells(route CanonicalRoute, obj *ObservedObject, principals [
 	var cells []AuthMatrixCell
 	var objIDPtr *int64
 	var ownerID int64
+	noObject := obj == nil
 	ownerTenant := "default"
 	ownerRank := 10
 	if obj != nil {
@@ -320,6 +321,12 @@ func PlanAuthMatrixCells(route CanonicalRoute, obj *ObservedObject, principals [
 		switch {
 		case ownerID > 0 && p.ID == ownerID:
 			addCell(&pid, "owner")
+		case noObject && p.PrivilegeRank < ownerRank:
+			addCell(&pid, "lower_role")
+		case noObject && p.PrivilegeRank > ownerRank:
+			addCell(&pid, "higher_role")
+		case noObject:
+			addCell(&pid, "same_tenant_peer")
 		case p.TenantLabel != ownerTenant:
 			addCell(&pid, "cross_tenant")
 		case p.PrivilegeRank < ownerRank:
