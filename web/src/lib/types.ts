@@ -685,6 +685,19 @@ export interface TaskGoal {
   ts: string;
 }
 
+export interface GoalProof {
+  id: number;
+  goal_node_id: number;
+  evidence_node_id: number;
+  goal_digest: string;
+  evidence_digest: string;
+  reason: string;
+  actor: string;
+  created_at: string;
+  verified: boolean;
+  verify_detail: string;
+}
+
 // Operation constraint used by the constraint management card (allow=allowed / deny=forbidden).
 export type ConstraintKind = "allow" | "deny";
 export interface TaskConstraint {

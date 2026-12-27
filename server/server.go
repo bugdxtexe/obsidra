@@ -970,6 +970,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/tasks/{id}/goals/regenerate", s.regenerateTaskGoal)  // goals: re-derive the task goal from its description
 	mux.HandleFunc("PATCH /api/tasks/{id}/goals/{gid}", s.editGoal)                // goals: edit a goal (revives the task)
 	mux.HandleFunc("DELETE /api/tasks/{id}/goals/{gid}", s.deleteGoal)             // goals: hard-delete a goal (no revive)
+	mux.HandleFunc("GET /api/tasks/{id}/goals/{gid}/proofs", s.taskGoalProofs)     // goal proofs + digest verification
 	mux.HandleFunc("GET /api/tasks/{id}/constraints", s.listConstraints)           // constraints: list this task's operating constraints
 	mux.HandleFunc("POST /api/tasks/{id}/constraints", s.addConstraint)            // constraints: add a constraint (planner not notified)
 	mux.HandleFunc("PATCH /api/tasks/{id}/constraints/{cid}", s.editConstraint)    // constraints: edit a constraint

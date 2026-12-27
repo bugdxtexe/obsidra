@@ -47,6 +47,7 @@ import type {
 
 import { AuthMatrixCard } from "./auth-matrix-card";
 import { CanonicalSurfaceCard } from "./canonical-surface-card";
+import { GoalProofBadge } from "./goal-proof-badge";
 import { ReviewIntelSection } from "./review-intel";
 import { TaskBudgetCard } from "./task-budget-card";
 
@@ -678,6 +679,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                         {g.source}
                       </span>
                     )}
+                    {g.state === "met" && <GoalProofBadge taskId={taskId} goalId={g.id} />}
                     <Button
                       size="sm"
                       variant="ghost"

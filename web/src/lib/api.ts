@@ -63,6 +63,7 @@ import type {
   FindingsPage,
   FindingTraffic,
   FindingTrafficDetail,
+  GoalProof,
   H1Gateway,
   H1GatewayList,
   InsightConfig,
@@ -520,6 +521,8 @@ export const api = {
     ),
   taskGoals: (id: string) =>
     get<{ goals: TaskGoal[] | null }>(`/tasks/${id}/goals`).then((response) => ({ goals: arr(response.goals) })),
+  taskGoalProofs: (id: string, goalId: string) =>
+    get<{ task_id: number; goal_id: number; proofs: GoalProof[] }>(`/tasks/${id}/goals/${goalId}/proofs`),
   // Manually add a goal: write it into the graph, notify the planner and revive the task.
   addGoal: (id: string, text: string, vulnclass?: string) =>
     post<TaskGoal>(`/tasks/${id}/goals`, { text, vulnclass: vulnclass ?? "" }),
