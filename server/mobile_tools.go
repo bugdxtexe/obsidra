@@ -403,6 +403,9 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 	}
 	sshAvailable, _ := agentHealth["ssh_available"].(bool)
 	vsAutoRefresh, _ := agentHealth["vsphone_auto_refresh"].(bool)
+	vsPadAdbReady, _ := agentHealth["vsphone_pad_adb_ready"].(bool)
+	vsLoginExpired, _ := agentHealth["vsphone_login_expired"].(bool)
+	vsAuthError, _ := agentHealth["vsphone_auth_error"].(string)
 
 	// 4. Pre-staged frida-server cache check: mobile_frida.go caches binaries at
 	// data/mobile/bin/frida/<version>/<arch>/frida-server, while this probe used
@@ -423,7 +426,7 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 	pref := s.mobileDevicePreference()
 	recommended := "static_only"
 	switch {
-	case devAgentReachable && pref != "local" && (cloudConnected > 0 || (cloudCount > 0 && sshAvailable)):
+	case devAgentReachable && pref != "local" && (cloudConnected > 0 || (cloudCount > 0 && sshAvailable && vsPadAdbReady)):
 		recommended = "cloud_real_android_mitm_and_frida"
 	case adbReachable && len(adbDevices) > 0:
 		recommended = "local_android_mitm_and_frida"
@@ -448,6 +451,14 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 			agentSummary[key] = v
 		}
 	}
+	for _, key := range []string{
+		"vsphone_pad_adb_auth", "vsphone_pad_adb_ready", "vsphone_aksk_configured",
+		"vsphone_web_token_configured", "vsphone_login_expired", "vsphone_auth_error",
+	} {
+		if v, ok := agentHealth[key]; ok {
+			agentSummary[key] = v
+		}
+	}
 	observedCapture := observeMobileCapture(ctx, bins["adb"], adbDevices)
 	if agentAuthErr != "" {
 		agentSummary["auth_error"] = agentAuthErr
@@ -458,6 +469,18 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 	blocking := []string{}
 	if agentAuthErr != "" {
 		blocking = append(blocking, agentAuthErr)
+	}
+	if devAgentReachable && cloudCount > 0 && cloudConnected == 0 && !vsPadAdbReady {
+		reason := strings.TrimSpace(vsAuthError)
+		if reason == "" {
+			if vsLoginExpired {
+				reason = "VSPhone web login expired"
+			} else {
+				reason = "VSPhone pad ADB auth is not ready"
+			}
+		}
+		blocking = append(blocking, "VSPhone cloud provisioning auth is not ready: "+reason+
+			"; configure VSPhone access_key/secret_key via PUT /api/mobile/settings (AK/SK does not expire like the web login token)")
 	}
 
 	companion := map[string]any{"available": false}

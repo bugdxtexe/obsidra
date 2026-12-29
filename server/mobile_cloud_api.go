@@ -3,10 +3,12 @@ package server
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -18,6 +20,107 @@ const (
 )
 
 var vsphoneWebHost = "https://api.vsphone.com"
+
+// vsphoneAKSKBase is fixed to VSPhone's API origin; tests replace it with a
+// loopback fixture. It is never derived from operator/agent input.
+var (
+	vsphoneAKSKBase       = "https://api.vsphone.com"
+	vsphoneAKSKRetrySleep = 2 * time.Second
+)
+
+type vsphoneAKSKEnvelope struct {
+	Code int             `json:"code"`
+	Msg  string          `json:"msg"`
+	Data json.RawMessage `json:"data"`
+}
+
+// callVSPhoneAKSK signs a VSPhone padApi request with the account Access Key /
+// Secret Key (the official CLI's compact AK/SK HMAC scheme). This credential
+// does not expire like the web session token, so cloud-device provisioning no
+// longer depends on the login cookie.
+func (s *Server) callVSPhoneAKSK(ctx context.Context, path string, payload any, timeout time.Duration) (json.RawMessage, error) {
+	ak, sk := s.vsphoneOpenAPIConfig()
+	if strings.TrimSpace(ak) == "" || strings.TrimSpace(sk) == "" {
+		return nil, fmt.Errorf("VSPhone access_key/secret_key is not configured")
+	}
+	if !strings.HasPrefix(path, "/vsphone/api/padApi/") {
+		return nil, fmt.Errorf("unsupported VSPhone AK/SK path")
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(payload); err != nil {
+		return nil, fmt.Errorf("encode VSPhone request: %w", err)
+	}
+	raw := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	ts := strconv.FormatInt(time.Now().Unix(), 10)
+	sum := sha256.Sum256([]byte(sk + ts + path + string(raw)))
+	sign := fmt.Sprintf("%x", sum[:])
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		strings.TrimRight(vsphoneAKSKBase, "/")+path, bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("X-Access-Key", ak)
+	req.Header.Set("X-Timestamp", ts)
+	req.Header.Set("X-Sign", sign)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	client := &http.Client{Timeout: timeout}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("VSPhone AK/SK %s unreachable: %w", path, err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if err != nil {
+		return nil, fmt.Errorf("VSPhone AK/SK %s response read: %w", path, err)
+	}
+	var env vsphoneAKSKEnvelope
+	if json.Unmarshal(body, &env) != nil {
+		return nil, fmt.Errorf("VSPhone AK/SK %s returned unreadable JSON (HTTP %d)", path, resp.StatusCode)
+	}
+	if resp.StatusCode != http.StatusOK || env.Code != 200 {
+		return nil, fmt.Errorf("VSPhone AK/SK %s failed (HTTP %d, code=%d msg=%s)", path, resp.StatusCode, env.Code, env.Msg)
+	}
+	return env.Data, nil
+}
+
+func decodeVSPhonePadAdb(raw json.RawMessage) (command, key, expireTime string, err error) {
+	var data struct {
+		Command    string `json:"command"`
+		Key        string `json:"key"`
+		ExpireTime string `json:"expireTime"`
+	}
+	if len(raw) > 0 {
+		// Some adapters return data as [ {command,key,expireTime} ].
+		if len(raw) > 0 && raw[0] == '[' {
+			var list []json.RawMessage
+			if json.Unmarshal(raw, &list) == nil && len(list) > 0 {
+				raw = list[0]
+			}
+		}
+		_ = json.Unmarshal(raw, &data)
+	}
+	command = strings.TrimSpace(data.Command)
+	key = strings.TrimSpace(data.Key)
+	expireTime = strings.TrimSpace(data.ExpireTime)
+	return
+}
+
+func decodeVSPhoneInfosPads(raw json.RawMessage) ([]map[string]any, int, error) {
+	var data struct {
+		PageData  []map[string]any `json:"pageData"`
+		TotalPage int              `json:"totalPage"`
+	}
+	if len(raw) == 0 {
+		return nil, 0, nil
+	}
+	if err := json.Unmarshal(raw, &data); err != nil {
+		return nil, 0, err
+	}
+	return data.PageData, data.TotalPage, nil
+}
 
 // registerMobileCloudRoutes mounts the unified mobile & cloud device control plane.
 func (s *Server) registerMobileCloudRoutes(mux *http.ServeMux) {
@@ -71,9 +174,13 @@ func (s *Server) vsphoneOpenAPIConfig() (accessKey, secretKey string) {
 func (s *Server) mobileDevicesStatus(w http.ResponseWriter, r *http.Request) {
 	status := s.checkMobileDoctor(r.Context())
 	vsTok, vsUID := s.vsphoneConfig()
+	vsAK, vsSK := s.vsphoneOpenAPIConfig()
 	status["vsphone_token_set"] = vsTok != ""
+	status["vsphone_web_token_configured"] = vsTok != ""
 	status["vsphone_user_id"] = vsUID
-	status["vsphone_openapi_configured"] = vsTok != ""
+	status["vsphone_access_key_set"] = vsAK != ""
+	status["vsphone_secret_key_set"] = vsSK != ""
+	status["vsphone_openapi_configured"] = vsAK != "" && vsSK != ""
 	writeJSON(w, http.StatusOK, status)
 }
 
@@ -241,24 +348,106 @@ func (s *Server) mobileCloudRemove(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) mobileVSPhoneList(w http.ResponseWriter, r *http.Request) {
+	ak, sk := s.vsphoneOpenAPIConfig()
 	token, _ := s.vsphoneConfig()
-	if token == "" {
-		writeErr(w, http.StatusBadRequest, "vsphone_token is not configured (set via PUT /api/mobile/settings)")
+	akskConfigured := strings.TrimSpace(ak) != "" && strings.TrimSpace(sk) != ""
+	var akskErr, tokenErr string
+	if akskConfigured {
+		pads, err := s.vsphoneListPadsAKSK(r.Context())
+		if err == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(pads), "pads": pads})
+			return
+		}
+		akskErr = err.Error()
+	}
+	if strings.TrimSpace(token) != "" {
+		pads, err := s.vsphoneListPadsWeb(r.Context(), token)
+		if err == nil {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(pads), "pads": pads})
+			return
+		}
+		tokenErr = err.Error()
+	} else {
+		tokenErr = "vsphone_token is not configured"
+	}
+	if !akskConfigured && strings.TrimSpace(token) == "" {
+		writeErr(w, http.StatusBadRequest, "configure VSPhone vsphone_access_key/vsphone_secret_key or vsphone_token via PUT /api/mobile/settings")
 		return
 	}
-	cctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	switch {
+	case akskErr != "" && tokenErr != "":
+		writeErr(w, http.StatusBadGateway, "VSPhone list failed; AK/SK: "+akskErr+"; web token: "+tokenErr)
+	case akskErr != "":
+		writeErr(w, http.StatusBadGateway, akskErr)
+	default:
+		writeErr(w, http.StatusBadGateway, tokenErr)
+	}
+}
+
+func (s *Server) vsphoneListPadsAKSK(ctx context.Context) ([]map[string]any, error) {
+	var pads []map[string]any
+	page := 1
+	const rows = 100
+	for page <= 50 {
+		raw, err := s.callVSPhoneAKSK(ctx, "/vsphone/api/padApi/infos",
+			map[string]any{"page": page, "rows": rows}, 25*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		pageData, totalPage, err := decodeVSPhoneInfosPads(raw)
+		if err != nil {
+			return nil, fmt.Errorf("VSPhone AK/SK infos response unreadable: %w", err)
+		}
+		if len(pageData) == 0 {
+			break
+		}
+		for _, p := range pageData {
+			padCode, _ := p["padCode"].(string)
+			if strings.TrimSpace(padCode) == "" {
+				continue
+			}
+			ver, _ := p["androidVersion"].(string)
+			if ver == "" {
+				ver, _ = p["imageVersion"].(string)
+			}
+			ver = strings.TrimPrefix(strings.TrimPrefix(ver, "android"), "Android")
+			region, _ := p["armCountryMsg"].(string)
+			cc, _ := p["countryCode"].(string)
+			model, _ := p["configName"].(string)
+			pads = append(pads, map[string]any{
+				"pad_code":        padCode,
+				"model":           model,
+				"android_version": ver,
+				"region":          region,
+				"country_code":    cc,
+				"status":          p["padStatus"],
+				"expire_time_ms":  p["signExpirationTimeTamp"],
+			})
+		}
+		page++
+		if totalPage > 0 && page > totalPage {
+			break
+		}
+		if len(pageData) < rows {
+			break
+		}
+	}
+	return pads, nil
+}
+
+func (s *Server) vsphoneListPadsWeb(ctx context.Context, token string) ([]map[string]any, error) {
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(cctx, http.MethodGet, vsphoneAPIBase+"/userEquipment/list?supplierType=-1&queryAuthorizedEquipments=true", nil)
+	base := strings.TrimRight(vsphoneWebHost, "/") + "/vsphone/api"
+	req, err := http.NewRequestWithContext(cctx, http.MethodGet, base+"/userEquipment/list?supplierType=-1&queryAuthorizedEquipments=true", nil)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
 	req.Header.Set("Token", token)
 	req.Header.Set("clientType", "web")
 	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(req)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "vsphone list request failed: "+err.Error())
-		return
+		return nil, fmt.Errorf("vsphone list request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
@@ -278,12 +467,10 @@ func (s *Server) mobileVSPhoneList(w http.ResponseWriter, r *http.Request) {
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		writeErr(w, http.StatusBadGateway, "unreadable response from vsphone")
-		return
+		return nil, fmt.Errorf("unreadable response from vsphone")
 	}
 	if parsed.Code != 200 {
-		writeErr(w, http.StatusBadGateway, fmt.Sprintf("vsphone returned code %d: %s", parsed.Code, parsed.Msg))
-		return
+		return nil, fmt.Errorf("vsphone returned code %d: %s", parsed.Code, parsed.Msg)
 	}
 	var pads []map[string]any
 	for _, group := range parsed.Data {
@@ -299,7 +486,7 @@ func (s *Server) mobileVSPhoneList(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(pads), "pads": pads})
+	return pads, nil
 }
 
 var (
@@ -380,27 +567,37 @@ func (s *Server) mobileCloudRTCToken(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) mobileVSPhoneSync(w http.ResponseWriter, r *http.Request) {
 	token, userID := s.vsphoneConfig()
-	if token == "" {
-		writeErr(w, http.StatusBadRequest, "vsphone_token is not configured (set via PUT /api/mobile/settings)")
+	ak, sk := s.vsphoneOpenAPIConfig()
+	if strings.TrimSpace(token) == "" && !(strings.TrimSpace(ak) != "" && strings.TrimSpace(sk) != "") {
+		writeErr(w, http.StatusBadRequest, "configure VSPhone vsphone_access_key/vsphone_secret_key or vsphone_token via PUT /api/mobile/settings")
 		return
 	}
-	code, out, err := s.forwardDeviceAgentJSON(r.Context(), http.MethodPost, "/cloud/vsphone/sync", map[string]any{
-		"token":   token,
-		"user_id": userID,
-	}, 45*time.Second)
+	payload := map[string]any{
+		"token":      token,
+		"user_id":    userID,
+		"access_key": ak,
+		"secret_key": sk,
+	}
+	code, out, err := s.forwardDeviceAgentJSON(r.Context(), http.MethodPost, "/cloud/vsphone/sync", payload, 45*time.Second)
 	if err != nil {
 		writeErr(w, http.StatusBadGateway, err.Error())
 		return
+	}
+	// Never echo credentials from a sync response, even if an older device-agent
+	// were to include them in diagnostics.
+	for _, secret := range []string{token, ak, sk} {
+		if secret != "" {
+			for k, v := range out {
+				if text, ok := v.(string); ok && strings.Contains(text, secret) {
+					out[k] = strings.ReplaceAll(text, secret, "[redacted]")
+				}
+			}
+		}
 	}
 	writeJSON(w, code, out)
 }
 
 func (s *Server) mobileVSPhoneRefresh(w http.ResponseWriter, r *http.Request) {
-	token, userID := s.vsphoneConfig()
-	if token == "" {
-		writeErr(w, http.StatusBadRequest, "vsphone_token is not configured (set via PUT /api/mobile/settings)")
-		return
-	}
 	var req struct {
 		PadCode string `json:"pad_code"`
 		ID      string `json:"id"`
@@ -411,14 +608,106 @@ func (s *Server) mobileVSPhoneRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	padCode := strings.TrimSpace(req.PadCode)
-	// VSPhone requires "enabled": true (without it the backend throws a 500 NPE).
-	body, _ := json.Marshal(map[string]any{"padCode": padCode, "enabled": true})
-	cctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
-	defer cancel()
-	httpReq, err := http.NewRequestWithContext(cctx, http.MethodPost, vsphoneAPIBase+"/userEquipment/padAdb", bytes.NewReader(body))
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
+	ak, sk := s.vsphoneOpenAPIConfig()
+	token, userID := s.vsphoneConfig()
+	akskConfigured := strings.TrimSpace(ak) != "" && strings.TrimSpace(sk) != ""
+	var command, key, expireTime string
+	var akskErr, tokenErr string
+	if akskConfigured {
+		var err error
+		command, key, expireTime, err = s.vsphonePadAdbAKSK(r.Context(), padCode)
+		if err != nil {
+			akskErr = err.Error()
+		}
+	}
+	if command == "" || key == "" {
+		if strings.TrimSpace(token) != "" {
+			var err error
+			command, key, expireTime, err = s.vsphonePadAdbWeb(r.Context(), token, userID, padCode)
+			if err != nil {
+				tokenErr = err.Error()
+			}
+		} else {
+			tokenErr = "vsphone_token is not configured"
+		}
+	}
+	if command == "" || key == "" {
+		if !akskConfigured && strings.TrimSpace(token) == "" {
+			writeErr(w, http.StatusBadRequest, "configure VSPhone vsphone_access_key/vsphone_secret_key or vsphone_token via PUT /api/mobile/settings")
+			return
+		}
+		switch {
+		case akskErr != "" && tokenErr != "":
+			writeErr(w, http.StatusBadGateway, "VSPhone padAdb failed; AK/SK: "+akskErr+"; web token: "+tokenErr)
+		case akskErr != "":
+			writeErr(w, http.StatusBadGateway, akskErr)
+		default:
+			writeErr(w, http.StatusBadGateway, tokenErr)
+		}
 		return
+	}
+	devID := strings.TrimSpace(req.ID)
+	if devID == "" {
+		devID = padCode
+	}
+	regPayload := map[string]any{
+		"id":          devID,
+		"pad_code":    padCode,
+		"label":       padCode,
+		"provider":    "vsphone",
+		"ssh_command": command,
+		"ssh_key":     key,
+		"expire_at":   expireTime,
+		"connect":     req.Connect,
+	}
+	code, out, err := s.forwardDeviceAgentJSON(r.Context(), http.MethodPost, "/cloud/register", regPayload, 45*time.Second)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	writeJSON(w, code, out)
+}
+
+func (s *Server) vsphonePadAdbAKSK(ctx context.Context, padCode string) (command, key, expireTime string, err error) {
+	raw, err := s.callVSPhoneAKSK(ctx, "/vsphone/api/padApi/adb", map[string]any{
+		"padCode": padCode, "enable": true, "expireMinutes": 10080,
+	}, 25*time.Second)
+	if err != nil {
+		return "", "", "", err
+	}
+	command, key, expireTime, _ = decodeVSPhonePadAdb(raw)
+	if command == "" || key == "" {
+		// Online ADB can be off; enable it and retry once.
+		if _, oerr := s.callVSPhoneAKSK(ctx, "/vsphone/api/padApi/openOnlineAdb",
+			map[string]any{"padCodes": []string{padCode}, "openStatus": 1}, 20*time.Second); oerr == nil {
+			if vsphoneAKSKRetrySleep > 0 {
+				time.Sleep(vsphoneAKSKRetrySleep)
+			}
+			raw, err = s.callVSPhoneAKSK(ctx, "/vsphone/api/padApi/adb", map[string]any{
+				"padCode": padCode, "enable": true, "expireMinutes": 10080,
+			}, 25*time.Second)
+			if err == nil {
+				command, key, expireTime, _ = decodeVSPhonePadAdb(raw)
+			}
+		}
+	}
+	if err != nil {
+		return "", "", "", err
+	}
+	if command == "" || key == "" {
+		return "", "", "", fmt.Errorf("VSPhone AK/SK padAdb returned incomplete credentials for %s", padCode)
+	}
+	return command, key, expireTime, nil
+}
+
+func (s *Server) vsphonePadAdbWeb(ctx context.Context, token, userID, padCode string) (command, key, expireTime string, err error) {
+	body, _ := json.Marshal(map[string]any{"padCode": padCode, "enabled": true})
+	cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	base := strings.TrimRight(vsphoneWebHost, "/") + "/vsphone/api"
+	httpReq, err := http.NewRequestWithContext(cctx, http.MethodPost, base+"/userEquipment/padAdb", bytes.NewReader(body))
+	if err != nil {
+		return "", "", "", err
 	}
 	httpReq.Header.Set("Token", token)
 	if userID != "" {
@@ -431,48 +720,23 @@ func (s *Server) mobileVSPhoneRefresh(w http.ResponseWriter, r *http.Request) {
 	httpReq.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{Timeout: 20 * time.Second}).Do(httpReq)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, "vsphone padAdb request failed: "+err.Error())
-		return
+		return "", "", "", fmt.Errorf("vsphone padAdb request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	var parsed struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-		Data struct {
-			Command    string `json:"command"`
-			Key        string `json:"key"`
-			ExpireTime string `json:"expireTime"`
-		} `json:"data"`
+		Code int             `json:"code"`
+		Msg  string          `json:"msg"`
+		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		writeErr(w, http.StatusBadGateway, "unreadable padAdb response from vsphone")
-		return
+		return "", "", "", fmt.Errorf("unreadable padAdb response from vsphone")
 	}
-	if parsed.Code != 200 || strings.TrimSpace(parsed.Data.Command) == "" || strings.TrimSpace(parsed.Data.Key) == "" {
-		writeErr(w, http.StatusBadGateway, fmt.Sprintf("vsphone padAdb failed (code=%d msg=%q); copy the fresh Local debugging SSH command + key from cloud.vsphone.com and register via POST /api/mobile/cloud/register", parsed.Code, parsed.Msg))
-		return
+	command, key, expireTime, _ = decodeVSPhonePadAdb(parsed.Data)
+	if parsed.Code != 200 || command == "" || key == "" {
+		return "", "", "", fmt.Errorf("vsphone padAdb failed (code=%d msg=%q)", parsed.Code, parsed.Msg)
 	}
-	devID := strings.TrimSpace(req.ID)
-	if devID == "" {
-		devID = padCode
-	}
-	regPayload := map[string]any{
-		"id":          devID,
-		"pad_code":    padCode,
-		"label":       padCode,
-		"provider":    "vsphone",
-		"ssh_command": parsed.Data.Command,
-		"ssh_key":     parsed.Data.Key,
-		"expire_at":   parsed.Data.ExpireTime,
-		"connect":     req.Connect,
-	}
-	code, out, err := s.forwardDeviceAgentJSON(r.Context(), http.MethodPost, "/cloud/register", regPayload, 45*time.Second)
-	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
-		return
-	}
-	writeJSON(w, code, out)
+	return command, key, expireTime, nil
 }
 
 // --- VSPhone Web Console API (reuses existing mobile_vsphone_token + userId; zero extra keys) ----
@@ -514,6 +778,9 @@ func (s *Server) callVSPhoneWebAPI(ctx context.Context, path string, payload any
 	code, _ := parsed["code"].(float64)
 	if resp.StatusCode != http.StatusOK || int(code) != 200 {
 		msg, _ := parsed["msg"].(string)
+		if int(code) == 2017 || strings.Contains(strings.ToLower(msg), "login expired") {
+			return nil, fmt.Errorf("VSPhone web login expired; this console-only control needs a refreshed web token (device provisioning uses AK/SK): %s", msg)
+		}
 		return nil, fmt.Errorf("vsphone %s rejected (code=%d): %s", path, int(code), msg)
 	}
 	return parsed, nil

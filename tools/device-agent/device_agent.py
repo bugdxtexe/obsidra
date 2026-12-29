@@ -79,6 +79,26 @@ def _token_allowed(provided, expected):
 
 
 _PAD_ADB_FAILURE_MARKERS = ("padadb", "vs api adb")
+_VS_AUTH_FAILURE_MARKERS = (
+    "login expired",
+    "code=2017",
+    "code=401",
+    "code=403",
+    "token expired",
+    "token invalid",
+    "please log in again",
+    "not logged in",
+    "unauthorized",
+    "authentication failed",
+    "invalid signature",
+    "signature mismatch",
+    "no vsphone auth configured",
+    "no web token",
+    "web token: not configured",
+    "not configured for auto-refresh",
+    "neither vs cli",
+)
+VS_PAD_ADB_TTL_MINUTES = 10080
 
 # /health is polled by mobile_doctor with a 6s HTTP timeout and by the UI with
 # ~10s; keep a hung adb probe + bounded recovery + one retry under that. The
@@ -620,6 +640,7 @@ class Provisioner:
         self.pending_leases = {}  # dev_id -> task_id (in-flight reservation while connecting/installing)
         self.pad_adb_failures = {}  # dev_id -> consecutive padAdb failure count
         self.pad_cooldown_until = {}  # dev_id -> epoch time until which the pad is skipped
+        self.vsphone_auth_error = ""  # last global VSPhone auth/config failure (sanitized)
         # A lease must not outlive the run that took it: without a TTL a crashed/cancelled
         # task wedges a paid cloud device (and its SSH tunnel) until the agent restarts, and
         # starves every later task. Live evidence: two of 19 pads stayed leased to dead tasks.
@@ -1037,7 +1058,33 @@ class Provisioner:
         return json.loads(p.stdout)
 
     def _has_vs_refresh_auth(self):
-        return bool(self.vs_cli or (self.vsphone_account.get("token") or "").strip())
+        ak, sk = self._vs_api_credentials()
+        return bool(self.vs_cli or (ak and sk) or (self.vsphone_account.get("token") or "").strip())
+
+    def _vsphone_auth_status(self):
+        ak, sk = self._vs_api_credentials()
+        token = bool((self.vsphone_account.get("token") or "").strip())
+        cli = bool(self.vs_cli)
+        if cli:
+            mode = "cli"
+        elif ak and sk:
+            mode = "aksk"
+        elif token:
+            mode = "web_token"
+        else:
+            mode = "none"
+        err = str(self.vsphone_auth_error or "").strip()[:300]
+        low = err.lower()
+        login_expired = any(m in low for m in ("login expired", "code=2017", "token expired", "token invalid"))
+        return {
+            "pad_adb_auth": mode,
+            "aksk_configured": bool(ak and sk),
+            "web_token_configured": token,
+            "vs_cli_available": cli,
+            "pad_adb_ready": mode in ("cli", "aksk") or (mode == "web_token" and not login_expired),
+            "login_expired": login_expired,
+            "auth_error": err,
+        }
 
     def _refresh_vsphone_pad_adb_locked(self, dev_id):
         """Zero-copy-paste auto-fetch/auto-refresh of VSPhone SSH+ADB tunnel & SIM/IP metadata.
@@ -1050,9 +1097,12 @@ class Provisioner:
         if not pad_code:
             raise RuntimeError("cloud device %s has no pad_code for VSPhone auto-refresh" % dev_id)
         if not self._has_vs_refresh_auth():
-            raise RuntimeError("neither vs CLI nor vsphone token configured in device_agent for auto-refresh")
+            raise RuntimeError(
+                "neither vs CLI, VSPhone access_key/secret_key, nor vsphone token configured in device_agent for auto-refresh")
 
         data = None
+        auth_source = ""
+        errors = []
         # 1. Permanent AK/SK path via official `vs api adb` (request 7-day / 10080-min TTL)
         if self.vs_cli:
             for attempt in range(2):
@@ -1067,8 +1117,10 @@ class Provisioner:
                             d = d[0]
                         if isinstance(d, dict) and d.get("command") and d.get("key"):
                             data = d
+                            auth_source = "vs CLI"
                             break
                 except Exception as exc:
+                    errors.append("vs CLI: %s" % exc)
                     self.log("vs api adb attempt %d for %s: %s" % (attempt + 1, pad_code, exc))
                 if data is None and attempt == 0:
                     # VSPhone API returns empty/incomplete data when online ADB is off on the pad;
@@ -1082,24 +1134,50 @@ class Provisioner:
                     except Exception as exc:
                         self.log("vs api open-online-adb for %s: %s" % (pad_code, exc))
 
-        # 2. Web token fallback if `vs` CLI unavailable or returned incomplete data
+        # 2. Direct AK/SK HMAC padApi path (Linux device-agent has no VS-AI CLI).
+        if data is None:
+            ak, sk = self._vs_api_credentials()
+            if ak and sk:
+                try:
+                    data = self._vs_api_adb_from_aksk(pad_code)
+                    auth_source = "AK/SK padApi"
+                except Exception as exc:
+                    errors.append("AK/SK padApi: %s" % exc)
+                    self.log("vsphone AK/SK padAdb for %s failed: %s" % (pad_code, exc))
+
+        # 3. Web token fallback if CLI and AK/SK are unavailable or failed.
         if data is None:
             if not (self.vsphone_account.get("token") or "").strip():
-                raise RuntimeError("vs api adb returned incomplete credentials for %s and no web token fallback set" % pad_code)
-            res = self._vsphone_api_call("userEquipment/padAdb", {"padCode": pad_code, "enabled": True})
-            d = res.get("data") if isinstance(res, dict) else None
-            if res.get("code") == 200 and (not isinstance(d, dict) or not (d.get("command") or "").strip() or not (d.get("key") or "").strip()):
-                # Auto-enable online ADB on pads where VSPhone returned code=200 with empty data, then retry once.
+                errors.append("web token: not configured")
+            else:
                 try:
-                    self._vsphone_api_call("userEquipment/openOnlineAdb", {"padCodes": [pad_code], "openStatus": 1})
-                    time.sleep(2.0)
                     res = self._vsphone_api_call("userEquipment/padAdb", {"padCode": pad_code, "enabled": True})
                     d = res.get("data") if isinstance(res, dict) else None
+                    if res.get("code") == 200 and (not isinstance(d, dict) or not (d.get("command") or "").strip() or not (d.get("key") or "").strip()):
+                        # Auto-enable online ADB on pads where VSPhone returned code=200 with empty data, then retry once.
+                        try:
+                            self._vsphone_api_call("userEquipment/openOnlineAdb", {"padCodes": [pad_code], "openStatus": 1})
+                            time.sleep(2.0)
+                            res = self._vsphone_api_call("userEquipment/padAdb", {"padCode": pad_code, "enabled": True})
+                            d = res.get("data") if isinstance(res, dict) else None
+                        except Exception as exc:
+                            self.log("vsphone openOnlineAdb retry for %s: %s" % (pad_code, exc))
+                    if res.get("code") != 200 or not isinstance(d, dict) or not str(d.get("command") or "").strip() or not str(d.get("key") or "").strip():
+                        errors.append("web token: vsphone padAdb failed for %s (code=%s msg=%s)"
+                                      % (pad_code, res.get("code"), res.get("msg")))
+                    else:
+                        data = d
+                        auth_source = "web token"
                 except Exception as exc:
-                    self.log("vsphone openOnlineAdb retry for %s: %s" % (pad_code, exc))
-            if res.get("code") != 200 or not isinstance(d, dict):
-                raise RuntimeError("vsphone padAdb failed for %s (code=%s msg=%s)" % (pad_code, res.get("code"), res.get("msg")))
-            data = d
+                    errors.append("web token: %s" % exc)
+                    self.log("vsphone web-token padAdb for %s failed: %s" % (pad_code, exc))
+        if data is None:
+            detail = "; ".join(errors[:4]) if errors else "no usable VSPhone credentials"
+            err_text = "vsphone padAdb failed for %s: %s" % (pad_code, detail)
+            if self._is_vsphone_auth_failure(err_text):
+                with self.lock:
+                    self.vsphone_auth_error = err_text[:300]
+            raise RuntimeError(err_text)
 
         raw_cmd = (data.get("command") or "").strip()
         key = (data.get("key") or "").strip()
@@ -1117,28 +1195,38 @@ class Provisioner:
         dev["ssh_key"] = key
         dev["expire_at"] = expire_at
 
-        # Best-effort enrich with SIM / virtual phone number / public IP / timezone / GPS from utils/padInfo
+        # Best-effort enrich with SIM / virtual phone number / public IP / timezone / GPS.
+        info_data = {}
         try:
-            info = self._vsphone_api_call("utils/padInfo", {"padCode": pad_code})
-            if info.get("code") == 200 and isinstance(info.get("data"), dict):
-                idta = info["data"]
-                meta = dev.setdefault("meta", {})
-                if idta.get("phoneNumber"):
-                    meta["phone_number"] = str(idta["phoneNumber"])
-                if idta.get("simCountry"):
-                    meta["sim_country"] = str(idta["simCountry"])
-                if idta.get("simIso"):
-                    meta["sim_carrier"] = str(idta["simIso"])
-                if idta.get("publicIp"):
-                    meta["public_ip"] = str(idta["publicIp"])
-                if idta.get("timeZone"):
-                    meta["timezone"] = str(idta["timeZone"])
-                if idta.get("padImei"):
-                    meta["imei"] = str(idta["padImei"])
+            if (self.vsphone_account.get("token") or "").strip():
+                info = self._vsphone_api_call("utils/padInfo", {"padCode": pad_code})
+                if info.get("code") == 200 and isinstance(info.get("data"), dict):
+                    info_data = info["data"]
         except Exception:
             pass
+        ak, sk = self._vs_api_credentials()
+        if not info_data and ak and sk:
+            try:
+                info_data = self._vs_api_pad_info_from_aksk(pad_code)
+            except Exception:
+                info_data = {}
+        if isinstance(info_data, dict) and info_data:
+            meta = dev.setdefault("meta", {})
+            for api_key, meta_key in (
+                ("phoneNumber", "phone_number"),
+                ("simCountry", "sim_country"),
+                ("simIso", "sim_carrier"),
+                ("publicIp", "public_ip"),
+                ("timeZone", "timezone"),
+                ("padImei", "imei"),
+            ):
+                if info_data.get(api_key):
+                    meta[meta_key] = str(info_data[api_key])
         self._save_cloud_devices()
-        self.log("auto-refreshed VSPhone 24h SSH+ADB credentials for %s (port=%d exp=%s)" % (pad_code, local_port, expire_at))
+        with self.lock:
+            self.vsphone_auth_error = ""
+        self.log("auto-refreshed VSPhone SSH+ADB credentials via %s for %s (port=%d exp=%s)"
+                 % (auth_source or "unknown", pad_code, local_port, expire_at))
 
     def _vs_api_credentials(self):
         """AK/SK for direct V2 VSPhone API auth: env override, else state file.
@@ -1184,6 +1272,93 @@ class Provisioner:
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    @staticmethod
+    def _extract_pad_adb_data(res):
+        """Extract {command,key,expireTime} from CLI/web/V2 padAdb response shapes."""
+        if not isinstance(res, dict) or res.get("code") != 200:
+            return None
+        data = res.get("data")
+        if isinstance(data, list) and data:
+            data = data[0]
+        if not isinstance(data, dict):
+            return None
+        if not str(data.get("command") or "").strip() or not str(data.get("key") or "").strip():
+            return None
+        return data
+
+    def _vs_api_adb_from_aksk(self, pad_code):
+        path = "/vsphone/api/padApi/adb"
+        res = self._vs_v2_post(path, {
+            "padCode": pad_code,
+            "enable": True,
+            "expireMinutes": VS_PAD_ADB_TTL_MINUTES,
+        }, timeout=30)
+        data = self._extract_pad_adb_data(res)
+        if data is None and res.get("code") == 200:
+            # Online ADB can be off even though the pad is subscribed; VSPhone
+            # returns 200 with empty data in that state. Enable and retry once.
+            try:
+                self._vs_v2_post("/vsphone/api/padApi/openOnlineAdb",
+                                 {"padCodes": [pad_code], "openStatus": 1}, timeout=25)
+                time.sleep(2.0)
+                res = self._vs_v2_post(path, {
+                    "padCode": pad_code,
+                    "enable": True,
+                    "expireMinutes": VS_PAD_ADB_TTL_MINUTES,
+                }, timeout=30)
+                data = self._extract_pad_adb_data(res)
+            except Exception as exc:
+                self.log("vsphone AK/SK openOnlineAdb retry for %s: %s" % (pad_code, exc))
+        if res.get("code") != 200:
+            raise RuntimeError("vsphone AK/SK padAdb failed for %s (code=%s msg=%s)"
+                               % (pad_code, res.get("code"), res.get("msg")))
+        if data is None:
+            raise RuntimeError("vsphone AK/SK padAdb returned incomplete credentials for %s" % pad_code)
+        return data
+
+    def _vs_api_pad_info_from_aksk(self, pad_code):
+        res = self._vs_v2_post("/vsphone/api/padApi/padInfo", {"padCode": pad_code}, timeout=20)
+        if not isinstance(res, dict) or res.get("code") != 200:
+            raise RuntimeError("vsphone AK/SK padInfo failed (code=%s msg=%s)"
+                               % (res.get("code") if isinstance(res, dict) else "?",
+                                  res.get("msg") if isinstance(res, dict) else "?"))
+        data = res.get("data")
+        if isinstance(data, list) and data:
+            data = data[0]
+        if not isinstance(data, dict):
+            return {}
+        detail = data.get("detail")
+        if isinstance(detail, dict):
+            merged = dict(detail)
+            merged.update(data)
+            return merged
+        return data
+
+    def _vs_api_infos_aksk(self):
+        """List account pads with AK/SK HMAC auth (no expiring web token)."""
+        pads = []
+        page = 1
+        rows = 100
+        while page <= 50:
+            res = self._vs_v2_post("/vsphone/api/padApi/infos",
+                                   {"page": page, "rows": rows}, timeout=25)
+            if not isinstance(res, dict) or res.get("code") != 200:
+                raise RuntimeError("vsphone AK/SK infos failed (code=%s msg=%s)"
+                                   % (res.get("code") if isinstance(res, dict) else "?",
+                                      res.get("msg") if isinstance(res, dict) else "?"))
+            data = res.get("data") or {}
+            page_data = data.get("pageData") or []
+            if not isinstance(page_data, list) or not page_data:
+                break
+            pads.extend(page_data)
+            page += 1
+            total_page = int(data.get("totalPage") or 0)
+            if total_page and page > total_page:
+                break
+            if len(page_data) < rows:
+                break
+        return pads
 
     @staticmethod
     def _rtc_token_from_data(data):
@@ -1256,71 +1431,117 @@ class Provisioner:
     def sync_vsphone_fleet(self, req):
         token = (req.get("token") or "").strip()
         user_id = str(req.get("user_id") or "").strip()
+        access_key = (req.get("access_key") or "").strip()
+        secret_key = (req.get("secret_key") or "").strip()
         with self.lock:
             if token:
                 self.vsphone_account["token"] = token
             if user_id:
                 self.vsphone_account["user_id"] = user_id
-            if token or user_id:
+            if access_key:
+                self.vsphone_account["access_key"] = access_key
+            if secret_key:
+                self.vsphone_account["secret_key"] = secret_key
+            if token or user_id or access_key or secret_key:
                 self._save_vsphone_account()
-            raw_pads = []
-            if self.vs_cli:
+        raw_pads = []
+        sync_errors = []
+        list_succeeded = False
+        if self.vs_cli:
+            try:
+                cli_res = self._vs_cli_json(["device", "list"], timeout=30)
+                if isinstance(cli_res, dict) and cli_res.get("status") == "succeeded" and isinstance(cli_res.get("data"), list):
+                    raw_pads = cli_res["data"]
+                    list_succeeded = True
+            except Exception as exc:
+                sync_errors.append("vs CLI list: %s" % exc)
+                self.log("vs device list failed, trying AK/SK/web token: %s" % exc)
+        if not raw_pads:
+            ak, sk = self._vs_api_credentials()
+            if ak and sk:
                 try:
-                    cli_res = self._vs_cli_json(["device", "list"], timeout=30)
-                    if isinstance(cli_res, dict) and cli_res.get("status") == "succeeded" and isinstance(cli_res.get("data"), list):
-                        raw_pads = cli_res["data"]
+                    raw_pads = self._vs_api_infos_aksk()
+                    list_succeeded = True
                 except Exception as exc:
-                    self.log("vs device list fallback to web token: %s" % exc)
-            if not raw_pads:
-                res = self._vsphone_api_call("userEquipment/list?supplierType=-1&queryAuthorizedEquipments=true")
-                if res.get("code") != 200:
-                    raise RuntimeError("vsphone userEquipment/list failed (code=%s msg=%s)" % (res.get("code"), res.get("msg")))
-                for grp in (res.get("data") or []):
-                    if isinstance(grp, dict) and isinstance(grp.get("userPads"), list):
-                        raw_pads.extend(grp["userPads"])
-            synced = 0
-            for p in raw_pads:
-                pad_code = (p.get("padCode") or "").strip()
-                if not pad_code or not _ID_RE.match(pad_code):
-                    continue
-                prev = self.cloud_devices.get(pad_code) or {}
-                meta = dict(prev.get("meta") or {})
-                ver = str(p.get("androidVersion") or "").strip()
-                if ver:
-                    meta["android_version"] = ver
-                region = str(p.get("armCountryMsg") or "").strip()
-                cc = str(p.get("countryCode") or "").strip()
-                if region:
-                    meta["region"] = region
-                if cc:
-                    meta["country_code"] = cc
-                tier = str(p.get("configName") or "").strip()
-                if tier:
-                    meta["tier"] = tier
-                self.cloud_devices[pad_code] = {
-                    "provider": "vsphone",
-                    "pad_code": pad_code,
-                    "label": "%s Android %s (%s)" % (tier or "VIP", ver or "?", region or cc or "Cloud"),
-                    "android_version": ver,
-                    "region": region,
-                    "country_code": cc,
-                    "tier": tier,
-                    "pad_expire_ms": int(p.get("signExpirationTimeTamp") or 0),
-                    "ssh_user": prev.get("ssh_user", "s"),
-                    "ssh_host": prev.get("ssh_host", ""),
-                    "ssh_port": int(prev.get("ssh_port") or 1824),
-                    "local_port": int(prev.get("local_port") or 0),
-                    "remote_target": prev.get("remote_target", "localhost:1"),
-                    "ssh_key": prev.get("ssh_key", ""),
-                    "expire_at": prev.get("expire_at", ""),
-                    "meta": meta,
-                    "last_connected_at": int(prev.get("last_connected_at") or 0),
-                }
-                synced += 1
-            self._save_cloud_devices()
-            connected = set(self._devices())
-            items = [self._sanitize_cloud_record(k, v, connected) for k, v in sorted(self.cloud_devices.items())]
-            return {"ok": True, "synced_count": synced, "total_cloud_devices": len(items), "devices": items}
+                    sync_errors.append("AK/SK infos: %s" % exc)
+                    self.log("vsphone AK/SK infos failed, trying web token: %s" % exc)
+        if not raw_pads:
+            if (self.vsphone_account.get("token") or "").strip():
+                try:
+                    res = self._vsphone_api_call("userEquipment/list?supplierType=-1&queryAuthorizedEquipments=true")
+                    if res.get("code") != 200:
+                        sync_errors.append("web token: userEquipment/list failed (code=%s msg=%s)"
+                                           % (res.get("code"), res.get("msg")))
+                    else:
+                        list_succeeded = True
+                        for grp in (res.get("data") or []):
+                            if isinstance(grp, dict) and isinstance(grp.get("userPads"), list):
+                                raw_pads.extend(grp["userPads"])
+                except Exception as exc:
+                    sync_errors.append("web token: %s" % exc)
+                    self.log("vsphone web-token fleet list failed: %s" % exc)
+            else:
+                sync_errors.append("web token: not configured")
+        if not list_succeeded:
+            detail = "; ".join(sync_errors[:4]) if sync_errors else "no VSPhone auth configured"
+            err_text = "vsphone fleet sync failed: %s" % detail
+            if self._is_vsphone_auth_failure(err_text):
+                with self.lock:
+                    self.vsphone_auth_error = err_text[:300]
+            raise RuntimeError(err_text)
+
+        synced = 0
+        for p in raw_pads:
+            pad_code = (p.get("padCode") or "").strip()
+            if not pad_code or not _ID_RE.match(pad_code):
+                continue
+            prev = self.cloud_devices.get(pad_code) or {}
+            meta = dict(prev.get("meta") or {})
+            raw_ver = str(p.get("androidVersion") or p.get("imageVersion") or "").strip()
+            ver = raw_ver.lower().removeprefix("android") if raw_ver.lower().startswith("android") else raw_ver
+            region = str(p.get("armCountryMsg") or "").strip()
+            cc = str(p.get("countryCode") or "").strip()
+            tier = str(p.get("configName") or "").strip()
+            if ver:
+                meta["android_version"] = ver
+            if region:
+                meta["region"] = region
+            if cc:
+                meta["country_code"] = cc
+            if tier:
+                meta["tier"] = tier
+            # AK/SK padApi/infos omits region/tier/android aliases; preserve the
+            # richer metadata we already have instead of blanking it out.
+            ver_eff = ver or str(prev.get("android_version") or "")
+            region_eff = region or str(prev.get("region") or "")
+            cc_eff = cc or str(prev.get("country_code") or "")
+            tier_eff = tier or str(prev.get("tier") or "")
+            self.cloud_devices[pad_code] = {
+                "provider": "vsphone",
+                "pad_code": pad_code,
+                "label": "%s Android %s (%s)" % (tier_eff or "VSPhone", ver_eff or "?", region_eff or cc_eff or "Cloud"),
+                "android_version": ver_eff,
+                "region": region_eff,
+                "country_code": cc_eff,
+                "tier": tier_eff,
+                "pad_expire_ms": int(p.get("signExpirationTimeTamp") or prev.get("pad_expire_ms") or 0),
+                "ssh_user": prev.get("ssh_user", "s"),
+                "ssh_host": prev.get("ssh_host", ""),
+                "ssh_port": int(prev.get("ssh_port") or 1824),
+                "local_port": int(prev.get("local_port") or 0),
+                "remote_target": prev.get("remote_target", "localhost:1"),
+                "ssh_key": prev.get("ssh_key", ""),
+                "expire_at": prev.get("expire_at", ""),
+                "meta": meta,
+                "last_connected_at": int(prev.get("last_connected_at") or 0),
+            }
+            synced += 1
+        self._save_cloud_devices()
+        with self.lock:
+            self.vsphone_auth_error = ""
+        connected = set(self._devices())
+        items = [self._sanitize_cloud_record(k, v, connected) for k, v in sorted(self.cloud_devices.items())]
+        return {"ok": True, "synced_count": synced, "total_cloud_devices": len(items), "devices": items}
 
     def _probe_device_meta(self, serial):
         cmd = (
@@ -1475,7 +1696,7 @@ class Provisioner:
                 self._refresh_vsphone_pad_adb_locked(dev_id)
                 refreshed = True
             elif not dev.get("ssh_host") or not dev.get("ssh_key"):
-                raise RuntimeError("cloud device %s has no SSH tunnel credentials and no VSPhone token for auto-refresh" % dev_id)
+                raise RuntimeError("cloud device %s has no SSH tunnel credentials and no VSPhone auth configured for auto-refresh" % dev_id)
 
         try:
             return self._open_ssh_and_adb_locked(dev_id, dev)
@@ -1658,7 +1879,7 @@ class Provisioner:
             "local_port": dev.get("local_port", 0),
             "remote_target": dev.get("remote_target", "localhost:1"),
             "key_set": bool(dev.get("ssh_key")),
-            "auto_refresh_ready": bool((dev.get("pad_code") or "").strip() and (self.vsphone_account.get("token") or "").strip()),
+            "auto_refresh_ready": bool((dev.get("pad_code") or "").strip() and self._has_vs_refresh_auth()),
             "expire_at": dev.get("expire_at", ""),
             "pad_expire_ms": int(dev.get("pad_expire_ms") or 0),
             "tunnel_alive": alive,
@@ -1679,9 +1900,16 @@ class Provisioner:
         connected = set(self._devices())
         with self.lock:
             items = [self._sanitize_cloud_record(k, v, connected) for k, v in sorted(self.cloud_devices.items())]
+            auth = self._vsphone_auth_status()
             return {
                 "ok": True,
-                "vsphone_auto_refresh": bool((self.vsphone_account.get("token") or "").strip()),
+                "vsphone_auto_refresh": auth["pad_adb_ready"],
+                "vsphone_pad_adb_ready": auth["pad_adb_ready"],
+                "vsphone_pad_adb_auth": auth["pad_adb_auth"],
+                "vsphone_aksk_configured": auth["aksk_configured"],
+                "vsphone_web_token_configured": auth["web_token_configured"],
+                "vsphone_login_expired": auth["login_expired"],
+                "vsphone_auth_error": auth["auth_error"],
                 "devices": items,
             }
 
@@ -1810,6 +2038,8 @@ class Provisioner:
             except Exception as exc:
                 self._note_cloud_connect_failure(cand, exc)
                 errors.append("%s: %s" % (cand, exc))
+                if self._is_vsphone_auth_failure(exc):
+                    break
             finally:
                 with self.lock:
                     self.pending_leases.pop(cand, None)
@@ -1992,13 +2222,26 @@ class Provisioner:
         msg = str(exc).lower()
         return any(m in msg for m in _PAD_ADB_FAILURE_MARKERS)
 
+    def _is_vsphone_auth_failure(self, exc):
+        msg = str(exc).lower()
+        return any(m in msg for m in _VS_AUTH_FAILURE_MARKERS)
+
     def _note_cloud_connect_failure(self, dev_id, exc):
         """Count consecutive padAdb failures; cool the pad down at the threshold.
 
         Only padAdb-shaped failures count: transient SSH/ADB transport errors
         are already retried by the connect loops and must not sideline a pad.
         """
-        if not dev_id or not self._is_pad_adb_failure(exc):
+        if not dev_id:
+            return
+        if self._is_vsphone_auth_failure(exc):
+            # Global auth/config failure (e.g. VSPhone code=2017 Login expired,
+            # or neither AK/SK nor token configured): cooling down every pad
+            # would be misleading and drown out the actionable root cause.
+            with self.lock:
+                self.vsphone_auth_error = str(exc)[:300]
+            return
+        if not self._is_pad_adb_failure(exc):
             return
         with self.lock:
             n = self.pad_adb_failures.get(dev_id, 0) + 1
@@ -2014,6 +2257,7 @@ class Provisioner:
         with self.lock:
             self.pad_adb_failures.pop(dev_id, None)
             self.pad_cooldown_until.pop(dev_id, None)
+            self.vsphone_auth_error = ""
 
     def _pad_in_cooldown_locked(self, dev_id, now=None):
         until = self.pad_cooldown_until.get(dev_id)
@@ -2047,13 +2291,13 @@ class Provisioner:
         candidates = []
         if connected is None:
             connected = set(self._devices())
-        has_vs_tok = bool((self.vsphone_account.get("token") or "").strip())
+        can_refresh = self._has_vs_refresh_auth()
         for dev_id, dev in sorted(self.cloud_devices.items()):
             if not match_android_version(dev, android_version):
                 continue
             if not match_region(dev, region):
                 continue
-            if not (dev.get("ssh_host") and dev.get("ssh_key")) and not (has_vs_tok and (dev.get("pad_code") or "").strip()):
+            if not (dev.get("ssh_host") and dev.get("ssh_key")) and not (can_refresh and (dev.get("pad_code") or "").strip()):
                 continue
             pending_owner = self.pending_leases.get(dev_id)
             if pending_owner and (not task_id or not self._lease_owner_matches_task(pending_owner, task_id)):
@@ -2248,6 +2492,8 @@ class Provisioner:
                 except Exception as exc:
                     self._note_cloud_connect_failure(cand_id, exc)
                     cloud_errors.append("%s: %s" % (cand_id, exc))
+                    if self._is_vsphone_auth_failure(exc):
+                        break
                 finally:
                     with self.lock:
                         self.pending_leases.pop(cand_id, None)
@@ -2329,7 +2575,7 @@ class Provisioner:
                 }
                 for serial, lease in sorted(self.leases.items())
             ]
-            vs_auto = bool((self.vsphone_account.get("token") or "").strip())
+            auth = self._vsphone_auth_status()
         return {
             "ok": True,
             "service": "obsidra-device-agent",
@@ -2347,7 +2593,13 @@ class Provisioner:
             "cloud_devices": cloud,
             "cloud_count": len(cloud),
             "cloud_connected_count": sum(1 for c in cloud if c["connected"]),
-            "vsphone_auto_refresh": vs_auto,
+            "vsphone_auto_refresh": auth["pad_adb_ready"],
+            "vsphone_pad_adb_ready": auth["pad_adb_ready"],
+            "vsphone_pad_adb_auth": auth["pad_adb_auth"],
+            "vsphone_aksk_configured": auth["aksk_configured"],
+            "vsphone_web_token_configured": auth["web_token_configured"],
+            "vsphone_login_expired": auth["login_expired"],
+            "vsphone_auth_error": auth["auth_error"],
             "ssh_available": bool(self.ssh),
             "emulator_available": bool(self.emulator),
             "ios_simctl": bool(self.xcrun),
