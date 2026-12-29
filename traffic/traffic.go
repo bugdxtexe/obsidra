@@ -4683,3 +4683,37 @@ func clip(s string, max int) string {
 	}
 	return s[:max] + fmt.Sprintf("\n... [truncated, %d bytes total; full body in the traffic file tree] ...", len(s))
 }
+
+// PruneOlderThan deletes up to limit exchanges older than cutoffUnix (unix
+// seconds) together with their bodies, stream messages, blob refs and FTS
+// rows — the bounded retention primitive for the capture index. It holds the
+// writer lock for one small batch only; callers loop until it returns 0.
+func (t *Traffic) PruneOlderThan(ctx context.Context, cutoffUnix int64, limit int) (int64, error) {
+	if t == nil || t.db == nil {
+		return 0, errors.New("traffic index unavailable")
+	}
+	if limit <= 0 {
+		limit = 500
+	}
+	if limit > 5000 {
+		limit = 5000
+	}
+	t.wmu.Lock()
+	defer t.wmu.Unlock()
+	tx, err := t.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback() //nolint:errcheck // no-op once committed
+	n, err := t.deleteWhere(tx, `id IN (SELECT id FROM exchanges WHERE ts < ? ORDER BY ts ASC LIMIT ?)`, cutoffUnix, limit)
+	if err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	if n > 0 {
+		t.reclaim()
+	}
+	return n, nil
+}
