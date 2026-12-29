@@ -468,8 +468,8 @@ func timeStampUnique() string {
 // F-L13 schema upgrade: a v72-shaped database (old source CHECK without worker)
 // must gain the worker-allowing constraint when reopened by the v73 binary.
 func TestLearningR12SchemaV73MigrationAllowsWorkerBlindspotSource(t *testing.T) {
-	if schemaVersion != 83 {
-		t.Fatalf("schemaVersion = %d, want 83 (read-only SMS inbox)", schemaVersion)
+	if schemaVersion != 84 {
+		t.Fatalf("schemaVersion = %d, want 84 (read-only SMS inbox)", schemaVersion)
 	}
 	d := openScratchDB(t, "_r12_l13_upgrade_it")
 	ctx := context.Background()
