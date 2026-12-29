@@ -162,3 +162,32 @@ func TestFilterExistingOrphanEngineIDsOnlyTouchesExistingContainers(t *testing.T
 		t.Fatalf("empty input must stay empty: %v", got)
 	}
 }
+
+func TestDiffWalkMapsFindsIdentityBoundary(t *testing.T) {
+	unauth := walkMap{
+		Routes:    []string{"https://app.test/", "https://app.test/login", "https://app.test/pricing"},
+		Endpoints: []string{"https://app.test/api/session", "https://app.test/api/public/plans"},
+		JSFiles:   []string{"https://app.test/main.js", "https://app.test/public.js"},
+	}
+	auth := walkMap{
+		Routes:    []string{"https://app.test/", "https://app.test/orders", "https://app.test/admin/users"},
+		Endpoints: []string{"https://app.test/api/session", "https://app.test/api/orders", "https://app.test/api/admin/users"},
+		JSFiles:   []string{"https://app.test/main.js", "https://app.test/private.js"},
+	}
+	d := diffWalkMaps(unauth, auth)
+	if len(d.AuthOnlyRoutes) != 2 || d.AuthOnlyRoutes[0] != "https://app.test/orders" || d.AuthOnlyRoutes[1] != "https://app.test/admin/users" {
+		t.Fatalf("auth-only routes = %v", d.AuthOnlyRoutes)
+	}
+	if len(d.UnauthOnlyRoutes) != 2 || d.UnauthOnlyRoutes[0] != "https://app.test/login" || d.UnauthOnlyRoutes[1] != "https://app.test/pricing" {
+		t.Fatalf("unauth-only routes = %v", d.UnauthOnlyRoutes)
+	}
+	if len(d.SharedRoutes) != 1 || d.SharedRoutes[0] != "https://app.test/" {
+		t.Fatalf("shared routes = %v", d.SharedRoutes)
+	}
+	if len(d.AuthOnlyEndpoints) != 2 || d.UnauthOnlyEndpoints[0] != "https://app.test/api/public/plans" || d.SharedEndpoints[0] != "https://app.test/api/session" {
+		t.Fatalf("endpoint diff = auth:%v unauth:%v shared:%v", d.AuthOnlyEndpoints, d.UnauthOnlyEndpoints, d.SharedEndpoints)
+	}
+	if len(d.AuthOnlyJSFiles) != 1 || d.AuthOnlyJSFiles[0] != "https://app.test/private.js" || len(d.UnauthOnlyJSFiles) != 1 {
+		t.Fatalf("js diff = %v / %v", d.AuthOnlyJSFiles, d.UnauthOnlyJSFiles)
+	}
+}

@@ -712,3 +712,108 @@ func (s *Server) browserSessionDOMWalk(ctx context.Context, runInfo agent.RunInf
 		"note":      "Read-only same-origin link walk. Forms and state-changing controls are reported by snapshots but never submitted. routes/endpoints/js_files/forms aggregate what the walked pages actually linked, loaded and called.",
 	}, false)
 }
+
+// walkMap is the aggregated map a browser_session walk returns.
+type walkMap struct {
+	Routes    []string         `json:"routes"`
+	Endpoints []string         `json:"endpoints"`
+	JSFiles   []string         `json:"js_files"`
+	Forms     []map[string]any `json:"forms"`
+}
+
+// walkDiff is the identity-boundary diff between an unauthenticated and an
+// authenticated walk of the same seed.
+type walkDiff struct {
+	AuthOnlyRoutes      []string `json:"auth_only_routes"`
+	UnauthOnlyRoutes    []string `json:"unauth_only_routes"`
+	SharedRoutes        []string `json:"shared_routes"`
+	AuthOnlyEndpoints   []string `json:"auth_only_endpoints"`
+	UnauthOnlyEndpoints []string `json:"unauth_only_endpoints"`
+	SharedEndpoints     []string `json:"shared_endpoints"`
+	AuthOnlyJSFiles     []string `json:"auth_only_js_files"`
+	UnauthOnlyJSFiles   []string `json:"unauth_only_js_files"`
+}
+
+func stringSet(items []string) map[string]bool {
+	out := make(map[string]bool, len(items))
+	for _, it := range items {
+		out[it] = true
+	}
+	return out
+}
+
+func diffSets(auth, unauth []string) (authOnly, unauthOnly, shared []string) {
+	a, u := stringSet(auth), stringSet(unauth)
+	for _, x := range auth {
+		if u[x] {
+			shared = append(shared, x)
+		} else {
+			authOnly = append(authOnly, x)
+		}
+	}
+	for _, x := range unauth {
+		if !a[x] {
+			unauthOnly = append(unauthOnly, x)
+		}
+	}
+	return authOnly, unauthOnly, shared
+}
+
+// diffWalkMaps compares an unauthenticated and an authenticated walk map.
+// auth_only_* = reachable only with the authenticated session (auth boundary);
+// unauth_only_* = reachable without credentials. Pure function.
+func diffWalkMaps(unauth, auth walkMap) walkDiff {
+	d := walkDiff{}
+	d.AuthOnlyRoutes, d.UnauthOnlyRoutes, d.SharedRoutes = diffSets(auth.Routes, unauth.Routes)
+	d.AuthOnlyEndpoints, d.UnauthOnlyEndpoints, d.SharedEndpoints = diffSets(auth.Endpoints, unauth.Endpoints)
+	d.AuthOnlyJSFiles, d.UnauthOnlyJSFiles, _ = diffSets(auth.JSFiles, unauth.JSFiles)
+	return d
+}
+
+// browserSessionDOMWalkCompare walks an unauthenticated and an authenticated
+// lease over the same seed URL and returns both maps plus the identity-boundary
+// diff. Open one lease per profile_slot first (profile_slot=unauth and
+// profile_slot=account-a, log in on the authenticated one), then compare.
+func (s *Server) browserSessionDOMWalkCompare(ctx context.Context, runInfo agent.RunInfo, args browserSessionArgs, stack *browserSessionStack) (actool.Result, error) {
+	const action = "walk_compare"
+	if args.UnauthLeaseID <= 0 || args.AuthLeaseID <= 0 {
+		return browserSessionError(action, "walk_compare requires unauth_lease_id and auth_lease_id (open one lease per profile_slot, log in on the authenticated one, then compare)"), nil
+	}
+	if args.UnauthLeaseID == args.AuthLeaseID {
+		return browserSessionError(action, "walk_compare requires two different leases: one unauth profile slot and one authenticated slot"), nil
+	}
+	walk := func(leaseID int64) (walkMap, actool.Result, bool) {
+		a := args
+		a.Action = "walk"
+		a.LeaseID = leaseID
+		res, err := s.browserSessionDOMWalk(ctx, runInfo, a, stack)
+		if err != nil || res.IsError {
+			return walkMap{}, res, false
+		}
+		var m walkMap
+		if uerr := json.Unmarshal([]byte(res.Flatten()), &m); uerr != nil {
+			return walkMap{}, res, false
+		}
+		return m, res, true
+	}
+	unauth, ures, uok := walk(args.UnauthLeaseID)
+	if !uok {
+		if ures.IsError {
+			return ures, nil
+		}
+		return browserSessionError(action, "the unauthenticated walk returned no walk map"), nil
+	}
+	auth, ares, aok := walk(args.AuthLeaseID)
+	if !aok {
+		if ares.IsError {
+			return ares, nil
+		}
+		return browserSessionError(action, "the authenticated walk returned no walk map"), nil
+	}
+	return browserSessionJSON(map[string]any{
+		"action": action, "status": "performed",
+		"unauth": unauth, "auth": auth,
+		"diff": diffWalkMaps(unauth, auth),
+		"note": "Two read-only same-origin walks (unauth lease, auth lease) from the same seed URL. auth_only_* = reachable only with the authenticated session (auth boundary); unauth_only_* = reachable without credentials. Leads, not findings.",
+	}, false)
+}

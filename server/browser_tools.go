@@ -82,6 +82,7 @@ var browserSessionActionSet = map[string]bool{
 	"screenshot": true, "har": true, "pause": true, "resume": true,
 	"close": true, "status": true, "snapshot": true, "click": true,
 	"type": true, "key": true, "fill": true, "evaluate": true, "walk": true,
+	"walk_compare": true,
 }
 
 // --- the browser session stack ----------------------------------------------
@@ -584,21 +585,23 @@ func browserSessionTrafficGate(action string, row browserLeaseRow, stack *browse
 
 // browserSessionArgs is the tool's whole input surface.
 type browserSessionArgs struct {
-	Action      string            `json:"action"`
-	Engine      string            `json:"engine"`
-	LeaseID     int64             `json:"lease_id"`
-	URL         string            `json:"url"`
-	Download    bool              `json:"download"`
-	Fill        map[string]string `json:"fill"`
-	Token       string            `json:"token"`
-	HAR         string            `json:"har"`
-	ProfileSlot string            `json:"profile_slot"`
-	ProxyPolicy string            `json:"proxy_policy"`
-	Ref         string            `json:"ref"`
-	Text        string            `json:"text"`
-	Key         string            `json:"key"`
-	Script      string            `json:"script"`
-	MaxPages    int               `json:"max_pages"`
+	Action        string            `json:"action"`
+	Engine        string            `json:"engine"`
+	LeaseID       int64             `json:"lease_id"`
+	URL           string            `json:"url"`
+	Download      bool              `json:"download"`
+	Fill          map[string]string `json:"fill"`
+	Token         string            `json:"token"`
+	HAR           string            `json:"har"`
+	ProfileSlot   string            `json:"profile_slot"`
+	ProxyPolicy   string            `json:"proxy_policy"`
+	Ref           string            `json:"ref"`
+	Text          string            `json:"text"`
+	Key           string            `json:"key"`
+	Script        string            `json:"script"`
+	MaxPages      int               `json:"max_pages"`
+	UnauthLeaseID int64             `json:"unauth_lease_id"`
+	AuthLeaseID   int64             `json:"auth_lease_id"`
 }
 
 // browserTools builds the synchronous browser session host tool.
@@ -616,25 +619,29 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 			"snapshot returns a bounded DOM element snapshot with refs; click/type/key/fill/evaluate drive the live page through those refs (type/key/fill and mutating evaluate are sensitive and use the existing approval flow). "+
 			"walk performs a bounded read-only same-origin link walk (up to max_pages, default 5) starting at url or the current page and returns each page snapshot plus the aggregated map the walk discovered: routes (anchor links), endpoints (XHR/fetch/beacon URLs the pages called), js_files (scripts, modulepreloads, script resources) and forms (action, method, field names/types, never values). "+
 			"Use walk after open to map a surface; pair it with profile_slot=unauth and an authenticated slot to compare what each identity can reach. "+
+			"walk_compare walks two leases (unauth_lease_id and auth_lease_id) from the same seed url and returns both maps plus the identity diff: auth_only / unauth_only / shared routes, endpoints and js_files. "+
+			"Open one lease per profile_slot first (e.g. profile_slot=unauth and profile_slot=account-a, log in on the authenticated one), then compare. "+
 			"Downloads and form fills are sensitive: browser_file_upload always asks for approval (the first request returns APPROVAL_REQUIRED with an operation id and never blocks a worker; after approval the same request returns a one-use authorization token and re-invoking with it performs exactly that request once; a replayed token is refused). With browser_auto_approve enabled, downloads and form fills are auto-approved like browser_evaluate. "+
 			"Returns lease, checkpoint and artifact pointers only; never page content, secrets or raw bodies. "+
 			"Only engines registered on this deployment can start; omit engine for the default, and an open error names the available engines when the requested one is missing.",
 		objSchema(map[string]any{
-			"action":       map[string]any{"type": "string", "enum": []string{"open", "navigate", "audit_identity", "checkpoint", "screenshot", "har", "pause", "resume", "close", "status", "snapshot", "click", "type", "key", "fill", "evaluate", "walk"}, "description": "which operation to run"},
-			"engine":       map[string]any{"type": "string", "description": "open only: engine to hold; omit for the deployment default (obscura-cdp). Generic aliases like playwright/chrome auto-resolve to the registered default."},
-			"profile_slot": map[string]any{"type": "string", "description": "open only: optional isolated profile slot (e.g. account-a, account-b, unauth) so Account A, Account B, and unauthenticated flows keep separate concurrent cookie/storage jars"},
-			"proxy_policy": map[string]any{"type": "string", "enum": []string{"capture-proxy", "direct"}, "description": "open only: default capture-proxy when recording is active; use direct for normal-TLS login on strict bot/Cloudflare walls. The policy is fixed for the lease lifetime — switching requires close + open (new profile, session state lost)"},
-			"lease_id":     map[string]any{"type": "integer", "description": "the lease to operate on, as returned by open (required for every action except open and status; status resolves the task's current live lease when omitted); it must belong to the current task"},
-			"url":          map[string]any{"type": "string", "description": "navigate only: the http or https target"},
-			"download":     map[string]any{"type": "boolean", "description": "navigate only: the request is a file download (asks for approval unless browser_auto_approve is enabled)"},
-			"fill":         map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "navigate or fill: form fields (selector -> value). On navigate it fills after the page loads; fill uses native input/change events. Auto-approved when browser_auto_approve is enabled, otherwise asks first"},
-			"ref":          map[string]any{"type": "string", "description": "click/type only: element ref from the latest snapshot, e.g. r1"},
-			"text":         map[string]any{"type": "string", "description": "type only: bounded text to insert into the focused ref"},
-			"key":          map[string]any{"type": "string", "description": "key only: Enter, Tab, Backspace, Delete, Escape, arrows, Home, End, PageUp or PageDown"},
-			"script":       map[string]any{"type": "string", "description": "evaluate only: bounded JavaScript expression; read-only payloads use the classifier, mutating payloads require approval"},
-			"max_pages":    map[string]any{"type": "integer", "description": "walk only: maximum pages to snapshot (default 5, max 10)"},
-			"token":        map[string]any{"type": "string", "description": "navigate only: the one-use authorization token an approved sensitive request returned"},
-			"har":          map[string]any{"type": "string", "description": "har only: the externally captured HAR JSON to import into recorded traffic"},
+			"action":          map[string]any{"type": "string", "enum": []string{"open", "navigate", "audit_identity", "checkpoint", "screenshot", "har", "pause", "resume", "close", "status", "snapshot", "click", "type", "key", "fill", "evaluate", "walk", "walk_compare"}, "description": "which operation to run"},
+			"engine":          map[string]any{"type": "string", "description": "open only: engine to hold; omit for the deployment default (obscura-cdp). Generic aliases like playwright/chrome auto-resolve to the registered default."},
+			"profile_slot":    map[string]any{"type": "string", "description": "open only: optional isolated profile slot (e.g. account-a, account-b, unauth) so Account A, Account B, and unauthenticated flows keep separate concurrent cookie/storage jars"},
+			"proxy_policy":    map[string]any{"type": "string", "enum": []string{"capture-proxy", "direct"}, "description": "open only: default capture-proxy when recording is active; use direct for normal-TLS login on strict bot/Cloudflare walls. The policy is fixed for the lease lifetime — switching requires close + open (new profile, session state lost)"},
+			"lease_id":        map[string]any{"type": "integer", "description": "the lease to operate on, as returned by open (required for every action except open and status; status resolves the task's current live lease when omitted); it must belong to the current task"},
+			"url":             map[string]any{"type": "string", "description": "navigate only: the http or https target"},
+			"download":        map[string]any{"type": "boolean", "description": "navigate only: the request is a file download (asks for approval unless browser_auto_approve is enabled)"},
+			"fill":            map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}, "description": "navigate or fill: form fields (selector -> value). On navigate it fills after the page loads; fill uses native input/change events. Auto-approved when browser_auto_approve is enabled, otherwise asks first"},
+			"ref":             map[string]any{"type": "string", "description": "click/type only: element ref from the latest snapshot, e.g. r1"},
+			"text":            map[string]any{"type": "string", "description": "type only: bounded text to insert into the focused ref"},
+			"key":             map[string]any{"type": "string", "description": "key only: Enter, Tab, Backspace, Delete, Escape, arrows, Home, End, PageUp or PageDown"},
+			"script":          map[string]any{"type": "string", "description": "evaluate only: bounded JavaScript expression; read-only payloads use the classifier, mutating payloads require approval"},
+			"max_pages":       map[string]any{"type": "integer", "description": "walk only: maximum pages to snapshot (default 5, max 10)"},
+			"unauth_lease_id": map[string]any{"type": "integer", "description": "walk_compare only: lease id of the unauthenticated profile slot walk"},
+			"auth_lease_id":   map[string]any{"type": "integer", "description": "walk_compare only: lease id of the authenticated profile slot walk"},
+			"token":           map[string]any{"type": "string", "description": "navigate only: the one-use authorization token an approved sensitive request returned"},
+			"har":             map[string]any{"type": "string", "description": "har only: the externally captured HAR JSON to import into recorded traffic"},
 		}, "action"),
 		func(ctx context.Context, input json.RawMessage) (actool.Result, error) {
 			var args browserSessionArgs
@@ -701,6 +708,8 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 				return s.browserSessionDOMEvaluate(ctx, runInfo, args, stack)
 			case "walk":
 				return s.browserSessionDOMWalk(ctx, runInfo, args, stack)
+			case "walk_compare":
+				return s.browserSessionDOMWalkCompare(ctx, runInfo, args, stack)
 			}
 			return browserSessionError(action, "browser_session action must be one of open, navigate, audit_identity, checkpoint, screenshot, har, pause, resume, close, status, snapshot, click, type, key, fill, evaluate or walk"), nil
 		})
