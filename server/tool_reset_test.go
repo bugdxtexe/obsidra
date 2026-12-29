@@ -11,8 +11,8 @@ import (
 func TestToolResetRegistryCoversEveryCodeSystemTool(t *testing.T) {
 	e := newInsightEnv(t)
 	defs := e.s.allSystemToolDefinitions()
-	if len(defs) != 151 {
-		t.Fatalf("code system tool definitions = %d, want 151", len(defs))
+	if len(defs) != 155 {
+		t.Fatalf("code system tool definitions = %d, want 155", len(defs))
 	}
 	agents, err := e.pg.ListAgents()
 	if err != nil {
