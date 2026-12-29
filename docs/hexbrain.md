@@ -120,14 +120,16 @@ doing the full ids walk again.
 - bypass index: 31,918 passages, 1,700 bypass reports, 2,194 protection tags,
   143 links to earlier reports.
 - subdomains: 144 programs, 2,375,232 names.
-- logos: 340 logo files baked into the final image; 320 program `logo_file`
-  references, all 320 present in the image. Fastify and WHO COVID-19 Mobile
-  App remain without logos because their upstream logo fetches returned 403.
-  The `logos` command writes to `/app/public/logos`, which is in the image
-  layer rather than the data volume: after the first container recreation 8
-  newly fetched files were missing, so 6 were re-fetched and copied into
+- logos: 344 logo files baked into the final image; all 338 programs have a
+  `logo_file` reference and all 338 resolve. The `logos` command writes to
+  `/app/public/logos`, which is in the image layer rather than the data
+  volume: after the first container recreation 8 newly fetched files were
+  missing, so they were re-fetched and copied into
   `/home/research/hexbrain/src/public/logos` before rebuilding the final
-  image. The remaining 2 could not be recovered due to the upstream 403s.
+  image. HackerOne logo URLs are signed S3 links with a one-hour expiry; when
+  a refresh returns 403, clear that program's `logo_url` (and `logo_file` if
+  unset) and rerun `logos` to obtain a fresh signed URL, then bake the new
+  files into the image before recreating the container.
 - data volume size: about 442 MB.
 
 Operational note: any non-OK response logs `stopped: HTTP ...` and the command
