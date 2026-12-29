@@ -22,6 +22,7 @@ import (
 	"obsidra/intercept"
 	"obsidra/jsanalysis"
 	"obsidra/mobileanalysis"
+	"obsidra/runctx"
 )
 
 const (
@@ -389,6 +390,16 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 	cloudConnected := 0
 	if v, ok := agentHealth["cloud_connected_count"].(float64); ok {
 		cloudConnected = int(v)
+	}
+	// Task-scoped doctor calls see only devices owned by (or idle for) the
+	// calling task: another task's leased serial/owner/IP must not be leaked,
+	// and fleet availability is scoped the same way for consistent guidance.
+	if tid := runctx.From(ctx).TaskID; tid > 0 {
+		want := strconv.FormatInt(tid, 10)
+		var scopedConnected int
+		adbDevices, cloudDevices, scopedConnected = scopeMobileDoctorInventory(agentHealth, want, adbDevices, cloudDevices)
+		cloudCount = len(cloudDevices)
+		cloudConnected = scopedConnected
 	}
 	sshAvailable, _ := agentHealth["ssh_available"].(bool)
 	vsAutoRefresh, _ := agentHealth["vsphone_auto_refresh"].(bool)

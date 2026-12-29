@@ -872,6 +872,12 @@ type MCPServer struct {
 	Enabled   bool            `json:"enabled"`
 	Insecure  bool            `json:"insecure"`        // http: skip TLS cert verification (self-signed servers, issue #108)
 	Tools     []string        `json:"tools,omitempty"` // cached tool names (mcp_tools_cache)
+	// Freshness metadata: tools_checked_at is the last live tools/list attempt
+	// (success or failure); tools_check_error is empty on success. Unlike
+	// mcp_tools_cache.discovered_at (last content rewrite), this proves the
+	// cache was verified even when nothing changed.
+	ToolsCheckedAt  *time.Time `json:"tools_checked_at,omitempty"`
+	ToolsCheckError string     `json:"tools_check_error,omitempty"`
 }
 
 // sealMCPEnvJSON seals each string VALUE of an MCP env JSON object with the
@@ -937,7 +943,7 @@ func (d *DB) openMCPEnvJSON(raw []byte) ([]byte, error) {
 }
 
 func (d *DB) ListMCP() ([]*MCPServer, error) {
-	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure FROM mcp_servers ORDER BY id`)
+	rows, err := d.Query(`SELECT id,name,transport,COALESCE(command,''),args,env,COALESCE(url,''),enabled,insecure,tools_checked_at,COALESCE(tools_check_error,'') FROM mcp_servers ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -945,9 +951,14 @@ func (d *DB) ListMCP() ([]*MCPServer, error) {
 	for rows.Next() {
 		var m MCPServer
 		var args, env []byte
-		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure); err != nil {
+		var checkedAt sql.NullTime
+		if err := rows.Scan(&m.ID, &m.Name, &m.Transport, &m.Command, &args, &env, &m.URL, &m.Enabled, &m.Insecure, &checkedAt, &m.ToolsCheckError); err != nil {
 			rows.Close()
 			return nil, err
+		}
+		if checkedAt.Valid {
+			v := checkedAt.Time
+			m.ToolsCheckedAt = &v
 		}
 		openedEnv, err := d.openMCPEnvJSON(env)
 		if err != nil {
@@ -991,15 +1002,16 @@ func (d *DB) MCPToolNames(serverID int64) ([]string, error) {
 	return out, rows.Err()
 }
 
-// MCPTool is one cached tool of an MCP server (name + description).
+// MCPTool is one cached tool of an MCP server (name + description + schema).
 type MCPTool struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Schema      json.RawMessage `json:"schema,omitempty"`
 }
 
-// MCPToolsDetailed returns the cached tools (name + description) for a server.
+// MCPToolsDetailed returns the cached tools (name + description + schema) for a server.
 func (d *DB) MCPToolsDetailed(serverID int64) ([]MCPTool, error) {
-	rows, err := d.Query(`SELECT tool_name, COALESCE(description,'') FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
+	rows, err := d.Query(`SELECT tool_name, COALESCE(description,''), COALESCE(schema::text,'') FROM mcp_tools_cache WHERE server_id=$1 ORDER BY tool_name`, serverID)
 	if err != nil {
 		return nil, err
 	}
@@ -1007,8 +1019,12 @@ func (d *DB) MCPToolsDetailed(serverID int64) ([]MCPTool, error) {
 	var out []MCPTool
 	for rows.Next() {
 		var t MCPTool
-		if err := rows.Scan(&t.Name, &t.Description); err != nil {
+		var schema string
+		if err := rows.Scan(&t.Name, &t.Description, &schema); err != nil {
 			return nil, err
+		}
+		if strings.TrimSpace(schema) != "" {
+			t.Schema = json.RawMessage(schema)
 		}
 		out = append(out, t)
 	}
@@ -1026,12 +1042,39 @@ func (d *DB) SaveMCPTools(serverID int64, tools []MCPTool) error {
 		return err
 	}
 	for _, t := range tools {
-		if _, err := tx.Exec(`INSERT INTO mcp_tools_cache(server_id, tool_name, description) VALUES ($1,$2,$3)
-ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description`, serverID, t.Name, t.Description); err != nil {
+		schema := strings.TrimSpace(string(t.Schema))
+		if schema == "" {
+			schema = "{}"
+		}
+		if _, err := tx.Exec(`INSERT INTO mcp_tools_cache(server_id, tool_name, description, schema) VALUES ($1,$2,$3,$4::jsonb)
+ON CONFLICT (server_id, tool_name) DO UPDATE SET description=EXCLUDED.description, schema=EXCLUDED.schema, discovered_at=now()`, serverID, t.Name, t.Description, schema); err != nil {
 			return err
 		}
 	}
+	// SaveMCPTools is only called after a successful live discovery/cache
+	// update, so it doubles as the freshness checkpoint.
+	if _, err := tx.Exec(`UPDATE mcp_servers SET tools_checked_at=now(), tools_check_error='' WHERE id=$1`, serverID); err != nil {
+		return err
+	}
 	return tx.Commit()
+}
+
+// MarkMCPToolsChecked records a successful live verification even when the tool
+// set was unchanged (syncMCPToolCache's no-op path).
+func (d *DB) MarkMCPToolsChecked(serverID int64) error {
+	_, err := d.Exec(`UPDATE mcp_servers SET tools_checked_at=now(), tools_check_error='' WHERE id=$1`, serverID)
+	return err
+}
+
+// MarkMCPToolsCheckError records a failed discovery attempt with its error while
+// preserving the last successfully cached tool list.
+func (d *DB) MarkMCPToolsCheckError(serverID int64, errMsg string) error {
+	errMsg = strings.TrimSpace(errMsg)
+	if len(errMsg) > 1000 {
+		errMsg = errMsg[:1000]
+	}
+	_, err := d.Exec(`UPDATE mcp_servers SET tools_checked_at=now(), tools_check_error=$2 WHERE id=$1`, serverID, errMsg)
+	return err
 }
 
 func (d *DB) SaveMCP(m *MCPServer) (int64, error) {

@@ -1215,6 +1215,8 @@ CREATE TABLE IF NOT EXISTS mcp_servers (
     url         TEXT,
     enabled     BOOLEAN NOT NULL DEFAULT true,
     insecure    BOOLEAN NOT NULL DEFAULT false,  -- http: skip TLS certificate verification (self-signed certificates, issue #108)
+    tools_checked_at TIMESTAMPTZ,                -- freshness: last live tools/list verification attempt
+    tools_check_error TEXT NOT NULL DEFAULT '',   -- non-empty when that attempt failed
     created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -1225,6 +1227,8 @@ ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_transport_check
     CHECK (transport IN ('stdio','http','sse'));
 -- Backfills older databases (schema.sql is Exec'd on every start).
 ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS insecure BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS tools_checked_at TIMESTAMPTZ;
+ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS tools_check_error TEXT NOT NULL DEFAULT '';
 DROP TRIGGER IF EXISTS trg_mcp_upd ON mcp_servers;
 CREATE TRIGGER trg_mcp_upd BEFORE UPDATE ON mcp_servers
     FOR EACH ROW EXECUTE FUNCTION set_updated_at();
@@ -4227,3 +4231,65 @@ CREATE INDEX IF NOT EXISTS idx_browser_takeover_events_takeover
     ON browser_takeover_events(takeover_id, id);
 CREATE INDEX IF NOT EXISTS idx_browser_takeover_events_task_lease
     ON browser_takeover_events(task_id, lease_id, id);
+
+-- =====================================================================
+-- Z. Runtime-created tables: schema ledger + LLM metering/recording
+-- =====================================================================
+-- These were historically created only by Go startup helpers. They are part
+-- of schema.sql now so a plain "psql < schema.sql" install is complete and
+-- the schema checksum covers their DDL. The Go ensure helpers remain
+-- idempotent compatibility paths for scratch/legacy setup.
+
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version    BIGINT PRIMARY KEY,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    checksum   TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS llm_usage (
+    id             BIGSERIAL PRIMARY KEY,
+    ts             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    task_id        TEXT,
+    exploration_id BIGINT,
+    worker         TEXT,
+    model          TEXT,
+    profile_name   TEXT,
+    latency_ms     INTEGER,
+    input_tokens   INTEGER NOT NULL DEFAULT 0,
+    output_tokens  INTEGER NOT NULL DEFAULT 0,
+    cache_read     INTEGER NOT NULL DEFAULT 0,
+    cache_write    INTEGER NOT NULL DEFAULT 0,
+    status         TEXT,
+    session_id     TEXT,
+    actual_model   TEXT,
+    generation_id  TEXT,
+    cost_usd       NUMERIC(18,8),
+    cost_source    TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_task ON llm_usage(task_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_model ON llm_usage(task_id, model);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_exp ON llm_usage(exploration_id);
+CREATE INDEX IF NOT EXISTS idx_llm_usage_session ON llm_usage(task_id, session_id);
+
+CREATE TABLE IF NOT EXISTS llm_records (
+    id            BIGSERIAL PRIMARY KEY,
+    ts            TIMESTAMPTZ DEFAULT now(),
+    model         TEXT,
+    profile_name  TEXT,
+    session_id    TEXT,
+    task_id       TEXT,
+    worker        TEXT,
+    latency_ms    INTEGER,
+    input_tokens  INTEGER,
+    output_tokens INTEGER,
+    cache_read    INTEGER,
+    cache_write   INTEGER,
+    status        TEXT,
+    error         TEXT,
+    request_body  TEXT,
+    response_body TEXT,
+    raw_request   TEXT,
+    raw_response  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_llm_records_ts ON llm_records(ts);
+CREATE INDEX IF NOT EXISTS idx_llm_records_session ON llm_records(session_id);

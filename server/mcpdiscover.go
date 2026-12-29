@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"time"
@@ -80,45 +81,97 @@ func retryMCPConnect(ctx context.Context, attempts int, delay time.Duration, fn 
 	return nil, fmt.Errorf("after %d attempts: %w", attempts, last)
 }
 
+// mcpCacheFreshnessInterval bounds no-op freshness writes: agent runs call
+// syncMCPToolCache for every live server and already connected, so an unchanged
+// cache needs its verified timestamp refreshed only periodically.
+const mcpCacheFreshnessInterval = 5 * time.Minute
+
+// mcpCacheRefreshTTL is how long a successful live verification is trusted by
+// the periodic background refresh. Agent runs still verify live on each
+// assembly; this loop covers idle periods.
+const (
+	mcpCacheRefreshInterval = time.Hour
+	mcpCacheRefreshTTL      = 24 * time.Hour
+)
+
+// mcpToolCacheLive renders live tool definitions into cache rows, preserving
+// descriptions and JSON schemas (previously only names + descriptions were
+// cached, so schema drift was invisible).
+func mcpToolCacheLive(ts []actool.CoreTool) []db.MCPTool {
+	live := make([]db.MCPTool, 0, len(ts))
+	for _, tool := range ts {
+		schema, err := json.Marshal(tool.InputSchema())
+		if err != nil || len(schema) == 0 {
+			schema = []byte("{}")
+		}
+		live = append(live, db.MCPTool{Name: tool.Name(), Description: tool.Description(), Schema: schema})
+	}
+	return live
+}
+
+// canonicalJSON renders JSON deterministically for comparison (JSONB reorders
+// object keys and adds whitespace when read back).
+func canonicalJSON(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return string(raw)
+	}
+	out, err := json.Marshal(v)
+	if err != nil {
+		return string(raw)
+	}
+	return string(out)
+}
+
 // syncMCPToolCache records a server's live tool list when it differs from the
-// cached one. This is how a server-side rename becomes visible without waiting
+// cached one, and records the verification time even when it is unchanged.
+// This is how a server-side rename/schema change becomes visible without waiting
 // for the operator to click refresh, and it feeds the capability drift check.
 func syncMCPToolCache(pg *db.DB, m *db.MCPServer, ts []actool.CoreTool) {
 	if pg == nil || m == nil {
 		return
 	}
-	live := make([]db.MCPTool, 0, len(ts))
-	names := make([]string, 0, len(ts))
-	for _, tool := range ts {
-		live = append(live, db.MCPTool{Name: tool.Name(), Description: tool.Description()})
-		names = append(names, tool.Name())
-	}
+	live := mcpToolCacheLive(ts)
 	cached, err := pg.MCPToolsDetailed(m.ID)
 	if err != nil {
 		log.Printf("[mcp] %s cache read failed: %v", m.Name, err)
 		return
 	}
 	if sameMCPToolSet(cached, live) {
+		// Unchanged content is still a successful verification. Record it so
+		// the UI does not mistake an old discovered_at for a stale cache.
+		if m.ToolsCheckedAt == nil || time.Since(*m.ToolsCheckedAt) >= mcpCacheFreshnessInterval {
+			if err := pg.MarkMCPToolsChecked(m.ID); err != nil {
+				log.Printf("[mcp] %s freshness record failed: %v", m.Name, err)
+			}
+		}
 		return
 	}
 	if err := pg.SaveMCPTools(m.ID, live); err != nil {
 		log.Printf("[mcp] %s cache refresh failed: %v", m.Name, err)
 		return
 	}
-	log.Printf("[mcp] %s tool schema changed: cached=%d live=%d", m.Name, len(cached), len(live))
+	log.Printf("[mcp] %s cached tool set changed: cached=%d live=%d", m.Name, len(cached), len(live))
 }
 
 func sameMCPToolSet(a, b []db.MCPTool) bool {
 	if len(a) != len(b) {
 		return false
 	}
-	left := make(map[string]string, len(a))
+	type fingerprint struct {
+		description string
+		schema      string
+	}
+	left := make(map[string]fingerprint, len(a))
 	for _, tool := range a {
-		left[tool.Name] = tool.Description
+		left[tool.Name] = fingerprint{description: tool.Description, schema: canonicalJSON(tool.Schema)}
 	}
 	for _, tool := range b {
-		description, ok := left[tool.Name]
-		if !ok || description != tool.Description {
+		prev, ok := left[tool.Name]
+		if !ok || prev.description != tool.Description || prev.schema != canonicalJSON(tool.Schema) {
 			return false
 		}
 	}
@@ -130,17 +183,20 @@ func sameMCPToolSet(a, b []db.MCPTool) bool {
 func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error {
 	cl, err := connectMCPWithRetry(ctx, m)
 	if err != nil {
+		if markErr := s.m.pg.MarkMCPToolsCheckError(m.ID, err.Error()); markErr != nil {
+			log.Printf("[mcp] %s recording discovery failure failed: %v", m.Name, markErr)
+		}
 		return err
 	}
 	defer cl.Close()
 	ts, err := cl.Tools(ctx)
 	if err != nil {
+		if markErr := s.m.pg.MarkMCPToolsCheckError(m.ID, err.Error()); markErr != nil {
+			log.Printf("[mcp] %s recording tools/list failure failed: %v", m.Name, markErr)
+		}
 		return err
 	}
-	tools := make([]db.MCPTool, 0, len(ts))
-	for _, t := range ts {
-		tools = append(tools, db.MCPTool{Name: t.Name(), Description: t.Description()})
-	}
+	tools := mcpToolCacheLive(ts)
 	if err := s.m.pg.SaveMCPTools(m.ID, tools); err != nil {
 		return err
 	}
@@ -148,10 +204,12 @@ func (s *Server) discoverAndCacheMCP(ctx context.Context, m *db.MCPServer) error
 	return nil
 }
 
-// discoverEmptyMCPsOnStartup fills the tool cache for any enabled MCP that has none
-// yet (notably the seeded browser MCP on first run). Runs sequentially in one
-// goroutine so we never spawn many stdio servers (npx) at once, and never blocks
-// startup. Best-effort: a failure leaves the cache empty to retry next start.
+// discoverEmptyMCPsOnStartup verifies every enabled MCP's live tool list on
+// startup: it fills an empty cache and refreshes changed tool names,
+// descriptions or schemas, recording freshness even when unchanged. Runs
+// sequentially in one goroutine so we never spawn many stdio servers (npx) at
+// once, and never blocks startup. Best-effort: a failure records the error and
+// keeps the last good cache to retry later.
 func (s *Server) discoverEmptyMCPsOnStartup() {
 	servers, err := s.m.pg.ListMCP()
 	if err != nil {
@@ -166,6 +224,7 @@ func (s *Server) discoverEmptyMCPsOnStartup() {
 		cl, err := connectMCPWithRetry(ctx, m)
 		if err != nil {
 			log.Printf("[mcp] startup discovery of %s failed: %v", m.Name, err)
+			_ = s.m.pg.MarkMCPToolsCheckError(m.ID, err.Error())
 			cancel()
 			continue
 		}
@@ -173,10 +232,68 @@ func (s *Server) discoverEmptyMCPsOnStartup() {
 		_ = cl.Close()
 		if err != nil {
 			log.Printf("[mcp] startup discovery of %s tools/list failed: %v", m.Name, err)
+			_ = s.m.pg.MarkMCPToolsCheckError(m.ID, err.Error())
 			cancel()
 			continue
 		}
 		syncMCPToolCache(s.m.pg, m, ts)
 		cancel()
+	}
+}
+
+// mcpCacheStale reports whether an enabled server's cache has not been
+// successfully verified inside the TTL (or was never verified).
+func mcpCacheStale(m *db.MCPServer, now time.Time) bool {
+	if m == nil || !m.Enabled {
+		return false
+	}
+	if m.ToolsCheckError != "" {
+		return true
+	}
+	return m.ToolsCheckedAt == nil || now.Sub(*m.ToolsCheckedAt) >= mcpCacheRefreshTTL
+}
+
+// refreshStaleMCPs verifies enabled servers whose cache is stale, sequentially
+// so stdio servers are not stampeded. Each server gets its own bounded context.
+func (s *Server) refreshStaleMCPs(ctx context.Context) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	servers, err := s.m.pg.ListMCP()
+	if err != nil {
+		log.Printf("[mcp] periodic refresh: failed to read the list: %v", err)
+		return
+	}
+	now := time.Now()
+	refreshed := 0
+	for _, m := range servers {
+		if !mcpCacheStale(m, now) {
+			continue
+		}
+		sctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		if derr := s.discoverAndCacheMCP(sctx, m); derr != nil {
+			log.Printf("[mcp] periodic refresh of %s failed: %v", m.Name, derr)
+		} else {
+			refreshed++
+		}
+		cancel()
+	}
+	if refreshed > 0 {
+		log.Printf("[mcp] periodic refresh verified %d stale server(s)", refreshed)
+	}
+}
+
+// runMCPCacheRefreshLoop verifies stale enabled MCP caches on a fixed cadence
+// until the process context is cancelled.
+func (s *Server) runMCPCacheRefreshLoop(ctx context.Context) {
+	ticker := time.NewTicker(mcpCacheRefreshInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.refreshStaleMCPs(ctx)
+		}
 	}
 }

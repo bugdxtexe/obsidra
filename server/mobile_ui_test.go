@@ -191,6 +191,9 @@ func newUIHarness(t *testing.T) *uiHarness {
 	t.Helper()
 	mobileUIStores.reset()
 	t.Cleanup(func() { mobileUIStores.reset() })
+	priorOwnerVerify := mobileUISerialOwnerVerify
+	mobileUISerialOwnerVerify = func(*Server, context.Context, string, string) error { return nil }
+	t.Cleanup(func() { mobileUISerialOwnerVerify = priorOwnerVerify })
 	dataDir := t.TempDir()
 	h := &uiHarness{
 		t:       t,

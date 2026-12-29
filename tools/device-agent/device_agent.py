@@ -2317,6 +2317,18 @@ class Provisioner:
         connected = set(devs)
         with self.lock:
             cloud = [self._sanitize_cloud_record(k, v, connected) for k, v in sorted(self.cloud_devices.items())]
+            # Sanitized lease ownership so the Obsidra server can enforce
+            # task-scoped serial access (mobile_doctor/UI/release) without a
+            # second endpoint. Never include credentials or package names.
+            leases = [
+                {
+                    "serial": serial,
+                    "task_id": str(lease.get("task_id") or ""),
+                    "device_id": str(lease.get("device_id") or ""),
+                    "is_cloud": bool(lease.get("is_cloud")),
+                }
+                for serial, lease in sorted(self.leases.items())
+            ]
             vs_auto = bool((self.vsphone_account.get("token") or "").strip())
         return {
             "ok": True,
@@ -2330,6 +2342,8 @@ class Provisioner:
             "adb_error": adb_error,
             "avd": self.avd,
             "adb_devices": devs,
+            "leases": leases,
+            "lease_count": len(leases),
             "cloud_devices": cloud,
             "cloud_count": len(cloud),
             "cloud_connected_count": sum(1 for c in cloud if c["connected"]),
@@ -2387,11 +2401,32 @@ class Provisioner:
         cleanup_pkg = (req.get("cleanup_package") or "").strip()
         shutdown = bool(req.get("shutdown"))
         close_tunnel = bool(req.get("close_tunnel", shutdown))
+        task_id = str(req.get("task_id") or "").strip()
         if not serial:
             return {"ok": True, "kept": "pool"}
         with self.lock:
             dev_id, _ = self._find_cloud_by_serial(serial)
             is_cloud = bool(dev_id or self._is_cloud_serial(serial))
+            # A task-scoped release must never tear down a lease owned by
+            # another task. Legacy callers without task_id keep their
+            # operator-level behavior; /release from task tools always sends
+            # task_id now.
+            lease = self.leases.get(serial)
+            if lease is None and dev_id:
+                for l in self.leases.values():
+                    if l.get("device_id") == dev_id:
+                        lease = l
+                        break
+            owner = str(lease.get("task_id") or "") if lease else ""
+            pending_owner = str(self.pending_leases.get(dev_id) or "") if dev_id else ""
+            if task_id and owner and not self._lease_owner_matches_task(owner, task_id):
+                raise RuntimeError(
+                    "serial %s is leased by another task; refusing release for task %s"
+                    % (serial, task_id))
+            if task_id and not owner and pending_owner and not self._lease_owner_matches_task(pending_owner, task_id):
+                raise RuntimeError(
+                    "serial %s is being provisioned for another task; refusing release for task %s"
+                    % (serial, task_id))
         lock_key = dev_id if dev_id else (serial if is_cloud else "__local__")
         with self._device_lock(lock_key):
             if is_cloud:

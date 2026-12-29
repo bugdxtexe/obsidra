@@ -278,7 +278,7 @@ type Traffic struct {
 	// policyTaskID associates this instance with one task's shared policies
 	// (TR-13; 0 = process-wide main instance). Set via SetPolicyTaskID before
 	// Start; jump/pool secondary instances set it to their task.
-	policyTaskID  atomic.Int64
+	policyTaskID atomic.Int64
 	// taskAuthKey signs per-task proxy credentials (TaskProxyURL) and verifies
 	// the attribution on incoming connections. Persisted under dir so the main
 	// recorder and per-task secondary instances sharing the index agree on it
@@ -995,16 +995,20 @@ func (t *Traffic) upstreamReachable(u *url.URL) bool {
 // must complete the version/method greeting (plus auth when configured). Any
 // listener that cannot do either is reported unreachable.
 func probeUpstreamHandshake(u *url.URL) (bool, error) {
+	// The egress gateway can spend ~0.5–0.9s failing over refused SOCKS5 exits
+	// before returning 200. A 900ms deadline caused false "unreachable" flapping;
+	// 2s preserves fail-closed while allowing one bounded failover.
+	const probeTimeout = 2 * time.Second
 	addr := upstreamDialAddr(u)
 	if addr == "" {
 		return false, fmt.Errorf("no dial address")
 	}
-	conn, err := net.DialTimeout("tcp", addr, 900*time.Millisecond)
+	conn, err := net.DialTimeout("tcp", addr, probeTimeout)
 	if err != nil {
 		return false, err
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(900 * time.Millisecond))
+	_ = conn.SetDeadline(time.Now().Add(probeTimeout))
 	switch strings.ToLower(u.Scheme) {
 	case "socks5":
 		return probeSOCKS5Handshake(conn, u)

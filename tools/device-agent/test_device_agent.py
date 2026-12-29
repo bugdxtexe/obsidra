@@ -292,6 +292,40 @@ class TestDeviceAgentCloud(unittest.TestCase):
         self.assertIn("vs-1", p.cloud_devices)
         self.assertNotIn("localhost:63831", p.leases)
 
+    def test_release_refuses_another_tasks_lease(self):
+        p = self._make_prov()
+        serial = "emulator-5554"
+        p.leases[serial] = {"task_id": "2533", "leased_at": time.time(), "lease_seconds": 7200}
+        with self.assertRaises(RuntimeError) as ctx:
+            p.release({"serial": serial, "task_id": "9999", "shutdown": True})
+        self.assertIn("another task", str(ctx.exception))
+        self.assertIn(serial, p.leases, "cross-task release must not free the lease")
+
+    def test_release_allows_own_task_and_stealth_owner(self):
+        p = self._make_prov()
+        serial = "emulator-5554"
+        p.leases[serial] = {"task_id": "stealth-2533-abc123", "leased_at": time.time(), "lease_seconds": 7200}
+        with patch.object(p, "_devices", return_value=[]), patch.object(p, "_run", return_value=FakeCompleted()):
+            res = p.release({"serial": serial, "task_id": "2533", "shutdown": True})
+        self.assertTrue(res["ok"])
+        self.assertNotIn(serial, p.leases)
+
+    def test_health_exposes_only_sanitized_lease_ownership(self):
+        p = self._make_prov()
+        serial = "emulator-5554"
+        p.leases[serial] = {
+            "task_id": "2533", "leased_at": time.time(), "lease_seconds": 7200,
+            "package": "com.secret.app", "proxy_port": 8788,
+        }
+        with patch.object(p, "_devices", return_value=[serial]):
+            h = p.health()
+        self.assertEqual(h["lease_count"], 1)
+        lease = h["leases"][0]
+        self.assertEqual(lease["serial"], serial)
+        self.assertEqual(lease["task_id"], "2533")
+        self.assertNotIn("package", lease)
+        self.assertNotIn("com.secret.app", str(h))
+
     def test_vsphone_fleet_sync_and_capability_matching(self):
         p = self._make_prov()
         secret_tok = "SECRET_VS_TOKEN_NEVER_ECHO"

@@ -797,15 +797,45 @@ func (s *Server) pgSetAgentVisibility(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err, "")
 		return
 	}
+	skills := make([]string, 0, len(body.Skill))
+	seenSkill := map[string]bool{}
+	for _, raw := range body.Skill {
+		name := strings.TrimSpace(raw)
+		if !s.skillExistsOnDisk(name) {
+			writeErr(w, 400, "unknown or invalid skill: "+name)
+			return
+		}
+		if seenSkill[name] {
+			continue
+		}
+		seenSkill[name] = true
+		skills = append(skills, name)
+	}
 	if err := pg.SetAgentVisibilityKind(a.ID, "mcp", body.MCP); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if err := pg.SetAgentSkillVisibility(a.ID, body.Skill); err != nil {
+	if err := pg.SetAgentSkillVisibility(a.ID, skills); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// skillExistsOnDisk reports whether a named skill has a confined, regular
+// SKILL.md in the configured skill directory.
+func (s *Server) skillExistsOnDisk(name string) bool {
+	name = strings.TrimSpace(name)
+	if !validSkillName(name) || s == nil || strings.TrimSpace(s.skillDir) == "" {
+		return false
+	}
+	skillPath := filepath.Join(s.skillDir, name)
+	fullPath := filepath.Join(skillPath, "SKILL.md")
+	if !withinRealRoot(skillPath, fullPath) {
+		return false
+	}
+	fi, err := os.Stat(fullPath)
+	return err == nil && fi.Mode().IsRegular()
 }
 
 // ---------- tools (built-in tool catalog) ----------
@@ -927,43 +957,42 @@ func (s *Server) pgResetTool(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := r.PathValue("key")
-	for _, sd := range agent.BuiltinToolSeeds() {
-		if sd.Key != key {
-			continue
-		}
-		schema, _ := json.Marshal(sd.Schema)
-		agents, _ := json.Marshal(sd.Agents)
-		if err := pg.UpsertToolForce(sd.Key, sd.Desc, schema, agents); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true})
+	def, known := s.allSystemToolDefinitions()[key]
+	if !known {
+		writeErr(w, 404, "not a built-in tool, or it does not exist: "+key)
 		return
 	}
-	// orchestration/platform tools (auto agent) — default-bind to "auto".
-	autoAgents, _ := json.Marshal([]string{"auto"})
-	for _, t := range append(s.orchestrationTools(), s.platformTools()...) {
-		if t.Name() != key {
-			continue
-		}
-		agents := autoAgents
-		switch t.Name() {
-		case "bind_finding_traffic":
-			agents = json.RawMessage(`["reporter"]`)
-		case renderEvidenceScreenshotToolName:
-			agents = json.RawMessage(`["auto","reporter","triager","worker"]`)
-		case identityFlowToolName, graphQLProbeToolName, raceProbeToolName:
-			agents = json.RawMessage(`["auto","worker","planner"]`)
-		}
-		schema, _ := json.Marshal(t.InputSchema())
-		if err := pg.UpsertToolForce(t.Name(), t.Description(), schema, agents); err != nil {
-			writeErr(w, 500, err.Error())
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true})
+	defaults, ok := toolResetAgents[key]
+	if !ok {
+		// A new code tool without a registered default is a programming error,
+		// not a license to wipe its bindings or guess ["auto"].
+		writeErr(w, 500, "no default agent binding is registered for "+key)
 		return
 	}
-	writeErr(w, 404, "not a built-in tool, or it does not exist: "+key)
+	// Keep only agent keys that currently exist; a deleted custom agent must
+	// not be resurrected as a dangling binding, matching startup migrations.
+	agentRows, err := pg.ListAgents()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	existing := make(map[string]bool, len(agentRows))
+	for _, a := range agentRows {
+		existing[a.Key] = true
+	}
+	agentsList := make([]string, 0, len(defaults))
+	for _, a := range defaults {
+		if existing[a] {
+			agentsList = append(agentsList, a)
+		}
+	}
+	agents, _ := json.Marshal(agentsList)
+	schema := marshalToolResetSchema(def)
+	if err := pg.UpsertToolForce(def.Key, def.Desc, schema, agents); err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true, "agents": agentsList})
 }
 
 // ---------- mcp ----------
@@ -995,19 +1024,52 @@ func (s *Server) pgSaveMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	isNew := m.ID == 0
+	if len(bytes.TrimSpace(m.Args)) == 0 {
+		m.Args = json.RawMessage("[]")
+	}
+	if len(bytes.TrimSpace(m.Env)) == 0 {
+		m.Env = json.RawMessage("{}")
+	}
+	// Re-discover when the endpoint/command/config changes or the server is
+	// re-enabled; otherwise an old cache survives until a manual refresh or
+	// TTL pass. Plain metadata-only saves stay fast.
+	discoverAfterSave := isNew
+	if !isNew {
+		var prev *db.MCPServer
+		if all, lerr := pg.ListMCP(); lerr == nil {
+			for _, existing := range all {
+				if existing.ID == m.ID {
+					prev = existing
+					break
+				}
+			}
+		}
+		if prev == nil {
+			discoverAfterSave = true
+		} else {
+			discoverAfterSave = prev.Name != m.Name ||
+				prev.Transport != m.Transport ||
+				prev.Command != m.Command ||
+				prev.URL != m.URL ||
+				prev.Insecure != m.Insecure ||
+				canonicalJSON(prev.Args) != canonicalJSON(m.Args) ||
+				canonicalJSON(prev.Env) != canonicalJSON(m.Env) ||
+				(m.Enabled && !prev.Enabled)
+		}
+	}
 	id, err := pg.SaveMCP(&m)
 	if err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	// On initial add, auto-discover + cache the tool list so the UI shows it right
-	// away (bounded so a slow/broken server can't hang the request). Skipped on
-	// plain updates (e.g. enable toggles) to avoid re-spawning the server each time.
-	if isNew && m.Enabled {
+	// On add or config/enable change, auto-discover + cache the tool list so the
+	// UI reflects the new server immediately (bounded so a slow/broken server
+	// cannot hang the request).
+	if discoverAfterSave && m.Enabled {
 		m.ID = id
 		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
 		if derr := s.discoverAndCacheMCP(ctx, &m); derr != nil {
-			log.Printf("[mcp] tool discovery failed after adding %s: %v", m.Name, derr)
+			log.Printf("[mcp] tool discovery failed after saving %s: %v", m.Name, derr)
 		}
 		cancel()
 	}
@@ -1061,6 +1123,46 @@ func (s *Server) pgRefreshMCP(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"tools": tools})
 }
 
+// pgRefreshAllMCP re-discovers every enabled MCP sequentially, so stale caches
+// can be verified after a provider update without waiting for the hourly TTL
+// loop. Each server is bounded independently; failures are reported per server.
+func (s *Server) pgRefreshAllMCP(w http.ResponseWriter, r *http.Request) {
+	pg := s.pg(w)
+	if pg == nil {
+		return
+	}
+	servers, err := pg.ListMCP()
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	type refreshResult struct {
+		ID    int64  `json:"id"`
+		Name  string `json:"name"`
+		OK    bool   `json:"ok"`
+		Tools int    `json:"tools,omitempty"`
+		Error string `json:"error,omitempty"`
+	}
+	results := make([]refreshResult, 0, len(servers))
+	for _, m := range servers {
+		if !m.Enabled {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+		derr := s.discoverAndCacheMCP(ctx, m)
+		cancel()
+		res := refreshResult{ID: m.ID, Name: m.Name, OK: derr == nil}
+		if derr != nil {
+			res.Error = derr.Error()
+		} else {
+			tools, _ := pg.MCPToolsDetailed(m.ID)
+			res.Tools = len(tools)
+		}
+		results = append(results, res)
+	}
+	writeJSON(w, 200, map[string]any{"results": results})
+}
+
 // pgMCPTools returns one MCP's cached tools (name + description) for the detail UI.
 func (s *Server) pgMCPTools(w http.ResponseWriter, r *http.Request) {
 	pg := s.pg(w)
@@ -1098,7 +1200,7 @@ type skillFileNode struct {
 
 func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 	_ = os.MkdirAll(s.skillDir, 0o755)
-	allReg, _ := loadSkillsConfined(s.skillDir)
+	allReg, regErr := loadSkillsConfined(s.skillDir)
 	metaByDir := map[string]skill.Skill{}
 	if allReg != nil {
 		for _, sk := range allReg.List() {
@@ -1130,6 +1232,15 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		dirName := e.Name()
+		// Never advertise upload temp dirs, backups or AppleDouble debris as
+		// skills; a skill must have its SKILL.md present.
+		if strings.HasPrefix(dirName, ".") || strings.HasPrefix(dirName, "_") {
+			continue
+		}
+		mdInfo, mdErr := os.Stat(filepath.Join(s.skillDir, dirName, "SKILL.md"))
+		if mdErr != nil || mdInfo.IsDir() {
+			continue
+		}
 		node := skillFileNode{Name: dirName, Agents: []string{}}
 		if st, ok := statBySkill[dirName]; ok {
 			node.Calls, node.Tasks, node.Agents, node.LastUsed = st.Calls, st.Tasks, st.Agents, st.LastUsed
@@ -1146,7 +1257,12 @@ func (s *Server) fsListSkills(w http.ResponseWriter, r *http.Request) {
 		}
 		nodes = append(nodes, node)
 	}
-	writeJSON(w, 200, map[string]any{"skills": nodes})
+	out := map[string]any{"skills": nodes}
+	if regErr != nil {
+		log.Printf("[skills] registry load failed while listing %s: %v", s.skillDir, regErr)
+		out["registry_error"] = regErr.Error()
+	}
+	writeJSON(w, 200, out)
 }
 
 // fsSkillUsage returns one skill's recent invocations, newest first (detail panel).
@@ -1442,6 +1558,41 @@ func yamlScalar(value string) string {
 	return out
 }
 
+// validateSkillMDContent checks that an edited SKILL.md still defines a valid
+// skill: YAML frontmatter, name matching its directory, and a non-empty
+// description. Editing the instruction body stays allowed; overwriting the
+// metadata with broken or renamed frontmatter is refused instead of silently
+// orphaning the skill from the registry.
+func validateSkillMDContent(dirName, content string) error {
+	lines := strings.Split(content, "\n")
+	if len(lines) < 3 || strings.TrimSpace(lines[0]) != "---" {
+		return fmt.Errorf("SKILL.md must start with YAML frontmatter")
+	}
+	fmEnd := -1
+	for i := 1; i < len(lines); i++ {
+		if strings.TrimSpace(lines[i]) == "---" {
+			fmEnd = i
+			break
+		}
+	}
+	if fmEnd < 0 {
+		return fmt.Errorf("SKILL.md frontmatter is not closed")
+	}
+	var meta map[string]any
+	if err := yaml.Unmarshal([]byte(strings.Join(lines[1:fmEnd], "\n")), &meta); err != nil {
+		return fmt.Errorf("SKILL.md frontmatter is not valid YAML: %w", err)
+	}
+	name, _ := meta["name"].(string)
+	if strings.TrimSpace(name) != dirName {
+		return fmt.Errorf("SKILL.md name must remain %q", dirName)
+	}
+	desc, _ := meta["description"].(string)
+	if strings.TrimSpace(desc) == "" {
+		return fmt.Errorf("SKILL.md description must not be empty")
+	}
+	return nil
+}
+
 // zip-upload safety caps (defeat zip bombs / runaway archives).
 const (
 	maxSkillZipBytes   = 20 << 20  // 20MB compressed request body
@@ -1609,6 +1760,10 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+		if n > int64(maxSkillFileBytes) {
+			writeErr(w, 400, "file too large after extraction: "+rel)
+			return
+		}
 		total += n
 		if total > maxSkillTotalBytes {
 			writeErr(w, 400, "archive is too large after extraction")
@@ -1620,12 +1775,29 @@ func (s *Server) fsUploadSkill(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var backupPath string
 	if overwrite {
-		_ = os.RemoveAll(skillPath)
+		if _, statErr := os.Stat(skillPath); statErr == nil {
+			backupPath = filepath.Join(s.skillDir, fmt.Sprintf(".backup-%s-%d", name, time.Now().UnixNano()))
+			if err := os.Rename(skillPath, backupPath); err != nil {
+				writeErr(w, 500, "installing failed while preserving the existing skill: "+err.Error())
+				return
+			}
+		}
 	}
 	if err := os.Rename(tmp, skillPath); err != nil {
+		if backupPath != "" {
+			if restoreErr := os.Rename(backupPath, skillPath); restoreErr != nil {
+				err = errors.Join(err, fmt.Errorf("restore existing skill: %w", restoreErr))
+			}
+		}
 		writeErr(w, 500, "installation failed: "+err.Error())
 		return
+	}
+	if backupPath != "" {
+		if err := os.RemoveAll(backupPath); err != nil {
+			log.Printf("[skills] uploaded skill %s but could not remove backup %s: %v", name, backupPath, err)
+		}
 	}
 	writeJSON(w, 201, map[string]any{"name": name, "files": entries})
 }
@@ -1651,12 +1823,16 @@ func (s *Server) fsDeleteSkill(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "invalid skill name")
 		return
 	}
-	if err := pg.DeleteSkillVisibility(name); err != nil {
+	skillPath := filepath.Join(s.skillDir, name)
+	// Filesystem first: if removal fails, visibility rows stay consistent with
+	// the still-existing skill. If DB cleanup then fails, startup reconciliation
+	// removes the orphaned visibility rows.
+	if err := os.RemoveAll(skillPath); err != nil {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	if err := os.RemoveAll(filepath.Join(s.skillDir, name)); err != nil {
-		writeErr(w, 500, err.Error())
+	if err := pg.DeleteSkillVisibility(name); err != nil {
+		writeErr(w, 500, "skill files were deleted, but visibility rows could not be cleared: "+err.Error())
 		return
 	}
 	writeJSON(w, 200, map[string]any{"deleted": name})
@@ -1856,6 +2032,12 @@ func (s *Server) fsWriteFile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "skill not found")
 		return
 	}
+	if file == "SKILL.md" {
+		if err := validateSkillMDContent(name, body.Content); err != nil {
+			writeErr(w, 400, err.Error())
+			return
+		}
+	}
 	fullPath := filepath.Join(skillPath, file)
 	if !withinRealRoot(skillPath, fullPath) {
 		writeErr(w, 403, "path escapes skill directory")
@@ -1919,6 +2101,10 @@ func (s *Server) fsDeletePath(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, errMsg)
 		return
 	}
+	if file == "SKILL.md" {
+		writeErr(w, 400, "SKILL.md cannot be deleted directly; delete the whole skill instead")
+		return
+	}
 	skillPath := filepath.Join(s.skillDir, name)
 	fullPath := filepath.Join(skillPath, file)
 	if !withinRealRoot(skillPath, fullPath) {
@@ -1963,6 +2149,10 @@ func (s *Server) pgToggleSkillVisibility(w http.ResponseWriter, r *http.Request)
 	}
 	if err := decode(r, &body); err != nil {
 		writeDecodeError(w, err, "")
+		return
+	}
+	if !s.skillExistsOnDisk(body.SkillName) {
+		writeErr(w, 400, "unknown or invalid skill: "+body.SkillName)
 		return
 	}
 	if err := pg.ToggleSkillVisibility(body.AgentID, body.SkillName, body.Visible); err != nil {

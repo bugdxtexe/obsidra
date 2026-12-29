@@ -714,6 +714,11 @@ func (s *Server) mobileUIObserveWith(ctx context.Context, adb mobileADB, in Mobi
 	if err != nil {
 		return nil, err
 	}
+	if strings.TrimSpace(taskID) != "" {
+		if err := mobileUISerialOwnerVerify(s, ctx, serial, taskID); err != nil {
+			return nil, err
+		}
+	}
 
 	lock := mobileUIStores.serialLock(serial)
 	lock.Lock()
@@ -805,6 +810,11 @@ func (s *Server) mobileUIActionWith(ctx context.Context, adb mobileADB, in Mobil
 	taskID, err := mobileUITaskIDForRun(ctx, in.TaskID)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(taskID) != "" {
+		if err := mobileUISerialOwnerVerify(s, ctx, serial, taskID); err != nil {
+			return nil, err
+		}
 	}
 	key := mobileUISessionKey(taskID, serial)
 	intentHash := mobileUIActionIntentHash(s.jwtKey, in)
