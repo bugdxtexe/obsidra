@@ -63,9 +63,27 @@ docker exec hexbrain node scripts/ingest.mjs status
 `details` deliberately pauses between HackerOne requests and is resumable; a
 full backfill takes hours. The initial VPS seed imported the report list,
 payloads, CVE data and a first write-up batch, then started the remaining
-write-ups and Chaos data in the background. Logs live in
+write-ups in the background. Independent feeds are run separately so they do
+not sit behind the hours-long HackerOne backfill: rebuild `index` from the
+write-ups already stored, re-run `subdomains` as more program handles are
+populated, and keep `cvenow` independent. Logs live in
 `/home/research/hexbrain/data/ingest-full.log` and
 `/home/research/hexbrain/data/ingest-subdomains.log` while those jobs run.
+
+Observed write-up pacing on the VPS is about 45–49 reports/minute, matching the
+upstream ~50/minute design (700 ms gap plus request latency); 404s for no-longer-
+public reports are recorded as attempted and skipped. A full run is therefore
+roughly five hours for the remaining rows.
+
+**Known upstream block — `cvenow`:** the upstream ingestion command sends
+`User-Agent: cve-import/0.1` to `https://cve.now/api/v1/cves`. At verification
+time CloudFront returned HTML HTTP 403 for that user agent from both the VPS and
+a separate local network, while the identical URL returned HTTP 200 JSON with
+standard `curl`/browser user agents. This is an upstream CDN/access rule; do not
+change the client to disguise it. The `cves` import already supplies CVE checks,
+CISA KEV and EPSS data, so CVE tools work without `cvenow`; only the cve.now
+headline/fix enrichment and publication dates are absent until upstream permits
+the ingest client or documents an authorized API path.
 
 ## Obsidra wiring
 
