@@ -100,6 +100,18 @@ const CONTRACT = [
   ["companies", "GET", "/companies"],
   ["taskArchives", "GET", "/task-archives?page=1&size=20"],
   ["taskIntentAssets", "GET", "/tasks/t-vpn-edge/intent-assets"],
+  ["taskAuthMatrix", "GET", "/tasks/t-acme-web/auth-matrix"],
+  ["taskBudget", "GET", "/tasks/t-vpn-edge/budget"],
+  [
+    "setTaskBudget",
+    "PUT",
+    "/tasks/t-vpn-edge/budget",
+    '{"max_intents":20,"max_cost_usd":3,"max_tool_calls":0,"max_wall_seconds":0,"reason":"contract demo"}',
+  ],
+  ["taskGoalProofs", "GET", "/tasks/t-acme-web/goals/g1/proofs"],
+  ["taskGoals", "GET", "/tasks/t-acme-web/goals"],
+  ["findingReceipts", "GET", "/exploration/findings/f-1/receipts"],
+  ["findingColdReviews", "GET", "/exploration/findings/f-1/cold-reviews"],
 ];
 
 // AUD-WEB-05: Evolution Center / operating-cadence API routes. Each entry is
@@ -269,5 +281,212 @@ test("browser takeover mock flows mirror pause, control, checkpoint release, res
     );
     assert.equal(recover.takeover.state, "operator_paused");
     assert.equal(recover.agent_active, false);
+  });
+});
+
+test("task overview mocks expose role coverage, budget caps, and goal proofs with realistic states", async () => {
+  await withLenient(undefined, async () => {
+    const matrix = await mockHandle("GET", "/tasks/t-acme-web/auth-matrix", null);
+    assert.equal(matrix.task_id, 1);
+    assert.equal(matrix.host, "");
+    assert.deepEqual(
+      matrix.requested_roles.map((group) => group.role),
+      ["admin", "guest", "user"],
+    );
+    assert.equal(matrix.requested_roles.find((group) => group.role === "user").count, 2);
+    assert.deepEqual(matrix.missing_roles, ["guest"]);
+    assert.equal(matrix.observed_principals.length, 3);
+    assert.ok(matrix.observed_principals.some((principal) => principal.session_status === "expired"));
+    assert.deepEqual(
+      {
+        total: matrix.matrix.total,
+        untested: matrix.matrix.untested,
+        enforced: matrix.matrix.enforced,
+        anomaly_candidate: matrix.matrix.anomaly_candidate,
+        confirmed_bypass: matrix.matrix.confirmed_bypass,
+        blocked_env: matrix.matrix.blocked_env,
+      },
+      { total: 12, untested: 3, enforced: 7, anomaly_candidate: 2, confirmed_bypass: 0, blocked_env: 0 },
+    );
+    assert.equal(matrix.untested_cells.length, 3);
+    assert.ok(matrix.untested_cells.every((cell) => cell.verdict === "untested"));
+    for (const group of matrix.requested_roles) {
+      for (const account of group.accounts) {
+        assert.equal("password" in account, false, "role coverage must never expose vault credentials");
+      }
+    }
+
+    const apiMatrix = await mockHandle("GET", "/tasks/t-acme-web/auth-matrix?host=API.ACME.COM", null);
+    assert.equal(apiMatrix.host, "api.acme.com");
+    assert.deepEqual(
+      apiMatrix.requested_roles.map((group) => group.role),
+      ["user"],
+    );
+    assert.equal(apiMatrix.observed_principals.length, 1);
+    assert.equal(apiMatrix.observed_principals[0].session_status, "expired");
+    assert.deepEqual(apiMatrix.missing_roles, []);
+    assert.equal(apiMatrix.matrix.total, 4);
+    assert.equal(apiMatrix.matrix.untested, 1);
+    assert.equal(apiMatrix.matrix.enforced, 2);
+    assert.equal(apiMatrix.matrix.anomaly_candidate, 1);
+    assert.equal(apiMatrix.untested_cells.length, 1);
+    assert.equal(apiMatrix.untested_cells[0].path_template, "/v1/orders/{order_id}");
+
+    const unknownHost = await mockHandle("GET", "/tasks/t-acme-web/auth-matrix?host=unknown.example", null);
+    assert.equal(unknownHost.host, "unknown.example");
+    assert.deepEqual(unknownHost.requested_roles, []);
+    assert.equal(unknownHost.matrix.total, 0);
+    const numericTaskMatrix = await mockHandle("GET", "/tasks/1/auth-matrix", null);
+    assert.equal(numericTaskMatrix.task_id, 1);
+    assert.equal(numericTaskMatrix.matrix.total, 12);
+
+    const absentBudget = await mockHandle("GET", "/tasks/t-acme-api/budget", null);
+    assert.equal(absentBudget.budget, null);
+    assert.deepEqual(absentBudget.effective, {
+      max_intents: 0,
+      max_cost_usd: 0,
+      max_tool_calls: 0,
+      max_wall_seconds: 0,
+    });
+    assert.equal(absentBudget.usage.used_intents, 9);
+    assert.equal(absentBudget.usage.exhausted, false);
+    const numericTaskBudget = await mockHandle("GET", "/tasks/2/budget", null);
+    assert.equal(numericTaskBudget.budget, null);
+    assert.equal(numericTaskBudget.usage.used_intents, 9);
+
+    const raisedBudget = await mockHandle(
+      "PUT",
+      "/tasks/t-acme-api/budget",
+      '{"max_intents":12,"max_cost_usd":2,"max_tool_calls":0,"max_wall_seconds":0,"reason":"raised for demo"}',
+    );
+    assert.equal(raisedBudget.budget.task_id, 2);
+    assert.equal(raisedBudget.budget.max_intents, 12);
+    assert.equal(raisedBudget.budget.max_cost_usd, 2);
+    assert.equal(raisedBudget.budget.updated_by, "obsidra");
+    assert.deepEqual(raisedBudget.effective, {
+      max_intents: 12,
+      max_cost_usd: 2,
+      max_tool_calls: 0,
+      max_wall_seconds: 0,
+    });
+    assert.equal(raisedBudget.usage.exhausted, false);
+    assert.equal("exhausted_kinds" in raisedBudget.usage, false);
+
+    const tightenedBudget = await mockHandle(
+      "PUT",
+      "/tasks/t-acme-api/budget",
+      '{"max_intents":5,"max_cost_usd":1,"max_tool_calls":0,"max_wall_seconds":0,"reason":"tightened for demo"}',
+    );
+    assert.equal(tightenedBudget.budget.max_intents, 5);
+    assert.equal(tightenedBudget.usage.exhausted, true);
+    assert.deepEqual(tightenedBudget.usage.exhausted_kinds, ["intent", "cost_usd"]);
+
+    await assert.rejects(
+      () =>
+        mockHandle(
+          "PUT",
+          "/tasks/t-acme-api/budget",
+          '{"max_intents":1,"max_tool_calls":2,"max_wall_seconds":0,"reason":"bad"}',
+        ),
+      /not yet enforced/,
+    );
+    await assert.rejects(
+      () => mockHandle("PUT", "/tasks/t-acme-api/budget", '{"max_intents":-1}'),
+      /max_intents must be a non-negative integer/,
+    );
+    await assert.rejects(
+      () => mockHandle("PUT", "/tasks/t-acme-api/budget", '{"max_intents":1,"surprise":true}'),
+      /unknown budget field surprise/,
+    );
+    const afterFailedWrites = await mockHandle("GET", "/tasks/t-acme-api/budget", null);
+    assert.equal(afterFailedWrites.budget.max_intents, 5);
+    assert.equal(afterFailedWrites.usage.exhausted, true);
+    await assert.rejects(() => mockHandle("GET", "/tasks/t-missing/budget", null), /Task not found/);
+
+    const verifiedProof = await mockHandle("GET", "/tasks/t-acme-web/goals/g1/proofs", null);
+    const listedGoals = await mockHandle("GET", "/tasks/t-acme-web/goals", null);
+    assert.deepEqual(
+      listedGoals.goals.map((goal) => `${goal.id}:${goal.state}`),
+      ["g1:met", "g2:open", "g3:met", "g4:met"],
+    );
+    assert.equal(listedGoals.goals[0].text, "Gain admin access on the acme.com backend");
+    assert.deepEqual((await mockHandle("GET", "/tasks/t-acme-api/goals", null)).goals, []);
+    assert.equal(verifiedProof.task_id, 1);
+    assert.equal(verifiedProof.goal_id, 1);
+    assert.equal(verifiedProof.proofs.length, 1);
+    const [proof] = verifiedProof.proofs;
+    assert.equal(proof.goal_node_id, 1);
+    assert.ok(proof.evidence_node_id > 0);
+    assert.equal(proof.verified, true);
+    assert.equal(proof.verify_detail, "");
+    assert.match(proof.goal_digest, /^[0-9a-f]{64}$/);
+    assert.match(proof.evidence_digest, /^[0-9a-f]{64}$/);
+    assert.ok(proof.reason.length > 0 && proof.actor.length > 0);
+    const numericTaskProof = await mockHandle("GET", "/tasks/1/goals/g1/proofs", null);
+    assert.deepEqual(numericTaskProof, verifiedProof);
+
+    const numericGoal = await mockHandle("GET", "/tasks/t-acme-web/goals/3/proofs", null);
+    assert.equal(numericGoal.goal_id, 3);
+    assert.equal(numericGoal.proofs.length, 1);
+    assert.equal(numericGoal.proofs[0].goal_node_id, 3);
+    assert.equal(numericGoal.proofs[0].verified, true);
+
+    const openGoal = await mockHandle("GET", "/tasks/t-acme-web/goals/g2/proofs", null);
+    assert.equal(openGoal.goal_id, 2);
+    assert.deepEqual(openGoal.proofs, []);
+
+    await assert.rejects(() => mockHandle("GET", "/tasks/t-acme-web/goals/g9/proofs", null), /goal not found/);
+    await assert.rejects(() => mockHandle("GET", "/tasks/t-acme-web/goals/not-a-goal/proofs", null), /invalid goal id/);
+  });
+});
+
+test("finding proof artifact mocks separate receipts from cold reviews and keep ids aligned", async () => {
+  await withLenient(undefined, async () => {
+    const receipts = await mockHandle("GET", "/exploration/findings/f-1/receipts", null);
+    assert.equal(receipts.finding_id, 1);
+    assert.equal(receipts.receipts.length, 1);
+    const [receipt] = receipts.receipts;
+    assert.equal(receipt.finding_id, 1);
+    assert.equal(receipt.control_ok, true);
+    assert.match(receipt.artifact_sha256, /^[0-9a-f]{64}$/);
+    assert.match(receipt.output_digest, /^[0-9a-f]{64}$/);
+    assert.ok(receipt.command.length > 0 && receipt.expected.length > 0);
+    assert.ok(receipt.artifact_url.startsWith("https://www.acme.com/"));
+    const numericReceipts = await mockHandle("GET", "/exploration/findings/1/receipts", null);
+    assert.deepEqual(numericReceipts, receipts);
+
+    const reviews = await mockHandle("GET", "/exploration/findings/f-1/cold-reviews", null);
+    assert.equal(reviews.finding_id, 1);
+    assert.equal(reviews.reviews.length, 3);
+    assert.deepEqual(
+      reviews.reviews.map((review) => review.role),
+      ["clean_replay", "cold_owner", "cold_triager"],
+    );
+    assert.deepEqual(
+      reviews.reviews.map((review) => review.verdict),
+      ["replay_stable", "accept", "accept"],
+    );
+    assert.ok(reviews.reviews.every((review) => review.finding_id === 1 && review.summary.length > 0));
+
+    const firstFindingReviews = await mockHandle("GET", "/exploration/findings/f-6/cold-reviews", null);
+    assert.equal(firstFindingReviews.finding_id, 6);
+    assert.equal(firstFindingReviews.reviews.length, 3);
+    assert.ok(firstFindingReviews.reviews.every((review) => review.finding_id === 6));
+
+    const rceReceipts = await mockHandle("GET", "/exploration/findings/f-12/receipts", null);
+    assert.equal(rceReceipts.finding_id, 12);
+    assert.equal(rceReceipts.receipts.length, 1);
+    assert.equal(rceReceipts.receipts[0].finding_id, 12);
+
+    const cleanReceipts = await mockHandle("GET", "/exploration/findings/f-2/receipts", null);
+    assert.deepEqual(cleanReceipts, { finding_id: 2, receipts: [] });
+    const cleanReviews = await mockHandle("GET", "/exploration/findings/f-2/cold-reviews", null);
+    assert.deepEqual(cleanReviews, { finding_id: 2, reviews: [] });
+
+    await assert.rejects(() => mockHandle("GET", "/exploration/findings/f-999/receipts", null), /Finding not found/);
+    await assert.rejects(
+      () => mockHandle("GET", "/exploration/findings/f-999/cold-reviews", null),
+      /Finding not found/,
+    );
   });
 });

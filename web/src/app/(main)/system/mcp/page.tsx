@@ -60,6 +60,7 @@ export default function MCPPage() {
   const [tools, setTools] = React.useState<MCPTool[]>([]);
   const [toolsLoading, setToolsLoading] = React.useState(false);
   const [refreshing, setRefreshing] = React.useState(false);
+  const [refreshingAll, setRefreshingAll] = React.useState(false);
 
   // Inbound MCP access tokens (this app as an MCP server, POST /mcp).
   const [tokens, setTokens] = React.useState<MCPToken[]>([]);
@@ -268,6 +269,24 @@ export default function MCPPage() {
     }
   }
 
+  async function refreshAllTools() {
+    setRefreshingAll(true);
+    try {
+      const results = await api.refreshAllMcpServers();
+      const failed = results.filter((r) => !r.ok);
+      if (failed.length > 0) {
+        toast.error(`${failed.length}/${results.length} server(s) failed: ${failed.map((r) => r.name).join(", ")}`);
+      } else {
+        toast.success(`Verified ${results.length} enabled MCP server(s)`);
+      }
+      load();
+    } catch (e) {
+      toast.error("Refresh all failed: " + (e as Error).message);
+    } finally {
+      setRefreshingAll(false);
+    }
+  }
+
   async function removeServer(s: MCPServer) {
     try {
       await api.deleteMcpServer(s.id);
@@ -430,6 +449,11 @@ export default function MCPPage() {
         eyebrow="System / MCP"
         title="MCP"
         description="External MCP tool servers · visibility granted per agent"
+        actions={
+          <Button size="sm" variant="outline" disabled={refreshingAll} onClick={() => void refreshAllTools()}>
+            <RefreshCwIcon className={refreshingAll ? "animate-spin" : ""} /> Refresh all
+          </Button>
+        }
       />
 
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
@@ -466,6 +490,13 @@ export default function MCPPage() {
             <CardContent className="grid gap-3">
               <p className="text-muted-foreground text-sm">
                 {s.tools && s.tools.length > 0 ? `${s.tools.length} tools` : "No tools discovered"}
+              </p>
+              <p className="text-muted-foreground text-xs">
+                {s.tools_check_error
+                  ? `Last check failed: ${s.tools_check_error}`
+                  : s.tools_checked_at
+                    ? `Verified ${formatWhen(s.tools_checked_at)}`
+                    : "Never verified"}
               </p>
               <div className="grid gap-2" onClick={(e) => e.stopPropagation()}>
                 <span className="text-muted-foreground text-xs">Visibility (granted per agent)</span>

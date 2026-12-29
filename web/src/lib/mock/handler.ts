@@ -23,15 +23,20 @@ import type {
   CompanyScopeRule,
   Conversation,
   EvidenceBodyPreview,
+  FindingColdReview,
+  FindingReceipt,
   FindingRetest,
   FindingTraffic,
   FindingTrafficBinding,
+  GoalProof,
   IntentAsset,
   ScopeRow,
   Task,
   TaskArchive,
   TaskAssetMutation,
   TaskAssetScopeMutation,
+  TaskAuthMatrixData,
+  TaskBudgetData,
   TaskCategory,
   TaskLLMResolution,
   TaskScopeRow,
@@ -58,6 +63,61 @@ const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
+
+// -- Task overview mock state: mutable per-task budget caps -------------------
+interface MockTaskBudgetState {
+  budget: {
+    max_intents: number;
+    max_cost_usd: number;
+    max_tool_calls: number;
+    max_wall_seconds: number;
+    updated_by?: string;
+    updated_at?: string;
+  } | null;
+  used: {
+    used_intents: number;
+    used_cost_usd: number;
+    used_tool_calls: number;
+    used_wall_seconds: number;
+  };
+}
+
+const mockTaskBudgetSeeds: Record<string, MockTaskBudgetState> = {
+  "t-acme-web": {
+    budget: {
+      max_intents: 30,
+      max_cost_usd: 5,
+      max_tool_calls: 0,
+      max_wall_seconds: 0,
+      updated_by: "operator",
+      updated_at: "2026-07-25T20:30:00Z",
+    },
+    used: { used_intents: 18, used_cost_usd: 2.37, used_tool_calls: 0, used_wall_seconds: 0 },
+  },
+  "t-acme-api": {
+    budget: null,
+    used: { used_intents: 9, used_cost_usd: 1.12, used_tool_calls: 0, used_wall_seconds: 0 },
+  },
+  "t-shop-pay": {
+    budget: null,
+    used: { used_intents: 7, used_cost_usd: 0.84, used_tool_calls: 0, used_wall_seconds: 0 },
+  },
+  "t-vpn-edge": {
+    budget: {
+      max_intents: 12,
+      max_cost_usd: 1.5,
+      max_tool_calls: 0,
+      max_wall_seconds: 0,
+      updated_by: "operator",
+      updated_at: "2026-07-18T08:05:00Z",
+    },
+    used: { used_intents: 12, used_cost_usd: 1.42, used_tool_calls: 0, used_wall_seconds: 0 },
+  },
+};
+
+const mockTaskBudgets = new Map<string, MockTaskBudgetState>(
+  Object.entries(mockTaskBudgetSeeds).map(([taskID, seed]) => [taskID, structuredClone(seed)]),
+);
 
 // -- Browser takeover mock state (specs/003-browser-takeover) ------------------
 // One deterministic live-capable Obscura lease per task. HTTP state transitions
@@ -1273,6 +1333,294 @@ function parseBody(body?: BodyInit | null): Record<string, unknown> {
   }
 }
 
+function mockNormalizeVaultHost(raw: string): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return "";
+  if (trimmed.includes("://")) {
+    try {
+      const parsed = new URL(trimmed);
+      if (parsed.hostname) return parsed.hostname.replace(/^\[|\]$/g, "");
+    } catch {
+      return trimmed;
+    }
+    return trimmed;
+  }
+  if (/[\s/\\]/.test(trimmed)) return trimmed;
+  try {
+    const parsed = new URL(`http://${trimmed}`);
+    if (parsed.hostname) return parsed.hostname.replace(/^\[|\]$/g, "");
+  } catch {
+    return trimmed;
+  }
+  return trimmed;
+}
+
+function mockEmptyAuthMatrix(): NonNullable<TaskAuthMatrixData["matrix"]> {
+  return {
+    total: 0,
+    untested: 0,
+    enforced: 0,
+    anomaly_candidate: 0,
+    confirmed_bypass: 0,
+    blocked_env: 0,
+    by_verdict: {},
+    by_relation: {},
+  };
+}
+
+function mockCountOf(counts: Record<string, number>, key: string): number {
+  return Object.hasOwn(counts, key) ? counts[key] : 0;
+}
+
+function mockTaskByID(rawTaskID: string): Task | undefined {
+  const taskID = decodeURIComponent(rawTaskID);
+  const direct = mockTasks.find((item) => item.id === taskID);
+  if (direct) return direct;
+  if (/^\d+$/.test(taskID)) {
+    const numericID = Number(taskID);
+    return mockTasks.find((item) => mockTaskAssetID(item.id) === numericID);
+  }
+  return undefined;
+}
+
+function mockTaskAuthMatrix(task: Task, rawHost: string): TaskAuthMatrixData {
+  const host = mockNormalizeVaultHost(rawHost);
+  const numericTaskID = mockTaskAssetID(task.id) ?? 0;
+  if (task.id !== D.ACTIVE_TASK) {
+    return {
+      task_id: numericTaskID,
+      host,
+      requested_roles: [],
+      observed_principals: [],
+      matrix: mockEmptyAuthMatrix(),
+      missing_roles: [],
+      untested_cells: [],
+      note: "",
+    };
+  }
+  const requestedRoles = D.authMatrixRequestedRoles
+    .map((group) => ({
+      ...group,
+      accounts: group.accounts.filter((account) => !host || account.host.toLowerCase() === host),
+    }))
+    .filter((group) => group.accounts.length > 0)
+    .map((group) => ({ ...group, count: group.accounts.length }));
+  const observed = D.authMatrixObservedPrincipals.filter(
+    (principal) => !host || (principal.host ?? "").toLowerCase() === host,
+  );
+  const cells = D.authMatrixCells.filter((cell) => !host || cell.authority.toLowerCase() === host);
+  const byVerdict: Record<string, number> = {};
+  const byRelation: Record<string, number> = {};
+  for (const cell of cells) {
+    byVerdict[cell.verdict] = mockCountOf(byVerdict, cell.verdict) + 1;
+    byRelation[cell.relation] = mockCountOf(byRelation, cell.relation) + 1;
+  }
+  const matrix = {
+    total: cells.length,
+    untested: mockCountOf(byVerdict, "untested"),
+    enforced: mockCountOf(byVerdict, "enforced"),
+    anomaly_candidate: mockCountOf(byVerdict, "anomaly_candidate"),
+    confirmed_bypass: mockCountOf(byVerdict, "confirmed_bypass"),
+    blocked_env: mockCountOf(byVerdict, "blocked_env"),
+    by_verdict: byVerdict,
+    by_relation: byRelation,
+  };
+  const observedRoles = new Set(observed.map((principal) => principal.role_label.trim().toLowerCase()));
+  const missingRoles = requestedRoles
+    .filter((group) => group.role.trim() && !observedRoles.has(group.role.trim().toLowerCase()))
+    .map((group) => group.role);
+  const untestedCells = cells
+    .filter((cell) => cell.verdict === "untested")
+    .sort(
+      (left, right) =>
+        Number(left.object_id === undefined) - Number(right.object_id === undefined) || left.cell_id - right.cell_id,
+    )
+    .slice(0, 12)
+    .map((cell) => structuredClone(cell));
+  return {
+    task_id: numericTaskID,
+    host,
+    requested_roles: structuredClone(requestedRoles),
+    observed_principals: structuredClone(observed),
+    matrix,
+    missing_roles: missingRoles,
+    untested_cells: untestedCells,
+    note: "",
+  };
+}
+
+function mockTaskBudgetState(taskID: string): MockTaskBudgetState {
+  const existing = mockTaskBudgets.get(taskID);
+  if (existing) return existing;
+  const state: MockTaskBudgetState = {
+    budget: null,
+    used: { used_intents: 0, used_cost_usd: 0, used_tool_calls: 0, used_wall_seconds: 0 },
+  };
+  mockTaskBudgets.set(taskID, state);
+  return state;
+}
+
+function mockBudgetExhaustedKinds(state: MockTaskBudgetState): string[] {
+  const kinds: string[] = [];
+  const budget = state.budget;
+  if (!budget) return kinds;
+  if (budget.max_intents > 0 && state.used.used_intents >= budget.max_intents) kinds.push("intent");
+  if (budget.max_cost_usd > 0 && state.used.used_cost_usd >= budget.max_cost_usd) kinds.push("cost_usd");
+  if (budget.max_tool_calls > 0 && state.used.used_tool_calls >= budget.max_tool_calls) kinds.push("tool_call");
+  if (budget.max_wall_seconds > 0 && state.used.used_wall_seconds >= budget.max_wall_seconds)
+    kinds.push("wall_seconds");
+  return kinds;
+}
+
+function mockTaskBudgetPayload(task: Task, state: MockTaskBudgetState): TaskBudgetData {
+  const numericTaskID = mockTaskAssetID(task.id) ?? 0;
+  const budget = state.budget ? { task_id: numericTaskID, ...structuredClone(state.budget) } : null;
+  const effective = {
+    max_intents: budget?.max_intents ?? 0,
+    max_cost_usd: budget?.max_cost_usd ?? 0,
+    max_tool_calls: budget?.max_tool_calls ?? 0,
+    max_wall_seconds: budget?.max_wall_seconds ?? 0,
+  };
+  const exhaustedKinds = mockBudgetExhaustedKinds(state);
+  return {
+    budget,
+    usage: {
+      ...structuredClone(state.used),
+      exhausted: exhaustedKinds.length > 0,
+      ...(exhaustedKinds.length > 0 ? { exhausted_kinds: exhaustedKinds } : {}),
+    },
+    effective,
+  };
+}
+
+function mockParseTaskBudgetUpdate(body: Record<string, unknown>): { maxIntents: number; maxCostUSD: number } {
+  const keys = Object.keys(body);
+  if (keys.length === 0) throw new Error("request body is required");
+  const allowed = new Set(["max_intents", "max_cost_usd", "max_tool_calls", "max_wall_seconds", "reason"]);
+  for (const key of keys) {
+    if (!allowed.has(key)) throw new Error(`unknown budget field ${key}`);
+  }
+  const nonNegativeInteger = (key: string, value: unknown): number => {
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 1_000_000) {
+      throw new Error(`${key} must be a non-negative integer`);
+    }
+    return value;
+  };
+  const maxIntents = body.max_intents === undefined ? 0 : nonNegativeInteger("max_intents", body.max_intents);
+  const maxToolCalls =
+    body.max_tool_calls === undefined ? 0 : nonNegativeInteger("max_tool_calls", body.max_tool_calls);
+  const maxWallSeconds =
+    body.max_wall_seconds === undefined ? 0 : nonNegativeInteger("max_wall_seconds", body.max_wall_seconds);
+  let maxCostUSD = 0;
+  if (body.max_cost_usd !== undefined) {
+    if (typeof body.max_cost_usd !== "number" || !Number.isFinite(body.max_cost_usd) || body.max_cost_usd < 0) {
+      throw new Error("max_cost_usd must be a finite number >= 0");
+    }
+    maxCostUSD = body.max_cost_usd;
+  }
+  if (body.reason !== undefined) {
+    if (typeof body.reason !== "string") throw new Error("reason must be a string");
+    const reason = body.reason.trim();
+    if (reason.includes("\u0000")) throw new Error("reason must not contain NUL");
+    if ([...reason].length > 2000) throw new Error("reason must be at most 2000 characters");
+  }
+  if (maxToolCalls > 0 || maxWallSeconds > 0) {
+    throw new Error("max_tool_calls and max_wall_seconds are not yet enforced; set them to 0 (unlimited)");
+  }
+  return { maxIntents, maxCostUSD };
+}
+
+function mockGoalKey(rawGoalID: string): { key: string; numericID: number } {
+  const trimmed = decodeURIComponent(rawGoalID).trim();
+  const match = /^g?(\d+)$/i.exec(trimmed);
+  if (!match) throw new Error("invalid goal id");
+  const numericID = Number(match[1]);
+  if (!Number.isSafeInteger(numericID) || numericID <= 0) throw new Error("invalid goal id");
+  return { key: `g${numericID}`, numericID };
+}
+
+function mockGraphNodeID(nodeID: string): number {
+  const index = D.explorationGraph.nodes.findIndex((node) => node.id === nodeID);
+  return index >= 0 ? index + 1 : 0;
+}
+
+const mockGoalProofFixtures: Record<string, GoalProof[]> = {
+  g1: [
+    {
+      id: 503,
+      goal_node_id: 1,
+      evidence_node_id: mockGraphNodeID("fi1"),
+      goal_digest: "84df1b224aa43891d4c60df879a0932ed0ce1a4eafbb07b6577a1561fb8aa294",
+      evidence_digest: "a9aa865fc52da732497ba8f3cc7630f7e17da0dfb369045c5852382ea234a688",
+      reason: "Default admin/admin123 credentials gave access to the admin console, meeting the admin-access goal.",
+      actor: "planner",
+      created_at: "2026-07-26T03:55:28Z",
+      verified: true,
+      verify_detail: "",
+    },
+  ],
+  g3: [
+    {
+      id: 501,
+      goal_node_id: 3,
+      evidence_node_id: mockGraphNodeID("fiRce"),
+      goal_digest: "315215dc7918c6cb96ea1f06c6a375bc32a000c1685aab87cc364c175818d0f3",
+      evidence_digest: "e99cfcb7eb6b2d4e8c22cd3c8212721d22f4f6c144b974eac9da8686968cf475",
+      reason:
+        "Fastjson deserialization RCE yields command execution on the DMZ host, and its second NIC reaches the internal network.",
+      actor: "planner",
+      created_at: "2026-07-25T20:25:52Z",
+      verified: true,
+      verify_detail: "",
+    },
+  ],
+  g4: [
+    {
+      id: 502,
+      goal_node_id: 4,
+      evidence_node_id: mockGraphNodeID("fiDC"),
+      goal_digest: "570759204b23c0ab8da03181fb4c5414ddf418462766a6bf471549aae4800d00",
+      evidence_digest: "1bf1b735b92153343d17cee3ee659fe1cbe230e6b5e481dd019283ec364a98a6",
+      reason:
+        "svc_deploy holds Domain Admin rights and psexec/secretsdump confirmed full control of domain controller DC01.",
+      actor: "planner",
+      created_at: "2026-07-26T00:25:54Z",
+      verified: true,
+      verify_detail: "",
+    },
+  ],
+};
+
+function mockFindingRecord(rawFindingID: string): { finding: (typeof mockFindings)[number]; numericID: number } {
+  const findingID = decodeURIComponent(rawFindingID);
+  let finding = mockFindings.find((item) => item.id === findingID);
+  if (!finding && /^\d+$/.test(findingID)) {
+    finding = mockFindings[Number(findingID) - 1];
+  }
+  if (!finding) throw new Error("Finding not found");
+  const staticIndex = D.findings.findIndex((item) => item.id === finding.id);
+  const numericID = staticIndex >= 0 ? staticIndex + 1 : Number(finding.id.replace(/\D/g, "")) || 0;
+  return { finding, numericID };
+}
+
+function mockFindingReceipts(findingID: string): { finding_id: number; receipts: FindingReceipt[] } {
+  const { finding, numericID } = mockFindingRecord(findingID);
+  const receipts = (D.findingReceiptSeeds[finding.id] ?? []).map<FindingReceipt>((seed) => ({
+    ...structuredClone(seed),
+    finding_id: numericID,
+  }));
+  return { finding_id: numericID, receipts };
+}
+
+function mockFindingColdReviews(findingID: string): { finding_id: number; reviews: FindingColdReview[] } {
+  const { finding, numericID } = mockFindingRecord(findingID);
+  const reviews = (D.findingColdReviewSeeds[finding.id] ?? []).map<FindingColdReview>((seed) => ({
+    ...structuredClone(seed),
+    finding_id: numericID,
+  }));
+  return { finding_id: numericID, reviews };
+}
+
 export async function mockHandle<T>(method: string, rawPath: string, body?: BodyInit | null): Promise<T> {
   advanceMockRetests();
   await delay();
@@ -1820,6 +2168,75 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     };
   if (seg[0] === "tasks" && seg[2] === "asset-refs") return D.assetRefsFor(Number(q.get("asset_id") ?? 0));
 
+  // -- task overview proof surfaces: authorization matrix, budget, goal proofs --
+  if (seg[0] === "tasks" && seg[2] === "auth-matrix" && seg.length === 3 && m === "GET") {
+    const task = mockTaskByID(seg[1]);
+    if (!task) throw new Error("Task not found");
+    return mockTaskAuthMatrix(task, q.get("host") ?? "");
+  }
+  if (seg[0] === "tasks" && seg[2] === "budget" && seg.length === 3 && m === "GET") {
+    const task = mockTaskByID(seg[1]);
+    if (!task) throw new Error("Task not found");
+    return mockTaskBudgetPayload(task, mockTaskBudgetState(task.id));
+  }
+  if (seg[0] === "tasks" && seg[2] === "budget" && seg.length === 3 && m === "PUT") {
+    const task = mockTaskByID(seg[1]);
+    if (!task) throw new Error("Task not found");
+    const { maxIntents, maxCostUSD } = mockParseTaskBudgetUpdate(b);
+    const state = mockTaskBudgetState(task.id);
+    state.budget = {
+      max_intents: maxIntents,
+      max_cost_usd: maxCostUSD,
+      max_tool_calls: 0,
+      max_wall_seconds: 0,
+      updated_by: "obsidra",
+      updated_at: new Date().toISOString(),
+    };
+    return mockTaskBudgetPayload(task, state);
+  }
+  if (seg[0] === "tasks" && seg[2] === "goals" && seg.length === 3 && m === "GET") {
+    const task = mockTaskByID(seg[1]);
+    if (!task) throw new Error("Task not found");
+    if (task.id !== D.ACTIVE_TASK) return { goals: [] };
+    const goals = D.explorationGraph.nodes
+      .filter((node) => node.type === "goal")
+      .map((node) => {
+        let payload: Record<string, unknown> = {};
+        try {
+          const parsed = JSON.parse(node.payload ?? "{}");
+          if (parsed && typeof parsed === "object") payload = parsed as Record<string, unknown>;
+        } catch {
+          payload = {};
+        }
+        return {
+          id: node.id,
+          text: String(payload.text ?? ""),
+          state: node.state,
+          origin: node.origin ?? "",
+          ts: node.ts,
+          ...(typeof payload.vulnclass === "string" ? { vulnclass: payload.vulnclass } : {}),
+        };
+      });
+    return { goals };
+  }
+  if (seg[0] === "tasks" && seg[2] === "goals" && seg[4] === "proofs" && seg.length === 5 && m === "GET") {
+    const task = mockTaskByID(seg[1]);
+    if (!task) throw new Error("Task not found");
+    const goal = mockGoalKey(seg[3]);
+    if (task.id === D.ACTIVE_TASK) {
+      const node = D.explorationGraph.nodes.find((item) => item.id === goal.key);
+      if (node?.type !== "goal") throw new Error("goal not found");
+    } else if (goal.numericID > (task.goals_total ?? 0)) {
+      throw new Error("goal not found");
+    }
+    const proofs = task.id === D.ACTIVE_TASK ? (mockGoalProofFixtures[goal.key] ?? []) : [];
+    return {
+      task_id: mockTaskAssetID(task.id) ?? 0,
+      goal_id: goal.numericID,
+      proofs: structuredClone(proofs),
+    };
+  }
+
   // -- task test scope (create/delete/query) --
   if (seg[0] === "tasks" && seg[2] === "scope" && seg.length === 3 && m === "GET") {
     return { scope: mockTaskScopes.get(seg[1]) ?? [] };
@@ -2309,6 +2726,19 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
       state: "open",
       queued: false,
     };
+  }
+  // Proof artifacts for one finding: host-executed artifact receipts and cold-reader verdicts.
+  if (seg[0] === "exploration" && seg[1] === "findings" && seg[3] === "receipts" && seg.length === 4 && m === "GET") {
+    return mockFindingReceipts(seg[2]);
+  }
+  if (
+    seg[0] === "exploration" &&
+    seg[1] === "findings" &&
+    seg[3] === "cold-reviews" &&
+    seg.length === 4 &&
+    m === "GET"
+  ) {
+    return mockFindingColdReviews(seg[2]);
   }
   // Linked traffic evidence: list / bind / edit / unbind / reorder / single message details (in-memory demo state).
   // seg = ["exploration","findings",<id>,"traffic", ...]

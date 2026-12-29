@@ -1727,11 +1727,14 @@ export interface MCPServer {
   enabled: boolean;
   insecure?: boolean; // http: skip TLS cert verification (self-signed servers)
   tools?: string[]; // mcp_tools_cache (names only, for the count)
+  tools_checked_at?: string; // last live tools/list verification attempt
+  tools_check_error?: string; // non-empty when that attempt failed
 }
 
 export interface MCPTool {
   name: string;
   description: string;
+  schema?: Record<string, unknown>;
 }
 
 // ---- Skills ----

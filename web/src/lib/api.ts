@@ -1528,6 +1528,10 @@ export const api = {
   deleteMcpServer: (id: number) => del<{ deleted: number }>(`/mcp/${id}`),
   mcpTools: (id: number) => get<{ tools: MCPTool[] }>(`/mcp/${id}/tools`).then((r) => arr(r.tools)),
   refreshMcpServer: (id: number) => post<{ tools: MCPTool[] }>(`/mcp/${id}/refresh`, {}).then((r) => arr(r.tools)),
+  refreshAllMcpServers: () =>
+    post<{
+      results: { id: number; name: string; ok: boolean; tools?: number; error?: string }[];
+    }>("/mcp/refresh-all", {}).then((r) => arr(r.results)),
   // ---- inbound MCP server (POST /mcp) access tokens ----
   mcpTokens: () => get<{ tokens: MCPToken[] }>("/mcp-server/tokens").then((r) => arr(r.tokens)),
   createMcpToken: (name: string, scopes: string[]) =>
