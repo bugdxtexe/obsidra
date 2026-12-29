@@ -94,7 +94,7 @@ func TestParseThreatModelAndAssumptionNodes(t *testing.T) {
 }
 
 func TestNormalizeIntentKind(t *testing.T) {
-	cases := map[string]string{"": "", "recon": "recon", "discovery": "recon", "matrix": "matrix", "sweep": "matrix", "exploit": "exploit", "follow-up": "followup", "followup": "followup"}
+	cases := map[string]string{"": "", "recon": "recon", "discovery": "recon", "matrix": "matrix", "sweep": "matrix", "exploit": "exploit", "follow-up": "followup", "followup": "followup", "browser": "browser", "walk": "browser", "browser-explore": "browser"}
 	for in, want := range cases {
 		got, err := normalizeIntentKind(in)
 		if err != nil || got != want {

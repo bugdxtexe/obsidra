@@ -830,6 +830,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if browserModeActive(overview) {
 		sysBody += browserModeGuidance
 	}
+	sysBody += browserExploreGuidance
 	if p.uaSuffix != "" {
 		sysBody += uaSuffixGuidance(p.uaSuffix)
 	}

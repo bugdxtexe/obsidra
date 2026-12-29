@@ -19,6 +19,20 @@ The target's observed surface includes HTML/JS/SPA signals. Do not treat curl-on
 - Keep the browser/JS findings in the same evidence discipline: bind captured traffic or record facts with exact file/URL/line references.
 `
 
+// browserExploreGuidance is code-owned planner text: a browser exploration lane
+// for every target with a rendered UI / login / account surface, not only the
+// SPA-flagged ones. It pairs the walk map (routes/endpoints/js_files/forms) with
+// http_session import_from_browser so the HTTP tools replay what the browser saw.
+const browserExploreGuidance = `
+
+**Browser exploration lane (code-owned)**
+- Any target with a login, account, tenant or JS-rendered UI gets ONE bounded ` + "`kind=browser`" + ` intent early (tier=scout): explore like a normal user instead of guessing routes from curl.
+  Worker sequence: browser_session open (profile_slot=unauth) -> navigate the seed URL -> walk (max_pages 10) -> browser_session open a second slot (profile_slot=account-a, log in with obsidra_test_account credentials; proxy_policy=direct when a WAF blocks login, then checkpoint and switch back) -> walk the same seed.
+- walk returns routes (anchors), endpoints (XHR/fetch/beacon URLs), js_files (scripts, modulepreloads) and forms (action, method, field names/types — never values). Feed js_files to js_pipeline / js_inventory / js_search; register the routes and endpoints in the canonical surface; record one fact with the counts and the auth-boundary diff: routes reachable only when logged in, endpoints reachable without credentials.
+- Hand the browser login to the HTTP tools: http_session(action="import_from_browser", session="account_a") copies the browser's cookies into the named jar; then http_request / AuthMatrix / race_probe / authz_sweep_plan replay that identity on every endpoint the walk found.
+- Walk output is leads, not findings: bind traffic ids and prove the effect before report_finding.
+`
+
 func browserModeActive(overview map[string]any) bool {
 	if overview == nil {
 		return false

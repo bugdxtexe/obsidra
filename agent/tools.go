@@ -2239,8 +2239,10 @@ func normalizeIntentKind(raw string) (string, error) {
 		return "exploit", nil
 	case "followup", "follow-up", "follow_up":
 		return "followup", nil
+	case "browser", "browse", "walk", "browser-walk", "browser_walk", "browser-explore", "browser_explore":
+		return "browser", nil
 	}
-	return "", fmt.Errorf("kind must be recon, matrix, exploit or followup")
+	return "", fmt.Errorf("kind must be recon, matrix, browser, exploit or followup")
 }
 
 // addOneIntent creates one intent node and links its upstream lineage, returning the id.
@@ -2543,7 +2545,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"new_evidence":               str("optional: new fact/finding summary that invalidates a closed hypothesis' close_reason"),
 			"reopen_reason":              str("optional: why the closed hypothesis' close_reason no longer holds"),
 			"model_ref":                  str("optional but expected: the threat-model row key (threat_model / record_threat_model) this direction tests, e.g. \"flow:password_reset\" or \"trigger:cross_tenant_read\". model_gaps in graph_overview lists rows no intent has cited yet."),
-			"kind":                       map[string]any{"type": "string", "enum": []string{"recon", "matrix", "exploit", "followup"}, "description": "optional: what kind of work this direction is. Enumeration (recon/matrix) should stay a small share of the round; exploit/followup directions test a modelled flow or trigger."},
+			"kind":                       map[string]any{"type": "string", "enum": []string{"recon", "matrix", "browser", "exploit", "followup"}, "description": "optional: what kind of work this direction is. Enumeration (recon/matrix) should stay a small share of the round; browser is the bounded real-browser exploration lane (walk unauth + authenticated, read the returned routes/endpoints/js_files/forms, import the session into http_session); exploit/followup directions test a modelled flow or trigger."},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {

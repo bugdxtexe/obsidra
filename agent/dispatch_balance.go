@@ -202,7 +202,7 @@ func (t *ToolSet) plannerDispatchGuard(class string, escalationFindingID, follow
 		}
 		return nil
 	}
-	if kind == "recon" || followUpFindingID > 0 {
+	if kind == "recon" || kind == "browser" || followUpFindingID > 0 {
 		return nil
 	}
 	if kind == "exploit" {

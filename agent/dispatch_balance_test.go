@@ -108,6 +108,9 @@ func TestPlannerDispatchGuardExploitRequiresDepth(t *testing.T) {
 	if err := ts.plannerDispatchGuard("idor", 0, 0, "recon"); err != nil {
 		t.Fatalf("recon must be exempt: %v", err)
 	}
+	if err := ts.plannerDispatchGuard("idor", 0, 0, "browser"); err != nil {
+		t.Fatalf("browser exploration lane must be exempt from the coverage-first guard: %v", err)
+	}
 }
 
 func TestActiveIntentSnapshotDoesNotDropBeyond200(t *testing.T) {

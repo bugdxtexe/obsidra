@@ -26,6 +26,7 @@ import (
 
 	actool "obsidra-sdk/tool"
 	"obsidra/agent"
+	"obsidra/browser"
 	"obsidra/netguard"
 	"obsidra/requestpolicy"
 	"obsidra/runctx"
@@ -918,17 +919,78 @@ func isSPAShellBody(r *recordedHTTPResponse) bool {
 
 // --- CoreTool Definitions & Seeding -----------------------------------------
 
+// cookiesFromBrowserStorageState turns a browser storage-state payload
+// (Playwright interchange shape: cookies + origins/localStorage) into what
+// http_session set needs: a cookie name→value map and the base URL the jar
+// should be scoped to. It also returns localStorage key NAMES only (never
+// values) so the caller can tell the worker a token store exists without
+// leaking secrets. Pure function so the mapping is unit-testable.
+func cookiesFromBrowserStorageState(state []byte) (cookies map[string]string, cookieURL string, localKeys []string, err error) {
+	var parsed struct {
+		Cookies []map[string]any `json:"cookies"`
+		Origins []struct {
+			Origin       string `json:"origin"`
+			LocalStorage []struct {
+				Name  string `json:"name"`
+				Value string `json:"value"`
+			} `json:"localStorage"`
+		} `json:"origins"`
+	}
+	if err := json.Unmarshal(state, &parsed); err != nil {
+		return nil, "", nil, fmt.Errorf("browser storage state is not valid JSON: %v", err)
+	}
+	cookies = make(map[string]string, len(parsed.Cookies))
+	hostCounts := map[string]int{}
+	for _, c := range parsed.Cookies {
+		name, _ := c["name"].(string)
+		value, _ := c["value"].(string)
+		name = strings.TrimSpace(name)
+		if name == "" {
+			continue
+		}
+		cookies[name] = value
+		if domain, _ := c["domain"].(string); strings.TrimSpace(domain) != "" {
+			hostCounts[strings.TrimPrefix(strings.ToLower(strings.TrimSpace(domain)), ".")]++
+		}
+	}
+	bestHost, bestCount := "", 0
+	for host, n := range hostCounts {
+		if n > bestCount || (n == bestCount && host < bestHost) {
+			bestHost, bestCount = host, n
+		}
+	}
+	if bestHost != "" {
+		cookieURL = "https://" + bestHost
+	} else if len(parsed.Origins) > 0 && strings.TrimSpace(parsed.Origins[0].Origin) != "" {
+		cookieURL = strings.TrimSpace(parsed.Origins[0].Origin)
+	}
+	seenKey := map[string]bool{}
+	for _, o := range parsed.Origins {
+		for _, it := range o.LocalStorage {
+			name := strings.TrimSpace(it.Name)
+			if name != "" && !seenKey[name] {
+				seenKey[name] = true
+				localKeys = append(localKeys, name)
+			}
+		}
+	}
+	sort.Strings(localKeys)
+	return cookies, cookieURL, localKeys, nil
+}
+
 func (s *Server) toolHTTPSession() actool.CoreTool {
 	return wrTool(httpSessionToolName,
-		"Manage named multi-role HTTP session jars for this task (e.g. 'user_a', 'user_b', 'admin', 'anon') used by http_request. Automatically persists RFC 6265 cookies and auth headers per role and tracks consecutive 401/403 responses to detect expired sessions.",
+		"Manage named multi-role HTTP session jars for this task (e.g. 'user_a', 'user_b', 'admin', 'anon') used by http_request. Automatically persists RFC 6265 cookies and auth headers per role and tracks consecutive 401/403 responses to detect expired sessions. "+
+			"action=import_from_browser copies the cookies of the task's live browser_session lease (default: the task's current lease, or pass lease_id) into the named jar so http_request, AuthMatrix, race_probe and the authz sweep can replay what the browser logged in as; localStorage key names are reported (never values) but not imported.",
 		objSchema(map[string]any{
-			"action":     map[string]any{"type": "string", "enum": []string{"set", "list", "clear"}, "description": "set: create/update a named session jar; list: show active sessions (redacted); clear: reset one or all sessions"},
+			"action":     map[string]any{"type": "string", "enum": []string{"set", "list", "clear", "import_from_browser"}, "description": "set: create/update a named session jar; list: show active sessions (redacted); clear: reset one or all sessions; import_from_browser: copy cookies from the task's live browser_session lease into the named jar"},
 			"session":    strParam("role/session name (e.g. user_a, user_b, admin, anon)"),
 			"bearer":     strParam("for set: optional Bearer token (auto-prefixed with 'Bearer ')"),
 			"headers":    map[string]any{"type": "object", "description": "for set: persistent headers map (e.g. X-API-Key, X-CSRF-Token, Origin)"},
 			"cookie_url": strParam("for set: base URL to scope seeded cookies to (e.g. https://app.example.com)"),
 			"cookies":    map[string]any{"type": "object", "description": "for set: map of cookie_name -> cookie_value to seed into the session jar"},
 			"reset":      map[string]any{"type": "boolean", "description": "for set: wipe previous cookies/headers on this session before applying new values"},
+			"lease_id":   map[string]any{"type": "integer", "description": "for import_from_browser: optional browser lease id (default: the task's current live lease)"},
 		}, "action"),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -939,6 +1001,7 @@ func (s *Server) toolHTTPSession() actool.CoreTool {
 				CookieURL string            `json:"cookie_url"`
 				Cookies   map[string]string `json:"cookies"`
 				Reset     bool              `json:"reset"`
+				LeaseID   int64             `json:"lease_id"`
 			}
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf(fmt.Sprintf("invalid input: %v", err)), nil
@@ -960,8 +1023,56 @@ func (s *Server) toolHTTPSession() actool.CoreTool {
 				cleared := globalHTTPWorkbench.clearSession(taskID, normalizeSessionName(a.Session))
 				b, _ := json.Marshal(map[string]any{"cleared": cleared, "session": a.Session})
 				return actool.Text(string(b)), nil
+			case "import_from_browser":
+				name := normalizeSessionName(a.Session)
+				if name == "" {
+					return actool.Errorf("session name is required (e.g. user_a, user_b, admin)"), nil
+				}
+				if s == nil || s.m == nil {
+					return actool.Errorf("http_session import_from_browser is unavailable"), nil
+				}
+				stack := s.m.browserSessionStackOf()
+				if stack == nil {
+					return actool.Errorf("http_session import_from_browser: the browser session stack is unavailable"), nil
+				}
+				runInfo := runctx.From(ctx)
+				row, fail, ok := s.browserSessionResolveLease("status", runInfo, a.LeaseID)
+				if !ok {
+					return fail, nil
+				}
+				session, openFail, opened := s.browserSessionOpenForAction(ctx, "http_session import_from_browser", row, stack)
+				if !opened {
+					return openFail, nil
+				}
+				state, serr := session.StorageState(ctx)
+				if serr != nil {
+					msg := "the browser session has no storage state to import"
+					if errors.Is(serr, browser.ErrStorageStateUnsupported) {
+						msg = "this browser engine does not expose its storage state; use http_session set with cookies copied from the login response instead"
+					}
+					return actool.Errorf("http_session import_from_browser: " + msg), nil
+				}
+				cookies, cookieURL, localKeys, cerr := cookiesFromBrowserStorageState(state)
+				if cerr != nil {
+					return actool.Errorf("http_session import_from_browser: " + cerr.Error()), nil
+				}
+				if len(cookies) == 0 {
+					return actool.Errorf("http_session import_from_browser: the browser session has no cookies yet; log in through the browser first"), nil
+				}
+				if cookieURL == "" {
+					return actool.Errorf("http_session import_from_browser: the browser storage state names no cookie domain to scope the jar to"), nil
+				}
+				res := globalHTTPWorkbench.setSession(taskID, name, nil, "", cookieURL, cookies, a.Reset)
+				res["imported_from_browser"] = true
+				res["cookies_imported"] = len(cookies)
+				res["cookie_url"] = cookieURL
+				if len(localKeys) > 0 {
+					res["local_storage_keys"] = localKeys
+				}
+				b, _ := json.Marshal(res)
+				return actool.Text(string(b)), nil
 			default:
-				return actool.Errorf("action must be one of set, list, clear"), nil
+				return actool.Errorf("action must be one of set, list, clear, import_from_browser"), nil
 			}
 		})
 }
