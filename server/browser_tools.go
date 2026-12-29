@@ -657,10 +657,13 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 			}
 			// Serialize agent browser actions with operator takeover/control for
 			// the same lease. status is read-only and never waits on the lock.
-			if args.LeaseID > 0 && action != "status" {
-				lock := s.takeoverRuntime().leaseLock(args.LeaseID)
+			// open resolves/acquires its own lease id and locks it below.
+			if args.LeaseID > 0 && action != "status" && action != "open" {
+				rt := s.takeoverRuntime()
+				lock := rt.leaseLock(args.LeaseID)
 				lock.Lock()
 				defer lock.Unlock()
+				rt.touchLease(args.LeaseID)
 			}
 			switch action {
 			case "open":
@@ -1056,7 +1059,23 @@ func (s *Server) browserSessionOpen(ctx context.Context, runInfo agent.RunInfo, 
 		runInfo.TaskID, engine, profile); err != nil {
 		return browserSessionError("open", "the task's browser lease could not be read"), nil
 	} else if found {
-		return s.browserSessionOpenLease(ctx, runInfo, row, stack)
+		rt := s.takeoverRuntime()
+		lock := rt.leaseLock(row.id)
+		lock.Lock()
+		current, stillFound, rerr := s.m.browserLeaseRowWhere(`WHERE id=$1 AND task_id=$2`, row.id, runInfo.TaskID)
+		if rerr != nil {
+			lock.Unlock()
+			return browserSessionError("open", "the task's browser lease could not be read"), nil
+		}
+		if stillFound && !pgdb.BrowserLeaseStatusTerminal(current.status) &&
+			(current.expiresAt == nil || current.expiresAt.After(time.Now())) {
+			res, oerr := s.browserSessionOpenLease(ctx, runInfo, current, stack)
+			lock.Unlock()
+			return res, oerr
+		}
+		lock.Unlock()
+		// The overlapping action closed or expired the derived lease; fall
+		// through to acquire a fresh one instead of launching on a dead row.
 	}
 
 	leases := s.m.PG().BrowserLeases()
@@ -1104,6 +1123,7 @@ func (s *Server) browserSessionOpen(ctx context.Context, runInfo agent.RunInfo, 
 // browserSessionOpenLease opens (or reattaches) the lease's session, audits
 // the engine identity and reports the honest lease and resume state.
 func (s *Server) browserSessionOpenLease(ctx context.Context, runInfo agent.RunInfo, row browserLeaseRow, stack *browserSessionStack) (actool.Result, error) {
+	s.takeoverRuntime().touchLease(row.id)
 	if gateFail, allowed := browserSessionTrafficGate("open", row, stack); !allowed {
 		return gateFail, nil
 	}
@@ -2009,6 +2029,7 @@ func (s *Server) browserSessionClose(ctx context.Context, runInfo agent.RunInfo,
 		}
 		return browserSessionError(action, "the browser lease could not be released"), nil
 	}
+	s.takeoverRuntime().forgetLease(row.id)
 	return browserSessionJSON(map[string]any{
 		"action": action, "lease_id": row.id, "status": pgdb.BrowserLeaseStatusReleased,
 	}, false)

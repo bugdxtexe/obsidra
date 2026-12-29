@@ -41,6 +41,7 @@ type browserTakeoverRuntime struct {
 	mu             sync.Mutex
 	locks          map[int64]*sync.Mutex
 	streams        map[int64]int
+	leaseActivity  map[int64]time.Time
 	frameInterval  time.Duration
 	disconnectWait time.Duration
 	// Test seams: production leaves these nil. They let server tests exercise
@@ -59,6 +60,7 @@ func newBrowserTakeoverRuntime() *browserTakeoverRuntime {
 func (s *Server) takeoverRuntime() *browserTakeoverRuntime {
 	s.takeoverOnce.Do(func() {
 		applyBrowserTakeoverEnv()
+		applyBrowserCleanupEnv()
 		s.takeoverRT = newBrowserTakeoverRuntime()
 	})
 	return s.takeoverRT
@@ -120,6 +122,40 @@ func (rt *browserTakeoverRuntime) hasStream(leaseID int64) bool {
 	rt.mu.Lock()
 	defer rt.mu.Unlock()
 	return rt.streams[leaseID] > 0
+}
+
+// touchLease records browser activity for the lease's idle-cleanup clock.
+// The timestamp is process-local: startup reconciliation already expires any
+// non-terminal lease left by a previous backend process.
+func (rt *browserTakeoverRuntime) touchLease(leaseID int64) {
+	if rt == nil || leaseID <= 0 {
+		return
+	}
+	rt.mu.Lock()
+	if rt.leaseActivity == nil {
+		rt.leaseActivity = map[int64]time.Time{}
+	}
+	rt.leaseActivity[leaseID] = browserCleanupNow()
+	rt.mu.Unlock()
+}
+
+func (rt *browserTakeoverRuntime) leaseLastActive(leaseID int64) (time.Time, bool) {
+	if rt == nil || leaseID <= 0 {
+		return time.Time{}, false
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	at, ok := rt.leaseActivity[leaseID]
+	return at, ok
+}
+
+func (rt *browserTakeoverRuntime) forgetLease(leaseID int64) {
+	if rt == nil || leaseID <= 0 {
+		return
+	}
+	rt.mu.Lock()
+	delete(rt.leaseActivity, leaseID)
+	rt.mu.Unlock()
 }
 
 // browserTakeoverOpenLive returns the live controller for a lease, using the
