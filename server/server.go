@@ -382,6 +382,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		go s.runHuntMemoryGC(s.ctx)           // hunt memory is a prior, not a record: pruned by age and volume
 		go s.runLLMRecordsGC(s.ctx)           // llm_records holds full bodies; prune by age and row cap
 		go s.runTrafficRetentionGC(s.ctx)     // opt-in traffic_retention_days: prune old capture exchanges in batches
+		go s.runSessionRetentionGC(s.ctx)     // opt-in session_retention_days: prune old conv-* session workspaces
 		go s.runDreamer(s.ctx)                // P1-16 dreamer consolidation; OBSIDRA_DREAMER=off|shadow|on (off = no passes claimed)
 		go s.runRSIScheduler(s.ctx)           // US7: idempotent scheduled capability snapshots (pause-aware)
 		go s.runRSICriticSweeper(s.ctx)       // US6: automatic critic triggers (retest downgrade/post-accept evidence; pause-aware)
