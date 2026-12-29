@@ -82,7 +82,7 @@ var browserSessionActionSet = map[string]bool{
 	"screenshot": true, "har": true, "pause": true, "resume": true,
 	"close": true, "status": true, "snapshot": true, "click": true,
 	"type": true, "key": true, "fill": true, "evaluate": true, "walk": true,
-	"walk_compare": true,
+	"walk_compare": true, "dom_xss_check": true,
 }
 
 // --- the browser session stack ----------------------------------------------
@@ -602,6 +602,8 @@ type browserSessionArgs struct {
 	MaxPages      int               `json:"max_pages"`
 	UnauthLeaseID int64             `json:"unauth_lease_id"`
 	AuthLeaseID   int64             `json:"auth_lease_id"`
+	Param         string            `json:"param"`
+	Payload       string            `json:"payload"`
 }
 
 // browserTools builds the synchronous browser session host tool.
@@ -620,12 +622,13 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 			"walk performs a bounded read-only same-origin link walk (up to max_pages, default 5) starting at url or the current page and returns each page snapshot plus the aggregated map the walk discovered: routes (anchor links), endpoints (XHR/fetch/beacon URLs the pages called), js_files (scripts, modulepreloads, script resources) and forms (action, method, field names/types, never values). "+
 			"Use walk after open to map a surface; pair it with profile_slot=unauth and an authenticated slot to compare what each identity can reach. "+
 			"walk_compare walks two leases (unauth_lease_id and auth_lease_id) from the same seed url and returns both maps plus the identity diff: auth_only / unauth_only / shared routes, endpoints and js_files. "+
+			"dom_xss_check navigates the lease to url, reads an execution marker, navigates again with payload (default an img onerror marker) injected into query parameter param (default q) and reports executed=true when the marker appears only after the payload. "+
 			"Open one lease per profile_slot first (e.g. profile_slot=unauth and profile_slot=account-a, log in on the authenticated one), then compare. "+
 			"Downloads and form fills are sensitive: browser_file_upload always asks for approval (the first request returns APPROVAL_REQUIRED with an operation id and never blocks a worker; after approval the same request returns a one-use authorization token and re-invoking with it performs exactly that request once; a replayed token is refused). With browser_auto_approve enabled, downloads and form fills are auto-approved like browser_evaluate. "+
 			"Returns lease, checkpoint and artifact pointers only; never page content, secrets or raw bodies. "+
 			"Only engines registered on this deployment can start; omit engine for the default, and an open error names the available engines when the requested one is missing.",
 		objSchema(map[string]any{
-			"action":          map[string]any{"type": "string", "enum": []string{"open", "navigate", "audit_identity", "checkpoint", "screenshot", "har", "pause", "resume", "close", "status", "snapshot", "click", "type", "key", "fill", "evaluate", "walk", "walk_compare"}, "description": "which operation to run"},
+			"action":          map[string]any{"type": "string", "enum": []string{"open", "navigate", "audit_identity", "checkpoint", "screenshot", "har", "pause", "resume", "close", "status", "snapshot", "click", "type", "key", "fill", "evaluate", "walk", "walk_compare", "dom_xss_check"}, "description": "which operation to run"},
 			"engine":          map[string]any{"type": "string", "description": "open only: engine to hold; omit for the deployment default (obscura-cdp). Generic aliases like playwright/chrome auto-resolve to the registered default."},
 			"profile_slot":    map[string]any{"type": "string", "description": "open only: optional isolated profile slot (e.g. account-a, account-b, unauth) so Account A, Account B, and unauthenticated flows keep separate concurrent cookie/storage jars"},
 			"proxy_policy":    map[string]any{"type": "string", "enum": []string{"capture-proxy", "direct"}, "description": "open only: default capture-proxy when recording is active; use direct for normal-TLS login on strict bot/Cloudflare walls. The policy is fixed for the lease lifetime — switching requires close + open (new profile, session state lost)"},
@@ -640,6 +643,8 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 			"max_pages":       map[string]any{"type": "integer", "description": "walk only: maximum pages to snapshot (default 5, max 10)"},
 			"unauth_lease_id": map[string]any{"type": "integer", "description": "walk_compare only: lease id of the unauthenticated profile slot walk"},
 			"auth_lease_id":   map[string]any{"type": "integer", "description": "walk_compare only: lease id of the authenticated profile slot walk"},
+			"param":           map[string]any{"type": "string", "description": "dom_xss_check only: query parameter to inject the payload into (default q)"},
+			"payload":         map[string]any{"type": "string", "description": "dom_xss_check only: payload to inject (default an img onerror marker that sets window.__obsidraXss=1)"},
 			"token":           map[string]any{"type": "string", "description": "navigate only: the one-use authorization token an approved sensitive request returned"},
 			"har":             map[string]any{"type": "string", "description": "har only: the externally captured HAR JSON to import into recorded traffic"},
 		}, "action"),
@@ -710,6 +715,8 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 				return s.browserSessionDOMWalk(ctx, runInfo, args, stack)
 			case "walk_compare":
 				return s.browserSessionDOMWalkCompare(ctx, runInfo, args, stack)
+			case "dom_xss_check":
+				return s.browserSessionDOMXssCheck(ctx, runInfo, args, stack)
 			}
 			return browserSessionError(action, "browser_session action must be one of open, navigate, audit_identity, checkpoint, screenshot, har, pause, resume, close, status, snapshot, click, type, key, fill, evaluate or walk"), nil
 		})
