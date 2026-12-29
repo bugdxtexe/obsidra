@@ -92,3 +92,73 @@ func TestSnapshotLinksExtractsOnlyAnchors(t *testing.T) {
 		t.Fatalf("links = %v", links)
 	}
 }
+
+func TestCollectWalkMapAggregatesRoutesEndpointsJSFilesAndForms(t *testing.T) {
+	pages := []map[string]any{
+		{
+			"url": "https://app.test/",
+			"elements": []any{
+				map[string]any{"ref": "r1", "tag": "a", "href": "https://app.test/orders"},
+				map[string]any{"ref": "r2", "tag": "button", "text": "New"},
+			},
+			"scripts": []any{"https://app.test/_next/main.js", "https://cdn.test/vendor.js"},
+			"forms": []any{map[string]any{
+				"action": "https://app.test/search", "method": "get",
+				"fields": []any{map[string]any{"name": "q", "type": "text"}},
+			}},
+		},
+		{
+			"url": "https://app.test/orders",
+			"elements": []any{
+				map[string]any{"ref": "r1", "tag": "a", "href": "https://app.test/orders"},
+				map[string]any{"ref": "r2", "tag": "a", "href": "https://app.test/orders/1"},
+			},
+			"scripts": []any{"https://app.test/_next/main.js"},
+		},
+	}
+	resources := []walkResource{
+		{URL: "https://app.test/api/orders", Type: "fetch"},
+		{URL: "https://app.test/api/me", Type: "xmlhttprequest"},
+		{URL: "https://app.test/api/orders", Type: "fetch"},
+		{URL: "https://app.test/_next/main.js", Type: "script"},
+		{URL: "https://app.test/_next/chunk.js", Type: "script"},
+		{URL: "https://app.test/logo.png", Type: "img"},
+	}
+	routes, endpoints, jsFiles, forms := collectWalkMap(pages, resources)
+	if len(routes) != 2 || routes[0] != "https://app.test/orders" || routes[1] != "https://app.test/orders/1" {
+		t.Fatalf("routes = %v", routes)
+	}
+	if len(endpoints) != 2 || endpoints[0] != "https://app.test/api/orders" || endpoints[1] != "https://app.test/api/me" {
+		t.Fatalf("endpoints = %v", endpoints)
+	}
+	if len(jsFiles) != 3 {
+		t.Fatalf("jsFiles = %v", jsFiles)
+	}
+	if len(forms) != 1 {
+		t.Fatalf("forms = %v", forms)
+	}
+	// img resources are neither endpoints nor JS files.
+	for _, e := range endpoints {
+		if strings.Contains(e, "logo.png") {
+			t.Fatalf("image leaked into endpoints: %v", endpoints)
+		}
+	}
+}
+
+func TestFilterExistingOrphanEngineIDsOnlyTouchesExistingContainers(t *testing.T) {
+	existing := map[string]struct{}{
+		"obsidra-engine-12": {},
+		"obsidra-engine-99": {},
+		"obsidra-obsidra-1": {},
+	}
+	got := filterExistingOrphanEngineIDs([]int64{1, 12, 13, 99}, existing)
+	if len(got) != 2 || got[0] != 12 || got[1] != 99 {
+		t.Fatalf("filtered ids = %v, want [12 99]", got)
+	}
+	if got := filterExistingOrphanEngineIDs([]int64{1, 2}, nil); len(got) != 0 {
+		t.Fatalf("nil existing set must not select ids: %v", got)
+	}
+	if got := filterExistingOrphanEngineIDs(nil, existing); len(got) != 0 {
+		t.Fatalf("empty input must stay empty: %v", got)
+	}
+}

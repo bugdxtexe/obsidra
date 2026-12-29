@@ -614,7 +614,8 @@ func (s *Server) toolBrowserSession() actool.CoreTool {
 			"audit_identity re-runs the identity audit, checkpoint snapshots the session state, screenshot captures SHA-addressed protected evidence with intent provenance, "+
 			"har imports an externally captured HAR into recorded traffic with deterministic ids, and pause/resume/close/status manage the lease honestly. "+
 			"snapshot returns a bounded DOM element snapshot with refs; click/type/key/fill/evaluate drive the live page through those refs (type/key/fill and mutating evaluate are sensitive and use the existing approval flow). "+
-			"walk performs a bounded read-only same-origin link walk (up to max_pages, default 5) starting at url or the current page and returns each page snapshot. "+
+			"walk performs a bounded read-only same-origin link walk (up to max_pages, default 5) starting at url or the current page and returns each page snapshot plus the aggregated map the walk discovered: routes (anchor links), endpoints (XHR/fetch/beacon URLs the pages called), js_files (scripts, modulepreloads, script resources) and forms (action, method, field names/types, never values). "+
+			"Use walk after open to map a surface; pair it with profile_slot=unauth and an authenticated slot to compare what each identity can reach. "+
 			"Downloads and form fills are sensitive: browser_file_upload always asks for approval (the first request returns APPROVAL_REQUIRED with an operation id and never blocks a worker; after approval the same request returns a one-use authorization token and re-invoking with it performs exactly that request once; a replayed token is refused). With browser_auto_approve enabled, downloads and form fills are auto-approved like browser_evaluate. "+
 			"Returns lease, checkpoint and artifact pointers only; never page content, secrets or raw bodies. "+
 			"Only engines registered on this deployment can start; omit engine for the default, and an open error names the available engines when the requested one is missing.",
@@ -769,6 +770,45 @@ func orphanEngineContainerName(leaseID int64) string {
 	return fmt.Sprintf("obsidra-engine-%d", leaseID)
 }
 
+// existingEngineContainers lists the obsidra-engine-* containers that
+// actually exist right now. `docker rm -f` exits 0 for a missing container, so
+// the old unconditional loop logged "removed orphan engine container" and
+// re-ran one docker CLI call per expired lease on every reaper tick forever
+// (108 expired leases every 2 minutes on the live host). One `docker ps -a`
+// per call replaces that.
+func existingEngineContainers(dockerBin string) map[string]struct{} {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, dockerBin, "ps", "-a", "--format", "{{.Names}}").Output()
+	if err != nil {
+		return nil
+	}
+	names := make(map[string]struct{})
+	for _, line := range strings.Split(string(out), "\n") {
+		name := strings.TrimSpace(line)
+		if strings.HasPrefix(name, "obsidra-engine-") {
+			names[name] = struct{}{}
+		}
+	}
+	return names
+}
+
+// filterExistingOrphanEngineIDs keeps only the lease ids whose engine
+// container is present in existing. It is a pure helper so the filtering is
+// unit-testable without Docker.
+func filterExistingOrphanEngineIDs(leaseIDs []int64, existing map[string]struct{}) []int64 {
+	if len(leaseIDs) == 0 || len(existing) == 0 {
+		return nil
+	}
+	out := make([]int64, 0, len(leaseIDs))
+	for _, id := range leaseIDs {
+		if _, ok := existing[orphanEngineContainerName(id)]; ok {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
 // removeOrphanBrowserEngines stops engine containers left behind by leases from
 // a previous backend process. Lease IDs are never reused, so removing the named
 // container for an expired lease is safe; the old reconcile only marked rows
@@ -780,6 +820,10 @@ func (s *Server) removeOrphanBrowserEngines(leaseIDs []int64) {
 	}
 	dockerBin, err := exec.LookPath("docker")
 	if err != nil {
+		return
+	}
+	leaseIDs = filterExistingOrphanEngineIDs(leaseIDs, existingEngineContainers(dockerBin))
+	if len(leaseIDs) == 0 {
 		return
 	}
 	for _, id := range leaseIDs {

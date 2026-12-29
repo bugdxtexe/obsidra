@@ -58,8 +58,119 @@ const browserSnapshotExpression = `(() => {
     out.push(item);
   }
   globalThis.__obsidraRefs = refs;
-  return {url: String(location.href).slice(0, 2048), title: String(document.title || '').slice(0, 200), elements: out};
+  const forms = [];
+  for (const f of Array.from(document.forms || [])) {
+    if (forms.length >= 20) break;
+    const fields = [];
+    for (const el of Array.from(f.elements || [])) {
+      if (fields.length >= 40) break;
+      const tag = String(el.tagName || '').toLowerCase();
+      if (tag !== 'input' && tag !== 'select' && tag !== 'textarea' && tag !== 'button') continue;
+      fields.push({name: String(el.getAttribute('name') || el.getAttribute('id') || '').slice(0, 80), type: String(el.getAttribute('type') || tag).slice(0, 24), required: !!el.required});
+    }
+    let action = '';
+    try { const rawAction = f.getAttribute('action') || ''; if (rawAction) action = new URL(rawAction, location.href).href.slice(0, 300); } catch (_) {}
+    forms.push({action, method: String(f.getAttribute('method') || 'get').toLowerCase().slice(0, 10), fields});
+  }
+  const scripts = [];
+  for (const s of Array.from(document.querySelectorAll('script[src],link[rel="modulepreload"][href],link[rel="preload"][as="script"][href]'))) {
+    if (scripts.length >= 60) break;
+    const src = s.getAttribute('src') || s.getAttribute('href') || '';
+    if (src) { try { scripts.push(new URL(src, location.href).href.slice(0, 300)); } catch (_) {} }
+  }
+  return {url: String(location.href).slice(0, 2048), title: String(document.title || '').slice(0, 200), elements: out, forms, scripts};
 })()`
+
+// browserWalkResourcesExpression returns the page's loaded resources (fetch,
+// XHR, scripts, styles, images...) as recorded by the Performance API. walk
+// uses it to turn page visits into an endpoint and JS-file map instead of
+// snapshots only.
+const browserWalkResourcesExpression = `(() => {
+  const out = [];
+  try {
+    for (const e of performance.getEntriesByType('resource')) {
+      out.push({url: String(e.name || '').slice(0, 2048), type: String(e.initiatorType || '').slice(0, 24)});
+      if (out.length >= 300) break;
+    }
+  } catch (_) {}
+  return out;
+})()`
+
+type walkResource struct {
+	URL  string `json:"url"`
+	Type string `json:"type"`
+}
+
+func browserWalkResources(ctx context.Context, session browser.LiveSession) []walkResource {
+	raw, err := session.Evaluate(ctx, browserWalkResourcesExpression)
+	if err != nil {
+		return nil
+	}
+	var out []walkResource
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+// collectWalkMap aggregates the snapshots a walk collected and the resources
+// each page loaded into a deduplicated route / endpoint / JS-file / form map.
+// It is the deliverable of a browser walk: routes and endpoints the page
+// actually uses (anchors, forms, XHR/fetch, scripts) instead of page snapshots
+// only. Pure function so the aggregation is unit-testable without a browser.
+func collectWalkMap(pages []map[string]any, resources []walkResource) (routes, endpoints, jsFiles []string, forms []map[string]any) {
+	seenRoute := map[string]bool{}
+	seenEP := map[string]bool{}
+	seenJS := map[string]bool{}
+	seenForm := map[string]bool{}
+	add := func(seen map[string]bool, list *[]string, v string) {
+		v = strings.TrimSpace(v)
+		if v == "" || seen[v] {
+			return
+		}
+		seen[v] = true
+		*list = append(*list, v)
+	}
+	for _, p := range pages {
+		for _, l := range snapshotLinks(p) {
+			add(seenRoute, &routes, l)
+		}
+		if scripts, ok := p["scripts"].([]any); ok {
+			for _, s := range scripts {
+				if v, ok := s.(string); ok {
+					add(seenJS, &jsFiles, v)
+				}
+			}
+		}
+		if fs, ok := p["forms"].([]any); ok {
+			for _, f := range fs {
+				fm, ok := f.(map[string]any)
+				if !ok {
+					continue
+				}
+				key, _ := json.Marshal(fm)
+				if seenForm[string(key)] {
+					continue
+				}
+				seenForm[string(key)] = true
+				forms = append(forms, fm)
+			}
+		}
+	}
+	for _, r := range resources {
+		u := strings.TrimSpace(r.URL)
+		if u == "" {
+			continue
+		}
+		switch strings.ToLower(r.Type) {
+		case "xmlhttprequest", "fetch", "beacon":
+			add(seenEP, &endpoints, u)
+		case "script":
+			add(seenJS, &jsFiles, u)
+		}
+	}
+	return routes, endpoints, jsFiles, forms
+}
 
 func browserRefResolveJS(ref string) string {
 	quoted, _ := json.Marshal(ref)
@@ -543,6 +654,8 @@ func (s *Server) browserSessionDOMWalk(ctx context.Context, runInfo agent.RunInf
 	if err != nil {
 		return browserSessionError(action, "the starting page snapshot could not be captured"), nil
 	}
+	var resources []walkResource
+	resources = append(resources, browserWalkResources(ctx, session)...)
 	startURL, _ := snapshot["url"].(string)
 	startHost := ""
 	if parsed, perr := url.Parse(startURL); perr == nil {
@@ -582,6 +695,7 @@ func (s *Server) browserSessionDOMWalk(ctx context.Context, runInfo agent.RunInf
 		if serr != nil {
 			continue
 		}
+		resources = append(resources, browserWalkResources(ctx, nextSession)...)
 		pages = append(pages, nextSnapshot)
 		for _, link := range snapshotLinks(nextSnapshot) {
 			if !visited[link] {
@@ -589,10 +703,12 @@ func (s *Server) browserSessionDOMWalk(ctx context.Context, runInfo agent.RunInf
 			}
 		}
 	}
+	routes, endpoints, jsFiles, forms := collectWalkMap(pages, resources)
 	return browserSessionJSON(map[string]any{
 		"action": action, "status": "performed", "lease_id": row.id,
 		"start_url": startURL, "page_count": len(pages), "pages": pages,
+		"routes": routes, "endpoints": endpoints, "js_files": jsFiles, "forms": forms,
 		"truncated": len(queue) > 0,
-		"note":      "Read-only same-origin link walk. Forms and state-changing controls are reported by snapshots but never submitted.",
+		"note":      "Read-only same-origin link walk. Forms and state-changing controls are reported by snapshots but never submitted. routes/endpoints/js_files/forms aggregate what the walked pages actually linked, loaded and called.",
 	}, false)
 }
