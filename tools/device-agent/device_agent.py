@@ -99,6 +99,7 @@ _VS_AUTH_FAILURE_MARKERS = (
     "neither vs cli",
 )
 VS_PAD_ADB_TTL_MINUTES = 10080
+VS_ONLINE_ADB_SETTLE_SECONDS = 2.0
 
 # /health is polled by mobile_doctor with a 6s HTTP timeout and by the UI with
 # ~10s; keep a hung adb probe + bounded recovery + one retry under that. The
@@ -1105,6 +1106,15 @@ class Provisioner:
         errors = []
         # 1. Permanent AK/SK path via official `vs api adb` (request 7-day / 10080-min TTL)
         if self.vs_cli:
+            try:
+                self._vs_cli_json([
+                    "api", "open-online-adb", "--yes", "--params",
+                    json.dumps({"padCodes": [pad_code], "openStatus": 1}),
+                ], timeout=25)
+                time.sleep(VS_ONLINE_ADB_SETTLE_SECONDS)
+            except Exception as exc:
+                errors.append("vs CLI open-online-adb: %s" % exc)
+                self.log("vs api open-online-adb for %s: %s" % (pad_code, exc))
             for attempt in range(2):
                 try:
                     cli_res = self._vs_cli_json([
@@ -1127,7 +1137,7 @@ class Provisioner:
                     # enable it automatically via open-online-adb and retry once.
                     try:
                         self._vs_cli_json([
-                            "api", "open-online-adb", "--params",
+                            "api", "open-online-adb", "--yes", "--params",
                             json.dumps({"padCodes": [pad_code], "openStatus": 1}),
                         ], timeout=25)
                         time.sleep(2.0)
@@ -1288,6 +1298,12 @@ class Provisioner:
         return data
 
     def _vs_api_adb_from_aksk(self, pad_code):
+        # padApi/adb hands back tunnel credentials even while online ADB is off;
+        # SSH then accepts the local connection but immediately closes each
+        # forwarded channel, which surfaces as "adb connect ... failed". Enable
+        # online ADB explicitly first so the tunnel has a live ADB endpoint.
+        self._vs_api_open_online_adb_from_aksk(pad_code)
+        time.sleep(VS_ONLINE_ADB_SETTLE_SECONDS)
         path = "/vsphone/api/padApi/adb"
         res = self._vs_v2_post(path, {
             "padCode": pad_code,
@@ -1296,26 +1312,43 @@ class Provisioner:
         }, timeout=30)
         data = self._extract_pad_adb_data(res)
         if data is None and res.get("code") == 200:
-            # Online ADB can be off even though the pad is subscribed; VSPhone
-            # returns 200 with empty data in that state. Enable and retry once.
-            try:
-                self._vs_v2_post("/vsphone/api/padApi/openOnlineAdb",
-                                 {"padCodes": [pad_code], "openStatus": 1}, timeout=25)
-                time.sleep(2.0)
-                res = self._vs_v2_post(path, {
-                    "padCode": pad_code,
-                    "enable": True,
-                    "expireMinutes": VS_PAD_ADB_TTL_MINUTES,
-                }, timeout=30)
-                data = self._extract_pad_adb_data(res)
-            except Exception as exc:
-                self.log("vsphone AK/SK openOnlineAdb retry for %s: %s" % (pad_code, exc))
+            # ADB can still be starting after openOnlineAdb; retry once.
+            time.sleep(2.0)
+            res = self._vs_v2_post(path, {
+                "padCode": pad_code,
+                "enable": True,
+                "expireMinutes": VS_PAD_ADB_TTL_MINUTES,
+            }, timeout=30)
+            data = self._extract_pad_adb_data(res)
         if res.get("code") != 200:
             raise RuntimeError("vsphone AK/SK padAdb failed for %s (code=%s msg=%s)"
                                % (pad_code, res.get("code"), res.get("msg")))
         if data is None:
             raise RuntimeError("vsphone AK/SK padAdb returned incomplete credentials for %s" % pad_code)
         return data
+
+    def _vs_api_open_online_adb_from_aksk(self, pad_code):
+        res = self._vs_v2_post("/vsphone/api/padApi/openOnlineAdb",
+                               {"padCodes": [pad_code], "openStatus": 1}, timeout=25)
+        if not isinstance(res, dict):
+            raise RuntimeError("vsphone AK/SK openOnlineAdb returned unreadable response for %s" % pad_code)
+        if res.get("code") != 200:
+            raise RuntimeError("vsphone AK/SK openOnlineAdb failed for %s (code=%s msg=%s)"
+                               % (pad_code, res.get("code"), res.get("msg")))
+        data = res.get("data")
+        entries = data if isinstance(data, list) else ([data] if isinstance(data, dict) else [])
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            entry_pad = str(entry.get("padCode") or "").strip()
+            if entry_pad and entry_pad != pad_code:
+                continue
+            err_msg = str(entry.get("errorMsg") or "").strip()
+            result = str(entry.get("taskResult") or "").strip().lower()
+            if err_msg or result in ("fail", "failed", "error"):
+                raise RuntimeError("vsphone AK/SK openOnlineAdb failed for %s: %s"
+                                   % (pad_code, err_msg or result))
+        return res
 
     def _vs_api_pad_info_from_aksk(self, pad_code):
         res = self._vs_v2_post("/vsphone/api/padApi/padInfo", {"padCode": pad_code}, timeout=20)

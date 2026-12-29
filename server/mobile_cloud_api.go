@@ -122,6 +122,45 @@ func decodeVSPhoneInfosPads(raw json.RawMessage) ([]map[string]any, int, error) 
 	return data.PageData, data.TotalPage, nil
 }
 
+func validateVSPhoneOpenOnlineAdb(raw json.RawMessage, padCode string) error {
+	if len(raw) == 0 {
+		return nil
+	}
+	var entries []struct {
+		PadCode    string `json:"padCode"`
+		TaskResult string `json:"taskResult"`
+		ErrorMsg   string `json:"errorMsg"`
+	}
+	if raw[0] == '[' {
+		if err := json.Unmarshal(raw, &entries); err != nil {
+			return fmt.Errorf("VSPhone openOnlineAdb returned unreadable result for %s", padCode)
+		}
+	} else {
+		var one struct {
+			PadCode    string `json:"padCode"`
+			TaskResult string `json:"taskResult"`
+			ErrorMsg   string `json:"errorMsg"`
+		}
+		if err := json.Unmarshal(raw, &one); err != nil {
+			return fmt.Errorf("VSPhone openOnlineAdb returned unreadable result for %s", padCode)
+		}
+		entries = append(entries, one)
+	}
+	for _, entry := range entries {
+		if entry.PadCode != "" && entry.PadCode != padCode {
+			continue
+		}
+		result := strings.ToLower(strings.TrimSpace(entry.TaskResult))
+		if msg := strings.TrimSpace(entry.ErrorMsg); msg != "" {
+			return fmt.Errorf("VSPhone openOnlineAdb failed for %s: %s", padCode, msg)
+		}
+		if result == "fail" || result == "failed" || result == "error" {
+			return fmt.Errorf("VSPhone openOnlineAdb failed for %s: %s", padCode, entry.TaskResult)
+		}
+	}
+	return nil
+}
+
 // registerMobileCloudRoutes mounts the unified mobile & cloud device control plane.
 func (s *Server) registerMobileCloudRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/mobile/devices", s.mobileDevicesStatus)
@@ -669,7 +708,22 @@ func (s *Server) mobileVSPhoneRefresh(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) vsphonePadAdbAKSK(ctx context.Context, padCode string) (command, key, expireTime string, err error) {
-	raw, err := s.callVSPhoneAKSK(ctx, "/vsphone/api/padApi/adb", map[string]any{
+	// padApi/adb returns tunnel credentials even when online ADB is still off;
+	// the SSH listener accepts connections but the provider drops every
+	// forwarded channel, so adb connect reports a failure. Enable online ADB
+	// explicitly first, then fetch credentials.
+	raw, err := s.callVSPhoneAKSK(ctx, "/vsphone/api/padApi/openOnlineAdb",
+		map[string]any{"padCodes": []string{padCode}, "openStatus": 1}, 20*time.Second)
+	if err != nil {
+		return "", "", "", err
+	}
+	if err := validateVSPhoneOpenOnlineAdb(raw, padCode); err != nil {
+		return "", "", "", err
+	}
+	if vsphoneAKSKRetrySleep > 0 {
+		time.Sleep(vsphoneAKSKRetrySleep)
+	}
+	raw, err = s.callVSPhoneAKSK(ctx, "/vsphone/api/padApi/adb", map[string]any{
 		"padCode": padCode, "enable": true, "expireMinutes": 10080,
 	}, 25*time.Second)
 	if err != nil {
@@ -677,18 +731,14 @@ func (s *Server) vsphonePadAdbAKSK(ctx context.Context, padCode string) (command
 	}
 	command, key, expireTime, _ = decodeVSPhonePadAdb(raw)
 	if command == "" || key == "" {
-		// Online ADB can be off; enable it and retry once.
-		if _, oerr := s.callVSPhoneAKSK(ctx, "/vsphone/api/padApi/openOnlineAdb",
-			map[string]any{"padCodes": []string{padCode}, "openStatus": 1}, 20*time.Second); oerr == nil {
-			if vsphoneAKSKRetrySleep > 0 {
-				time.Sleep(vsphoneAKSKRetrySleep)
-			}
-			raw, err = s.callVSPhoneAKSK(ctx, "/vsphone/api/padApi/adb", map[string]any{
-				"padCode": padCode, "enable": true, "expireMinutes": 10080,
-			}, 25*time.Second)
-			if err == nil {
-				command, key, expireTime, _ = decodeVSPhonePadAdb(raw)
-			}
+		if vsphoneAKSKRetrySleep > 0 {
+			time.Sleep(vsphoneAKSKRetrySleep)
+		}
+		raw, err = s.callVSPhoneAKSK(ctx, "/vsphone/api/padApi/adb", map[string]any{
+			"padCode": padCode, "enable": true, "expireMinutes": 10080,
+		}, 25*time.Second)
+		if err == nil {
+			command, key, expireTime, _ = decodeVSPhonePadAdb(raw)
 		}
 	}
 	if err != nil {

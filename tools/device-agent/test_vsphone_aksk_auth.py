@@ -38,6 +38,12 @@ class TestVSPhoneAKSKAuth(unittest.TestCase):
 
         def fake_v2(path, body, timeout=25):
             v2_calls.append((path, body))
+            if path == "/vsphone/api/padApi/openOnlineAdb":
+                return {
+                    "code": 200,
+                    "msg": "success",
+                    "data": [{"padCode": "PAD_AKSK", "taskResult": "success", "taskStatus": 3}],
+                }
             if path == "/vsphone/api/padApi/adb":
                 return {
                     "code": 200,
@@ -68,6 +74,8 @@ class TestVSPhoneAKSKAuth(unittest.TestCase):
             "enable": True,
             "expireMinutes": device_agent.VS_PAD_ADB_TTL_MINUTES,
         }), v2_calls)
+        self.assertEqual(v2_calls[0][0], "/vsphone/api/padApi/openOnlineAdb")
+        self.assertEqual(v2_calls[0][1], {"padCodes": ["PAD_AKSK"], "openStatus": 1})
         self.assertFalse(any("padAdb" in c for c in web_calls), "expired web token must not be used for padAdb")
         dev = p.cloud_devices["PAD_AKSK"]
         self.assertEqual(dev["ssh_key"], "AKSK_KEY==")
@@ -77,7 +85,7 @@ class TestVSPhoneAKSKAuth(unittest.TestCase):
         self.assertEqual(auth["pad_adb_auth"], "aksk")
         self.assertTrue(auth["pad_adb_ready"])
 
-    def test_aksk_pad_adb_retries_open_online_adb_when_empty(self):
+    def test_aksk_pad_adb_enables_online_adb_before_requesting_credentials(self):
         p = self.p
         p.vsphone_account = {"access_key": "AK_TEST", "secret_key": "SK_TEST"}
         calls = []
@@ -85,6 +93,12 @@ class TestVSPhoneAKSKAuth(unittest.TestCase):
 
         def fake_v2(path, body, timeout=25):
             calls.append((path, body))
+            if path == "/vsphone/api/padApi/openOnlineAdb":
+                return {
+                    "code": 200,
+                    "msg": "success",
+                    "data": [{"padCode": "PAD_OFF", "taskResult": "success", "taskStatus": 3}],
+                }
             if path == "/vsphone/api/padApi/adb":
                 n["adb"] += 1
                 if n["adb"] == 1:
@@ -98,8 +112,6 @@ class TestVSPhoneAKSKAuth(unittest.TestCase):
                         "expireTime": "2026-12-29 16:00:00",
                     },
                 }
-            if path == "/vsphone/api/padApi/openOnlineAdb":
-                return {"code": 200, "msg": "success", "data": {}}
             raise AssertionError("unexpected AK/SK path: " + path)
 
         with patch.object(p, "_vs_v2_post", side_effect=fake_v2), \
@@ -108,11 +120,30 @@ class TestVSPhoneAKSKAuth(unittest.TestCase):
 
         self.assertEqual(data["key"], "ENABLED_AKSK_KEY==")
         self.assertEqual([c[0] for c in calls], [
-            "/vsphone/api/padApi/adb",
             "/vsphone/api/padApi/openOnlineAdb",
             "/vsphone/api/padApi/adb",
+            "/vsphone/api/padApi/adb",
         ])
-        self.assertEqual(calls[1][1], {"padCodes": ["PAD_OFF"], "openStatus": 1})
+        self.assertEqual(calls[0][1], {"padCodes": ["PAD_OFF"], "openStatus": 1})
+
+    def test_aksk_open_online_adb_failure_stops_before_credentials(self):
+        p = self.p
+        p.vsphone_account = {"access_key": "AK_FAIL", "secret_key": "SK_FAIL"}
+        calls = []
+
+        def fake_v2(path, body, timeout=25):
+            calls.append(path)
+            if path == "/vsphone/api/padApi/openOnlineAdb":
+                return {
+                    "code": 200, "msg": "success",
+                    "data": [{"padCode": "PAD_BUSY", "taskResult": "fail", "errorMsg": "adb switch failed"}],
+                }
+            raise AssertionError("credentials must not be fetched after openOnlineAdb failure")
+
+        with patch.object(p, "_vs_v2_post", side_effect=fake_v2):
+            with self.assertRaisesRegex(RuntimeError, "openOnlineAdb failed for PAD_BUSY: adb switch failed"):
+                p._vs_api_adb_from_aksk("PAD_BUSY")
+        self.assertEqual(calls, ["/vsphone/api/padApi/openOnlineAdb"])
 
     def test_fleet_sync_aksk_infos_preserves_metadata_and_persists_keys(self):
         p = self.p

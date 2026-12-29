@@ -161,28 +161,41 @@ func TestVSPhoneRefreshPrefersAKSKAndRegistersFreshCredentials(t *testing.T) {
 	t.Cleanup(func() { deleteMobileAuthSettings(t, f) })
 	s := &Server{m: &Manager{pg: f.pg, dir: t.TempDir()}}
 
-	var adbTokenHeader, adbBody string
+	var adbTokenHeader, adbBody, openBody string
+	var vsPaths []string
 	fakeVS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		adbTokenHeader = r.Header.Get("Token")
 		raw, _ := io.ReadAll(r.Body)
-		adbBody = string(raw)
-		if r.URL.Path != "/vsphone/api/padApi/adb" {
+		vsPaths = append(vsPaths, r.URL.Path)
+		switch r.URL.Path {
+		case "/vsphone/api/padApi/openOnlineAdb":
+			openBody = string(raw)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200, "msg": "success",
+				"data": []map[string]any{{"padCode": "ACP2509293QD0WT2", "taskResult": "success", "taskStatus": 3}},
+			})
+			return
+		case "/vsphone/api/padApi/adb":
+			adbBody = string(raw)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 200, "msg": "success",
+				"data": map[string]any{
+					"command":    "ssh s@129.227.134.130 -p 1824 -L 63831:localhost:1 -Nf",
+					"key":        "FRESH_SSH_KEY==",
+					"expireTime": "2026-12-29 15:00:00",
+				},
+			})
+			return
+		default:
 			http.NotFound(w, r)
 			return
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"code": 200, "msg": "success",
-			"data": map[string]any{
-				"command":    "ssh s@129.227.134.130 -p 1824 -L 63831:localhost:1 -Nf",
-				"key":        "FRESH_SSH_KEY==",
-				"expireTime": "2026-12-29 15:00:00",
-			},
-		})
 	}))
 	defer fakeVS.Close()
-	prevBase := vsphoneAKSKBase
+	prevBase, prevSleep := vsphoneAKSKBase, vsphoneAKSKRetrySleep
 	vsphoneAKSKBase = fakeVS.URL
-	t.Cleanup(func() { vsphoneAKSKBase = prevBase })
+	vsphoneAKSKRetrySleep = 0
+	t.Cleanup(func() { vsphoneAKSKBase, vsphoneAKSKRetrySleep = prevBase, prevSleep })
 
 	var regPayload map[string]any
 	fakeAgent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -209,6 +222,12 @@ func TestVSPhoneRefreshPrefersAKSKAndRegistersFreshCredentials(t *testing.T) {
 	}
 	if adbTokenHeader != "" {
 		t.Fatalf("AK/SK refresh unexpectedly sent web Token header")
+	}
+	if len(vsPaths) < 2 || vsPaths[0] != "/vsphone/api/padApi/openOnlineAdb" || vsPaths[1] != "/vsphone/api/padApi/adb" {
+		t.Fatalf("AK/SK refresh paths=%v, want openOnlineAdb before adb", vsPaths)
+	}
+	if openBody != `{"openStatus":1,"padCodes":["ACP2509293QD0WT2"]}` {
+		t.Fatalf("AK/SK openOnlineAdb body=%q", openBody)
 	}
 	if adbBody != `{"enable":true,"expireMinutes":10080,"padCode":"ACP2509293QD0WT2"}` {
 		t.Fatalf("AK/SK padAdb body=%q", adbBody)
