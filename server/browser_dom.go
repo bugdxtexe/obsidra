@@ -704,12 +704,14 @@ func (s *Server) browserSessionDOMWalk(ctx context.Context, runInfo agent.RunInf
 		}
 	}
 	routes, endpoints, jsFiles, forms := collectWalkMap(pages, resources)
+	ingested := s.ingestWalkMapIntoCanonical(ctx, runInfo.TaskID, routes, endpoints)
 	return browserSessionJSON(map[string]any{
 		"action": action, "status": "performed", "lease_id": row.id,
 		"start_url": startURL, "page_count": len(pages), "pages": pages,
 		"routes": routes, "endpoints": endpoints, "js_files": jsFiles, "forms": forms,
-		"truncated": len(queue) > 0,
-		"note":      "Read-only same-origin link walk. Forms and state-changing controls are reported by snapshots but never submitted. routes/endpoints/js_files/forms aggregate what the walked pages actually linked, loaded and called.",
+		"canonical_routes_ingested": ingested,
+		"truncated":                 len(queue) > 0,
+		"note":                      "Read-only same-origin link walk. Forms and state-changing controls are reported by snapshots but never submitted. routes/endpoints/js_files/forms aggregate what the walked pages actually linked, loaded and called.",
 	}, false)
 }
 
@@ -816,4 +818,36 @@ func (s *Server) browserSessionDOMWalkCompare(ctx context.Context, runInfo agent
 		"diff": diffWalkMaps(unauth, auth),
 		"note": "Two read-only same-origin walks (unauth lease, auth lease) from the same seed URL. auth_only_* = reachable only with the authenticated session (auth boundary); unauth_only_* = reachable without credentials. Leads, not findings.",
 	}, false)
+}
+
+// ingestWalkMapIntoCanonical writes the routes and endpoints a browser walk
+// discovered into canonical_routes right away, so the planner sees them on its
+// next round instead of waiting for the 2-minute traffic discovery loop (and
+// anchors/forms that never produce a request are recorded at all). Method-less
+// XHR endpoints are recorded as UNKNOWN like map_surface does for unevidenced
+// methods; anchor routes are GET navigations. Bounded to 60 of each so a large
+// walk cannot stall the tool call. Without a task/DB it is a no-op.
+func (s *Server) ingestWalkMapIntoCanonical(ctx context.Context, taskID int64, routes, endpoints []string) int {
+	if s == nil || s.m == nil || s.m.pg == nil || taskID <= 0 {
+		return 0
+	}
+	const limit = 60
+	ingested := 0
+	for i, ep := range endpoints {
+		if i >= limit {
+			break
+		}
+		if id, _, err := s.m.pg.IngestCanonicalEndpointWithAuthResult(ctx, taskID, nil, ep, "", "browser_walk", nil, "unknown"); err == nil && id > 0 {
+			ingested++
+		}
+	}
+	for i, rt := range routes {
+		if i >= limit {
+			break
+		}
+		if id, _, err := s.m.pg.IngestCanonicalEndpointWithAuthResult(ctx, taskID, nil, rt, "GET", "browser_walk", nil, "unknown"); err == nil && id > 0 {
+			ingested++
+		}
+	}
+	return ingested
 }
