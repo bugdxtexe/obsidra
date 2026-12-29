@@ -111,6 +111,7 @@ var toolResetAgents = map[string][]string{
 	"prove_goal":                   {"planner"},
 	"race_probe":                   {"auto", "worker", "planner"},
 	"websocket_probe":              {"auto", "worker", "planner"},
+	"mobile_screen_walk":           {"auto", "worker", "planner"},
 	"host_header_probe":            {"auto", "worker", "planner"},
 	"cache_probe":                  {"auto", "worker", "planner"},
 	"upload_probe":                 {"auto", "worker", "planner"},

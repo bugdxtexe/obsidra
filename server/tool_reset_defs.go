@@ -73,6 +73,7 @@ func (s *Server) allSystemToolDefinitions() map[string]toolResetDef {
 		s.toolMobileReverse(),
 		s.ToolMobileUIObserve(),
 		s.ToolMobileUIAction(),
+		s.toolMobileScreenWalk(),
 		s.toolMobileVPN(),
 		s.toolAndroidStealthBrowse(),
 		s.toolObsidraMail(),
