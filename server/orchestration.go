@@ -124,6 +124,7 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolHTTPRequest(),
 		s.toolIdentityFlow(),
 		s.toolGraphQLProbe(),
+		s.toolWebSocketProbe(),
 		s.toolRaceProbe(),
 		s.toolHTTPSession(),
 		s.toolDiffResponses(),
