@@ -39,8 +39,11 @@ terminal/pause cleanup does not wait for a read-only viewer.
 A successful cleanup records `status=released` with a human-readable
 `last_detail` such as `closed because task ended`, `closed because task paused`,
 or `closed after <duration> of browser inactivity`. If engine teardown fails,
-the lease stays non-terminal and the next sweep retries. Profiles, checkpoints,
-evidence, and approval rows are never deleted by this cleanup.
+the lease stays non-terminal and the next sweep retries. For a lease this
+server process does not track, cleanup verifies that no matching engine
+container is still present and fails closed; routine cleanup never removes
+containers by name because lease ids are only unique per database. Profiles,
+checkpoints, evidence, and approval rows are never deleted by this cleanup.
 
 ## Handoff states
 

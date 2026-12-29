@@ -117,6 +117,9 @@ func newQuietBrowserCleanupServer(t *testing.T) (*Manager, *Server) {
 		t.Skipf("browser cleanup manager unavailable (%v)", err)
 	}
 	t.Cleanup(func() { _ = manager.Close() })
+	prevOrphan := browserCleanupOrphanContainerPresent
+	browserCleanupOrphanContainerPresent = func(context.Context, int64) (bool, error) { return false, nil }
+	t.Cleanup(func() { browserCleanupOrphanContainerPresent = prevOrphan })
 	dir := t.TempDir()
 	server := newQuietServer(t, manager, dir, dir, dir)
 	return manager, server
@@ -232,11 +235,20 @@ func TestBrowserCleanupProtectsTakeoverUntilReleased(t *testing.T) {
 	); err != nil {
 		t.Fatalf("start paused takeover: %v", err)
 	}
+	*clock = clock.Add(browserIdleTimeout + time.Second)
+	if cleaned := fixture.server.sweepBrowserCleanup(); len(cleaned) != 0 {
+		t.Fatalf("idle cleanup tore down a takeover-held lease: %v", cleaned)
+	}
+	if status, _, _ := fixture.leaseRow(t, leaseID); status != "active" {
+		t.Fatalf("takeover-held lease status after idle sweep = %q, want active", status)
+	}
+	if !e2eProcessAlive(pid) {
+		t.Fatalf("takeover-held lease engine process %d stopped by idle sweep", pid)
+	}
 	won, err := fixture.manager.SetTaskStatusGuarded(fixture.taskRef, "done")
 	if err != nil || !won {
 		t.Fatalf("terminal transition won=%v err=%v, want true/nil", won, err)
 	}
-	*clock = clock.Add(browserIdleTimeout + time.Second)
 	if cleaned := fixture.server.sweepBrowserCleanup(); len(cleaned) != 0 {
 		t.Fatalf("cleanup tore down a takeover-held lease: %v", cleaned)
 	}

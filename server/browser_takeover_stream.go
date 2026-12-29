@@ -93,6 +93,15 @@ func (s *Server) browserTakeoverStream(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "invalid task or lease id")
 		return
 	}
+	rt := s.takeoverRuntime()
+	lock := rt.leaseLock(leaseID)
+	lock.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			lock.Unlock()
+		}
+	}()
 	row, found, err := s.browserTakeoverRow(r.Context(), taskID, leaseID)
 	if err != nil {
 		writeErr(w, http.StatusServiceUnavailable, "browser lease lookup failed")
@@ -139,8 +148,9 @@ func (s *Server) browserTakeoverStream(w http.ResponseWriter, r *http.Request) {
 	}
 	writer := &browserTakeoverWSWriter{ws: ws}
 	defer func() { _ = ws.Close() }()
-	rt := s.takeoverRuntime()
 	rt.streamOpened(leaseID)
+	lock.Unlock()
+	locked = false
 	defer func() {
 		rt.streamClosed(leaseID)
 		operator := ""

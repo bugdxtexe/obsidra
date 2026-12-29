@@ -1120,12 +1120,26 @@ func (s *Server) browserSessionOpen(ctx context.Context, runInfo agent.RunInfo, 
 		_ = leases.Release(lease.ID, browserSessionLeaseOwner)
 		return browserSessionError("open", "the browser lease's protected artifact root could not be created"), nil
 	}
-	row, found, err := s.m.browserLeaseRowByID(lease.ID)
-	if err != nil || !found {
+	if _, found, err := s.m.browserLeaseRowByID(lease.ID); err != nil || !found {
 		_ = leases.Release(lease.ID, browserSessionLeaseOwner)
 		return browserSessionError("open", "the browser lease could not be read back"), nil
 	}
-	return s.browserSessionOpenLease(ctx, runInfo, row, stack)
+	rt := s.takeoverRuntime()
+	lock := rt.leaseLock(lease.ID)
+	lock.Lock()
+	current, stillFound, rerr := s.m.browserLeaseRowByID(lease.ID)
+	if rerr != nil || !stillFound {
+		lock.Unlock()
+		return browserSessionError("open", "the browser lease was removed while opening"), nil
+	}
+	if pgdb.BrowserLeaseStatusTerminal(current.status) ||
+		(current.expiresAt != nil && !current.expiresAt.After(time.Now())) {
+		lock.Unlock()
+		return browserSessionError("open", "the browser lease ended while opening; call open again for a fresh lease"), nil
+	}
+	res, oerr := s.browserSessionOpenLease(ctx, runInfo, current, stack)
+	lock.Unlock()
+	return res, oerr
 }
 
 // browserSessionOpenLease opens (or reattaches) the lease's session, audits
@@ -1203,6 +1217,17 @@ func browserSessionOpenFailureMarksLeaseFailed(err error) bool {
 func (s *Server) browserSessionOpenForAction(ctx context.Context, action string, row browserLeaseRow, stack *browserSessionStack) (browser.LiveSession, actool.Result, bool) {
 	session, err := stack.openSession(ctx, row.id, browserSessionLeaseOwner)
 	if err == nil {
+		postRow, postFound, postErr := s.m.browserLeaseRowWhere(`WHERE id=$1`, row.id)
+		if postErr != nil || !postFound || pgdb.BrowserLeaseStatusTerminal(postRow.status) {
+			_ = stack.closeSession(ctx, row.id)
+			if stack.sup != nil {
+				_ = stack.sup.CloseLease(ctx, row.id)
+			}
+			if postErr != nil {
+				return nil, browserSessionError(action, "the browser lease could not be verified after opening; the engine session was closed"), false
+			}
+			return nil, browserSessionError(action, "the browser lease ended while opening; open a fresh lease"), false
+		}
 		return session, actool.Result{}, true
 	}
 	if browserSessionOpenFailureMarksLeaseFailed(err) {

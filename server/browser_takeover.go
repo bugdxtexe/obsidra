@@ -181,6 +181,17 @@ func (s *Server) browserTakeoverOpenLive(ctx context.Context, leaseID int64) (br
 	if err != nil {
 		return nil, err
 	}
+	postRow, postFound, postErr := s.m.browserLeaseRowWhere(`WHERE id=$1`, leaseID)
+	if postErr != nil || !postFound || pgdb.BrowserLeaseStatusTerminal(postRow.status) {
+		_ = stack.closeSession(ctx, leaseID)
+		if stack.sup != nil {
+			_ = stack.sup.CloseLease(ctx, leaseID)
+		}
+		if postErr != nil {
+			return nil, fmt.Errorf("browser lease %d could not be verified after opening live control", leaseID)
+		}
+		return nil, fmt.Errorf("browser lease %d ended while opening live control", leaseID)
+	}
 	lc, ok := session.(browser.LiveController)
 	if !ok {
 		return nil, browser.ErrLiveControlUnsupported

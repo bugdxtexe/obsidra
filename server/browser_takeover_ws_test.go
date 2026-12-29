@@ -551,6 +551,7 @@ func TestBrowserTakeoverAgentActiveStreamIsReadOnly(t *testing.T) {
 	rt.mu.Lock()
 	rt.testLive = func(ctx context.Context, leaseID int64) (browser.LiveController, error) { return fake, nil }
 	rt.mu.Unlock()
+	clock := pinBrowserCleanupClock(t)
 	httpSrv := httptest.NewServer(f.server.Handler())
 	defer httpSrv.Close()
 	wsURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http") + f.leasePath("/takeover/stream")
@@ -566,6 +567,9 @@ func TestBrowserTakeoverAgentActiveStreamIsReadOnly(t *testing.T) {
 	frame := readTakeoverWS(t, conn, "frame", 3*time.Second)
 	if frame["mime"] != "image/png" || frame["width"] != float64(640) || frame["data"] == "" {
 		t.Fatalf("agent-active frame = %#v", frame)
+	}
+	if last, ok := rt.leaseLastActive(f.lease); !ok || !last.Equal(*clock) {
+		t.Fatalf("agent-active stream open did not refresh lease activity: last=%v ok=%v want=%v", last, ok, *clock)
 	}
 	if err := conn.WriteJSON(map[string]any{"type": "control", "id": "ro1", "action": "click", "x": 5, "y": 6}); err != nil {
 		t.Fatalf("write control: %v", err)
@@ -602,5 +606,11 @@ func TestBrowserTakeoverReleaseRefreshesActivityClock(t *testing.T) {
 	last, ok := rt.leaseLastActive(f.lease)
 	if !ok || !last.Equal(*clock) {
 		t.Fatalf("released takeover did not refresh activity: last=%v ok=%v want=%v", last, ok, *clock)
+	}
+	if cleaned := f.server.sweepBrowserCleanup(); len(cleaned) != 0 {
+		t.Fatalf("cleanup immediately after takeover release = %v, want fresh-activity skip", cleaned)
+	}
+	if status, _, _ := fixtureLeaseStatus(t, f.m, f.lease); status != "active" {
+		t.Fatalf("lease status after takeover release and sweep = %q, want active", status)
 	}
 }

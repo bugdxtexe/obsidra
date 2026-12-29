@@ -195,6 +195,11 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		}
 		mode = s.resumeAdmissionMode(t)
 	}
+	leaseIDs, unlockBrowserLeases, leaseErr := s.lockBrowserLeasesForTask(int64Of(t.ID))
+	if leaseErr != nil {
+		return false, fmt.Errorf("browser lease state unavailable: %w", leaseErr)
+	}
+	defer unlockBrowserLeases()
 	wasTerminal := isTerminalStatus(lifecycle.Status)
 	wasPaused := lifecycle.Paused || s.engine.IsPaused(t.ID)
 	wasQueued := lifecycle.Queued
@@ -212,6 +217,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); err != nil {
 			return false, err
 		}
+		s.touchBrowserLeaseActivity(leaseIDs)
 		s.startAdmittedTask(t, "resume")
 		return false, nil
 	}
@@ -249,6 +255,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		}
 		return false, err
 	}
+	s.touchBrowserLeaseActivity(leaseIDs)
 	if isTerminalStatus(lifecycle.Status) && status == "running" {
 		// ApplyTaskAdmission reset this revived run's persisted clock (done and failed as
 		// well as timeout). Clear the matching Engine gates before either parking it in

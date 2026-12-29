@@ -183,6 +183,9 @@ type e2eEngine struct {
 	// webdriverEngine makes every session report a detectable automation
 	// flag, for the honest-degradation test.
 	webdriverEngine bool
+	// Optional gates used by cleanup race tests to hold engine.Start.
+	startBlocked chan struct{}
+	startRelease chan struct{}
 
 	mu       sync.Mutex
 	configs  []browser.SessionConfig
@@ -215,6 +218,12 @@ func (e *e2eEngine) LaunchPlan(cfg browser.SessionConfig) browser.LaunchSpec {
 }
 
 func (e *e2eEngine) Start(ctx context.Context, cfg browser.SessionConfig) (browser.Session, error) {
+	if e.startBlocked != nil {
+		e.startBlocked <- struct{}{}
+	}
+	if e.startRelease != nil {
+		<-e.startRelease
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.starts++
