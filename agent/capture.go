@@ -119,15 +119,18 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 				continue
 			}
 			out := blocksText(ev.ToolResult.Content)
-			if toolNames[ev.ToolResult.ToolUseID] == accountToolName {
+			toolName := toolNames[ev.ToolResult.ToolUseID]
+			if toolName == accountToolName {
 				recordAccountSecrets([]byte(out), accountSecrets)
 				out = accountToolResultCapture(accountUses[ev.ToolResult.ToolUseID], out, ev.ToolResult.IsError, accountSecrets)
 				delete(accountUses, ev.ToolResult.ToolUseID)
+			} else if toolName == smsInboxToolName {
+				out = smsToolResultCapture(out, ev.ToolResult.IsError)
 			}
 			flush()
 			lastTool.done(ev.ToolResult.ToolUseID)
 			auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
-			rec(db.Activity{Kind: "tool_result", Tool: toolNames[ev.ToolResult.ToolUseID], ToolUseID: ev.ToolResult.ToolUseID,
+			rec(db.Activity{Kind: "tool_result", Tool: toolName, ToolUseID: ev.ToolResult.ToolUseID,
 				IsError: ev.ToolResult.IsError, Summary: toolResultSummary(out, ev.ToolResult.IsError, 200), Detail: out})
 		case harness.KindText:
 			addDelta("text", ev.Text)
@@ -286,6 +289,7 @@ func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
 	// Index of the account-tool calls, so their history entries render as
 	// secret-free metadata instead of the raw input/output.
 	accountCalls := map[string]bool{}
+	smsCalls := map[string]bool{}
 	uses := map[string]json.RawMessage{}
 
 	var entries []db.InterceptContextEntry
@@ -297,7 +301,9 @@ func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
 				entry.Text = block.Text
 			case llm.BlockToolUse:
 				entry.Kind, entry.Tool, entry.ToolUseID, entry.Text = "tool_use", block.Name, block.ID, string(block.Input)
-				if block.Name == accountToolName {
+				if block.Name == smsInboxToolName {
+					smsCalls[block.ID] = true
+				} else if block.Name == accountToolName {
 					accountCalls[block.ID] = true
 					uses[block.ID] = block.Input
 					entry.Text = accountToolCaptureInput(block.Input)
@@ -306,6 +312,8 @@ func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
 				entry.Kind, entry.ToolUseID, entry.Text, entry.IsError = "tool_result", block.ToolUseID, blocksText(block.Content), block.IsError
 				if accountCalls[block.ToolUseID] {
 					entry.Text = accountToolResultCapture(uses[block.ToolUseID], blocksText(block.Content), block.IsError, known)
+				} else if smsCalls[block.ToolUseID] {
+					entry.Text = smsToolResultCapture(blocksText(block.Content), block.IsError)
 				}
 			default:
 				continue

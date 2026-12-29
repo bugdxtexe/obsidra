@@ -4293,3 +4293,64 @@ CREATE TABLE IF NOT EXISTS llm_records (
 );
 CREATE INDEX IF NOT EXISTS idx_llm_records_ts ON llm_records(ts);
 CREATE INDEX IF NOT EXISTS idx_llm_records_session ON llm_records(session_id);
+
+-- =====================================================================
+-- Y. SMS inbox (Photon, read-only inbound)
+-- =====================================================================
+-- Accounts hold provider coordinates only; the Photon API key lives sealed
+-- in settings. Message bodies are encrypted at rest when a master key is
+-- configured. Bindings lease one account to one task at a time.
+CREATE TABLE IF NOT EXISTS sms_accounts (
+    id              BIGSERIAL PRIMARY KEY,
+    provider        TEXT NOT NULL DEFAULT 'photon' CHECK (provider IN ('photon')),
+    label           TEXT NOT NULL,
+    phone_e164      TEXT NOT NULL DEFAULT '',
+    project_id      TEXT NOT NULL,
+    resource_id     TEXT NOT NULL,
+    enabled         BOOLEAN NOT NULL DEFAULT true,
+    last_sync_at    TIMESTAMPTZ,
+    last_sync_error TEXT NOT NULL DEFAULT '',
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (provider, project_id, resource_id)
+);
+DROP TRIGGER IF EXISTS trg_sms_accounts_upd ON sms_accounts;
+CREATE TRIGGER trg_sms_accounts_upd BEFORE UPDATE ON sms_accounts
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS sms_messages (
+    id                  BIGSERIAL PRIMARY KEY,
+    account_id          BIGINT NOT NULL REFERENCES sms_accounts(id) ON DELETE CASCADE,
+    provider_msg_id     TEXT NOT NULL,
+    platform            TEXT NOT NULL DEFAULT 'sms',
+    direction           TEXT NOT NULL CHECK (direction IN ('received', 'sent')),
+    sender              TEXT NOT NULL DEFAULT '',
+    recipient           TEXT NOT NULL DEFAULT '',
+    body                TEXT NOT NULL DEFAULT '',
+    content_type        TEXT NOT NULL DEFAULT 'text',
+    status              TEXT NOT NULL DEFAULT '',
+    thread_id           TEXT NOT NULL DEFAULT '',
+    provider_created_at TIMESTAMPTZ,
+    received_at         TIMESTAMPTZ,
+    fetched_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (account_id, provider_msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_sms_messages_account_received
+    ON sms_messages(account_id, received_at DESC NULLS LAST, id DESC);
+CREATE INDEX IF NOT EXISTS idx_sms_messages_account_id
+    ON sms_messages(account_id, id);
+
+CREATE TABLE IF NOT EXISTS sms_task_bindings (
+    id          BIGSERIAL PRIMARY KEY,
+    account_id  BIGINT NOT NULL REFERENCES sms_accounts(id) ON DELETE CASCADE,
+    task_id     BIGINT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+    owner       TEXT NOT NULL DEFAULT '',
+    expires_at  TIMESTAMPTZ NOT NULL,
+    released_at TIMESTAMPTZ,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sms_task_bindings_active_account
+    ON sms_task_bindings(account_id) WHERE released_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_sms_task_bindings_task
+    ON sms_task_bindings(task_id, released_at, expires_at);

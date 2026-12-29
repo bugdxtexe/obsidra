@@ -1014,6 +1014,7 @@ func (s *Server) Handler() http.Handler {
 	s.registerOOB(mux)
 	s.registerHuntMemory(mux)
 	s.registerLLMRecords(mux)
+	s.registerSMS(mux)
 	s.registerEvPriors(mux)
 	s.registerNoise(mux)
 

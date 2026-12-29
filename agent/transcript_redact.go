@@ -19,13 +19,14 @@ import (
 // the call it answers: it remembers which tool_use ids were account calls, in the order
 // the transcript writes them.
 type AccountTranscriptRedactor struct {
-	mu    sync.Mutex
-	calls map[string]bool
+	mu       sync.Mutex
+	calls    map[string]bool
+	smsCalls map[string]bool
 }
 
 // NewAccountTranscriptRedactor returns a redactor for one session's transcript.
 func NewAccountTranscriptRedactor() *AccountTranscriptRedactor {
-	return &AccountTranscriptRedactor{calls: map[string]bool{}}
+	return &AccountTranscriptRedactor{calls: map[string]bool{}, smsCalls: map[string]bool{}}
 }
 
 // transcriptWithheld is what replaces a redacted account payload.
@@ -43,6 +44,10 @@ func (r *AccountTranscriptRedactor) Redact(message *llm.Message) {
 		block := &message.Content[i]
 		switch block.Type {
 		case llm.BlockToolUse:
+			if block.Name == smsInboxToolName {
+				r.smsCalls[block.ID] = true
+				continue
+			}
 			if block.Name != accountToolName {
 				continue
 			}
@@ -51,6 +56,11 @@ func (r *AccountTranscriptRedactor) Redact(message *llm.Message) {
 			// provider token. Keep the fields an audit needs, drop the rest.
 			block.Input = accountToolAuditInput(block.Input)
 		case llm.BlockToolResult:
+			if r.smsCalls[block.ToolUseID] {
+				block.Content = []llm.ContentBlock{llm.TextBlock(smsTranscriptWithheld)}
+				block.IsError = false
+				continue
+			}
 			if !r.calls[block.ToolUseID] {
 				continue
 			}

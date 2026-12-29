@@ -79,6 +79,7 @@ func (s *Server) allSystemToolDefinitions() map[string]toolResetDef {
 		s.toolHiddenGemRecon(),
 		s.toolRequestDeepRecon(),
 		s.toolDeclareDependencyScope(),
+		s.toolSMSInbox(),
 	} {
 		addTool(t)
 	}

@@ -71,6 +71,7 @@ func (s *Server) hostTools() ([]actool.CoreTool, map[string][]string) {
 	tools = append(tools, s.serviceIntelTools()...)
 	tools = append(tools, s.programIntelTools()...)
 	tools = append(tools, s.browserTools()...)
+	tools = append(tools, s.toolSMSInbox())
 	deferred := map[string][]string{}
 	custom, err := s.customTools()
 	if err != nil {
@@ -693,6 +694,7 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedAndroidStealthBrowserTool()
 	s.seedObsidraMailTool()
 	s.seedHTTPWorkbenchTools()
+	s.seedSMSTools()
 	s.seedReconHunterAgent()
 	// task-op + platform tools default-bind to the built-in Auto agent (it exists to
 	// operate the platform). SeedTool applies on first insert; rows already seeded in old DBs are bound by seedAutoDefaultBindings.

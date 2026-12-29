@@ -14,8 +14,8 @@ import (
 // SV-4 (Pass-5, schema v50): scheduler_events gains a claimed_at claim
 // lease column via the ALTER ... IF NOT EXISTS discipline.
 func TestPass5SchemaV50ClaimLeaseContract(t *testing.T) {
-	if schemaVersion != 82 {
-		t.Fatalf("schemaVersion = %d, want 82 (see db/migrate.go for the version history; current version moves runtime tables into schema.sql)", schemaVersion)
+	if schemaVersion != 83 {
+		t.Fatalf("schemaVersion = %d, want 83 (see db/migrate.go for the version history; current version adds read-only SMS inbox)", schemaVersion)
 	}
 	if !strings.Contains(schemaSQL, "ALTER TABLE scheduler_events ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ") {
 		t.Error("schema.sql missing ALTER TABLE scheduler_events ADD COLUMN IF NOT EXISTS claimed_at TIMESTAMPTZ")

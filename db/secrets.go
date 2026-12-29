@@ -48,6 +48,8 @@ var secretSettingKeys = []string{
 	// GetSetting/SetSetting, so listing them here seals them at rest (DB-4).
 	"mobile_device_agent_token", "mobile_vsphone_token",
 	"mobile_vsphone_access_key", "mobile_vsphone_secret_key",
+	// Photon SMS provider key (read-only inbound messages).
+	"photon_api_key",
 }
 
 // secretSettingsPredicate matches every settings row isSecretSettingKey

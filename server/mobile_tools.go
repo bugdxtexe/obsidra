@@ -542,7 +542,7 @@ func (s *Server) resolveSafeMobilePath(raw string) (string, error) {
 	return absFull, nil
 }
 
-const phoneVerificationLadder = "Phone-verification ladder: prefer a grizzly-sms MCP number rental (mcp__grizzly-sms__* tools; load via SearchExtraTools if absent) for fresh numbers; the device SMS inbox (mobile_sms_read) is only for numbers already on the device; request_operator_otp is the last resort when the code goes to the operator's own phone/authenticator (it blocks until the operator supplies the code)."
+const phoneVerificationLadder = "Phone-verification ladder: for a task-bound owned Photon number use sms_inbox (read-only: action=accounts, claim, list/wait/get; never sends); for a fresh number rent via grizzly-sms MCP tools (mcp__grizzly-sms__*; load via SearchExtraTools if absent); mobile_sms_read is only for numbers already on a leased Android device; request_operator_otp is the last resort when the code goes to the operator's own phone/authenticator (it blocks until the operator supplies the code)."
 
 const (
 	operatorOTPToolName = "request_operator_otp"
@@ -576,7 +576,7 @@ func validOperatorOTPChannel(channel string) bool {
 // entry (codes expire fast).
 func (s *Server) toolRequestOperatorOTP() actool.CoreTool {
 	return wrTool(operatorOTPToolName,
-		"Ask the human operator for an OTP code ONLY when the code can solely come from the operator's personal number/phone/authenticator and no autonomous channel can read it, and BLOCK until they answer (up to 10 minutes). Explicitly NOT for: grizzly-rented numbers, email inboxes, account registration flows, browser actions, or device-SIM inbox codes (mobile_sms_read) — complete all of those autonomously with no approval involved. "+phoneVerificationLadder+" On success it returns the code as plain text — enter it immediately before it expires. If the operator declines or the wait times out, do not retry the login unprompted.",
+		"Ask the human operator for an OTP code ONLY when the code can solely come from the operator's personal number/phone/authenticator and no autonomous channel can read it, and BLOCK until they answer (up to 10 minutes). Explicitly NOT for: a task-bound Photon-owned inbox (sms_inbox), grizzly-rented numbers, email inboxes, account registration flows, browser actions, or device-SIM inbox codes (mobile_sms_read) — complete all of those autonomously with no approval involved. "+phoneVerificationLadder+" On success it returns the code as plain text — enter it immediately before it expires. If the operator declines or the wait times out, do not retry the login unprompted.",
 		objSchema(map[string]any{
 			"channel": strParam("where the code was sent: sms, voice, app, or email"),
 			"summary": strParam("where the code is needed, e.g. 'login verification code for the payments app on emulator-5554'"),

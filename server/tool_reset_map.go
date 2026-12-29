@@ -136,6 +136,7 @@ var toolResetAgents = map[string][]string{
 	"set_goals":                    {"mainagent", "goals"},
 	"set_surface_verdict":          {"planner"},
 	"spawn_task":                   {"auto"},
+	"sms_inbox":                    {"worker", "planner", "triager", "pentest", "mobile_pentest"},
 	"steer_work":                   {"mainagent", "planner"},
 	"thread_detail":                {"planner", "worker"},
 	"thread_index":                 {"planner", "worker"},
