@@ -578,3 +578,29 @@ func TestBrowserTakeoverAgentActiveStreamIsReadOnly(t *testing.T) {
 		t.Fatalf("agent-active read-only stream reached engine controls: %#v", actions)
 	}
 }
+
+func TestBrowserTakeoverReleaseRefreshesActivityClock(t *testing.T) {
+	f := newBrowserTakeoverFixture(t)
+	ctx := context.Background()
+	rt := f.server.takeoverRuntime()
+	rt.mu.Lock()
+	rt.testCheckpoint = func(ctx context.Context, leaseID int64, meta browser.CheckpointMeta) (int, error) {
+		return 7, nil
+	}
+	rt.mu.Unlock()
+	clock := pinBrowserCleanupClock(t)
+	if _, err := f.m.pg.BrowserTakeovers().Start(
+		ctx, f.lease, f.taskID, "obsidra", pgdb.BrowserTakeoverPaused, 15*time.Minute, time.Hour,
+	); err != nil {
+		t.Fatalf("start paused takeover: %v", err)
+	}
+	*clock = clock.Add(30 * time.Minute)
+	rr := f.request(t, http.MethodPost, f.leasePath("/resume"), f.token, `{}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("resume takeover status=%d body=%s", rr.Code, rr.Body.String())
+	}
+	last, ok := rt.leaseLastActive(f.lease)
+	if !ok || !last.Equal(*clock) {
+		t.Fatalf("released takeover did not refresh activity: last=%v ok=%v want=%v", last, ok, *clock)
+	}
+}

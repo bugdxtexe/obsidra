@@ -102,6 +102,10 @@ func (rt *browserTakeoverRuntime) streamOpened(leaseID int64) {
 		rt.streams = map[int64]int{}
 	}
 	rt.streams[leaseID]++
+	if rt.leaseActivity == nil {
+		rt.leaseActivity = map[int64]time.Time{}
+	}
+	rt.leaseActivity[leaseID] = browserCleanupNow()
 	rt.mu.Unlock()
 }
 
@@ -627,6 +631,8 @@ func (s *Server) browserTakeoverReleaseLocked(ctx context.Context, taskID, lease
 		if closeErr == nil {
 			if rerr := s.m.pg.BrowserLeases().Release(leaseID, browserSessionLeaseOwner); rerr != nil {
 				closeErr = rerr
+			} else {
+				s.takeoverRuntime().forgetLease(leaseID)
 			}
 		}
 		if closeErr != nil {
@@ -647,6 +653,12 @@ func (s *Server) browserTakeoverReleaseLocked(ctx context.Context, taskID, lease
 	}
 	expired := row.expiresAt != nil && !row.expiresAt.After(time.Now())
 	agentActive := target == pgdb.BrowserTakeoverReleased && !closeLease && !pgdb.BrowserLeaseStatusTerminal(row.status) && !expired
+	if agentActive {
+		// Handing control back to the agent starts a fresh idle grace period;
+		// otherwise an operator pause would make the lease look long-idle the
+		// instant it resumes.
+		s.takeoverRuntime().touchLease(leaseID)
+	}
 	return map[string]any{
 		"takeover": browserTakeoverView(finished), "lease": s.browserTakeoverLeaseView(row, finished, ownerOperator),
 		"checkpoint_seq": seq, "checkpoint_status": finished.CheckpointStatus,

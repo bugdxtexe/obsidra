@@ -1,10 +1,14 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	pgdb "obsidra/db"
 )
 
 // pinBrowserCleanupClock makes idle-cleanup timing deterministic without
@@ -215,4 +219,119 @@ func fixtureLeaseStatus(t *testing.T, manager *Manager, leaseID int64) (status, 
 		t.Fatal(err)
 	}
 	return status, awaiting, endpoint
+}
+
+func TestBrowserCleanupProtectsTakeoverUntilReleased(t *testing.T) {
+	skipBrowserSessionDB(t)
+	fixture := newBrowserE2EFixture(t)
+	clock := pinBrowserCleanupClock(t)
+	leaseID, pid := openLiveEngine(t, fixture)
+	ctx := context.Background()
+	if _, err := fixture.manager.pg.BrowserTakeovers().Start(
+		ctx, leaseID, fixture.taskID, "obsidra", pgdb.BrowserTakeoverPaused, 15*time.Minute, time.Hour,
+	); err != nil {
+		t.Fatalf("start paused takeover: %v", err)
+	}
+	won, err := fixture.manager.SetTaskStatusGuarded(fixture.taskRef, "done")
+	if err != nil || !won {
+		t.Fatalf("terminal transition won=%v err=%v, want true/nil", won, err)
+	}
+	*clock = clock.Add(browserIdleTimeout + time.Second)
+	if cleaned := fixture.server.sweepBrowserCleanup(); len(cleaned) != 0 {
+		t.Fatalf("cleanup tore down a takeover-held lease: %v", cleaned)
+	}
+	if status, _, _ := fixture.leaseRow(t, leaseID); status != "active" {
+		t.Fatalf("takeover-held lease status = %q, want active", status)
+	}
+	if !e2eProcessAlive(pid) {
+		t.Fatalf("takeover-held lease engine process %d stopped", pid)
+	}
+
+	begin, err := fixture.manager.pg.BrowserTakeovers().BeginReleaseAs(
+		ctx, leaseID, fixture.taskID, "obsidra", "obsidra", "operator_release",
+	)
+	if err != nil {
+		t.Fatalf("begin takeover release: %v", err)
+	}
+	if _, err := fixture.manager.pg.BrowserTakeovers().FinishRelease(
+		ctx, begin.ID, "obsidra", true, 7, "", "operator_release", pgdb.BrowserTakeoverReleased,
+	); err != nil {
+		t.Fatalf("finish takeover release: %v", err)
+	}
+	cleaned := fixture.server.sweepBrowserCleanup()
+	if !containsLeaseID(cleaned, leaseID) {
+		t.Fatalf("cleanup after takeover release = %v, want lease %d", cleaned, leaseID)
+	}
+	if status, _, _ := fixture.leaseRow(t, leaseID); status != "released" {
+		t.Fatalf("terminal task lease status after takeover release = %q, want released", status)
+	}
+	waitProcessGone(t, pid)
+}
+
+func TestBrowserCleanupIdleSkipsOpenLiveStreamAndStreamOpenRenewsClock(t *testing.T) {
+	skipBrowserSessionDB(t)
+	fixture := newBrowserE2EFixture(t)
+	clock := pinBrowserCleanupClock(t)
+	leaseID, pid := openLiveEngine(t, fixture)
+
+	*clock = clock.Add(time.Minute)
+	rt := fixture.server.takeoverRuntime()
+	rt.streamOpened(leaseID)
+	last, ok := rt.leaseLastActive(leaseID)
+	if !ok || !last.Equal(*clock) {
+		t.Fatalf("streamOpened did not refresh activity: last=%v ok=%v want=%v", last, ok, *clock)
+	}
+	*clock = clock.Add(browserIdleTimeout + time.Second)
+	if cleaned := fixture.server.sweepBrowserCleanup(); len(cleaned) != 0 {
+		t.Fatalf("cleanup closed a lease with an open live stream: %v", cleaned)
+	}
+	if status, _, _ := fixture.leaseRow(t, leaseID); status != "active" {
+		t.Fatalf("live-stream-protected lease status = %q, want active", status)
+	}
+	if !e2eProcessAlive(pid) {
+		t.Fatalf("live-stream-protected engine process %d stopped", pid)
+	}
+
+	rt.streamClosed(leaseID)
+	cleaned := fixture.server.sweepBrowserCleanup()
+	if !containsLeaseID(cleaned, leaseID) {
+		t.Fatalf("cleanup after stream close = %v, want lease %d", cleaned, leaseID)
+	}
+	if status, _, _ := fixture.leaseRow(t, leaseID); status != "released" {
+		t.Fatalf("lease status after stream close cleanup = %q, want released", status)
+	}
+	waitProcessGone(t, pid)
+}
+
+func TestBrowserCleanupTeardownFailureRetriesAndKeepsLease(t *testing.T) {
+	skipBrowserSessionDB(t)
+	fixture := newBrowserE2EFixture(t)
+	clock := pinBrowserCleanupClock(t)
+	leaseID, pid := openLiveEngine(t, fixture)
+
+	*clock = clock.Add(browserIdleTimeout + time.Second)
+	prevStop := browserCleanupStopLease
+	t.Cleanup(func() { browserCleanupStopLease = prevStop })
+	browserCleanupStopLease = func(s *Server, ctx context.Context, leaseID int64) error {
+		return errors.New("simulated teardown failure")
+	}
+	if cleaned := fixture.server.sweepBrowserCleanup(); len(cleaned) != 0 {
+		t.Fatalf("cleanup released a lease whose engine teardown failed: %v", cleaned)
+	}
+	if status, _, _ := fixture.leaseRow(t, leaseID); status != "active" {
+		t.Fatalf("lease after failed teardown = %q, want active", status)
+	}
+	if !e2eProcessAlive(pid) {
+		t.Fatalf("engine process %d stopped despite reported teardown failure", pid)
+	}
+
+	browserCleanupStopLease = prevStop
+	cleaned := fixture.server.sweepBrowserCleanup()
+	if !containsLeaseID(cleaned, leaseID) {
+		t.Fatalf("retry after teardown failure = %v, want lease %d", cleaned, leaseID)
+	}
+	if status, _, _ := fixture.leaseRow(t, leaseID); status != "released" {
+		t.Fatalf("lease after retry = %q, want released", status)
+	}
+	waitProcessGone(t, pid)
 }

@@ -176,6 +176,17 @@ func (s *Server) cleanupOneBrowserLease(ctx context.Context, cand browserCleanup
 		return false
 	}
 
+	tk, err := s.m.pg.BrowserTakeovers().ActiveForLease(ctx, row.id)
+	if err != nil {
+		log.Printf("[browser] cleanup lease=%d: takeover state unavailable: %v", row.id, err)
+		return false
+	}
+	if tk != nil {
+		// Any non-released takeover row owns this lease's lifecycle: cleanup
+		// must not bypass checkpoint/recovery semantics underneath it.
+		return false
+	}
+
 	taskStatus, taskPaused, err := s.browserCleanupTaskState(ctx, row.taskID)
 	if err != nil {
 		log.Printf("[browser] cleanup lease=%d task=%d: task state unavailable: %v", row.id, row.taskID, err)
@@ -184,6 +195,9 @@ func (s *Server) cleanupOneBrowserLease(ctx context.Context, cand browserCleanup
 	reason := browserCleanupReasonForTask(taskStatus, taskPaused)
 	if reason == "" {
 		if !allowIdle {
+			return false
+		}
+		if rt.hasStream(row.id) {
 			return false
 		}
 		lastActive, ok := rt.leaseLastActive(row.id)
