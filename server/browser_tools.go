@@ -862,40 +862,48 @@ func (s *Server) stopBrowserEngineLeases(ids []int64) {
 	s.removeOrphanBrowserEngines(orphanIDs)
 }
 
-// reapOrphanBrowserEnginesLoop periodically enforces lease TTLs and removes
-// engine containers for expired browser leases. ReapExpired now has a
-// production caller, so a lease that expires at runtime is actually marked
-// expired and its engine is stopped instead of being reused forever.
+// reapOrphanBrowserEnginesOnce runs one bounded browser maintenance pass:
+// enforce lease TTLs, clean stopped/idle sessions, then remove containers left
+// behind by leases already marked expired (including startup-reconciled rows).
+func (s *Server) reapOrphanBrowserEnginesOnce() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	s.reapExpiredBrowserLeases()
+	s.sweepBrowserCleanup()
+	// Also retry container cleanup for rows already expired (including those
+	// reconciled at startup and those reaped above).
+	rows, qerr := s.m.pg.Query(`SELECT id FROM browser_leases WHERE status='expired' ORDER BY id DESC LIMIT 200`)
+	if qerr != nil {
+		return
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	rows.Close()
+	stack := s.m.browserSessionStackOf()
+	var orphanIDs []int64
+	for _, id := range ids {
+		if stack == nil || stack.sup == nil || !stack.sup.Tracks(id) {
+			orphanIDs = append(orphanIDs, id)
+		}
+	}
+	s.removeOrphanBrowserEngines(orphanIDs)
+}
+
+// reapOrphanBrowserEnginesLoop periodically enforces lease TTLs, runs browser
+// cleanup, and removes engine containers for expired browser leases. ReapExpired
+// now has a production caller, so a lease that expires at runtime is actually
+// marked expired and its engine is stopped instead of being reused forever.
 func (s *Server) reapOrphanBrowserEnginesLoop() {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return
 	}
-	reap := func() {
-		s.reapExpiredBrowserLeases()
-		// Also retry container cleanup for rows already expired (including
-		// those reconciled at startup and those reaped above).
-		rows, qerr := s.m.pg.Query(`SELECT id FROM browser_leases WHERE status='expired' ORDER BY id DESC LIMIT 200`)
-		if qerr != nil {
-			return
-		}
-		var ids []int64
-		for rows.Next() {
-			var id int64
-			if rows.Scan(&id) == nil {
-				ids = append(ids, id)
-			}
-		}
-		rows.Close()
-		stack := s.m.browserSessionStackOf()
-		var orphanIDs []int64
-		for _, id := range ids {
-			if stack == nil || stack.sup == nil || !stack.sup.Tracks(id) {
-				orphanIDs = append(orphanIDs, id)
-			}
-		}
-		s.removeOrphanBrowserEngines(orphanIDs)
-	}
-	reap()
+	s.reapOrphanBrowserEnginesOnce()
 	ticker := time.NewTicker(2 * time.Minute)
 	defer ticker.Stop()
 	for {
@@ -903,7 +911,7 @@ func (s *Server) reapOrphanBrowserEnginesLoop() {
 		case <-s.ctx.Done():
 			return
 		case <-ticker.C:
-			reap()
+			s.reapOrphanBrowserEnginesOnce()
 		}
 	}
 }

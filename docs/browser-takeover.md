@@ -18,6 +18,30 @@ The implementation is schema **v80** (`browser_takeovers`,
 `browser_takeover_events`) and does not change existing `browser_leases`
 statuses. Existing installs upgrade automatically on restart.
 
+## Cleanup
+
+Browser engines must not outlive the work that used them. When a task reaches a
+terminal status (`done`, `failed`, or `timeout`) or is paused, Obsidra
+asynchronously stops every eligible browser session for that task and marks its
+lease `released`. A task that resumes before that pass runs is re-checked under
+the lease lock and left alone.
+
+The browser reaper runs every two minutes and also closes leases with no browser
+activity for `OBSIDRA_BROWSER_IDLE_TIMEOUT` (default `10m`; invalid or
+non-positive values fall back to the default). Opening a lease, browser actions
+other than read-only `status` polling, opening a live-view stream, and handing
+control back from a takeover refresh the activity clock. Cleanup skips any lease
+with a non-released takeover row (paused, controlled, releasing, interrupted, or
+blocked); once the takeover releases, the next pass can clean the lease. Idle
+cleanup also skips leases with an open live-view stream, while task
+terminal/pause cleanup does not wait for a read-only viewer.
+
+A successful cleanup records `status=released` with a human-readable
+`last_detail` such as `closed because task ended`, `closed because task paused`,
+or `closed after <duration> of browser inactivity`. If engine teardown fails,
+the lease stays non-terminal and the next sweep retries. Profiles, checkpoints,
+evidence, and approval rows are never deleted by this cleanup.
+
 ## Handoff states
 
 | State | Agent browser actions | Operator view | Operator control |

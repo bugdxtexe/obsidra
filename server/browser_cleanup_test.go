@@ -335,3 +335,20 @@ func TestBrowserCleanupTeardownFailureRetriesAndKeepsLease(t *testing.T) {
 	}
 	waitProcessGone(t, pid)
 }
+
+func TestBrowserCleanupRunsFromPeriodicReaper(t *testing.T) {
+	skipBrowserSessionDB(t)
+	fixture := newBrowserE2EFixture(t)
+	clock := pinBrowserCleanupClock(t)
+	leaseID, pid := openLiveEngine(t, fixture)
+
+	*clock = clock.Add(browserIdleTimeout + time.Second)
+	fixture.server.reapOrphanBrowserEnginesOnce()
+	if status, _, _ := fixture.leaseRow(t, leaseID); status != "released" {
+		t.Fatalf("periodic reaper left idle lease %d in status %q, want released", leaseID, status)
+	}
+	if detail := browserLeaseDetail(t, fixture, leaseID); !strings.Contains(detail, "browser inactivity") {
+		t.Fatalf("periodic reaper lease detail = %q, want browser inactivity reason", detail)
+	}
+	waitProcessGone(t, pid)
+}
