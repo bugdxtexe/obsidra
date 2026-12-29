@@ -141,6 +141,7 @@ import type {
   TaskFileEntry,
   TaskGoal,
   TaskIntel,
+  VSPhoneAuthStatus,
   TaskLLMResolutions,
   TaskNode,
   TaskReview,
@@ -1974,45 +1975,7 @@ export const api = {
 
   // ---- live mobile & cloud device control plane ----
   mobile: {
-    devices: () =>
-      get<{
-        recommended_runtime: string;
-        device_preference: string;
-        vsphone_token_set?: boolean;
-        vsphone_user_id?: string;
-        vsphone_openapi_configured?: boolean;
-        local_adb?: { socket?: string; reachable?: boolean; devices?: string[] };
-        host_device_agent?: {
-          url?: string;
-          reachable?: boolean;
-          cloud_count?: number;
-          cloud_connected_count?: number;
-          vsphone_auto_refresh?: boolean;
-          cloud_devices?: Array<{
-            id: string;
-            pad_code?: string;
-            label?: string;
-            android_version?: string;
-            region?: string;
-            country_code?: string;
-            tier?: string;
-            serial?: string;
-            connected?: boolean;
-            tunnel_alive?: boolean;
-            leased_by?: string;
-            auto_refresh_ready?: boolean;
-            meta?: {
-              manufacturer?: string;
-              model?: string;
-              android_version?: string;
-              abi?: string;
-              phone_number?: string;
-              public_ip?: string;
-              rooted?: boolean;
-            };
-          }>;
-        };
-      }>("/mobile/devices"),
+    devices: () => get<VSPhoneAuthStatus>("/mobile/devices"),
     syncFleet: () =>
       post<{ ok: boolean; synced_count: number; total_cloud_devices: number }>("/mobile/cloud/vsphone/sync"),
     saveSettings: (body: {
@@ -2023,7 +1986,7 @@ export const api = {
       vsphone_user_id?: string;
       vsphone_access_key?: string;
       vsphone_secret_key?: string;
-    }) => put<{ vsphone_openapi_configured?: boolean; vsphone_token_set?: boolean }>("/mobile/settings", body),
+    }) => put<VSPhoneAuthStatus>("/mobile/settings", body),
     vsphoneInstalledApps: (padCode: string) =>
       post<{ ok: boolean; pad_code: string; apps: Array<{ app_name: string; package_name: string }> }>(
         "/mobile/cloud/vsphone/installed-apps",

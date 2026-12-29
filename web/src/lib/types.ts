@@ -2809,6 +2809,59 @@ export interface MailProfileTestResult {
   smtp_error?: string;
 }
 
+// ---- VSPhone cloud-device auth / fleet status ----
+export interface VSPhoneAuthStatus {
+  recommended_runtime: string;
+  device_preference: string;
+  vsphone_token_set?: boolean;
+  vsphone_web_token_configured?: boolean;
+  vsphone_user_id?: string;
+  vsphone_access_key_set?: boolean;
+  vsphone_secret_key_set?: boolean;
+  vsphone_openapi_configured?: boolean;
+  blocking_issues?: string[];
+  local_adb?: { socket?: string; reachable?: boolean; devices?: string[] };
+  host_device_agent?: {
+    url?: string;
+    reachable?: boolean;
+    auth_ok?: boolean;
+    cloud_count?: number;
+    cloud_connected_count?: number;
+    ssh_available?: boolean;
+    vsphone_auto_refresh?: boolean;
+    vsphone_pad_adb_auth?: string;
+    vsphone_pad_adb_ready?: boolean;
+    vsphone_aksk_configured?: boolean;
+    vsphone_web_token_configured?: boolean;
+    vsphone_login_expired?: boolean;
+    vsphone_auth_error?: string;
+    auth_error?: string;
+    cloud_devices?: Array<{
+      id: string;
+      pad_code?: string;
+      label?: string;
+      android_version?: string;
+      region?: string;
+      country_code?: string;
+      tier?: string;
+      serial?: string;
+      connected?: boolean;
+      tunnel_alive?: boolean;
+      leased_by?: string;
+      auto_refresh_ready?: boolean;
+      meta?: {
+        manufacturer?: string;
+        model?: string;
+        android_version?: string;
+        abi?: string;
+        phone_number?: string;
+        public_ip?: string;
+        rooted?: boolean;
+      };
+    }>;
+  };
+}
+
 // ---- SMS inboxes (Photon, read-only inbound) ----
 export interface SMSAccount {
   id: number;

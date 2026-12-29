@@ -112,6 +112,14 @@ const CONTRACT = [
   ["taskGoals", "GET", "/tasks/t-acme-web/goals"],
   ["smsSettings", "GET", "/sms/settings"],
   ["smsSaveSettings", "PUT", "/sms/settings", '{"api_key":"pho_sk_demo_key_0123456789abcdef"}'],
+  ["mobileDevices", "GET", "/mobile/devices"],
+  [
+    "mobileSaveSettings",
+    "PUT",
+    "/mobile/settings",
+    '{"vsphone_user_id":"59334283","vsphone_access_key":"AK_DEMO","vsphone_secret_key":"SK_DEMO"}',
+  ],
+  ["mobileSyncFleet", "POST", "/mobile/cloud/vsphone/sync", "{}"],
   ["smsAccounts", "GET", "/sms/accounts"],
   [
     "smsSaveAccount",

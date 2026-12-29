@@ -46,6 +46,7 @@ import type {
   TaskTemplate,
   TrafficEvidenceRole,
   TrafficEvidenceSnapshot,
+  VSPhoneAuthStatus,
 } from "../types";
 import * as D from "./data";
 import { unhandledMock } from "./mode";
@@ -103,6 +104,65 @@ const mockSMSMessages: Record<number, SMSMessage[]> = {
     },
   ],
 };
+const mockMobileAuth = {
+  userId: "59334283",
+  accessKeySet: true,
+  secretKeySet: true,
+  webTokenSet: true,
+  devicePreference: "cloud",
+};
+function mockMobileStatus(): VSPhoneAuthStatus {
+  const aksk = mockMobileAuth.accessKeySet && mockMobileAuth.secretKeySet;
+  return {
+    recommended_runtime: "cloud_real_android_mitm_and_frida",
+    device_preference: mockMobileAuth.devicePreference,
+    vsphone_token_set: mockMobileAuth.webTokenSet,
+    vsphone_web_token_configured: mockMobileAuth.webTokenSet,
+    vsphone_user_id: mockMobileAuth.userId,
+    vsphone_access_key_set: mockMobileAuth.accessKeySet,
+    vsphone_secret_key_set: mockMobileAuth.secretKeySet,
+    vsphone_openapi_configured: aksk,
+    blocking_issues: [],
+    host_device_agent: {
+      url: "http://host.docker.internal:8799",
+      reachable: true,
+      auth_ok: true,
+      cloud_count: 22,
+      cloud_connected_count: 22,
+      ssh_available: true,
+      vsphone_auto_refresh: aksk,
+      vsphone_pad_adb_auth: aksk ? "aksk" : "web_token",
+      vsphone_pad_adb_ready: aksk,
+      vsphone_aksk_configured: aksk,
+      vsphone_web_token_configured: mockMobileAuth.webTokenSet,
+      vsphone_login_expired: false,
+      vsphone_auth_error: "",
+      cloud_devices: [
+        {
+          id: "ACP69B8TVCDD8FBW",
+          pad_code: "ACP69B8TVCDD8FBW",
+          label: "VIP Android 15 (Italy)",
+          android_version: "15",
+          region: "Italy",
+          country_code: "IT",
+          tier: "VIP",
+          serial: "localhost:63831",
+          connected: true,
+          tunnel_alive: true,
+          leased_by: "",
+          auto_refresh_ready: aksk,
+          meta: {
+            manufacturer: "Google",
+            model: "Pixel 6 Pro",
+            android_version: "15",
+            abi: "arm64-v8a",
+            rooted: false,
+          },
+        },
+      ],
+    },
+  };
+}
 
 // -- Task overview mock state: mutable per-task budget caps -------------------
 interface MockTaskBudgetState {
@@ -3330,6 +3390,33 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg.at(-1) === "side-questions") {
     if (m === "GET") return { items: [], current: null, next_cursor: 0, snapshot: null };
     if (m === "POST") throw new Error("Demo mode does not support side questions");
+  }
+
+  // -- VSPhone cloud auth (demo fixture) --
+  if (seg[0] === "mobile" && seg[1] === "devices" && seg.length === 2 && m === "GET") {
+    return mockMobileStatus();
+  }
+  if (seg[0] === "mobile" && seg[1] === "settings" && m === "PUT") {
+    if (typeof b.device_preference === "string") {
+      if (!["auto", "cloud", "local"].includes(b.device_preference)) throw new Error("device_preference must be auto, cloud, or local");
+      mockMobileAuth.devicePreference = b.device_preference;
+    }
+    if (typeof b.vsphone_user_id === "string") mockMobileAuth.userId = b.vsphone_user_id.trim();
+    for (const pair of [
+      ["vsphone_access_key", "accessKeySet"],
+      ["vsphone_secret_key", "secretKeySet"],
+      ["vsphone_token", "webTokenSet"],
+    ] as const) {
+      const raw = b[pair[0]];
+      if (typeof raw === "string") mockMobileAuth[pair[1]] = raw.trim().length > 0;
+    }
+    return mockMobileStatus();
+  }
+  if (seg[0] === "mobile" && seg[1] === "cloud" && seg[2] === "vsphone" && seg[3] === "sync" && m === "POST") {
+    if (!(mockMobileAuth.accessKeySet && mockMobileAuth.secretKeySet) && !mockMobileAuth.webTokenSet) {
+      throw new Error("configure VSPhone vsphone_access_key/vsphone_secret_key or vsphone_token");
+    }
+    return { ok: true, synced_count: 22, total_cloud_devices: 22 };
   }
 
   // -- read-only Photon SMS inbox (demo fixture) --
