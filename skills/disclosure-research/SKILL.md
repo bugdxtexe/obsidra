@@ -29,6 +29,9 @@ different directory, so the full path in the fact detail is the durable pointer.
   payload list.
 - When writing a report and you need to know what the public corpus already treats as a
   duplicate.
+- When the HexBrain MCP server is configured, load the `hexbrain` skill first and query
+  its disclosed-report library before rebuilding a corpus from web fetches. This
+  skill's external-source pipeline remains the fallback when HexBrain is unavailable.
 
 Do not use a writeup as evidence that the target is vulnerable; use it to decide what
 to test next. If `web_search` is disabled for this agent, start from the index URLs in

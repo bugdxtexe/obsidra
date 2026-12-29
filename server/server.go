@@ -362,6 +362,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		wireAgentAugment(m.pg, s.skillDir, s.hostTools, m.TaskProxy) // wire visible skills/MCP + traffic/orchestration host tools into the agent toolset
 		s.seedDefaultSkillVisibility()                               // one-time: every library skill becomes invocable by a hunting agent
 		s.seedMobileSkillVisibility()                                // mobile/Android skill shipped after the library seed
+		s.seedHexBrainSkillVisibility()                              // HexBrain research skill shipped after the library seed
 		s.reconcileSkillVisibility()                                 // drop deleted skills; backfill newly added ones
 		s.warnUnenabledSkills()                                      // a skill file nobody enabled is invisible, not just quiet
 		wireToolsWithAccounts(m)                                     // domain catalog plus account-action authorization through the real approval workflow

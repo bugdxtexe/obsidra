@@ -689,7 +689,8 @@ func (s *Server) seedOrchestrationTools() {
 	s.seedServiceIntel()
 	s.seedProgramIntel()
 	s.seedBrowserTools()
-	s.seedMobileMCP() // mobile-next/mobile-mcp as the device-automation MCP server
+	s.seedMobileMCP()   // mobile-next/mobile-mcp as the device-automation MCP server
+	s.seedHexBrainMCP() // internal HexBrain MCP preset (disabled until operator enables it)
 	s.seedDefaultH1Gateways()
 	s.seedAndroidStealthBrowserTool()
 	s.seedObsidraMailTool()
