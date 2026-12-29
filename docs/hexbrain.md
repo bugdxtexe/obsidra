@@ -58,6 +58,7 @@ docker exec hexbrain node scripts/ingest.mjs details --max 20000  # full write-u
 docker exec hexbrain node scripts/ingest.mjs index           # bypass library from stored write-ups
 docker exec hexbrain node scripts/ingest.mjs subdomains      # Chaos subdomains per program
 docker exec hexbrain node scripts/ingest.mjs cvenow          # CVE headlines/scores (also slow)
+docker exec hexbrain node scripts/ingest.mjs cvenow-place    # refresh CVE month placement/FTS after cvenow
 docker exec hexbrain node scripts/ingest.mjs logos --max 500
 docker exec hexbrain node scripts/ingest.mjs status
 ```
@@ -99,10 +100,35 @@ cve.now records (which are outside `cve_map`) were imported separately, giving
 progress in `meta.cvenow_ids_offset`, counts missing ids, and sets `cvenow_done`
 on completion. It uses no account or API key and no paid tier.
 
-The final `cvenow` pass (with all rows present) is run after the write-up
-backfill so its `placeCves()` month update and FTS rebuild do not hold the
-SQLite write lock while `details` is still writing. `placeCves()` should then
-report all mapped CVEs as dated.
+The `cvenow` batch walk completed on 2026-12-29 at 20:41:34 UTC (17,428
+batches; 435,684 of 435,686 mapped CVEs read; 2 missing from cve.now; 436,086
+headline records in `cve_info`). `cvenow-place` was then run at 20:42:19 UTC to
+refresh month placement and `cve_info_fts`; it reported 435,683 of 435,686
+mapped CVEs dated. The remaining 3 mapped CVEs have no usable publication
+date, and one `cve_info` row lacks a published date. A later incremental
+`cvenow` run can be followed by `cvenow-place` to refresh placement/FTS without
+doing the full ids walk again.
+
+**Completed ingestion snapshot (2026-12-29 20:42 UTC):**
+
+- reports: 15,316 total; all 15,316 attempted; 9,913 stored `body` values;
+  12,589 HTTP 200 responses (2,676 are HackerOne summary-only responses with no
+  `vulnerability_information` body) and 2,727 HTTP 404/410 responses.
+- CVE data: 436,086 `cve_info` rows (436,086 headlines, 436,085 with a
+  published date, 1,875 KEV rows); 435,686 `cve_map` rows with 435,683 dated;
+  6,373 `cves` rows; 6,370 EPSS-scored entries.
+- bypass index: 31,918 passages, 1,700 bypass reports, 2,194 protection tags,
+  143 links to earlier reports.
+- subdomains: 144 programs, 2,375,232 names.
+- logos: 340 logo files baked into the final image; 320 program `logo_file`
+  references, all 320 present in the image. Fastify and WHO COVID-19 Mobile
+  App remain without logos because their upstream logo fetches returned 403.
+  The `logos` command writes to `/app/public/logos`, which is in the image
+  layer rather than the data volume: after the first container recreation 8
+  newly fetched files were missing, so 6 were re-fetched and copied into
+  `/home/research/hexbrain/src/public/logos` before rebuilding the final
+  image. The remaining 2 could not be recovered due to the upstream 403s.
+- data volume size: about 442 MB.
 
 Operational note: any non-OK response logs `stopped: HTTP ...` and the command
 can still exit 0 after its summary; do not treat exit code 0 or a chain's final
@@ -159,6 +185,10 @@ For updates: pull upstream, reapply the cvenow compatibility patch
 container with the same data volume, then refresh the Obsidra MCP cache. Keep
 the service unexposed; back up `/home/research/hexbrain/data/hexbrain.db`
 together with the Obsidra database if this research library matters to you.
+If you re-run `logos`, copy any new files from `/app/public/logos` into
+`/home/research/hexbrain/src/public/logos` and rebuild the image before
+recreating the container; otherwise logos written only to the container layer
+are lost when the container is replaced.
 Long background `docker exec` jobs die on a host reboot; resume `details`,
 `cvenow`, and the final `index`/`subdomains`/`logos` passes from the data state
 and check their logs for completion markers.
