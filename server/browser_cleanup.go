@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -109,6 +110,28 @@ func (s *Server) sweepBrowserCleanup() []int64 {
 		return nil
 	}
 	return s.cleanupBrowserLeaseCandidates(ctx, candidates, true)
+}
+
+// cleanupStoppedTaskBrowserSessions runs the same locked cleanup path for one
+// task after its terminal or pause hook fires. It deliberately disables idle
+// cleanup: the task-state re-check inside the per-lease evaluator skips a task
+// that resumed before this asynchronous pass ran.
+func (s *Server) cleanupStoppedTaskBrowserSessions(taskID string) []int64 {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return nil
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(taskID), 10, 64)
+	if err != nil || n <= 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	candidates, err := s.browserCleanupCandidates(ctx, n)
+	if err != nil {
+		log.Printf("[browser] cleanup task=%d candidate scan failed: %v", n, err)
+		return nil
+	}
+	return s.cleanupBrowserLeaseCandidates(ctx, candidates, false)
 }
 
 func (s *Server) cleanupBrowserLeaseCandidates(ctx context.Context, candidates []browserCleanupCandidate, allowIdle bool) []int64 {

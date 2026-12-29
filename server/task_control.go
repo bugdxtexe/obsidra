@@ -138,6 +138,10 @@ func (s *Server) applyTaskControlWithOptions(t *Task, action string, pauseCause 
 			}
 			return out, err
 		}
+		// Browser sessions belong to the paused task's workers too; release
+		// them promptly rather than waiting for the lease TTL. keepMobileLeases
+		// only preserves cloud-device leases for interactive mobile Take Control.
+		go s.cleanupStoppedTaskBrowserSessions(t.ID)
 		// Main Agent is independently cancellable. Only cancel its current turn
 		// after the persistent pause commits, so a failed control request is fully
 		// compensated and does not lose an otherwise valid conversation turn.
