@@ -67,13 +67,14 @@ write-ups in the background. Independent feeds are run separately so they do
 not sit behind the hours-long HackerOne backfill: rebuild `index` from the
 write-ups already stored, re-run `subdomains` as more program handles are
 populated, and keep `cvenow` independent. Logs live in
-`/home/research/hexbrain/data/ingest-full.log` and
-`/home/research/hexbrain/data/ingest-subdomains.log` while those jobs run.
+`/home/research/hexbrain/data/ingest-full.log` (write-ups and queued final
+stages), `ingest-subdomains.log`, `ingest-subdomains-2.log` (expanded second
+pass), and `ingest-cvenow.log` while those jobs run.
 
-Observed write-up pacing on the VPS is about 45–49 reports/minute, matching the
+Observed write-up pacing on the VPS is about 35–49 reports/minute, matching the
 upstream ~50/minute design (700 ms gap plus request latency); 404s for no-longer-
 public reports are recorded as attempted and skipped. A full run is therefore
-roughly five hours for the remaining rows.
+several hours—roughly five to six hours for the remaining rows at this rate.
 
 **Known upstream block — `cvenow`:** the upstream ingestion command sends
 `User-Agent: cve-import/0.1` to `https://cve.now/api/v1/cves`. At verification
@@ -84,6 +85,15 @@ change the client to disguise it. The `cves` import already supplies CVE checks,
 CISA KEV and EPSS data, so CVE tools work without `cvenow`; only the cve.now
 headline/fix enrichment and publication dates are absent until upstream permits
 the ingest client or documents an authorized API path.
+
+The failure is non-fatal and easy to misread: `cvenow` logs `stopped: HTTP 403`,
+then still prints its summary and exits with status 0; the parent background
+chain continues to the next command and eventually prints `FULL_INGEST_DONE`.
+Do not treat either exit code 0 or `FULL_INGEST_DONE` as proof that cve.now
+enrichment succeeded. Check `ingest-cvenow.log` (expect `0 pages`) and
+`cve_info` count (expect `0` while blocked). The client retries only transient
+errors (429/5xx and fetch failures); it stops immediately on 403 rather than
+hammering the upstream endpoint.
 
 ## Obsidra wiring
 
