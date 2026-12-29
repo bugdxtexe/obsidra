@@ -485,12 +485,18 @@ func (t *Traffic) walCheckpointLoop() {
 			// with a clear, rate-limited warning until the operator frees space;
 			// never start a checkpoint that cannot fit.
 			if walBytes, serr := sqliteFileSize(filepath.Join(t.dir, "_index", "index.sqlite-wal")); serr == nil && walBytes > 0 {
-				if free, ferr := diskFreeBytes(filepath.Join(t.dir, "_index")); ferr == nil && free < walBytes {
-					if time.Since(t.lastWalDeferLog) > 5*time.Minute {
-						t.lastWalDeferLog = time.Now()
-						log.Printf("[traffic] wal checkpoint deferred: free=%d MiB < wal=%d MiB; free disk space before the WAL can be checkpointed", free>>20, walBytes>>20)
+				if free, ferr := diskFreeBytes(filepath.Join(t.dir, "_index")); ferr == nil {
+					if deferCheckpoint, critical := walCheckpointDeferral(free, walBytes); deferCheckpoint {
+						if time.Since(t.lastWalDeferLog) > 5*time.Minute {
+							t.lastWalDeferLog = time.Now()
+							if critical {
+								log.Printf("[traffic] WAL CRITICAL: checkpoint deferred, free=%d MiB < wal=%d MiB (>= 8 GiB); free disk space now or the WAL keeps growing until ENOSPC", free>>20, walBytes>>20)
+							} else {
+								log.Printf("[traffic] wal checkpoint deferred: free=%d MiB < wal=%d MiB; free disk space before the WAL can be checkpointed", free>>20, walBytes>>20)
+							}
+						}
+						continue
 					}
-					continue
 				}
 			}
 			// A PASSIVE checkpoint on a multi-GB index can run for minutes. The old
