@@ -122,6 +122,9 @@ import type {
   SessionTokenUsage,
   Settings,
   SettingsPatch,
+  SMSAccount,
+  SMSMessage,
+  SMSSettings,
   Severity,
   SkillCall,
   SkillItem,
@@ -2185,6 +2188,33 @@ export const api = {
     }) => post<MailProfilePublic>("/mailboxes", payload),
     remove: (id: string) => del<{ deleted: string }>(`/mailboxes/${encodeURIComponent(id)}`),
     test: (id: string) => post<MailProfileTestResult>(`/mailboxes/${encodeURIComponent(id)}/test`, {}),
+  },
+  sms: {
+    settings: () => get<SMSSettings>("/sms/settings"),
+    saveSettings: (apiKey: string) => put<SMSSettings>("/sms/settings", { api_key: apiKey }),
+    accounts: () => get<{ accounts: SMSAccount[] }>("/sms/accounts").then((r) => arr(r.accounts)),
+    saveAccount: (payload: {
+      id?: number;
+      label: string;
+      phone_e164: string;
+      project_id: string;
+      resource_id: string;
+      enabled?: boolean;
+    }) => post<{ account: SMSAccount }>("/sms/accounts", payload).then((r) => r.account),
+    deleteAccount: (id: number) => del<{ deleted: number }>(`/sms/accounts/${id}`),
+    syncAccount: (id: number) =>
+      post<{ account: SMSAccount; messages: SMSMessage[]; read_only: boolean }>(`/sms/accounts/${id}/sync`, {}),
+    messages: (id: number, params?: { limit?: number; sender_contains?: string; body_contains?: string }) => {
+      const q = new URLSearchParams();
+      if (params?.limit) q.set("limit", String(params.limit));
+      if (params?.sender_contains) q.set("sender_contains", params.sender_contains);
+      if (params?.body_contains) q.set("body_contains", params.body_contains);
+      const qs = q.toString();
+      return get<{ account: SMSAccount; messages: SMSMessage[] }>(`/sms/accounts/${id}/messages${qs ? `?${qs}` : ""}`).then(
+        (r) => arr(r.messages),
+      );
+    },
+    releaseAccount: (id: number) => post<{ released: number }>(`/sms/accounts/${id}/release`, {}),
   },
   // Evolution Center / operating cadence (US7). Additive methods; shapes are
   // validated by the pure mapping in components/rsi/evolution-center-model.mjs.

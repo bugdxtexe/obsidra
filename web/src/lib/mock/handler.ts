@@ -31,6 +31,9 @@ import type {
   GoalProof,
   IntentAsset,
   ScopeRow,
+  SMSAccount,
+  SMSMessage,
+  SMSSettings,
   Task,
   TaskArchive,
   TaskAssetMutation,
@@ -63,6 +66,43 @@ const mockTaskCategories = structuredClone(D.taskCategories);
 const mockConversations = structuredClone(D.conversations);
 const mockRetests: FindingRetest[] = [];
 const mockRetestMessages: Record<number, Activity[]> = {};
+const mockSMSSettings: SMSSettings = {
+  provider: "photon",
+  api_key_set: true,
+  api_version: "2026-07-01",
+  read_only: true,
+  note: "Demo mode: read-only Photon inbound SMS fixture.",
+};
+const mockSMSAccounts: SMSAccount[] = [
+  {
+    id: 1,
+    provider: "photon",
+    label: "Owned US test phone",
+    phone_e164: "+16063660099",
+    project_id: "pho_prj_01mb00vp3secyac373w5yv9mrb",
+    resource_id: "pho_res_01mb00xshresm8g3yktpmnw2zc",
+    enabled: true,
+    last_sync_at: "2026-12-29T12:55:00Z",
+    bound_task_id: undefined,
+  },
+];
+const mockSMSMessages: Record<number, SMSMessage[]> = {
+  1: [
+    {
+      id: 1,
+      account_id: 1,
+      message_id: "pho_msg_00000000000000000000000001",
+      platform: "sms",
+      direction: "received",
+      sender: "+15551234567",
+      recipient: "+16063660099",
+      body: "Your verification code is 482913",
+      content_type: "text",
+      status: "received",
+      received_at: "2026-12-29T12:54:40Z",
+    },
+  ],
+};
 
 // -- Task overview mock state: mutable per-task budget caps -------------------
 interface MockTaskBudgetState {
@@ -3290,6 +3330,73 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg.at(-1) === "side-questions") {
     if (m === "GET") return { items: [], current: null, next_cursor: 0, snapshot: null };
     if (m === "POST") throw new Error("Demo mode does not support side questions");
+  }
+
+  // -- read-only Photon SMS inbox (demo fixture) --
+  if (seg[0] === "sms" && seg[1] === "settings") {
+    if (m === "GET") return structuredClone(mockSMSSettings);
+    if (m === "PUT") {
+      const key = typeof b.api_key === "string" ? b.api_key.trim() : "";
+      if (key && !key.startsWith("pho_ask_") && !key.startsWith("pho_sk_")) {
+        throw new Error("api_key must be a Photon Account Service Key (pho_ask_...) or Project API key (pho_sk_...)");
+      }
+      mockSMSSettings.api_key_set = key.length > 0;
+      return structuredClone(mockSMSSettings);
+    }
+  }
+  if (seg[0] === "sms" && seg[1] === "accounts" && seg.length === 2 && m === "GET") {
+    return { accounts: structuredClone(mockSMSAccounts) };
+  }
+  if (seg[0] === "sms" && seg[1] === "accounts" && seg.length === 2 && m === "POST") {
+    const label = String(b.label ?? "").trim();
+    if (!label) throw new Error("label is required (one line, max 120 characters)");
+    if (!String(b.project_id ?? "").trim().startsWith("pho_prj_")) throw new Error("project_id must be a Photon project id (pho_prj_...)");
+    if (!String(b.resource_id ?? "").trim().startsWith("pho_res_")) throw new Error("resource_id must be a Photon resource id (pho_res_...)");
+    const existing = mockSMSAccounts.find((a) => a.id === Number(b.id ?? 0));
+    const account: SMSAccount = {
+      id: existing?.id ?? Math.max(0, ...mockSMSAccounts.map((a) => a.id)) + 1,
+      provider: "photon",
+      label,
+      phone_e164: String(b.phone_e164 ?? "").trim(),
+      project_id: String(b.project_id).trim(),
+      resource_id: String(b.resource_id).trim(),
+      enabled: existing?.enabled ?? true,
+      last_sync_at: existing?.last_sync_at,
+      last_sync_error: existing?.last_sync_error,
+      bound_task_id: existing?.bound_task_id,
+    };
+    if (existing) Object.assign(existing, account);
+    else mockSMSAccounts.push(account);
+    return { account: structuredClone(account) };
+  }
+  if (seg[0] === "sms" && seg[1] === "accounts" && seg.length === 3 && m === "DELETE") {
+    const id = Number(seg[2]);
+    const idx = mockSMSAccounts.findIndex((a) => a.id === id);
+    if (idx < 0) throw new Error("sms account not found");
+    mockSMSAccounts.splice(idx, 1);
+    return { deleted: id };
+  }
+  if (seg[0] === "sms" && seg[1] === "accounts" && seg.length === 4 && seg[3] === "sync" && m === "POST") {
+    const account = mockSMSAccounts.find((a) => a.id === Number(seg[2]));
+    if (!account) throw new Error("sms account not found");
+    account.last_sync_at = new Date().toISOString();
+    return {
+      account: structuredClone(account),
+      messages: structuredClone(mockSMSMessages[account.id] ?? []),
+      read_only: true,
+    };
+  }
+  if (seg[0] === "sms" && seg[1] === "accounts" && seg.length === 4 && seg[3] === "messages" && m === "GET") {
+    const account = mockSMSAccounts.find((a) => a.id === Number(seg[2]));
+    if (!account) throw new Error("sms account not found");
+    return { account: structuredClone(account), messages: structuredClone(mockSMSMessages[account.id] ?? []) };
+  }
+  if (seg[0] === "sms" && seg[1] === "accounts" && seg.length === 4 && seg[3] === "release" && m === "POST") {
+    const account = mockSMSAccounts.find((a) => a.id === Number(seg[2]));
+    if (!account) throw new Error("sms account not found");
+    const released = account.bound_task_id != null ? 1 : 0;
+    account.bound_task_id = undefined;
+    return { released };
   }
 
   // -- strict tail (FE-10): no silent fake success. Throws unless the

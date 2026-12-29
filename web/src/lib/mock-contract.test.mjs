@@ -110,6 +110,8 @@ const CONTRACT = [
   ],
   ["taskGoalProofs", "GET", "/tasks/t-acme-web/goals/g1/proofs"],
   ["taskGoals", "GET", "/tasks/t-acme-web/goals"],
+  ["smsSettings", "GET", "/sms/settings"],
+  ["smsAccounts", "GET", "/sms/accounts"],
   ["findingReceipts", "GET", "/exploration/findings/f-1/receipts"],
   ["findingColdReviews", "GET", "/exploration/findings/f-1/cold-reviews"],
 ];

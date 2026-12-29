@@ -19,6 +19,7 @@ import { toast } from "sonner";
 import { H1GatewaysCard } from "@/components/h1-gateways-card";
 import { MailboxesCard } from "@/components/mailboxes-card";
 import { PageHeader } from "@/components/page-header";
+import { SMSCard } from "@/components/sms-card";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -649,6 +650,7 @@ export default function SystemSettingsPage() {
 
         <H1GatewaysCard />
         <MailboxesCard />
+        <SMSCard />
 
         <Card className="mb-4 break-inside-avoid md:mb-6">
           <CardHeader>

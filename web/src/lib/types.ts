@@ -2809,6 +2809,46 @@ export interface MailProfileTestResult {
   smtp_error?: string;
 }
 
+// ---- SMS inboxes (Photon, read-only inbound) ----
+export interface SMSAccount {
+  id: number;
+  provider: string;
+  label: string;
+  phone_e164: string;
+  project_id: string;
+  resource_id: string;
+  enabled: boolean;
+  last_sync_at?: string;
+  last_sync_error?: string;
+  bound_task_id?: number;
+  bound_until?: string;
+}
+
+export interface SMSMessage {
+  id: number;
+  account_id: number;
+  message_id: string;
+  platform: string;
+  direction: string;
+  sender: string;
+  recipient: string;
+  body: string;
+  content_type: string;
+  status: string;
+  thread_id?: string;
+  provider_created_at?: string;
+  received_at?: string;
+  fetched_at?: string;
+}
+
+export interface SMSSettings {
+  provider: string;
+  api_key_set: boolean;
+  api_version: string;
+  read_only: boolean;
+  note: string;
+}
+
 /**
  * Any subset of the verification-mail settings. `imap_password` is write-only:
  * only send it to change the stored password, and never with a server value.
