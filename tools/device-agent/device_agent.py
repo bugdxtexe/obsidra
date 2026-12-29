@@ -1491,10 +1491,12 @@ class Provisioner:
             raise RuntimeError(err_text)
 
         synced = 0
+        listed_pads = set()
         for p in raw_pads:
             pad_code = (p.get("padCode") or "").strip()
             if not pad_code or not _ID_RE.match(pad_code):
                 continue
+            listed_pads.add(pad_code)
             prev = self.cloud_devices.get(pad_code) or {}
             meta = dict(prev.get("meta") or {})
             raw_ver = str(p.get("androidVersion") or p.get("imageVersion") or "").strip()
@@ -1536,6 +1538,28 @@ class Provisioner:
                 "last_connected_at": int(prev.get("last_connected_at") or 0),
             }
             synced += 1
+        # The sync result is authoritative for pads currently returned by
+        # VSPhone. Drop stale unleased/unconnected records left from an earlier
+        # list so the candidate picker does not keep trying pads that no longer
+        # exist; keep anything leased, pending, or still tunnelled.
+        with self.lock:
+            leased_devs = {str(l.get("device_id") or "") for l in self.leases.values()}
+            leased_sers = set(self.leases.keys())
+            for dev_id in list(self.cloud_devices.keys()):
+                dev = self.cloud_devices[dev_id]
+                pad_code = str(dev.get("pad_code") or "").strip()
+                if pad_code in listed_pads:
+                    continue
+                serial = self._cloud_serial(dev)
+                held = (
+                    dev_id in self.pending_leases
+                    or dev_id in leased_devs
+                    or (serial and serial in leased_sers)
+                    or self._tunnel_alive(dev_id)
+                )
+                if not held:
+                    self.cloud_devices.pop(dev_id, None)
+                    self.log("fleet sync removed stale cloud device %s (pad %s not listed by VSPhone)" % (dev_id, pad_code))
         self._save_cloud_devices()
         with self.lock:
             self.vsphone_auth_error = ""

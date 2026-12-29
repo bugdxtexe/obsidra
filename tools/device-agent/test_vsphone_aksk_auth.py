@@ -205,6 +205,31 @@ class TestVSPhoneAKSKAuth(unittest.TestCase):
         self.assertFalse(h["vsphone_pad_adb_ready"])
         self.assertFalse(h["vsphone_auto_refresh"])
 
+    def test_fleet_sync_prunes_unleased_stale_pad_but_keeps_active_one(self):
+        p = self.p
+        p.vsphone_account = {"access_key": "AK_TEST", "secret_key": "SK_TEST", "user_id": "59334283"}
+        self._register("PAD_CURRENT")
+        self._register("PAD_STALE")
+        p.cloud_devices["PAD_STALE"]["expire_at"] = "2026-12-29 15:00:00"
+
+        def fake_v2(path, body, timeout=25):
+            if path == "/vsphone/api/padApi/infos":
+                return {
+                    "code": 200, "msg": "success",
+                    "data": {
+                        "page": 1, "rows": 100, "total": 1, "totalPage": 1,
+                        "pageData": [{"padCode": "PAD_CURRENT", "imageVersion": "android16"}],
+                    },
+                }
+            raise AssertionError("unexpected AK/SK path: " + path)
+
+        with patch.object(p, "_vs_v2_post", side_effect=fake_v2), \
+             patch.object(p, "_devices", return_value=[]):
+            out = p.sync_vsphone_fleet({"access_key": "AK_TEST", "secret_key": "SK_TEST", "user_id": "59334283"})
+        self.assertTrue(out["ok"])
+        self.assertIn("PAD_CURRENT", p.cloud_devices)
+        self.assertNotIn("PAD_STALE", p.cloud_devices)
+
     def test_health_reports_aksk_auth_without_web_token_and_no_secret_echo(self):
         p = self.p
         p.vsphone_account = {"access_key": "AK_TEST", "secret_key": "SK_TEST", "user_id": "59334283"}
