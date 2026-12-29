@@ -13,6 +13,7 @@ var (
 	ErrSMSAccountNotFound = errors.New("sms account not found")
 	ErrSMSAccountBusy     = errors.New("sms account is leased by another task")
 	ErrSMSAccountDisabled = errors.New("sms account is disabled")
+	ErrSMSAccountConflict = errors.New("an sms account with this project_id and resource_id already exists")
 )
 
 // SMSAccount is a provider-owned inbound SMS number (Photon read-only).
@@ -166,12 +167,18 @@ func (d *DB) SaveSMSAccount(ctx context.Context, a *SMSAccount) error {
 		err := d.QueryRowContext(ctx, `INSERT INTO sms_accounts(provider,label,phone_e164,project_id,resource_id,enabled)
 VALUES ($1,$2,$3,$4,$5,$6) RETURNING id`,
 			a.Provider, a.Label, a.PhoneE164, a.ProjectID, a.ResourceID, a.Enabled).Scan(&a.ID)
+		if isUniqueViolation(err) {
+			return ErrSMSAccountConflict
+		}
 		return err
 	}
 	res, err := d.ExecContext(ctx, `UPDATE sms_accounts
 SET label=$2, phone_e164=$3, project_id=$4, resource_id=$5, enabled=$6
 WHERE id=$1`, a.ID, a.Label, a.PhoneE164, a.ProjectID, a.ResourceID, a.Enabled)
 	if err != nil {
+		if isUniqueViolation(err) {
+			return ErrSMSAccountConflict
+		}
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
@@ -192,13 +199,19 @@ func (d *DB) DeleteSMSAccount(ctx context.Context, id int64) error {
 	return nil
 }
 
-// UpdateSMSSyncState records the latest sync attempt outcome.
+// UpdateSMSSyncState records the latest sync outcome. last_sync_at is a success
+// watermark: failed attempts only set last_sync_error so incremental syncs never
+// skip messages that arrived around a failure.
 func (d *DB) UpdateSMSSyncState(ctx context.Context, id int64, at time.Time, errMsg string) error {
 	errMsg = strings.TrimSpace(errMsg)
-	if len(errMsg) > 800 {
-		errMsg = errMsg[:800]
+	if runes := []rune(errMsg); len(runes) > 800 {
+		errMsg = string(runes[:800])
 	}
-	_, err := d.ExecContext(ctx, `UPDATE sms_accounts SET last_sync_at=$2, last_sync_error=$3 WHERE id=$1`, id, at, errMsg)
+	if errMsg != "" {
+		_, err := d.ExecContext(ctx, `UPDATE sms_accounts SET last_sync_error=$2 WHERE id=$1`, id, errMsg)
+		return err
+	}
+	_, err := d.ExecContext(ctx, `UPDATE sms_accounts SET last_sync_at=$2, last_sync_error='' WHERE id=$1`, id, at)
 	return err
 }
 
@@ -249,9 +262,9 @@ VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,now())
 ON CONFLICT (account_id, provider_msg_id) DO UPDATE SET
   platform=EXCLUDED.platform,
   direction=EXCLUDED.direction,
-  sender=EXCLUDED.sender,
-  recipient=EXCLUDED.recipient,
-  body=EXCLUDED.body,
+  sender=COALESCE(NULLIF(EXCLUDED.sender,''), sms_messages.sender),
+  recipient=COALESCE(NULLIF(EXCLUDED.recipient,''), sms_messages.recipient),
+  body=COALESCE(NULLIF(EXCLUDED.body,''), sms_messages.body),
   content_type=EXCLUDED.content_type,
   status=EXCLUDED.status,
   thread_id=EXCLUDED.thread_id,
@@ -314,10 +327,6 @@ func (d *DB) ListSMSMessages(ctx context.Context, accountID int64, filter SMSMes
 	if limit > 50 {
 		limit = 50
 	}
-	queryLimit := limit
-	if strings.TrimSpace(filter.BodyContains) != "" || filter.AfterID > 0 {
-		queryLimit = 200
-	}
 	args := []any{accountID}
 	where := `WHERE account_id=$1`
 	if filter.AfterID > 0 {
@@ -330,34 +339,82 @@ func (d *DB) ListSMSMessages(ctx context.Context, accountID int64, filter SMSMes
 	}
 	order := `ORDER BY COALESCE(received_at, provider_created_at, fetched_at) DESC NULLS LAST, id DESC`
 	if filter.AfterID > 0 {
-		order = `ORDER BY id ASC`
+		order = `ORDER BY id DESC`
 	}
-	args = append(args, queryLimit)
-	rows, err := d.QueryContext(ctx, `SELECT `+smsMessageCols+` FROM sms_messages `+where+` `+order+
-		fmt.Sprintf(` LIMIT $%d`, len(args)), args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
 	out := make([]SMSMessage, 0, limit)
 	bodyFilter := strings.TrimSpace(filter.BodyContains)
-	for rows.Next() {
-		m, err := d.scanSMSMessage(rows)
+
+	// Body text is encrypted at rest, so it cannot be filtered in SQL. When no
+	// body filter is requested, a single bounded query is enough. When a body
+	// filter is requested, page through decrypted rows until `limit` matches are
+	// found; a hard scan cap keeps a sparse filter from reading forever, and
+	// hitting it is reported instead of silently returning an empty inbox.
+	if bodyFilter == "" {
+		args = append(args, limit)
+		rows, err := d.QueryContext(ctx, `SELECT `+smsMessageCols+` FROM sms_messages `+where+` `+order+
+			fmt.Sprintf(` LIMIT $%d`, len(args)), args...)
 		if err != nil {
 			return nil, err
 		}
-		if bodyFilter != "" && !strings.Contains(strings.ToLower(m.Body), strings.ToLower(bodyFilter)) {
-			continue
+		defer rows.Close()
+		for rows.Next() {
+			m, serr := d.scanSMSMessage(rows)
+			if serr != nil {
+				return nil, serr
+			}
+			out = append(out, *m)
 		}
-		out = append(out, *m)
-		if len(out) >= limit {
-			break
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+
+	const (
+		bodyScanPageSize = 200
+		bodyScanMaxRows  = 10000
+	)
+	needle := strings.ToLower(bodyFilter)
+	scanned := 0
+	for {
+		pageArgs := append([]any(nil), args...)
+		pageArgs = append(pageArgs, bodyScanPageSize, scanned)
+		pageQuery := `SELECT ` + smsMessageCols + ` FROM sms_messages ` + where + ` ` + order +
+			fmt.Sprintf(` LIMIT $%d OFFSET $%d`, len(pageArgs)-1, len(pageArgs))
+		rows, err := d.QueryContext(ctx, pageQuery, pageArgs...)
+		if err != nil {
+			return nil, err
+		}
+		pageRows := 0
+		for rows.Next() {
+			pageRows++
+			scanned++
+			m, serr := d.scanSMSMessage(rows)
+			if serr != nil {
+				rows.Close()
+				return nil, serr
+			}
+			if !strings.Contains(strings.ToLower(m.Body), needle) {
+				continue
+			}
+			out = append(out, *m)
+			if len(out) >= limit {
+				rows.Close()
+				return out, nil
+			}
+		}
+		rerr := rows.Err()
+		rows.Close()
+		if rerr != nil {
+			return nil, rerr
+		}
+		if pageRows < bodyScanPageSize {
+			return out, nil
+		}
+		if scanned >= bodyScanMaxRows {
+			return nil, fmt.Errorf("body filter scanned %d messages without reaching %d matches; narrow sender_contains or inspect the messages view", bodyScanMaxRows, limit)
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return out, nil
 }
 
 // GetSMSMessageByProviderID reads one message by Photon's message id.
@@ -401,6 +458,9 @@ func (d *DB) ClaimSMSAccount(ctx context.Context, accountID, taskID int64, owner
 		return nil, err
 	}
 	defer tx.Rollback() //nolint:errcheck
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, fmt.Sprintf("obsidra:sms:task:%d", taskID)); err != nil {
+		return nil, err
+	}
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext($1)::bigint)`, fmt.Sprintf("obsidra:sms:account:%d", accountID)); err != nil {
 		return nil, err
 	}
@@ -428,6 +488,10 @@ FROM sms_task_bindings WHERE account_id=$1 AND released_at IS NULL FOR UPDATE`, 
 		if b.TaskID != taskID {
 			return nil, ErrSMSAccountBusy
 		}
+		if _, err := tx.ExecContext(ctx, `UPDATE sms_task_bindings SET released_at=now(), updated_at=now()
+WHERE task_id=$1 AND account_id<>$2 AND released_at IS NULL`, taskID, accountID); err != nil {
+			return nil, err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE sms_task_bindings
 SET owner=$2, expires_at=now() + make_interval(secs => $3), updated_at=now() WHERE id=$1`, b.ID, owner, ttl.Seconds()); err != nil {
 			return nil, err
@@ -440,6 +504,12 @@ SET owner=$2, expires_at=now() + make_interval(secs => $3), updated_at=now() WHE
 		return &b, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	// One task holds at most one account lease: switching numbers releases the
+	// previous account so another task can claim it.
+	if _, err := tx.ExecContext(ctx, `UPDATE sms_task_bindings SET released_at=now(), updated_at=now()
+WHERE task_id=$1 AND account_id<>$2 AND released_at IS NULL`, taskID, accountID); err != nil {
 		return nil, err
 	}
 	err = tx.QueryRowContext(ctx, `INSERT INTO sms_task_bindings(account_id, task_id, owner, expires_at)
@@ -456,15 +526,35 @@ RETURNING id, account_id, task_id, owner, expires_at, released_at, created_at`,
 	return &b, nil
 }
 
-// TouchSMSBinding renews the caller's active lease.
-func (d *DB) TouchSMSBinding(ctx context.Context, accountID, taskID int64, ttl time.Duration) error {
+// TouchSMSBinding renews the caller's active lease and reports whether a live
+// lease was actually found (false if it expired or was released meanwhile).
+func (d *DB) TouchSMSBinding(ctx context.Context, accountID, taskID int64, ttl time.Duration) (bool, error) {
 	if ttl <= 0 {
 		ttl = 6 * time.Hour
 	}
-	_, err := d.ExecContext(ctx, `UPDATE sms_task_bindings
+	res, err := d.ExecContext(ctx, `UPDATE sms_task_bindings
 SET expires_at=now() + make_interval(secs => $3), updated_at=now()
 WHERE account_id=$1 AND task_id=$2 AND released_at IS NULL AND expires_at > now()`, accountID, taskID, ttl.Seconds())
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
+// SMSAccountBoundToTask reports whether the task still owns a live lease on the
+// account. Reads re-check this after provider sync so an operator release or
+// expiry mid-operation cannot leak another task's inbox.
+func (d *DB) SMSAccountBoundToTask(ctx context.Context, accountID, taskID int64) (bool, error) {
+	if accountID <= 0 || taskID <= 0 {
+		return false, nil
+	}
+	var bound bool
+	err := d.QueryRowContext(ctx, `SELECT EXISTS(
+		SELECT 1 FROM sms_task_bindings
+		WHERE account_id=$1 AND task_id=$2 AND released_at IS NULL AND expires_at > now()
+	)`, accountID, taskID).Scan(&bound)
+	return bound, err
 }
 
 // ReleaseSMSBinding releases one task's active lane on an account (if present).

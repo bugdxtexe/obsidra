@@ -13,6 +13,7 @@ import (
 	"obsidra/db"
 	"obsidra/intercept"
 	"obsidra/sidequestion"
+	"obsidra/smsredact"
 )
 
 // captureRun drives one agent turn-to-completion over Session.Prompt and emits a
@@ -45,9 +46,11 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 	// judge-history path re-learns the same set (learnAccountSecrets), so the
 	// two stay in sync by construction.
 	accountSecrets := learnAccountSecrets(s.Messages())
+	smsSecrets := learnSMSSecrets(s.Messages())
 	accountUses := map[string]json.RawMessage{}
 	rec := func(r db.Activity) {
 		r = sanitizeAccountActivity(r, accountSecrets)
+		r = sanitizeSMSActivity(r, smsSecrets)
 		if r.Kind == "text" || r.Kind == "tool_result" {
 			auditTrace.Append(db.InterceptContextEntry{Kind: r.Kind, Tool: r.Tool, ToolUseID: r.ToolUseID, Text: r.Detail, IsError: r.IsError})
 		}
@@ -92,10 +95,10 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 			if ctx.Err() != nil { // engine/user cancellation, not a provider failure
 				sum, detail := terminalText(ctx, &harness.Terminal{Reason: reason, Err: ctx.Err()}, lastTool)
 				rec(activityWithUsage(db.Activity{Kind: "result", Summary: firstLine(sum, 400), Detail: detail}, lastUsage))
-				return finalText, reason, ctx.Err()
+				return smsredact.Redact(finalText, smsSecrets), reason, ctx.Err()
 			}
 			rec(activityWithUsage(db.Activity{Kind: "result", IsError: true, Summary: "execution error: " + err.Error(), Detail: err.Error()}, lastUsage))
-			return finalText, reason, err
+			return smsredact.Redact(finalText, smsSecrets), reason, err
 		}
 		switch ev.Kind {
 		case harness.KindToolUse:
@@ -108,7 +111,10 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 				recordAccountSecrets(ev.ToolUse.Input, accountSecrets)
 				accountUses[ev.ToolUse.ID] = append(json.RawMessage(nil), ev.ToolUse.Input...)
 				in = accountToolCaptureInput(ev.ToolUse.Input)
+			} else if ev.ToolUse.Name == smsInboxToolName {
+				in = smsToolInputCapture(in)
 			}
+			in = smsredact.RedactJSON(in, smsSecrets)
 			flush()
 			lastTool.start(ev.ToolUse.ID, ev.ToolUse.Name, in)
 			auditTrace.Start(ev.ToolUse.ID, ev.ToolUse.Name, json.RawMessage(in))
@@ -125,8 +131,10 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 				out = accountToolResultCapture(accountUses[ev.ToolResult.ToolUseID], out, ev.ToolResult.IsError, accountSecrets)
 				delete(accountUses, ev.ToolResult.ToolUseID)
 			} else if toolName == smsInboxToolName {
+				smsredact.RecordFromToolResultOutput(out, smsSecrets)
 				out = smsToolResultCapture(out, ev.ToolResult.IsError)
 			}
+			out = smsredact.Redact(out, smsSecrets)
 			flush()
 			lastTool.done(ev.ToolResult.ToolUseID)
 			auditTrace.Complete(ev.ToolResult.ToolUseID, out, ev.ToolResult.IsError)
@@ -178,7 +186,7 @@ func captureRunSession(ctx context.Context, s *agentcore.Session, input string, 
 		}
 	}
 	flush() // safety: any unflushed text if the stream ended without KindResult
-	return finalText, reason, rerr
+	return smsredact.Redact(finalText, smsSecrets), reason, rerr
 }
 
 func activityWithUsage(activity db.Activity, usage *llm.Usage) db.Activity {
@@ -286,6 +294,7 @@ func learnAccountSecrets(messages []llm.Message) map[string]bool {
 // evidence selected from it, never assistant prose or thinking blocks.
 func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
 	known := learnAccountSecrets(messages)
+	smsSecrets := smsredact.SecretsFromMessages(messages)
 	// Index of the account-tool calls, so their history entries render as
 	// secret-free metadata instead of the raw input/output.
 	accountCalls := map[string]bool{}
@@ -303,6 +312,7 @@ func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
 				entry.Kind, entry.Tool, entry.ToolUseID, entry.Text = "tool_use", block.Name, block.ID, string(block.Input)
 				if block.Name == smsInboxToolName {
 					smsCalls[block.ID] = true
+					entry.Text = smsToolInputCapture(entry.Text)
 				} else if block.Name == accountToolName {
 					accountCalls[block.ID] = true
 					uses[block.ID] = block.Input
@@ -319,6 +329,7 @@ func approvalHistory(messages []llm.Message) []db.InterceptContextEntry {
 				continue
 			}
 			entry.Text = redactAccountSecrets(entry.Text, known)
+			entry.Text = smsredact.Redact(entry.Text, smsSecrets)
 			entries = append(entries, entry)
 		}
 	}

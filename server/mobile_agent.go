@@ -412,6 +412,7 @@ func (s *Server) seedMobilePentestAgent() {
 	s.upgradeMobilePentestReverseUI()
 	s.upgradeMobilePentestVPN()
 	s.upgradeMobilePentestVPNCaveats()
+	s.upgradeMobilePentestSMSInbox()
 	const flag = "mobile_pentest_agent_seed_v1"
 	if v, _, _ := pg.GetSetting(flag); v == "true" {
 		return
@@ -580,6 +581,33 @@ func (s *Server) upgradeMobilePentestVPNCaveats() {
 				return
 			}
 			log.Printf("[mobile] upgraded the mobile-pentest prompt with VPN caveats")
+		}
+	}
+	_ = pg.SetSetting(flag, "true")
+}
+
+// upgradeMobilePentestSMSInbox teaches an already-seeded mobile agent that the
+// task-bound read-only Photon inbox is the first OTP channel, before grizzly
+// rental or the device SIM inbox. Only an untouched old ladder is rewritten.
+func (s *Server) upgradeMobilePentestSMSInbox() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	const flag = "mobile_pentest_sms_inbox_v1"
+	if v, _, _ := s.m.pg.GetSetting(flag); v == "true" {
+		return
+	}
+	pg := s.m.pg
+	if a, err := pg.GetAgentByKey(mobilePentestAgentKey); err == nil && a != nil {
+		if cur, err := pg.CurrentPrompt(a.ID); err == nil &&
+			strings.Contains(cur, "Phone-verification ladder") &&
+			strings.Contains(cur, "1) grizzly rental") &&
+			!strings.Contains(cur, "sms_inbox") {
+			if _, err := pg.SavePrompt(a.ID, agent.MobilePentestDefaultPrompt, "mobile lane: task-bound Photon SMS inbox is the first OTP channel", "system"); err != nil {
+				log.Printf("[mobile] upgrading the mobile-pentest prompt for the SMS inbox: %v", err)
+				return
+			}
+			log.Printf("[mobile] upgraded the mobile-pentest prompt with the SMS inbox ladder")
 		}
 	}
 	_ = pg.SetSetting(flag, "true")

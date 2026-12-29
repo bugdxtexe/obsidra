@@ -5,6 +5,7 @@ import (
 	"sync"
 
 	"obsidra-sdk/llm"
+	"obsidra/smsredact"
 )
 
 // AccountTranscriptRedactor keeps revealed account credentials out of the durable
@@ -19,14 +20,15 @@ import (
 // the call it answers: it remembers which tool_use ids were account calls, in the order
 // the transcript writes them.
 type AccountTranscriptRedactor struct {
-	mu       sync.Mutex
-	calls    map[string]bool
-	smsCalls map[string]bool
+	mu         sync.Mutex
+	calls      map[string]bool
+	smsCalls   map[string]bool
+	smsSecrets map[string]bool
 }
 
 // NewAccountTranscriptRedactor returns a redactor for one session's transcript.
 func NewAccountTranscriptRedactor() *AccountTranscriptRedactor {
-	return &AccountTranscriptRedactor{calls: map[string]bool{}, smsCalls: map[string]bool{}}
+	return &AccountTranscriptRedactor{calls: map[string]bool{}, smsCalls: map[string]bool{}, smsSecrets: map[string]bool{}}
 }
 
 // transcriptWithheld is what replaces a redacted account payload.
@@ -46,26 +48,43 @@ func (r *AccountTranscriptRedactor) Redact(message *llm.Message) {
 		case llm.BlockToolUse:
 			if block.Name == smsInboxToolName {
 				r.smsCalls[block.ID] = true
-				continue
+				block.Input = json.RawMessage(smsToolInputCapture(string(block.Input)))
+			} else if block.Name == accountToolName {
+				r.calls[block.ID] = true
+				// The input can carry a credential too: `import` takes a password and a
+				// provider token. Keep the fields an audit needs, drop the rest.
+				block.Input = accountToolAuditInput(block.Input)
 			}
-			if block.Name != accountToolName {
-				continue
-			}
-			r.calls[block.ID] = true
-			// The input can carry a credential too: `import` takes a password and a
-			// provider token. Keep the fields an audit needs, drop the rest.
-			block.Input = accountToolAuditInput(block.Input)
 		case llm.BlockToolResult:
 			if r.smsCalls[block.ToolUseID] {
+				smsredact.RecordFromToolResultOutput(blocksText(block.Content), r.smsSecrets)
 				block.Content = []llm.ContentBlock{llm.TextBlock(smsTranscriptWithheld)}
 				block.IsError = false
-				continue
+			} else if r.calls[block.ToolUseID] {
+				block.Content = []llm.ContentBlock{llm.TextBlock(transcriptWithheld)}
+				block.IsError = false
 			}
-			if !r.calls[block.ToolUseID] {
-				continue
-			}
-			block.Content = []llm.ContentBlock{llm.TextBlock(transcriptWithheld)}
-			block.IsError = false
+		}
+	}
+	scrubSMSBlocks(message.Content, r.smsSecrets)
+}
+
+// scrubSMSBlocks removes SMS taints from text, thinking, tool inputs and nested
+// content. JSON inputs are rewritten structurally so the transcript stays valid
+// JSON even when a code was passed to a follow-up tool.
+func scrubSMSBlocks(blocks []llm.ContentBlock, secrets map[string]bool) {
+	if len(secrets) == 0 {
+		return
+	}
+	for i := range blocks {
+		block := &blocks[i]
+		block.Text = smsredact.Redact(block.Text, secrets)
+		block.Thinking = smsredact.Redact(block.Thinking, secrets)
+		if len(block.Input) != 0 {
+			block.Input = json.RawMessage(smsredact.RedactJSON(string(block.Input), secrets))
+		}
+		if len(block.Content) != 0 {
+			scrubSMSBlocks(block.Content, secrets)
 		}
 	}
 }

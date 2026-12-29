@@ -16,6 +16,7 @@ import (
 	"obsidra-sdk/llm"
 	"obsidra-sdk/transcript"
 	"obsidra/db"
+	"obsidra/smsredact"
 )
 
 type taskIDContextKey struct{}
@@ -183,6 +184,12 @@ func withheldSecrets(messages []llm.Message) []string {
 	for i := range messages {
 		walkBlocks(messages[i].Content, redacted[i].Content)
 	}
+	// SMS results are withheld wholesale, but codes/links from them are also
+	// passed to follow-up tools or echoed by the model. Add those values as
+	// explicit taints so raw wire JSON and later notices lose them too.
+	for secret := range smsredact.SecretsFromMessages(messages) {
+		add(secret)
+	}
 	// Longest first, so a whole-field secret is replaced before a fragment
 	// of it could partially match.
 	sortStringsByLenDesc(out)
@@ -218,10 +225,19 @@ func scrubForStore(s string, secrets []string) string {
 		return s
 	}
 	s = redactString(s)
+	seen := map[string]bool{}
+	var variants []string
 	for _, secret := range secrets {
-		if len(secret) >= 4 {
-			s = strings.ReplaceAll(s, secret, "[withheld]")
+		for _, variant := range smsredact.JSONVariants(secret) {
+			if len(variant) >= 4 && !seen[variant] {
+				seen[variant] = true
+				variants = append(variants, variant)
+			}
 		}
+	}
+	sortStringsByLenDesc(variants)
+	for _, variant := range variants {
+		s = strings.ReplaceAll(s, variant, "[withheld]")
 	}
 	return s
 }

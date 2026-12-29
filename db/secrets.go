@@ -222,7 +222,12 @@ func (d *DB) PlaintextSecretCount() (int, error) {
 		WHERE COALESCE(jsonb_typeof(config),'') <> 'string'`).Scan(&bridges); err != nil {
 		return 0, err
 	}
-	return n + settings + channels + credentials + bridges, nil
+	var smsBodies int
+	if err := d.QueryRow(`SELECT count(*) FROM sms_messages
+		WHERE COALESCE(body,'') <> '' AND body NOT LIKE '` + sealedSecretPrefix + `%'`).Scan(&smsBodies); err != nil {
+		return 0, err
+	}
+	return n + settings + channels + credentials + bridges + smsBodies, nil
 }
 
 // EncryptPlaintextSecrets re-seals every stored secret that is still plaintext,
@@ -358,6 +363,32 @@ func (d *DB) EncryptPlaintextSecrets() (int, error) {
 	}
 	rows5.Close()
 
+	// Cached SMS bodies: UpsertSMSMessages seals new writes, but rows cached
+	// before a master key was enabled must be re-sealed by this migration too.
+	rows6, err := d.Query(`SELECT id, body FROM sms_messages
+		WHERE COALESCE(body,'') <> '' AND body NOT LIKE '` + sealedSecretPrefix + `%'`)
+	if err != nil {
+		return 0, err
+	}
+	type smsBodyRow struct {
+		id   int64
+		body string
+	}
+	var smsTodo []smsBodyRow
+	for rows6.Next() {
+		var r smsBodyRow
+		if err := rows6.Scan(&r.id, &r.body); err != nil {
+			rows6.Close()
+			return 0, err
+		}
+		smsTodo = append(smsTodo, r)
+	}
+	if err := rows6.Err(); err != nil {
+		rows6.Close()
+		return 0, err
+	}
+	rows6.Close()
+
 	for _, r := range settingsTodo {
 		sealed, err := sealSecret(d.masterKey, r.value)
 		if err != nil {
@@ -419,6 +450,19 @@ func (d *DB) EncryptPlaintextSecrets() (int, error) {
 		res, err := d.Exec(`UPDATE task_credentials SET password=$2 WHERE id=$1 AND password=$3`, r.id, sealed, r.password)
 		if err != nil {
 			return n, fmt.Errorf("update task credential %d: %w", r.id, err)
+		}
+		if affected, rerr := res.RowsAffected(); rerr == nil && affected == 1 {
+			n++
+		}
+	}
+	for _, r := range smsTodo {
+		sealed, err := sealSecret(d.masterKey, r.body)
+		if err != nil {
+			return n, fmt.Errorf("seal sms message %d: %w", r.id, err)
+		}
+		res, err := d.Exec(`UPDATE sms_messages SET body=$2 WHERE id=$1 AND body=$3`, r.id, sealed, r.body)
+		if err != nil {
+			return n, fmt.Errorf("update sms message %d: %w", r.id, err)
 		}
 		if affected, rerr := res.RowsAffected(); rerr == nil && affected == 1 {
 			n++

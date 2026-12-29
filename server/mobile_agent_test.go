@@ -14,7 +14,10 @@ func cleanupMobileAgent(t *testing.T, pg *db.DB) {
 	for _, key := range []string{
 		"mobile_pentest_agent_seed_v1", "mcp_mobile_seed_v1",
 		"mcp_mobile_env_legacy_v1", "skill_android_pentesting_visibility_v1",
-		"mobile_pentest_hint_semantics_v1",
+		"mobile_pentest_hint_semantics_v1", "mobile_pentest_api_v1",
+		"mobile_pentest_handoff_v2", "mobile_pentest_biaz_p1_v1",
+		"mobile_pentest_reverse_ui_v1", "mobile_pentest_vpn_v1",
+		"mobile_pentest_vpn_caveats_v1", "mobile_pentest_sms_inbox_v1",
 	} {
 		_, _ = pg.Exec(`DELETE FROM settings WHERE key=$1`, key)
 	}

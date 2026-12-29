@@ -20,6 +20,7 @@ const (
 	settingPhotonAPIKey = "photon_api_key"
 	photonAPIVersion    = "2026-07-01"
 	photonMaxResponse   = 8 << 20
+	smsSyncMaxPages     = 200
 )
 
 // photonAPIBase is fixed to Photon's official API origin. Tests replace it
@@ -29,6 +30,7 @@ var photonAPIBase = "https://api.photon.codes"
 var (
 	photonProjectIDRe  = regexp.MustCompile(`^pho_prj_[0-7][0-9a-hjkmnp-tv-z]{25}$`)
 	photonResourceIDRe = regexp.MustCompile(`^pho_res_[0-7][0-9a-hjkmnp-tv-z]{25}$`)
+	photonKeyTokenRE   = regexp.MustCompile(`pho_(?:ask|sk)_[A-Za-z0-9_-]{8,}`)
 )
 
 func validatePhotonProjectID(raw string) string {
@@ -96,6 +98,10 @@ type photonMessagePage struct {
 // photonListMessages is the only Photon operation this integration performs:
 // GET received SMS messages for one owned resource. There is no send path.
 func (s *Server) photonListMessages(ctx context.Context, apiKey, projectID, resourceID string, createdSince time.Time) (*photonMessagePage, error) {
+	return s.photonListMessagesPage(ctx, apiKey, projectID, resourceID, createdSince, "")
+}
+
+func (s *Server) photonListMessagesPage(ctx context.Context, apiKey, projectID, resourceID string, createdSince time.Time, pageToken string) (*photonMessagePage, error) {
 	if msg := validatePhotonProjectID(projectID); msg != "" {
 		return nil, errors.New(msg)
 	}
@@ -123,6 +129,9 @@ func (s *Server) photonListMessages(ctx context.Context, apiKey, projectID, reso
 	q.Set("pageSize", "200")
 	if !createdSince.IsZero() {
 		q.Set("createdSince", createdSince.UTC().Format(time.RFC3339))
+	}
+	if pageToken != "" {
+		q.Set("pageToken", pageToken)
 	}
 	u.RawQuery = q.Encode()
 
@@ -153,7 +162,7 @@ func (s *Server) photonListMessages(ctx context.Context, apiKey, projectID, reso
 		return nil, fmt.Errorf("photon response read: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("photon API HTTP %d: %s", resp.StatusCode, photonErrorSummary(raw))
+		return nil, fmt.Errorf("photon API HTTP %d: %s", resp.StatusCode, photonErrorSummary(raw, apiKey))
 	}
 	if len(raw) > photonMaxResponse {
 		return nil, errors.New("photon response exceeded the size cap")
@@ -167,29 +176,63 @@ func (s *Server) photonListMessages(ctx context.Context, apiKey, projectID, reso
 
 // photonErrorSummary extracts a bounded, credential-free error description from
 // a Photon error body (normal API errors are JSON; fall back to a short text).
-func photonErrorSummary(raw []byte) string {
+func photonErrorSummary(raw []byte, apiKey string) string {
+	safe := func(s string) string {
+		if apiKey != "" {
+			s = strings.ReplaceAll(s, apiKey, "<redacted photon key>")
+		}
+		s = photonKeyTokenRE.ReplaceAllString(s, "<redacted photon key>")
+		return clipPhotonText(s, 300)
+	}
 	var obj map[string]any
 	if json.Unmarshal(raw, &obj) == nil {
 		if e, ok := obj["error"].(string); ok && strings.TrimSpace(e) != "" {
-			return clipPhotonText(e, 300)
+			return safe(e)
 		}
 		if m, ok := obj["message"].(string); ok && strings.TrimSpace(m) != "" {
-			return clipPhotonText(m, 300)
+			return safe(m)
 		}
 		if e, ok := obj["error"].(map[string]any); ok {
 			if m, ok := e["message"].(string); ok && strings.TrimSpace(m) != "" {
-				return clipPhotonText(m, 300)
+				return safe(m)
 			}
 			if c, ok := e["code"].(string); ok && strings.TrimSpace(c) != "" {
-				return clipPhotonText(c, 300)
+				return safe(c)
 			}
+		}
+		if msg := photonProblemSummary(obj); msg != "" {
+			return safe(msg)
 		}
 	}
 	s := strings.Join(strings.Fields(string(raw)), " ")
 	if s == "" {
 		return "(empty error body)"
 	}
-	return clipPhotonText(s, 300)
+	return safe(s)
+}
+
+// photonProblemSummary reads Photon's RFC 9457 problem fields (code/title/detail).
+// It intentionally ignores extension properties so arbitrary provider data is not
+// reflected back into UI/log/error strings.
+func photonProblemSummary(obj map[string]any) string {
+	code, _ := obj["code"].(string)
+	title, _ := obj["title"].(string)
+	detail, _ := obj["detail"].(string)
+	code, title, detail = strings.TrimSpace(code), strings.TrimSpace(title), strings.TrimSpace(detail)
+	label := title
+	if code != "" && title != "" && !strings.EqualFold(code, title) {
+		label = code + " (" + title + ")"
+	} else if code != "" && title == "" {
+		label = code
+	}
+	switch {
+	case label != "" && detail != "":
+		return label + ": " + detail
+	case label != "":
+		return label
+	default:
+		return detail
+	}
 }
 
 func clipPhotonText(s string, max int) string {
@@ -270,20 +313,44 @@ func (s *Server) syncPhotonAccount(ctx context.Context, acct *db.SMSAccount) err
 	if acct.LastSyncAt != nil {
 		since = acct.LastSyncAt.Add(-5 * time.Minute) // overlap for eventually consistent messages
 	}
-	page, lerr := s.photonListMessages(ctx, apiKey, acct.ProjectID, acct.ResourceID, since)
-	if lerr != nil {
-		_ = s.m.pg.UpdateSMSSyncState(ctx, acct.ID, time.Now(), lerr.Error())
-		return lerr
+	var msgs []db.SMSMessage
+	pageToken := ""
+	seenTokens := map[string]bool{}
+	truncated := false
+	for pageNo := 0; pageNo < smsSyncMaxPages; pageNo++ {
+		page, lerr := s.photonListMessagesPage(ctx, apiKey, acct.ProjectID, acct.ResourceID, since, pageToken)
+		if lerr != nil {
+			_ = s.m.pg.UpdateSMSSyncState(ctx, acct.ID, time.Now(), lerr.Error())
+			return lerr
+		}
+		for _, item := range page.Items {
+			if item.Platform != "" && !strings.EqualFold(item.Platform, "sms") {
+				continue
+			}
+			if strings.TrimSpace(item.ID) == "" {
+				continue
+			}
+			msgs = append(msgs, photonMessageToDB(item))
+		}
+		if page.NextPageToken == "" {
+			break
+		}
+		if seenTokens[page.NextPageToken] {
+			msg := "photon API repeated a pagination token"
+			_ = s.m.pg.UpdateSMSSyncState(ctx, acct.ID, time.Now(), msg)
+			return errors.New(msg)
+		}
+		if pageNo == smsSyncMaxPages-1 {
+			truncated = true
+			break
+		}
+		seenTokens[page.NextPageToken] = true
+		pageToken = page.NextPageToken
 	}
-	msgs := make([]db.SMSMessage, 0, len(page.Items))
-	for _, item := range page.Items {
-		if item.Platform != "" && !strings.EqualFold(item.Platform, "sms") {
-			continue
-		}
-		if strings.TrimSpace(item.ID) == "" {
-			continue
-		}
-		msgs = append(msgs, photonMessageToDB(item))
+	if truncated {
+		msg := fmt.Sprintf("photon message backlog exceeds %d messages; sync stopped before reaching older messages", smsSyncMaxPages*200)
+		_ = s.m.pg.UpdateSMSSyncState(ctx, acct.ID, time.Now(), msg)
+		return errors.New(msg)
 	}
 	if _, err := s.m.pg.UpsertSMSMessages(ctx, acct.ID, msgs); err != nil {
 		_ = s.m.pg.UpdateSMSSyncState(ctx, acct.ID, time.Now(), "cache write failed: "+err.Error())

@@ -90,6 +90,15 @@ func TestSMSAccountAPIValidationAndSync(t *testing.T) {
 	id := saved.Account.ID
 	t.Cleanup(func() { _, _ = e.pg.Exec(`DELETE FROM sms_accounts WHERE id=$1`, id) })
 
+	// The same provider coordinates cannot be registered twice.
+	dup := saveReq(map[string]any{
+		"label": "Duplicate phone", "phone_e164": "+16063660099",
+		"project_id": testPhotonProject, "resource_id": testPhotonResource,
+	})
+	if dup.Code != http.StatusConflict {
+		t.Fatalf("duplicate account = %d (%s)", dup.Code, dup.Body.String())
+	}
+
 	// Sync through the route: reads GET messages and caches them.
 	syncReq := httptest.NewRequest(http.MethodPost, "/api/sms/accounts/"+itoaTest(id)+"/sync", nil)
 	syncReq.SetPathValue("id", itoaTest(id))

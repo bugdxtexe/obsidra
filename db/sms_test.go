@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +67,16 @@ func TestSMSCacheEncryptsBodiesAndQueries(t *testing.T) {
 	if _, err := d.UpsertSMSMessages(ctx, acct.ID, msgs[:1]); err != nil {
 		t.Fatal(err)
 	}
+	// An update that omits content must not wipe the cached body or sender.
+	blank := msgs[:1]
+	blank[0].Body = ""
+	blank[0].Sender = ""
+	if _, err := d.UpsertSMSMessages(ctx, acct.ID, blank); err != nil {
+		t.Fatal(err)
+	}
+	if one, err := d.GetSMSMessageByProviderID(ctx, acct.ID, "pho_msg_a"); err != nil || one.Body == "" || one.Sender == "" {
+		t.Fatalf("blank upsert wiped cached message: %+v (%v)", one, err)
+	}
 	var count int
 	if err := d.QueryRow(`SELECT count(*) FROM sms_messages WHERE account_id=$1`, acct.ID).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("idempotent upsert count = %d (%v)", count, err)
@@ -74,8 +85,177 @@ func TestSMSCacheEncryptsBodiesAndQueries(t *testing.T) {
 		t.Fatal(err)
 	}
 	row, err := d.GetSMSAccount(ctx, acct.ID)
-	if err != nil || row.LastSyncError != "rate limited" || row.LastSyncAt == nil {
+	if err != nil || row.LastSyncError != "rate limited" || row.LastSyncAt != nil {
+		t.Fatalf("failed sync state = %+v (%v), want error only and no success watermark", row, err)
+	}
+	okAt := time.Now().UTC().Add(-time.Minute)
+	if err := d.UpdateSMSSyncState(ctx, acct.ID, okAt, ""); err != nil {
+		t.Fatal(err)
+	}
+	row, err = d.GetSMSAccount(ctx, acct.ID)
+	if err != nil || row.LastSyncError != "" || row.LastSyncAt == nil || !row.LastSyncAt.Equal(okAt) {
 		t.Fatalf("sync state = %+v (%v)", row, err)
+	}
+}
+
+func TestSaveSMSAccountRejectsDuplicateProviderCoordinates(t *testing.T) {
+	d := openScratchDB(t, "_sms_conflict_it")
+	ctx := context.Background()
+	first := &SMSAccount{Label: "sms-one", ProjectID: "pho_prj_conflict", ResourceID: "pho_res_conflict", Enabled: true}
+	if err := d.SaveSMSAccount(ctx, first); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM sms_accounts WHERE id=$1`, first.ID) })
+	second := &SMSAccount{Label: "sms-two", ProjectID: "pho_prj_other", ResourceID: "pho_res_other", Enabled: true}
+	if err := d.SaveSMSAccount(ctx, second); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM sms_accounts WHERE id=$1`, second.ID) })
+	dup := &SMSAccount{Label: "sms-dup", ProjectID: first.ProjectID, ResourceID: first.ResourceID, Enabled: true}
+	if err := d.SaveSMSAccount(ctx, dup); err != ErrSMSAccountConflict {
+		t.Fatalf("duplicate insert = %v, want ErrSMSAccountConflict", err)
+	}
+	// Re-pointing another row at the same coordinates also conflicts.
+	second.ProjectID, second.ResourceID = first.ProjectID, first.ResourceID
+	if err := d.SaveSMSAccount(ctx, second); err != ErrSMSAccountConflict {
+		t.Fatalf("duplicate update = %v, want ErrSMSAccountConflict", err)
+	}
+}
+
+func TestSMSLeaseSinglePerTaskAndTouchFences(t *testing.T) {
+	d := openScratchDB(t, "_sms_lease_fence_it")
+	ctx := context.Background()
+	acctA := &SMSAccount{Label: "sms-lease-a", ProjectID: "pho_prj_lf_a", ResourceID: "pho_res_lf_a", Enabled: true}
+	acctB := &SMSAccount{Label: "sms-lease-b", ProjectID: "pho_prj_lf_b", ResourceID: "pho_res_lf_b", Enabled: true}
+	for _, acct := range []*SMSAccount{acctA, acctB} {
+		if err := d.SaveSMSAccount(ctx, acct); err != nil {
+			t.Fatal(err)
+		}
+		id := acct.ID
+		t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM sms_accounts WHERE id=$1`, id) })
+	}
+	task, err := d.CreateTask("sms lease task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := d.CreateTask("sms other task", "goal", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM sms_task_bindings WHERE task_id IN ($1,$2)`, task.ID, other.ID)
+		_ = d.DeleteTask(task.ID)
+		_ = d.DeleteTask(other.ID)
+	})
+	if _, err := d.ClaimSMSAccount(ctx, acctA.ID, task.ID, "task-a", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.ClaimSMSAccount(ctx, acctB.ID, task.ID, "task-b", time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	active, err := d.ActiveSMSBindingForTask(ctx, task.ID)
+	if err != nil || active.ID != acctB.ID {
+		t.Fatalf("active after switch = %+v (%v), want account %d", active, err, acctB.ID)
+	}
+	releasedA, err := d.GetSMSAccount(ctx, acctA.ID)
+	if err != nil || releasedA.BoundTaskID != nil {
+		t.Fatalf("previous account was not released when switching: %+v (%v)", releasedA, err)
+	}
+	if ok, err := d.TouchSMSBinding(ctx, acctB.ID, task.ID, time.Hour); err != nil || !ok {
+		t.Fatalf("touch live lease = %v (%v), want true", ok, err)
+	}
+	if bound, err := d.SMSAccountBoundToTask(ctx, acctB.ID, task.ID); err != nil || !bound {
+		t.Fatalf("bound check live = %v (%v)", bound, err)
+	}
+	if _, err := d.ReleaseSMSBinding(ctx, acctB.ID, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := d.TouchSMSBinding(ctx, acctB.ID, task.ID, time.Hour); err != nil || ok {
+		t.Fatalf("touch released lease = %v (%v), want false", ok, err)
+	}
+	if bound, err := d.SMSAccountBoundToTask(ctx, acctB.ID, task.ID); err != nil || bound {
+		t.Fatalf("bound check released = %v (%v), want false", bound, err)
+	}
+	if _, err := d.ClaimSMSAccount(ctx, acctA.ID, other.ID, "other", time.Hour); err != nil {
+		t.Fatalf("other task could not claim released account: %v", err)
+	}
+}
+
+func TestSMSMessageBodyFilterScansPastFirstPageAndAfterIDIsNewestFirst(t *testing.T) {
+	d := openScratchDB(t, "_sms_body_filter_it")
+	ctx := context.Background()
+	acct := &SMSAccount{Label: "sms-body-filter", ProjectID: "pho_prj_bf", ResourceID: "pho_res_bf", Enabled: true}
+	if err := d.SaveSMSAccount(ctx, acct); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM sms_accounts WHERE id=$1`, acct.ID) })
+	base := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	msgs := make([]SMSMessage, 0, 231)
+	msgs = append(msgs, SMSMessage{ProviderMsgID: "pho_msg_needle", Direction: "received", Sender: "+15550001111", Body: "needle code 482913", ReceivedAt: &base, ProviderCreatedAt: &base})
+	for i := 1; i <= 230; i++ {
+		ts := base.Add(time.Duration(i) * time.Second)
+		msgs = append(msgs, SMSMessage{
+			ProviderMsgID: fmt.Sprintf("pho_msg_noise_%03d", i), Direction: "received", Sender: "+15550001111",
+			Body: fmt.Sprintf("noise message %03d", i), ReceivedAt: &ts, ProviderCreatedAt: &ts,
+		})
+	}
+	if n, err := d.UpsertSMSMessages(ctx, acct.ID, msgs); err != nil || n != 231 {
+		t.Fatalf("upsert = %d (%v), want 231", n, err)
+	}
+	// The only matching body is older than the newest 200 rows.
+	found, err := d.ListSMSMessages(ctx, acct.ID, SMSMessageFilter{BodyContains: "482913"}, 5)
+	if err != nil || len(found) != 1 || found[0].ProviderMsgID != "pho_msg_needle" {
+		t.Fatalf("body filter past first page = %+v (%v)", found, err)
+	}
+	needleRow, err := d.GetSMSMessageByProviderID(ctx, acct.ID, "pho_msg_needle")
+	if err != nil {
+		t.Fatal(err)
+	}
+	newest, err := d.ListSMSMessages(ctx, acct.ID, SMSMessageFilter{BodyContains: "noise", AfterID: needleRow.ID}, 1)
+	if err != nil || len(newest) != 1 || newest[0].Body != "noise message 230" {
+		t.Fatalf("after-id newest matching = %+v (%v)", newest, err)
+	}
+}
+
+func TestEncryptPlaintextSecretsReSealsSMSBodies(t *testing.T) {
+	d := openScratchDB(t, "_sms_reseal_it")
+	ctx := context.Background()
+	acct := &SMSAccount{Label: "sms-reseal", ProjectID: "pho_prj_reseal", ResourceID: "pho_res_reseal", Enabled: true}
+	if err := d.SaveSMSAccount(ctx, acct); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = d.Exec(`DELETE FROM sms_accounts WHERE id=$1`, acct.ID) })
+	msg := SMSMessage{ProviderMsgID: "pho_msg_reseal", Direction: "received", Body: "Your code is 482913"}
+	if _, err := d.UpsertSMSMessages(ctx, acct.ID, []SMSMessage{msg}); err != nil {
+		t.Fatal(err)
+	}
+	var before string
+	if err := d.QueryRow(`SELECT body FROM sms_messages WHERE account_id=$1 AND provider_msg_id=$2`, acct.ID, msg.ProviderMsgID).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	if before != msg.Body {
+		t.Fatalf("pre-key cached body was unexpectedly sealed: %q", before)
+	}
+	d.SetMasterKey(secretKey(11))
+	if count, err := d.PlaintextSecretCount(); err != nil || count < 1 {
+		t.Fatalf("PlaintextSecretCount = %d (%v), want at least the SMS body", count, err)
+	}
+	if n, err := d.EncryptPlaintextSecrets(); err != nil || n < 1 {
+		t.Fatalf("EncryptPlaintextSecrets = %d (%v), want at least 1", n, err)
+	}
+	var after string
+	if err := d.QueryRow(`SELECT body FROM sms_messages WHERE account_id=$1 AND provider_msg_id=$2`, acct.ID, msg.ProviderMsgID).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(after, encryptedPrefixForTest()) || strings.Contains(after, "482913") {
+		t.Fatalf("SMS body was not re-sealed: %q", after)
+	}
+	if again, err := d.EncryptPlaintextSecrets(); err != nil || again != 0 {
+		t.Fatalf("second EncryptPlaintextSecrets = %d (%v), want 0", again, err)
+	}
+	got, err := d.ListSMSMessages(ctx, acct.ID, SMSMessageFilter{}, 5)
+	if err != nil || len(got) != 1 || got[0].Body != msg.Body {
+		t.Fatalf("decrypted re-sealed message = %+v (%v)", got, err)
 	}
 }
 

@@ -152,6 +152,8 @@ func (s *Server) smsAccountSave(w http.ResponseWriter, r *http.Request) {
 	if err := pg.SaveSMSAccount(r.Context(), acct); err != nil {
 		if errors.Is(err, db.ErrSMSAccountNotFound) {
 			writeErr(w, 404, "sms account not found")
+		} else if errors.Is(err, db.ErrSMSAccountConflict) {
+			writeErr(w, 409, err.Error())
 		} else {
 			writeErr(w, 500, err.Error())
 		}
@@ -216,7 +218,11 @@ func (s *Server) smsAccountSync(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	msgs, _ := pg.ListSMSMessages(r.Context(), id, db.SMSMessageFilter{}, 20)
+	msgs, err := pg.ListSMSMessages(r.Context(), id, db.SMSMessageFilter{}, 20)
+	if err != nil {
+		writeErr(w, 500, "reading cached SMS messages: "+err.Error())
+		return
+	}
 	writeJSON(w, 200, map[string]any{"account": fresh, "messages": msgs, "read_only": true})
 }
 

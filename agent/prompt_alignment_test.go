@@ -62,6 +62,8 @@ func TestMobilePentestPromptTreatsHintAsBriefNotFinding(t *testing.T) {
 		"does not trigger triage by itself",
 		"must register the issue via report_finding",
 		"do not call bind_finding_traffic now",
+		"task-bound Photon SMS inbox via sms_inbox",
+		"never sends",
 	} {
 		if !strings.Contains(tmpl, want) {
 			t.Errorf("MobilePentestDefaultPrompt missing %q", want)
@@ -70,6 +72,7 @@ func TestMobilePentestPromptTreatsHintAsBriefNotFinding(t *testing.T) {
 	for _, forbidden := range []string{
 		"Bind the captured exchanges to confirmed findings",
 		"the triager reviews it automatically",
+		"1) grizzly rental",
 	} {
 		if strings.Contains(tmpl, forbidden) {
 			t.Errorf("MobilePentestDefaultPrompt still contains stale wording %q", forbidden)
