@@ -3337,7 +3337,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     if (m === "GET") return structuredClone(mockSMSSettings);
     if (m === "PUT") {
       const key = typeof b.api_key === "string" ? b.api_key.trim() : "";
-      if (key && !key.startsWith("pho_ask_") && !key.startsWith("pho_sk_")) {
+      if (key && ((key.length < 20 || key.length > 512) || (!key.startsWith("pho_ask_") && !key.startsWith("pho_sk_")))) {
         throw new Error("api_key must be a Photon Account Service Key (pho_ask_...) or Project API key (pho_sk_...)");
       }
       mockSMSSettings.api_key_set = key.length > 0;
@@ -3349,18 +3349,26 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   }
   if (seg[0] === "sms" && seg[1] === "accounts" && seg.length === 2 && m === "POST") {
     const label = String(b.label ?? "").trim();
-    if (!label) throw new Error("label is required (one line, max 120 characters)");
-    if (!String(b.project_id ?? "").trim().startsWith("pho_prj_")) throw new Error("project_id must be a Photon project id (pho_prj_...)");
-    if (!String(b.resource_id ?? "").trim().startsWith("pho_res_")) throw new Error("resource_id must be a Photon resource id (pho_res_...)");
-    const existing = mockSMSAccounts.find((a) => a.id === Number(b.id ?? 0));
+    if (!label || label.length > 120 || /[\r\n\0]/.test(label)) throw new Error("label is required (one line, max 120 characters)");
+    const projectId = String(b.project_id ?? "").trim();
+    const resourceId = String(b.resource_id ?? "").trim();
+    if (!/^pho_prj_[0-7][0-9a-hjkmnp-tv-z]{25}$/.test(projectId)) throw new Error("project_id must be a Photon project id (pho_prj_...)");
+    if (!/^pho_res_[0-7][0-9a-hjkmnp-tv-z]{25}$/.test(resourceId)) throw new Error("resource_id must be a Photon resource id (pho_res_...)");
+    const phone = String(b.phone_e164 ?? "").trim();
+    if (phone && !/^\+[1-9][0-9]{6,14}$/.test(phone)) throw new Error("phone_e164 must be E.164 format, e.g. +16063660099");
+    const requestedId = Number(b.id ?? 0);
+    const existing = mockSMSAccounts.find((a) => a.id === requestedId);
+    if (requestedId > 0 && !existing) throw new Error("sms account not found");
+    if (mockSMSAccounts.some((a) => a.id !== existing?.id && a.project_id === projectId && a.resource_id === resourceId))
+      throw new Error("an sms account with this project_id and resource_id already exists");
     const account: SMSAccount = {
       id: existing?.id ?? Math.max(0, ...mockSMSAccounts.map((a) => a.id)) + 1,
       provider: "photon",
       label,
-      phone_e164: String(b.phone_e164 ?? "").trim(),
-      project_id: String(b.project_id).trim(),
-      resource_id: String(b.resource_id).trim(),
-      enabled: existing?.enabled ?? true,
+      phone_e164: phone,
+      project_id: projectId,
+      resource_id: resourceId,
+      enabled: typeof b.enabled === "boolean" ? b.enabled : (existing?.enabled ?? true),
       last_sync_at: existing?.last_sync_at,
       last_sync_error: existing?.last_sync_error,
       bound_task_id: existing?.bound_task_id,
@@ -3374,6 +3382,7 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
     const idx = mockSMSAccounts.findIndex((a) => a.id === id);
     if (idx < 0) throw new Error("sms account not found");
     mockSMSAccounts.splice(idx, 1);
+    delete mockSMSMessages[id];
     return { deleted: id };
   }
   if (seg[0] === "sms" && seg[1] === "accounts" && seg.length === 4 && seg[3] === "sync" && m === "POST") {
@@ -3389,7 +3398,14 @@ function route(m: string, path: string, seg: string[], q: URLSearchParams, b: Re
   if (seg[0] === "sms" && seg[1] === "accounts" && seg.length === 4 && seg[3] === "messages" && m === "GET") {
     const account = mockSMSAccounts.find((a) => a.id === Number(seg[2]));
     if (!account) throw new Error("sms account not found");
-    return { account: structuredClone(account), messages: structuredClone(mockSMSMessages[account.id] ?? []) };
+    const limit = Math.min(50, Math.max(1, Number(q.get("limit")) || 20));
+    const sender = (q.get("sender_contains") || "").toLowerCase();
+    const body = (q.get("body_contains") || "").toLowerCase();
+    const messages = (mockSMSMessages[account.id] ?? [])
+      .filter((m) => !sender || m.sender.toLowerCase().includes(sender))
+      .filter((m) => !body || m.body.toLowerCase().includes(body))
+      .slice(0, limit);
+    return { account: structuredClone(account), messages: structuredClone(messages) };
   }
   if (seg[0] === "sms" && seg[1] === "accounts" && seg.length === 4 && seg[3] === "release" && m === "POST") {
     const account = mockSMSAccounts.find((a) => a.id === Number(seg[2]));

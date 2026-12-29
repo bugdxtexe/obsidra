@@ -111,7 +111,18 @@ const CONTRACT = [
   ["taskGoalProofs", "GET", "/tasks/t-acme-web/goals/g1/proofs"],
   ["taskGoals", "GET", "/tasks/t-acme-web/goals"],
   ["smsSettings", "GET", "/sms/settings"],
+  ["smsSaveSettings", "PUT", "/sms/settings", '{"api_key":"pho_sk_demo_key_0123456789abcdef"}'],
   ["smsAccounts", "GET", "/sms/accounts"],
+  [
+    "smsSaveAccount",
+    "POST",
+    "/sms/accounts",
+    '{"label":"Second owned line","phone_e164":"+16063660099","project_id":"pho_prj_0aaaaaaaaaaaaaaaaaaaaaaaaa","resource_id":"pho_res_0bbbbbbbbbbbbbbbbbbbbbbbbb"}',
+  ],
+  ["smsSyncAccount", "POST", "/sms/accounts/1/sync", "{}"],
+  ["smsMessages", "GET", "/sms/accounts/1/messages?limit=30", null],
+  ["smsReleaseAccount", "POST", "/sms/accounts/1/release", "{}"],
+  ["smsDeleteAccount", "DELETE", "/sms/accounts/2", null],
   ["findingReceipts", "GET", "/exploration/findings/f-1/receipts"],
   ["findingColdReviews", "GET", "/exploration/findings/f-1/cold-reviews"],
 ];

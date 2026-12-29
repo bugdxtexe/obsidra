@@ -38,13 +38,23 @@ export function SMSCard() {
   const [keyBusy, setKeyBusy] = React.useState(false);
   const [form, setForm] = React.useState({ label: "", phone: "", projectId: "", resourceId: "" });
   const [adding, setAdding] = React.useState(false);
-  const [busyId, setBusyId] = React.useState<number | null>(null);
+  const [busyIds, setBusyIds] = React.useState<Set<number>>(() => new Set());
 
   const [messagesOpen, setMessagesOpen] = React.useState(false);
   const [messagesAccount, setMessagesAccount] = React.useState<SMSAccount | null>(null);
   const [messages, setMessages] = React.useState<SMSMessage[]>([]);
   const [messagesLoading, setMessagesLoading] = React.useState(false);
   const [messagesError, setMessagesError] = React.useState("");
+  const messagesRequestSeq = React.useRef(0);
+
+  function setAccountBusy(id: number, busy: boolean) {
+    setBusyIds((prev) => {
+      const next = new Set(prev);
+      if (busy) next.add(id);
+      else next.delete(id);
+      return next;
+    });
+  }
 
   const load = React.useCallback(async () => {
     setLoading(true);
@@ -65,6 +75,7 @@ export function SMSCard() {
   }, [load]);
 
   async function saveKey() {
+    if (keyBusy) return;
     if (!apiKey.trim()) {
       toast.error("Paste a Photon key first");
       return;
@@ -83,6 +94,7 @@ export function SMSCard() {
   }
 
   async function clearKey() {
+    if (keyBusy) return;
     setKeyBusy(true);
     try {
       setSettings(await api.sms.saveSettings(""));
@@ -119,7 +131,7 @@ export function SMSCard() {
   }
 
   async function syncAccount(s: SMSAccount) {
-    setBusyId(s.id);
+    setAccountBusy(s.id, true);
     try {
       const res = await api.sms.syncAccount(s.id);
       toast.success(`${s.label}: synced (${res.messages.length} recent message${res.messages.length === 1 ? "" : "s"})`);
@@ -128,27 +140,31 @@ export function SMSCard() {
       toast.error((e as Error).message || "Sync failed");
       await load();
     } finally {
-      setBusyId(null);
+      setAccountBusy(s.id, false);
     }
   }
 
   async function openMessages(s: SMSAccount) {
+    const seq = ++messagesRequestSeq.current;
     setMessagesAccount(s);
     setMessages([]);
     setMessagesError("");
     setMessagesOpen(true);
     setMessagesLoading(true);
     try {
-      setMessages(await api.sms.messages(s.id, { limit: 30 }));
+      const next = await api.sms.messages(s.id, { limit: 30 });
+      if (seq !== messagesRequestSeq.current) return;
+      setMessages(next);
     } catch (e) {
+      if (seq !== messagesRequestSeq.current) return;
       setMessagesError((e as Error).message || "Could not load messages");
     } finally {
-      setMessagesLoading(false);
+      if (seq === messagesRequestSeq.current) setMessagesLoading(false);
     }
   }
 
   async function releaseAccount(s: SMSAccount) {
-    setBusyId(s.id);
+    setAccountBusy(s.id, true);
     try {
       const res = await api.sms.releaseAccount(s.id);
       toast.success(res.released ? "Task binding released" : "No active binding to release");
@@ -156,13 +172,13 @@ export function SMSCard() {
     } catch (e) {
       toast.error((e as Error).message || "Release failed");
     } finally {
-      setBusyId(null);
+      setAccountBusy(s.id, false);
     }
   }
 
   async function deleteAccount(s: SMSAccount) {
     if (!window.confirm(`Delete SMS account "${s.label}" and its cached messages?`)) return;
-    setBusyId(s.id);
+    setAccountBusy(s.id, true);
     try {
       await api.sms.deleteAccount(s.id);
       toast.success(`Deleted ${s.label}`);
@@ -170,7 +186,7 @@ export function SMSCard() {
     } catch (e) {
       toast.error((e as Error).message || "Delete failed");
     } finally {
-      setBusyId(null);
+      setAccountBusy(s.id, false);
     }
   }
 
@@ -243,18 +259,18 @@ export function SMSCard() {
                   <Badge variant={s.enabled ? "outline" : "secondary"}>{s.enabled ? "enabled" : "disabled"}</Badge>
                   {s.bound_task_id != null && <Badge variant="secondary">task #{s.bound_task_id}</Badge>}
                   <div className="ml-auto flex flex-wrap items-center gap-1.5">
-                    <Button size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={busyId === s.id} onClick={() => void syncAccount(s)}>
-                      <RefreshCwIcon className={busyId === s.id ? "animate-spin" : ""} /> Sync
+                    <Button size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={busyIds.has(s.id)} onClick={() => void syncAccount(s)}>
+                      <RefreshCwIcon className={busyIds.has(s.id) ? "animate-spin" : ""} /> Sync
                     </Button>
-                    <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => void openMessages(s)}>
+                    <Button size="sm" variant="outline" className="h-7 px-2 text-xs" disabled={busyIds.has(s.id)} onClick={() => void openMessages(s)}>
                       Messages
                     </Button>
                     {s.bound_task_id != null && (
-                      <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={busyId === s.id} onClick={() => void releaseAccount(s)}>
+                      <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" disabled={busyIds.has(s.id)} onClick={() => void releaseAccount(s)}>
                         Release
                       </Button>
                     )}
-                    <Button size="icon" variant="outline" aria-label="Delete" disabled={busyId === s.id} onClick={() => void deleteAccount(s)}>
+                    <Button size="icon" variant="outline" aria-label="Delete" disabled={busyIds.has(s.id)} onClick={() => void deleteAccount(s)}>
                       <Trash2Icon className="text-destructive" />
                     </Button>
                   </div>
@@ -322,7 +338,13 @@ export function SMSCard() {
         </div>
       </CardContent>
 
-      <Dialog open={messagesOpen} onOpenChange={setMessagesOpen}>
+      <Dialog
+        open={messagesOpen}
+        onOpenChange={(open) => {
+          if (!open) messagesRequestSeq.current++;
+          setMessagesOpen(open);
+        }}
+      >
         <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle>{messagesAccount?.label ?? "SMS"} — cached messages</DialogTitle>
