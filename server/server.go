@@ -1388,7 +1388,22 @@ func (s *Server) Handler() http.Handler {
 // --- handlers ---
 
 func (s *Server) health(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"ok": true, "service": "obsidra", "version": BuildVersion})
+	body := map[string]any{"ok": true, "service": "obsidra", "version": BuildVersion}
+	// A process that is up while Postgres is unreachable is NOT healthy: on
+	// 2026-12-27 the API answered 200 here for hours after Postgres died on a
+	// full disk, so the login page just hung on "Signing in..." with no signal.
+	if s != nil && s.m != nil && s.m.pg != nil && s.m.pg.DB != nil {
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		err := s.m.pg.PingContext(ctx)
+		cancel()
+		if err != nil {
+			body["ok"] = false
+			body["db"] = "unreachable"
+			writeJSON(w, http.StatusServiceUnavailable, body)
+			return
+		}
+	}
+	writeJSON(w, 200, body)
 }
 
 func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
