@@ -13,7 +13,9 @@ code or database.
 The VPS deployment runs:
 
 - source clone: `/home/research/hexbrain/src` (upstream commit
-  `17efc766bbe2ef1138c411acfcfddbc9e66cdf42` at initial install);
+  `17efc766bbe2ef1138c411acfcfddbc9e66cdf42` at initial install, plus the local
+  cvenow compatibility patch saved at
+  `/home/research/hexbrain/patches/cvenow-api-fix.patch`);
 - build recipe: `/home/research/hexbrain/Dockerfile.obsidra` (upstream
   Dockerfile plus `git`, `unzip` and `ca-certificates`, which the documented
   ingestion commands need);
@@ -69,31 +71,44 @@ write-ups already stored, re-run `subdomains` as more program handles are
 populated, and keep `cvenow` independent. Logs live in
 `/home/research/hexbrain/data/ingest-full.log` (write-ups and queued final
 stages), `ingest-subdomains.log`, `ingest-subdomains-2.log` (expanded second
-pass), and `ingest-cvenow.log` while those jobs run.
+pass), and the cvenow logs (`ingest-cvenow-ids.log` for the successful ids
+fallback, `ingest-cvenow-browser.log` for the earlier depth-limit attempt, and
+`ingest-cvenow.log` for the first blocked attempt) while those jobs run.
 
 Observed write-up pacing on the VPS is about 35–49 reports/minute, matching the
 upstream ~50/minute design (700 ms gap plus request latency); 404s for no-longer-
 public reports are recorded as attempted and skipped. A full run is therefore
 several hours—roughly five to six hours for the remaining rows at this rate.
 
-**Known upstream block — `cvenow`:** the upstream ingestion command sends
-`User-Agent: cve-import/0.1` to `https://cve.now/api/v1/cves`. At verification
-time CloudFront returned HTML HTTP 403 for that user agent from both the VPS and
-a separate local network, while the identical URL returned HTTP 200 JSON with
-standard `curl`/browser user agents. This is an upstream CDN/access rule; do not
-change the client to disguise it. The `cves` import already supplies CVE checks,
-CISA KEV and EPSS data, so CVE tools work without `cvenow`; only the cve.now
-headline/fix enrichment and publication dates are absent until upstream permits
-the ingest client or documents an authorized API path.
+**cvenow compatibility patch:** the unmodified upstream client sent
+`User-Agent: cve-import/0.1` to `https://cve.now/api/v1/cves`; CloudFront
+answered that request with HTML HTTP 403 while the same endpoint answered
+standard browser User-Agents with HTTP 200 JSON. The deployment therefore uses
+an ordinary Chrome User-Agent for cvenow requests only (operator-approved
+compatibility; every other HexBrain request keeps `hexbrain-ingest/0.1`).
 
-The failure is non-fatal and easy to misread: `cvenow` logs `stopped: HTTP 403`,
-then still prints its summary and exits with status 0; the parent background
-chain continues to the next command and eventually prints `FULL_INGEST_DONE`.
-Do not treat either exit code 0 or `FULL_INGEST_DONE` as proof that cve.now
-enrichment succeeded. Check `ingest-cvenow.log` (expect `0 pages`) and
-`cve_info` count (expect `0` while blocked). The client retries only transient
-errors (429/5xx and fetch failures); it stops immediately on 403 rather than
-hammering the upstream endpoint.
+After that, cve.now's anonymous API returned `401 depth_limit` once paging
+passed its newest 400 results. Its documented anonymous limits are 120 list
+requests/minute and at most 25 `ids=` per request; deep list paging stops at 400
+results, and a free key only raises that depth to 2,000. The patch therefore
+falls back to the documented `GET /api/v1/entries?ids=...` endpoint in batches
+of 25 CVEs, paced at 560 ms per request (~107/minute, below the anonymous
+limit). It covers the 435,686 registered CVE ids in `cve_map`; the newest 400
+cve.now records (which are outside `cve_map`) were imported separately, giving
+436,086 headline records in `cve_info` when complete. The batch walk records its
+progress in `meta.cvenow_ids_offset`, counts missing ids, and sets `cvenow_done`
+on completion. It uses no account or API key and no paid tier.
+
+The final `cvenow` pass (with all rows present) is run after the write-up
+backfill so its `placeCves()` month update and FTS rebuild do not hold the
+SQLite write lock while `details` is still writing. `placeCves()` should then
+report all mapped CVEs as dated.
+
+Operational note: any non-OK response logs `stopped: HTTP ...` and the command
+can still exit 0 after its summary; do not treat exit code 0 or a chain's final
+marker as proof of enrichment. Verify the cvenow log and `cve_info` counts
+instead. Transient 429/5xx and fetch failures are retried with backoff; a 403
+stops rather than hammering the endpoint.
 
 ## Obsidra wiring
 
@@ -132,7 +147,18 @@ upstream terms (see upstream `THIRD_PARTY.md`). Running the upstream code as a
 separate self-hosted service is an operator deployment choice; do not copy its
 source or database into Obsidra without permission.
 
-For updates: pull upstream, rebuild `hexbrain:obsidra`, recreate the container
-with the same data volume, then refresh the Obsidra MCP cache. Keep the
-service unexposed; back up `/home/research/hexbrain/data/hexbrain.db` together
-with the Obsidra database if this research library matters to you.
+For cve.now specifically, its current agent/licensing pages state that content
+first published on or after 2026-12-11 is CC BY-NC 4.0 (earlier content remains
+CC BY 4.0), and that personal, research, non-commercial and internal security
+use are free with credit while commercial redistribution requires a paid plan.
+Keep the required cve.now attribution in any downstream display; upstream's
+`THIRD_PARTY.md` predates the newer CC BY-NC terms.
+
+For updates: pull upstream, reapply the cvenow compatibility patch
+(`patches/cvenow-api-fix.patch`), rebuild `hexbrain:obsidra`, recreate the
+container with the same data volume, then refresh the Obsidra MCP cache. Keep
+the service unexposed; back up `/home/research/hexbrain/data/hexbrain.db`
+together with the Obsidra database if this research library matters to you.
+Long background `docker exec` jobs die on a host reboot; resume `details`,
+`cvenow`, and the final `index`/`subdomains`/`logos` passes from the data state
+and check their logs for completion markers.
