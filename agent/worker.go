@@ -876,6 +876,7 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// Intent block → auto-routed offensive skill digest → tier contract → intent-anchored asset block → startup instruction.
 	sysBody += renderIntentTask(intent)
+	sysBody += browserRequirementContract(intent)
 	sysBody += routeWorkerSkillsBlockWithFeedback(ctx, intent, w.currentVisibleSkills(), w.strategySkillOverlayDigestTexts(), tsx)
 	sysBody += tierGuidanceBlock(tier)
 	if ts != nil {
@@ -1014,6 +1015,18 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			emit(r)
 		}
 	}
+	browserRequired := intentRequiresBrowser(intent)
+	browserState := &browserRequirementTracker{}
+	if browserRequired {
+		hydrateBrowserRequirementTracker(ts, intent.ID, browserState)
+	}
+	observeBrowser := emitWrap
+	if browserRequired {
+		emitWrap = func(r db.Activity) {
+			browserState.observe(r)
+			observeBrowser(r)
+		}
+	}
 	// The intent / startup instruction / intent-anchored assets were already delivered in the system prompt (see the sysBody assembly above).
 	// This launch user message carries only the [global situation overview] - big-picture information that can degrade, so compacting it is harmless.
 	// In the rare case the overview fails to marshal and is empty, fall back to one startup sentence, so the first round never has an empty user message.
@@ -1079,6 +1092,21 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 			harvestCapConclusion(ts, intent.ID, roundText, reason, tsx.Writes())
 		}
 		return reason, tsx.Writes(), ErrPollLoopDetected
+	}
+	if browserRequired && err == nil && reason == harness.ReasonCompleted && !browserState.satisfied() && runCtx.Err() == nil {
+		log.Printf("[worker %s] intent #%d: browser_session required but not used; issuing one corrective turn", name, intent.ID)
+		roundText, reason, err = captureRunSession(runCtx, s, browserRequirementReminder, emitWrap)
+		if errors.Is(context.Cause(runCtx), ErrPollLoopDetected) {
+			if ts != nil {
+				harvestStrandedRunDirArtifacts(ts, intent.ID, runDir)
+				harvestFallbackChainCheckpoint(ts, intent.ID, roundText, tsx.Writes())
+				harvestCapConclusion(ts, intent.ID, roundText, reason, tsx.Writes())
+			}
+			return reason, tsx.Writes(), ErrPollLoopDetected
+		}
+	}
+	if browserRequired && err == nil && reason == harness.ReasonCompleted && !browserState.satisfied() {
+		err = browserRequirementFailure(intent.ID, browserState)
 	}
 	if ts != nil && (reason == harness.ReasonTimeout || reason == harness.ReasonMaxTurns) {
 		harvestStrandedRunDirArtifacts(ts, intent.ID, runDir)
