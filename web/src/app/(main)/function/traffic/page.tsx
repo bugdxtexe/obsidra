@@ -28,6 +28,7 @@ import { WorkerWaveGlyph } from "@/components/fx/animated-icons";
 import { CountUp } from "@/components/fx/count-up";
 import { LinkTrafficDialog } from "@/components/link-traffic-dialog";
 import { PageHeader } from "@/components/page-header";
+import { RecordsWorkspaceTabs } from "@/components/records-workspace-tabs";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -480,7 +481,7 @@ export default function TrafficPage() {
     <div className="flex min-h-0 flex-1 flex-col gap-4">
       <PageHeader
         size="compact"
-        eyebrow="Functions / Traffic"
+        eyebrow="Records / Traffic"
         title="Traffic"
         accent="capture"
         description="Every request captured across your hunts."
@@ -494,6 +495,8 @@ export default function TrafficPage() {
           </div>
         }
       />
+
+      <RecordsWorkspaceTabs />
 
       {/* Summary strip: loaded-page counts only, so nothing here outruns the response. */}
       <Card className="gap-0 overflow-hidden py-0">

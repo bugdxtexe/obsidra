@@ -42,7 +42,7 @@ const NAV_SECTIONS: readonly {
     id: "operate",
     label: "Operate",
     icon: Crosshair,
-    itemIds: ["dashboard", "chat", "tasks", "findings", "traffic"],
+    itemIds: ["dashboard", "chat", "tasks", "findings", "records"],
   },
   {
     id: "intel",
@@ -54,7 +54,7 @@ const NAV_SECTIONS: readonly {
     id: "workspace",
     label: "Workspace",
     icon: FolderOpen,
-    itemIds: ["workspace", "accounts", "tools", "skills", "mcp", "commands", "llm-records"],
+    itemIds: ["workspace", "accounts", "tools", "skills", "mcp"],
     renames: { skills: "Skills" },
   },
   {

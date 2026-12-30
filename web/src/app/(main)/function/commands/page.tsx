@@ -7,6 +7,7 @@ import { BarChart3Icon, ChevronLeftIcon, ChevronRightIcon, Loader2Icon, SearchIc
 import { ContentValue } from "@/components/content/content-value";
 import { CountUp } from "@/components/fx/count-up";
 import { PageHeader } from "@/components/page-header";
+import { RecordsWorkspaceTabs } from "@/components/records-workspace-tabs";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -196,10 +197,12 @@ export default function CommandsPage() {
       {/* Header */}
       <PageHeader
         size="compact"
-        eyebrow="Functions / Tool runs"
+        eyebrow="Records / Tool runs"
         title="Tool runs"
         description="Every tool an agent invoked, with its input and terminal status."
       />
+
+      <RecordsWorkspaceTabs />
 
       <Card className="gap-0 overflow-hidden py-0">
         <div className="grid grid-cols-2 gap-px bg-border/70 sm:grid-cols-4">

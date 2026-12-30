@@ -68,7 +68,6 @@ export const sidebarItems: NavGroup[] = [
       { id: "chat", title: "Chat", url: "/chat", icon: MessageSquare },
       { id: "tasks", title: "Tasks", url: "/function/tasks", icon: Target },
       { id: "findings", title: "Findings", url: "/function/findings", icon: Bug },
-      { id: "traffic", title: "Traffic", url: "/function/traffic", icon: Activity },
     ],
   },
   {
@@ -87,11 +86,12 @@ export const sidebarItems: NavGroup[] = [
   },
   {
     id: "records",
-    label: "Records",
+    label: "Observability",
     icon: History,
     items: [
-      { id: "commands", title: "Tool Runs", url: "/function/commands", icon: Terminal },
-      { id: "llm-records", title: "LLM Records", url: "/function/llm-records", icon: Radio },
+      { id: "records", title: "Records", url: "/function/traffic", icon: Activity },
+      { id: "commands", title: "Tool runs", url: "/function/commands", icon: Terminal, hidden: true },
+      { id: "llm-records", title: "LLM records", url: "/function/llm-records", icon: Radio, hidden: true },
     ],
   },
   {

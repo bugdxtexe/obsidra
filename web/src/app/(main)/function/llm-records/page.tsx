@@ -15,6 +15,7 @@ import {
 
 import { ContentValue } from "@/components/content/content-value";
 import { PageHeader } from "@/components/page-header";
+import { RecordsWorkspaceTabs } from "@/components/records-workspace-tabs";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -268,7 +269,7 @@ export default function LLMRecordsPage() {
       {/* Header */}
       <PageHeader
         size="compact"
-        eyebrow="Functions / LLM records"
+        eyebrow="Records / LLM records"
         title="LLM records"
         description="Every model call, with its profile, latency and token usage."
         meta={[
@@ -277,6 +278,8 @@ export default function LLMRecordsPage() {
           ...(spend && spend.unpriced_calls > 0 ? [{ label: "unpriced", value: spend.unpriced_calls }] : []),
         ]}
       />
+
+      <RecordsWorkspaceTabs />
 
       {/* Toolbar */}
       <div className="flex flex-wrap items-center gap-2">
