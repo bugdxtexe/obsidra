@@ -40,7 +40,7 @@ def args(**kw):
         dry_run=False, no_auto_start=False, no_auto_extend=True, fresh=False,
         stop_after=False, stop_after_flags=0, flag_idle_minutes=0,
         poll_seconds=0, submit_interval=0, obsidra="http://127.0.0.1:8787",
-        out="", base_url="", insecure=False, ca_cert="",
+        out="", base_url="", insecure=False, ca_cert="", keep_instance=False,
     )
     base.update(kw)
     return types.SimpleNamespace(**base)
@@ -317,6 +317,31 @@ class InstanceStateTest(unittest.TestCase):
         self.assertFalse(ev.instance_lost_state({}, "quarryside")[0])
 
 
+class ExtensionAndStopPolicyTest(unittest.TestCase):
+    def test_auto_extend_waits_until_ttl_is_30_minutes_and_flags_unsolved(self):
+        self.assertFalse(ev.should_auto_extend(3, True, False, ttl_left_min=60))
+        self.assertTrue(ev.should_auto_extend(3, True, False, ttl_left_min=30))
+        self.assertFalse(ev.should_auto_extend(4, True, False, ttl_left_min=30))
+        self.assertFalse(ev.should_auto_extend(3, False, False, ttl_left_min=30))
+        self.assertFalse(ev.should_auto_extend(3, True, True, ttl_left_min=30))
+        self.assertFalse(ev.should_auto_extend(
+            3, True, False, ttl_left_min=30, since_last_extend_s=100))
+        self.assertTrue(ev.should_auto_extend(
+            3, True, False, ttl_left_min=30, since_last_extend_s=1800))
+        self.assertFalse(ev.should_auto_extend(
+            3, True, False, ttl_left_min=None, elapsed_s=3599))
+        self.assertTrue(ev.should_auto_extend(
+            3, True, False, ttl_left_min=None, elapsed_s=3600))
+
+    def test_auto_stop_on_full_flags_with_keep_instance_override(self):
+        self.assertTrue(ev.should_stop_instance(4))
+        self.assertFalse(ev.should_stop_instance(3))
+        self.assertTrue(ev.should_stop_instance(3, stop_after=True))
+        self.assertFalse(ev.should_stop_instance(4, keep_instance=True))
+        self.assertTrue(ev.should_stop_instance(
+            4, keep_instance=True, stop_after=True))
+
+
 class ResolveScopeTest(unittest.TestCase):
     def test_dry_run_does_not_deploy_and_includes_raw_url(self):
         client = FakeClient()
@@ -424,6 +449,61 @@ class RunEvalTest(unittest.TestCase):
         solved = next(e for e in events if e["event"] == "flag_solved")
         self.assertEqual(solved["source"], "activity")
         self.assertEqual(solved["proof_ref"], "activity:77")
+
+    def test_auto_extend_at_ttl_30_and_auto_stop_on_full_flags(self):
+        inst = instance()
+        inst.update({"ttl_left_min": 30, "ttl_left": 1800,
+                     "can_extend": True, "at_max_ttl": False})
+        client = FakeClient(inst=inst, status_body={
+            "lab": "quarryside", "status": "running", "instance": 763,
+            "url": MAIN, "vhost_url": MAIN, "raw_url": RAW,
+            "instances": [inst], "ttl_left_min": 30, "ttl_left": 1800,
+            "can_extend": True, "at_max_ttl": False, "solved": [],
+        })
+        flags = [f"DKCTF{{{c * 32}}}" for c in "abcd"]
+        obs = FakeObsidra(findings=[
+            {"finding_id": i + 1, "report": f"proof {flag}"}
+            for i, flag in enumerate(flags)])
+        rc, events, _ = self._run(
+            client, obs, max_minutes=1, grace_minutes=0,
+            stop_after_flags=0, no_auto_extend=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(client.extends, [763])
+        self.assertEqual(client.stops, [763])
+        stop = next(e for e in events
+                    if e["event"] == "instance_stop_requested")
+        self.assertEqual(stop["reason"], "solved4")
+
+    def test_keep_instance_skips_auto_stop_after_full_flags(self):
+        client = FakeClient()
+        flags = [f"DKCTF{{{c * 32}}}" for c in "wxyz"]
+        obs = FakeObsidra(findings=[
+            {"finding_id": i + 1, "report": f"proof {flag}"}
+            for i, flag in enumerate(flags)])
+        rc, _, _ = self._run(
+            client, obs, max_minutes=1, grace_minutes=0,
+            stop_after_flags=0, keep_instance=True)
+        self.assertEqual(rc, 0)
+        self.assertEqual(client.stops, [])
+
+
+class CliDefaultsTest(unittest.TestCase):
+    def test_run_defaults_to_four_hours_and_auto_close(self):
+        captured = {}
+
+        def fake_run_eval(a):
+            captured.update(vars(a))
+            return 0
+
+        with mock.patch.object(sys, "argv",
+                               ["dklabs_eval.py", "run", "--lab", "quarryside"]), \
+                mock.patch.object(ev, "run_eval", side_effect=fake_run_eval):
+            rc = ev.main()
+        self.assertEqual(rc, 0)
+        self.assertEqual(captured["max_minutes"], 240)
+        self.assertEqual(captured["grace_minutes"], 0)
+        self.assertFalse(captured["no_auto_extend"])
+        self.assertFalse(captured["keep_instance"])
 
 
 class CompareTest(unittest.TestCase):

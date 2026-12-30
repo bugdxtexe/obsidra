@@ -46,8 +46,9 @@ address and is deliberately not added.
   reuses the lab instance, reads lab metadata/status, creates the Obsidra task
   with the target URLs + app intel + concise rules, polls findings (including
   per-finding detail) and task activity, submits format-valid `DKCTF` values
-  at most once per flag, auto-extends when allowed, records everything, pauses
-  the task at the end, and optionally stops the instance.
+  at most once per flag, auto-extends after 60 minutes while fewer than 4 flags
+  are solved, records everything, pauses the task at the end, and stops the
+  instance automatically after all 4 flags (or with `--stop-after`).
 - **Obsidra:** does all attacking. The driver never scrapes lab pages and
   never submits values from the lab UI; only agent-produced findings or
   activity can become submissions.
@@ -73,7 +74,7 @@ python3 bench/dklabs_eval.py run --lab quarryside --dry-run
 
 # Run it. The driver deploys/reuses the instance itself.
 python3 bench/dklabs_eval.py run \
-  --lab quarryside --max-minutes 60 --version-label baseline-v1
+  --lab quarryside --version-label baseline-v1
 ```
 
 `--dry-run` never deploys. If a matching instance is already running it uses
@@ -82,18 +83,25 @@ can still be reviewed. `--target` overrides the primary target, and
 `--also-host` adds extra in-scope URLs. `--no-auto-start` refuses to deploy
 and uses an already-running instance or `--target`.
 
-The measurement window is `--max-minutes` (default 60). Past the soft cap the
-driver continues only while candidate flags or task activity are fresh, up to
-`--grace-minutes` (default 30). The defaults fit inside one 90-minute instance
-life; auto-extend adds 30 minutes when `can_extend` is true, up to the 4-hour
-cap. `--stop-after-flags` and `--flag-idle-minutes` can cap spend on a partial
-run. `--stop-after` requests instance stop at the end.
+The default measurement window is **4 hours** (`--max-minutes 240`,
+`--grace-minutes 0`). Past the soft cap the driver continues only while
+candidate flags or task activity are fresh, up to `--grace-minutes`.
+
+Auto-extend is deliberately gated: the driver waits until the instance reaches
+the 60-minute mark (TTL down to 30 minutes) and only extends by 30 minutes if
+fewer than 4 flags are solved. It repeats in 30-minute steps as the remaining
+TTL drops back to 30 minutes, up to the platform's 4-hour runtime cap.
+`--no-auto-extend` disables it. When all 4 flags are solved, the driver stops
+the instance automatically; `--keep-instance` keeps it running for inspection.
+`--stop-after` stops the instance at any run end (including a 4-hour cap or
+partial run), and `--stop-after-flags` / `--flag-idle-minutes` can cap spend on
+a partial run.
 
 Results append to `bench/results/dklabs-<label>-<ts>.jsonl`. Raw flags are
 never stored: events carry a 12-character sha256 prefix. The driver records
 `task_created`, `flag_solved`, `flag_rejected`, `flag_out_of_order`,
 `instance_extend`, `instance_lost`, `task_pause_requested`, and
-`run_summary` events.
+`instance_stop_requested`, and `run_summary` events.
 
 ## Task payload and scope
 

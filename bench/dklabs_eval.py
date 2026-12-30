@@ -698,6 +698,48 @@ def instance_lost_state(pbody, slug, instance_id=None):
     return False, state
 
 
+def instance_ttl_left_min(inst, body=None):
+    """Return remaining TTL in minutes from an instance/status payload."""
+    for source in (inst, body):
+        if not isinstance(source, dict):
+            continue
+        value = source.get("ttl_left_min")
+        if value not in (None, ""):
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                pass
+        value = source.get("ttl_left")
+        if value not in (None, ""):
+            try:
+                return float(value) / 60.0
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def should_auto_extend(solved, can_extend, at_max_ttl, ttl_left_min=None,
+                       elapsed_s=0, since_last_extend_s=None):
+    """Extend only after the 60-minute mark while full flags remain unsolved.
+
+    DKLabs allows extension whenever <=60 min remain. Waiting until <=30 min
+    remain makes the first extension happen after 60 minutes of a fresh
+    90-minute instance, then repeats in 30-minute steps up to the 4-hour cap.
+    """
+    if solved >= 4 or not can_extend or at_max_ttl:
+        return False
+    if since_last_extend_s is not None and since_last_extend_s < 30 * 60:
+        return False
+    if ttl_left_min is not None:
+        return ttl_left_min <= 30.0
+    return elapsed_s >= 60 * 60
+
+
+def should_stop_instance(solved, stop_after=False, keep_instance=False):
+    """Auto-close after all four flags; --stop-after closes any run end."""
+    return bool(stop_after or (solved >= 4 and not keep_instance))
+
+
 def run_eval(args):
     version = args.version_label or git_sha()
     dry_run = bool(getattr(args, "dry_run", False))
@@ -798,13 +840,14 @@ def run_eval(args):
     browser_tool_calls = 0
     extra_tool_search_calls = 0
     browser_tool_counts = {}
-    grace = getattr(args, "grace_minutes", 30)
+    grace = getattr(args, "grace_minutes", 0)
     soft_deadline = started + args.max_minutes * 60
     hard_deadline = soft_deadline + grace * 60
     stop_after_flags = getattr(args, "stop_after_flags", 0) or 0
     max_solved = min(4, stop_after_flags) if stop_after_flags > 0 else 4
     flag_idle = getattr(args, "flag_idle_minutes", 0) or 0
     submit_interval = float(getattr(args, "submit_interval", 7) or 0)
+    last_extend_at = 0.0
     stop_reason = ""
     while time.time() < hard_deadline and solved < max_solved:
         if _flag_idle_expired(solved, last_solved_at, flag_idle, time.time()):
@@ -838,8 +881,17 @@ def run_eval(args):
                     at_max_ttl = bool(
                         (pinst or {}).get("at_max_ttl")
                         or pbody.get("at_max_ttl"))
-                    if can_extend and not at_max_ttl:
+                    ttl_left_min = instance_ttl_left_min(pinst, pbody)
+                    since_last_extend = (
+                        None if last_extend_at <= 0
+                        else time.time() - last_extend_at)
+                    if should_auto_extend(
+                            solved, can_extend, at_max_ttl,
+                            ttl_left_min=ttl_left_min,
+                            elapsed_s=time.time() - started,
+                            since_last_extend_s=since_last_extend):
                         est, ebody = client.extend(slug, instance=inst_id)
+                        last_extend_at = time.time()
                         record({"event": "instance_extend", "http": est,
                                 "response": str(ebody)[:200]})
                         print(f"instance extend attempted: HTTP {est}")
@@ -1036,9 +1088,15 @@ def run_eval(args):
     except Exception as e:
         record({"event": "task_pause_failed", "task_id": task_id,
                 "error": str(e)[:200]})
-    if getattr(args, "stop_after", False):
+    if should_stop_instance(
+            solved, getattr(args, "stop_after", False),
+            getattr(args, "keep_instance", False)):
         sst, sbody = client.stop(slug, instance=inst_id)
+        stop_why = ("solved4" if solved >= 4
+                    and not getattr(args, "keep_instance", False)
+                    else "stop_after")
         record({"event": "instance_stop_requested", "http": sst,
+                "reason": stop_why,
                 "response": str(sbody)[:200]})
     print(f"done: solved={solved}/4 wall={round(time.time()-started)}s "
           f"submissions={len(submitted)} -> {out_path}")
@@ -1225,9 +1283,11 @@ def main():
     r.add_argument("--fresh", action="store_true",
                    help="start a duplicate instance (requires allow_multi)")
     r.add_argument("--no-auto-extend", action="store_true",
-                   help="do not auto-extend the instance when can_extend is true")
+                   help="do not auto-extend after 60 min while fewer than 4 flags are solved")
     r.add_argument("--stop-after", action="store_true",
-                   help="stop the instance at run end")
+                   help="stop the instance at any run end (also automatic after all 4 flags unless --keep-instance)")
+    r.add_argument("--keep-instance", action="store_true",
+                   help="do not stop the instance automatically after all 4 flags are solved")
     r.add_argument("--also-host", action="append",
                    help="extra in-scope URL not returned by the lab API (repeatable)")
     r.add_argument("--obsidra", default="http://127.0.0.1:8787")
@@ -1236,10 +1296,10 @@ def main():
     r.add_argument("--insecure", action="store_true",
                    help="skip TLS verification for the self-signed lab endpoint")
     r.add_argument("--ca-cert", default="", help="custom CA certificate path")
-    r.add_argument("--max-minutes", type=int, default=60,
-                   help="soft measurement window; past it the run continues only while candidate flags/activity are fresh")
-    r.add_argument("--grace-minutes", type=int, default=30,
-                   help="hard cap beyond --max-minutes while progress is fresh")
+    r.add_argument("--max-minutes", type=int, default=240,
+                   help="soft measurement window (default 240 = 4 hours); past it the run continues only while candidate flags/activity are fresh")
+    r.add_argument("--grace-minutes", type=int, default=0,
+                   help="hard cap beyond --max-minutes while progress is fresh (default 0)")
     r.add_argument("--poll-seconds", type=int, default=15)
     r.add_argument("--submit-interval", type=float, default=7,
                    help="seconds between submission attempts (default 7)")
