@@ -11,7 +11,6 @@ import {
   BrainIcon,
   BugIcon,
   CheckIcon,
-  ChevronDownIcon,
   CircleAlertIcon,
   ClockIcon,
   PauseIcon,
@@ -35,12 +34,6 @@ import {
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
-import {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/ui/dropdown-menu";
 import {
   Popover,
   PopoverContent,
@@ -73,19 +66,16 @@ import { OverviewTab } from "./_tabs/overview-tab";
 import { RetestsTab } from "./_tabs/retests-tab";
 import { SessionsTab } from "./_tabs/sessions-tab";
 
-const PRIMARY_TABS = [
+const TABS = [
   { value: "sessions", label: "Sessions" },
   { value: "overview", label: "Overview" },
   { value: "graph", label: "Exploration" },
+  { value: "broadcast", label: "Broadcast" },
   { value: "findings", label: "Findings" },
   { value: "retests", label: "Follow-ups" },
   { value: "assets", label: "Assets" },
   { value: "coverage", label: "Coverage" },
   { value: "intercept", label: "Intercepts" },
-];
-
-const MORE_TABS = [
-  { value: "broadcast", label: "Broadcast" },
   { value: "device", label: "Device" },
   { value: "browser", label: "Browser" },
   { value: "files", label: "Files" },
@@ -498,7 +488,6 @@ function TaskDetailInner() {
   const inFlight = task.in_flight ?? 0;
   const sev = task.findings ?? { critical: 0, high: 0, medium: 0, low: 0 };
   const totalFindings = sev.critical + sev.high + sev.medium + sev.low;
-  const activeMore = MORE_TABS.find((item) => item.value === tab);
 
   const timeoutSec = task.timeout_seconds ?? 0;
   const { activeElapsedSec, remainingSec, budgetPctUsed } = computeTaskTiming(task, paused, nowUnix);
@@ -680,40 +669,23 @@ function TaskDetailInner() {
 
         {/* Tabs */}
         <div className="no-scrollbar min-w-0 overflow-x-auto">
-          <div className="flex min-w-max items-center gap-1">
-            <TabsList variant="default">
-              {PRIMARY_TABS.map((t) => (
-                <TabsTrigger key={t.value} value={t.value}>
-                  {t.label}
-                  {t.value === "findings" && totalFindings > 0 && (
-                    <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500/15 px-1.5 font-mono text-[10px] font-semibold leading-none text-rose-600 shadow-[0_0_8px_-2px_rgb(255_56_96/0.65)] dark:text-rose-300">
-                      {totalFindings > 99 ? "99+" : totalFindings}
-                    </span>
-                  )}
-                  {t.value === "intercept" && interceptPendingCount > 0 && (
-                    <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-gradient-to-r from-amber-400 to-orange-500 px-1 text-[10px] font-semibold leading-none text-white shadow-[0_0_10px_-2px_rgb(255_154_61/0.7)]">
-                      {interceptPendingCount > 99 ? "99+" : interceptPendingCount}
-                    </span>
-                  )}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <Button variant={activeMore ? "secondary" : "ghost"} size="sm">
-                  {activeMore ? activeMore.label : "More"}
-                  <ChevronDownIcon data-icon="inline-end" aria-hidden="true" />
-                </Button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                {MORE_TABS.map((t) => (
-                  <DropdownMenuItem key={t.value} onSelect={() => setTab(t.value)}>
-                    {t.label}
-                  </DropdownMenuItem>
-                ))}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
+          <TabsList variant="default" className="min-w-max">
+            {TABS.map((t) => (
+              <TabsTrigger key={t.value} value={t.value}>
+                {t.label}
+                {t.value === "findings" && totalFindings > 0 && (
+                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500/15 px-1.5 font-mono text-[10px] font-semibold leading-none text-rose-600 shadow-[0_0_8px_-2px_rgb(255_56_96/0.65)] dark:text-rose-300">
+                    {totalFindings > 99 ? "99+" : totalFindings}
+                  </span>
+                )}
+                {t.value === "intercept" && interceptPendingCount > 0 && (
+                  <span className="ml-1.5 inline-flex h-4 min-w-[16px] items-center justify-center rounded-full bg-gradient-to-r from-amber-400 to-orange-500 px-1 text-[10px] font-semibold leading-none text-white shadow-[0_0_10px_-2px_rgb(255_154_61/0.7)]">
+                    {interceptPendingCount > 99 ? "99+" : interceptPendingCount}
+                  </span>
+                )}
+              </TabsTrigger>
+            ))}
+          </TabsList>
         </div>
 
         {/* Live wall-clock budget progress rail along the bottom of the header when a timeout is configured */}
