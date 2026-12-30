@@ -108,6 +108,41 @@ func TestPollLoopDetectedOnRepeatedMcpStatusPolls(t *testing.T) {
 	}
 }
 
+// OTP/SMS status is expected to stay WAIT_CODE for a few minutes. Slow polls
+// with 20-30s sleeps are the documented SMS workflow, not a tight loop.
+func TestPollLoopAllowsSmsWaitCodePollingWithSleep(t *testing.T) {
+	for _, status := range []string{"Status: WAIT_CODE", "Status: WAIT_RETRY", "Status: WAIT_RESEND"} {
+		d := newPollLoopDetector()
+		for i := 0; i < 6; i++ {
+			id := fmt.Sprintf("status-%d", i)
+			d.onToolUse(fmt.Sprintf("sleep-%d", i), "sleep", `{"seconds":20}`)
+			d.onToolUse(id, "mcp__grizzly-sms__get_status", `{"activationId":"813240471"}`)
+			if d.onToolResult(id, status, false) {
+				t.Fatalf("%s was flagged as a polling loop after %d slow polls; want the OTP wait to continue", status, i+1)
+			}
+		}
+	}
+}
+
+// The allowance is bounded: a worker that keeps polling the same WAIT_CODE
+// response forever is still stopped as a loop.
+func TestPollLoopStillDetectsLongSmsWaitLoop(t *testing.T) {
+	d := newPollLoopDetector()
+	detected := false
+	for i := 0; i < 20; i++ {
+		id := fmt.Sprintf("status-%d", i)
+		d.onToolUse(fmt.Sprintf("sleep-%d", i), "sleep", `{"seconds":20}`)
+		d.onToolUse(id, "mcp__grizzly-sms__get_status", `{"activationId":"813240471"}`)
+		if d.onToolResult(id, "Status: WAIT_CODE", false) {
+			detected = true
+			break
+		}
+	}
+	if !detected {
+		t.Fatal("a long WAIT_CODE polling loop must still be detected")
+	}
+}
+
 func TestWorkerExecuteCancelsOnPollLoop(t *testing.T) {
 	oldAug := CurrentToolAugment()
 	oldRes := CurrentToolResolve()

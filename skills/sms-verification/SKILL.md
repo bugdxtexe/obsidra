@@ -15,7 +15,7 @@ Use this only to create or verify **your own test accounts** on programs that al
 2. `get_services` to find the service code (e.g. `tg`, `wa`, `go`, `fb`, `ig`) and `get_countries` for the country id.
 3. `get_prices` for the chosen service/country to confirm cost and availability.
 4. `request_number` with the service code and country id. Keep the returned activation id.
-5. Poll `get_status` with the activation id until the SMS code arrives (a few seconds to minutes). Do not poll in a tight loop.
+5. Poll `get_status` with the activation id until the SMS code arrives (a few seconds to minutes), waiting 20-30s between polls. Do not poll in a tight loop.
 6. After using the code, `set_status` with status 6 to complete the activation, or 8 to cancel and release the number if it was not used.
 
 ## Rules

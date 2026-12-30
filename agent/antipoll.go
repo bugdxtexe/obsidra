@@ -17,6 +17,7 @@ var ErrPollLoopDetected = errors.New("polling loop detected: repeated identical 
 
 const pollLoopRepeatThreshold = 3
 const pollLoopNoSleepThreshold = 6
+const pollLoopWaitRepeatThreshold = 12
 
 var (
 	bashSleepRe      = regexp.MustCompile(`(?i)(?:^|[;&|\s])sleep\s+[0-9]+`)
@@ -119,6 +120,18 @@ func canonicalPollInput(inputJSON string) string {
 	return strings.Join(strings.Fields(inputJSON), " ")
 }
 
+// isExpectedWaitPollResult recognizes the normal OTP/SMS provider states while
+// a code is still in flight. These are not progress-free target failures.
+func isExpectedWaitPollResult(output string) bool {
+	u := strings.ToUpper(strings.TrimSpace(output))
+	for _, status := range []string{"WAIT_CODE", "WAIT_RETRY", "WAIT_RESEND"} {
+		if strings.Contains(u, status) {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *pollLoopDetector) onToolResult(toolUseID, output string, isError bool) bool {
 	if d == nil {
 		return false
@@ -142,7 +155,11 @@ func (d *pollLoopDetector) onToolResult(toolUseID, output string, isError bool) 
 			d.repeats++
 			d.noSleepRepeats = 0
 			d.sawSleep = false
-			if d.repeats >= pollLoopRepeatThreshold {
+			threshold := pollLoopRepeatThreshold
+			if strings.HasPrefix(sig, "Poll:") && isExpectedWaitPollResult(normOut) {
+				threshold = pollLoopWaitRepeatThreshold
+			}
+			if d.repeats >= threshold {
 				return true
 			}
 		} else {
