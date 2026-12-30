@@ -1403,7 +1403,11 @@ func (s *Server) browserSessionOpenForAction(ctx context.Context, action string,
 	session, err := stack.openSession(ctx, row.id, browserSessionLeaseOwner)
 	if err == nil {
 		postRow, postFound, postErr := s.m.browserLeaseRowWhere(`WHERE id=$1`, row.id)
-		if postErr != nil || !postFound || pgdb.BrowserLeaseStatusTerminal(postRow.status) {
+		// A failed lease is the crash-recovery path: Manager.OpenSession
+		// restarts it from the newest checkpoint and returns a live session.
+		// Only expired/released leases are terminal here; rejecting failed
+		// after the restart succeeded broke the documented recovery path.
+		if postErr != nil || !postFound || postRow.status == pgdb.BrowserLeaseStatusExpired || postRow.status == pgdb.BrowserLeaseStatusReleased {
 			_ = stack.closeSession(ctx, row.id)
 			if stack.sup != nil {
 				_ = stack.sup.CloseLease(ctx, row.id)
