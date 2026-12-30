@@ -2220,7 +2220,7 @@ type intentItem struct {
 	Experiment json.RawMessage `json:"experiment"`
 	GoalID     json.RawMessage `json:"goal_id"`
 	// Threat-model citation + intent kind: every direction should name the model
-	// row it tests and what kind of work it is (recon|matrix|exploit|followup) so
+	// row it tests and what kind of work it is (recon|matrix|browser|exploit|followup) so
 	// the planner can balance enumeration against depth.
 	ModelRef string `json:"model_ref"`
 	Kind     string `json:"kind"`
