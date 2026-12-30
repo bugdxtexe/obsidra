@@ -768,7 +768,13 @@ func (s *Service) DeleteAccount(ctx context.Context, id int64) error {
 			return ErrProfileLocked
 		}
 	}
-	return s.store.DeleteBrowserAPIAccount(ctx, id)
+	if err := s.store.DeleteBrowserAPIAccount(ctx, id); err != nil {
+		return err
+	}
+	for _, p := range profiles {
+		_ = os.RemoveAll(filepath.Join(s.cfg.ProfilesRoot, strconv.FormatInt(p.ID, 10)))
+	}
+	return nil
 }
 
 // CreateProfile creates an independent profile in an account.
