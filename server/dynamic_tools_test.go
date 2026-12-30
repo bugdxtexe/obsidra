@@ -41,3 +41,34 @@ func TestSelectDynamicDeferredToolsUsesTaskSignals(t *testing.T) {
 		t.Fatalf("mobile asset should keep mobile/ghidra direct, deferred %v", got)
 	}
 }
+
+// TestSelectDynamicDeferredToolsSurfacesStealthBrowserOnWAFSignal: the anti-WAF
+// stealth browser (android_stealth_browse) must not be withheld as "mobile" on
+// a web task that is hitting Cloudflare/Turnstile/DataDome — the worker only
+// saw its bare name in <available-deferred-tools> and never loaded it (task
+// 147, skin.club, Cloudflare block page).
+func TestSelectDynamicDeferredToolsSurfacesStealthBrowserOnWAFSignal(t *testing.T) {
+	tools := []actool.CoreTool{
+		actool.Build(actool.Spec{Name: "mobile_pipeline"}),
+		actool.Build(actool.Spec{Name: "android_stealth_browse"}),
+		actool.Build(actool.Spec{Name: "ghidra_analyze"}),
+		actool.Build(actool.Spec{Name: "ingest_ffuf_json"}),
+	}
+	got := selectDynamicDeferredTools(tools, "skin.club — Cloudflare challenges direct curl; Turnstile captcha on login", false)
+	for _, n := range got {
+		if n == "android_stealth_browse" {
+			t.Fatalf("android_stealth_browse deferred on a WAF-challenged web task: %v", got)
+		}
+	}
+	// Without a WAF signal it stays deferred as before (plain web task).
+	got = selectDynamicDeferredTools(tools, "Intuit web program with REST endpoints", false)
+	found := false
+	for _, n := range got {
+		if n == "android_stealth_browse" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("android_stealth_browse should remain deferred on a plain web task: %v", got)
+	}
+}

@@ -75,6 +75,15 @@ func NewObscuraCDPLaunchPlanner(cfg ObscuraCDPConfig) (*ObscuraCDPLaunchPlanner,
 //     the lease's own directory.
 func (p *ObscuraCDPLaunchPlanner) LaunchPlan(cfg SessionConfig) LaunchSpec {
 	args := []string{"serve", "--host", "0.0.0.0", "--port", strconv.Itoa(p.port)}
+	// --stealth is Obscura's own stealth mode: a consistent browser fingerprint
+	// (realistic hardwareConcurrency/deviceMemory values instead of the
+	// headless-looking defaults) and, in the stealth build, the wreq TLS
+	// fingerprint plus tracker blocklist. It is the backend's posture, not a
+	// fingerprint override — this package injects no UA/header spoofing (see
+	// identity_guard_test.go). The stealth HTTP client still honours
+	// SSL_CERT_FILE/SSL_CERT_DIR (obscura-net wreq_client.rs), so the
+	// capture-proxy CA in the lease env stays trusted.
+	args = append(args, "--stealth")
 	if cfg.UA != "" {
 		args = append(args, "--user-agent", cfg.UA)
 	}

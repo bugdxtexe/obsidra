@@ -42,6 +42,13 @@ func selectDynamicDeferredTools(tools []actool.CoreTool, text string, hasMobileA
 	mobileSignal := hasMobileAsset || containsAny(lower, "android", "ios", "iphone", "ipad", "apk", "ipa", "mobile", "frida", "smali", "play store", "app store", "bundle_id", "bundle id")
 	ghidraSignal := containsAny(lower, "ghidra", "decompile", "reverse engineer", "binary", "firmware", "native library", "apk", "ipa", "jadx") || mobileSignal
 	ingestSignal := containsAny(lower, "ingest", "bbot", "nmap", "ffuf", "nuclei", "sarif", "subfinder", "lockfile", "scanner")
+	// android_stealth_browse is not only a mobile-app tool: it is the Tier-2
+	// anti-WAF stealth browser (real Android Chrome on a cloud phone) whose
+	// description says to use it when headless Chromium/curl hits Cloudflare
+	// Turnstile, DataDome, Akamai, etc. Deferring it as "mobile" on a web task
+	// that is being challenged hid it from the worker (only the bare name
+	// appeared in <available-deferred-tools>), so the agent never loaded it.
+	wafSignal := containsAny(lower, "cloudflare", "turnstile", "captcha", "datadome", "akamai", "perimeterx", "kasada", "hcaptcha", "recaptcha", "vercel security", "_vcrcs", "waf", "bot detection", "bot challenge", "security checkpoint", "geo-block", "geo block", "challenge page", "request blocked", "access denied")
 	var out []string
 	for _, t := range tools {
 		name := strings.ToLower(strings.TrimSpace(t.Name()))
@@ -49,7 +56,11 @@ func selectDynamicDeferredTools(tools []actool.CoreTool, text string, hasMobileA
 			continue
 		}
 		switch {
-		case strings.HasPrefix(name, "mobile_") || name == "android_stealth_browse":
+		case name == "android_stealth_browse":
+			if !mobileSignal && !wafSignal {
+				out = append(out, t.Name())
+			}
+		case strings.HasPrefix(name, "mobile_"):
 			if !mobileSignal {
 				out = append(out, t.Name())
 			}

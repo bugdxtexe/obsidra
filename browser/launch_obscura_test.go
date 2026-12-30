@@ -36,6 +36,7 @@ func TestObscuraLaunchPlanServesCDPWithTheLeasePolicy(t *testing.T) {
 	joined := strings.Join(spec.Args, " ")
 	want := []string{
 		"serve", "--host", "0.0.0.0", "--port", "9222",
+		"--stealth",
 		"--user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/158.0.0.0",
 		"--storage-dir", containerProfileDir,
 	}
@@ -44,9 +45,10 @@ func TestObscuraLaunchPlanServesCDPWithTheLeasePolicy(t *testing.T) {
 			t.Fatalf("launch args missing %q: %v", part, spec.Args)
 		}
 	}
-	// Never: private network without authorization, file access, or a
-	// stealth-contradicting fingerprint override.
-	for _, forbidden := range []string{"--allow-private-network", "--allow-file-access", "--stealth"} {
+	// Never: private network without authorization or file access. --stealth is
+	// Obscura's own stealth mode (consistent fingerprint, wreq TLS, tracker
+	// blocklist) and IS required — it is not a fingerprint override.
+	for _, forbidden := range []string{"--allow-private-network", "--allow-file-access"} {
 		if strings.Contains(joined, forbidden) {
 			t.Fatalf("launch args must not carry %q: %v", forbidden, spec.Args)
 		}
