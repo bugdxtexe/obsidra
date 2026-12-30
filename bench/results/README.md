@@ -20,3 +20,14 @@ completed improvement or recall lift. A valid comparison requires every
 `flag_solved` event to be fresh (not `already_solved`, non-empty response status)
 and finding/proof-bound (`finding_id` or `proof_ref`), plus complete, matching
 framing/summary metadata.
+
+## DKLabs Arena artifacts
+
+`dklabs-*.jsonl` files are captures from the DKLabs harness
+(`bench/dklabs_eval.py`; see `docs/eval-dklabs.md`). The same evidence rules
+apply: raw flags are never stored (only 12-character sha256 prefixes), and
+`flag_solved` events must be fresh and finding/proof-bound for an authoritative
+comparison. DKLabs progress is per account+lab and persists across reset/stop,
+so reruns on the same account/lab return `already_solved`; `compare` treats
+those totals as non-authoritative and exits 2. A fresh DKLabs A/B requires a
+fresh account or admin-cleared progress, not a reset.
