@@ -83,6 +83,7 @@ export function RetestsTab({ taskId }: { taskId: string }) {
   const selected = findings.find((finding) => finding.id === selectedId);
   const selectedFindingId = selected?.finding_id || selected?.id || "";
   const canFollowUp = Boolean(selected?.finding_id);
+  const singleFinding = findings.length === 1;
 
   function selectFinding(id: string) {
     setSelectedId(id);
@@ -101,71 +102,77 @@ export function RetestsTab({ taskId }: { taskId: string }) {
           </AlertDescription>
         </Alert>
       ) : null}
-      <div className="grid items-start gap-4 lg:grid-cols-[minmax(16rem,22rem)_minmax(0,1fr)]">
-        <Card className="min-w-0">
-          <CardHeader>
-            <CardTitle>Select a finding{data ? ` · ${data.total}` : ""}</CardTitle>
-            <CardDescription>
-              Review retest history for this task findings, start a retest, or deepen / escalate one.
-            </CardDescription>
-          </CardHeader>
-          <CardContent className="flex max-h-[32rem] flex-col overflow-y-auto">
-            {!loaded && !error ? <Skeleton className="h-24 w-full" /> : null}
-            {findings.map((finding, index) => (
-              <React.Fragment key={finding.id}>
-                {index > 0 ? <Separator className="my-1" /> : null}
+      <div
+        className={
+          singleFinding
+            ? "flex min-w-0 flex-col gap-4"
+            : "grid items-start gap-4 lg:grid-cols-[minmax(16rem,22rem)_minmax(0,1fr)]"
+        }
+      >
+        {!singleFinding ? (
+          <Card className="min-w-0">
+            <CardHeader>
+              <CardTitle>Findings{data ? ` · ${data.total}` : ""}</CardTitle>
+              <CardDescription>Pick a finding to retest or deepen.</CardDescription>
+            </CardHeader>
+            <CardContent className="flex max-h-[32rem] flex-col overflow-y-auto">
+              {!loaded && !error ? <Skeleton className="h-24 w-full" /> : null}
+              {findings.map((finding, index) => (
+                <React.Fragment key={finding.id}>
+                  {index > 0 ? <Separator className="my-1" /> : null}
+                  <Button
+                    variant={finding.id === selectedId ? "secondary" : "ghost"}
+                    className="h-auto w-full shrink-0 flex-col items-start gap-2 whitespace-normal py-3 text-left"
+                    aria-label={`Select finding: ${findingLabel(finding)}`}
+                    aria-pressed={finding.id === selectedId}
+                    onClick={() => selectFinding(finding.id)}
+                  >
+                    <span className="line-clamp-2 break-words">{findingLabel(finding)}</span>
+                    <span className="flex flex-wrap items-center gap-2">
+                      <StatusBadge domain="severity" value={finding.severity} dot />
+                      <StatusBadge domain="finding" value={finding.status} dot />
+                    </span>
+                  </Button>
+                </React.Fragment>
+              ))}
+              {loaded && findings.length === 0 ? (
+                <Empty>
+                  <EmptyHeader>
+                    <EmptyTitle>No findings to follow up on</EmptyTitle>
+                    <EmptyDescription>
+                      Once this task finds something, retest, deepen, or escalate it here.
+                    </EmptyDescription>
+                  </EmptyHeader>
+                </Empty>
+              ) : null}
+            </CardContent>
+            {data && data.total > PAGE_SIZE ? (
+              <CardFooter className="justify-between gap-2">
                 <Button
-                  variant={finding.id === selectedId ? "secondary" : "ghost"}
-                  className="h-auto w-full shrink-0 flex-col items-start gap-2 whitespace-normal py-3 text-left"
-                  aria-label={`Select finding: ${findingLabel(finding)}`}
-                  aria-pressed={finding.id === selectedId}
-                  onClick={() => selectFinding(finding.id)}
+                  variant="outline"
+                  size="icon-sm"
+                  aria-label="Previous findings page"
+                  disabled={page === 1}
+                  onClick={() => setPage(page - 1)}
                 >
-                  <span className="line-clamp-2 break-words">{findingLabel(finding)}</span>
-                  <span className="flex flex-wrap items-center gap-2">
-                    <StatusBadge domain="severity" value={finding.severity} dot />
-                    <StatusBadge domain="finding" value={finding.status} dot />
-                  </span>
+                  <ChevronLeftIcon />
                 </Button>
-              </React.Fragment>
-            ))}
-            {loaded && findings.length === 0 ? (
-              <Empty>
-                <EmptyHeader>
-                  <EmptyTitle>No findings to follow up on</EmptyTitle>
-                  <EmptyDescription>
-                    Once this task finds something, retest, deepen, or escalate it here.
-                  </EmptyDescription>
-                </EmptyHeader>
-              </Empty>
+                <span className="text-muted-foreground text-xs">
+                  Page {page} / {Math.ceil(data.total / PAGE_SIZE)}
+                </span>
+                <Button
+                  variant="outline"
+                  size="icon-sm"
+                  aria-label="Next findings page"
+                  disabled={page * PAGE_SIZE >= data.total}
+                  onClick={() => setPage(page + 1)}
+                >
+                  <ChevronRightIcon />
+                </Button>
+              </CardFooter>
             ) : null}
-          </CardContent>
-          {data && data.total > PAGE_SIZE ? (
-            <CardFooter className="justify-between gap-2">
-              <Button
-                variant="outline"
-                size="icon-sm"
-                aria-label="Previous findings page"
-                disabled={page === 1}
-                onClick={() => setPage(page - 1)}
-              >
-                <ChevronLeftIcon />
-              </Button>
-              <span className="text-muted-foreground text-xs">
-                Page {page} / {Math.ceil(data.total / PAGE_SIZE)}
-              </span>
-              <Button
-                variant="outline"
-                size="icon-sm"
-                aria-label="Next findings page"
-                disabled={page * PAGE_SIZE >= data.total}
-                onClick={() => setPage(page + 1)}
-              >
-                <ChevronRightIcon />
-              </Button>
-            </CardFooter>
-          ) : null}
-        </Card>
+          </Card>
+        ) : null}
         {selected ? (
           <div className="flex min-w-0 flex-col gap-4">
             <div className="flex flex-col gap-2">

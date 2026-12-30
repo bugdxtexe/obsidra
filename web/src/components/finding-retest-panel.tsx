@@ -11,8 +11,6 @@ import { Markdown } from "@/components/markdown";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
@@ -81,13 +79,13 @@ export function FindingRetestPanel({
   const running = items?.find(active);
 
   return (
-    <Card>
-      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
-        <div className="flex flex-col gap-1.5">
-          <CardTitle>Finding retest</CardTitle>
-          <CardDescription>
-            Verify the current state in a separate session; every retest's conclusion and evidence are kept.
-          </CardDescription>
+    <section className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="flex flex-col gap-1">
+          <h3 className="font-medium text-sm">Retests</h3>
+          <p className="text-muted-foreground text-xs">
+            Verify the current state in a separate session; conclusions and evidence are kept.
+          </p>
         </div>
         {running?.conversation_id != null ? (
           <Button asChild variant="outline" size="sm">
@@ -103,8 +101,8 @@ export function FindingRetestPanel({
             Start retest
           </Button>
         ) : null}
-      </CardHeader>
-      <CardContent className="flex flex-col gap-3">
+      </div>
+      <div className="flex flex-col gap-3">
         {error ? (
           <Alert variant="destructive">
             <AlertDescription>
@@ -117,14 +115,9 @@ export function FindingRetestPanel({
         ) : null}
         {!error && items === null ? <Skeleton className="h-16 w-full" /> : null}
         {!error && items?.length === 0 ? (
-          <Empty className="p-4">
-            <EmptyHeader>
-              <EmptyTitle>No retest records yet</EmptyTitle>
-              <EmptyDescription>
-                Once a fix is deployed, start a retest and compare the new evidence with the old.
-              </EmptyDescription>
-            </EmptyHeader>
-          </Empty>
+          <p className="text-muted-foreground text-sm">
+            No retests yet. Once a fix is deployed, start one to compare the new evidence with the old.
+          </p>
         ) : null}
         {!error && items
           ? items.map((item, index) => (
@@ -168,7 +161,7 @@ export function FindingRetestPanel({
               </div>
             ))
           : null}
-      </CardContent>
+      </div>
       {open ? (
         <FindingRetestDialog
           findingId={findingId}
@@ -184,6 +177,6 @@ export function FindingRetestPanel({
           }}
         />
       ) : null}
-    </Card>
+    </section>
   );
 }
