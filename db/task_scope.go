@@ -370,9 +370,11 @@ type CoverageByType struct {
 	Tested int    `json:"tested"`
 }
 
-// Coverage is a task's rough asset test coverage — a reference figure for the agent,
-// NOT a precise metric. Denominator = assets matching any active task_scope row;
-// Tested = those anchored to at least one fact node in the exploration.
+// Coverage is a task's asset examination coverage. Denominator = assets matching
+// any active task_scope row; Tested = assets anchored to at least one fact /
+// finding / completed intent, or closed by a closure surface verdict
+// (out_of_budget / blocked / not_confirmed). A `verified` surface verdict (auto
+// written per finding) and traffic-observed routes do NOT count as tested.
 type Coverage struct {
 	Enabled     bool             `json:"enabled"`     // whether asset coverage is enabled; when false the remaining fields are zero
 	ScopeRows   int              `json:"scope_rows"`  // 0 -> scope not anchored
@@ -381,9 +383,12 @@ type Coverage struct {
 	Pct         *float64         `json:"pct"`         // coverage; null when the denominator is 0
 	ByType      []CoverageByType `json:"by_type"`     // total/tested per asset type
 	// ObservedTemplates is the number of distinct (host, method, template) request
-	// shapes seen in recorded facts. Asset coverage counts any fact anchor, so this
-	// route-level number is the honest second figure.
+	// shapes seen in recorded facts — a route-level figure independent of the
+	// asset-level count.
 	ObservedTemplates int `json:"observed_templates"`
+	// TrafficObserved is the number of in-scope assets whose canonical route was
+	// seen in captured traffic. Observed is not examined: never part of Tested.
+	TrafficObserved int `json:"traffic_observed"`
 	// RiskTiers is the additive advisory R0-R4 projection (definitions + live
 	// counts) attached to coverage reads when the server has a projection; it
 	// never affects coverage math or scope/egress decisions.
@@ -428,10 +433,8 @@ tested AS (
   WHERE en.exploration_id = $2
     AND (en.kind IN ('fact','finding') OR (en.kind='intent' AND en.state IN ('done','exhausted')))
   UNION
-  SELECT DISTINCT cr.asset_id
-  FROM canonical_routes cr
-  WHERE cr.task_id = $1 AND cr.asset_id IS NOT NULL AND cr.provenance_sources @> '["traffic"]'::jsonb
-  UNION
+  -- Closure verdicts only; verified (auto-written per finding) must not blanket
+  -- a host subtree as tested. Mirrors contextCoverageCTE in task_assets_context.go.
   SELECT DISTINCT a.id
   FROM assets a
   JOIN surface_verdict sv ON sv.task_id = $1 AND (
@@ -440,7 +443,12 @@ tested AS (
     OR COALESCE(a.url,'') LIKE '%' || sv.surface || '%'
   )
   WHERE a.type='endpoint' AND COALESCE(a.domain,'') <> ''
-    AND sv.verdict IN ('verified','not_confirmed','blocked','out_of_budget')
+    AND sv.verdict IN ('not_confirmed','blocked','out_of_budget')
+),
+traffic_observed AS (
+  SELECT DISTINCT cr.asset_id
+  FROM canonical_routes cr
+  WHERE cr.task_id = $1 AND cr.asset_id IS NOT NULL AND cr.provenance_sources @> '["traffic"]'::jsonb
 )`
 
 // ObservedTemplateCount reports distinct (host, method, template) request shapes
@@ -503,6 +511,10 @@ FROM target t GROUP BY t.type ORDER BY t.type`, taskID, expID)
 		cov.Pct = &p
 	}
 	cov.ObservedTemplates = s.db.ObservedTemplateCount(expID)
+	var traffic int
+	logDiscarded(fmt.Sprintf("TaskCoverage traffic_observed task_id=%d", taskID), s.db.QueryRow(`WITH `+covTargetCTE+`
+SELECT count(*) FROM target t WHERE t.id IN (SELECT asset_id FROM traffic_observed)`, taskID, expID).Scan(&traffic))
+	cov.TrafficObserved = traffic
 	return cov, nil
 }
 

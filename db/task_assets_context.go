@@ -52,11 +52,12 @@ tested AS (
     AND (en.kind IN ('fact','finding') OR (en.kind='intent' AND en.state IN ('done','exhausted')))
   JOIN context_tasks ctx ON ctx.exploration_id=en.exploration_id
   UNION
-  SELECT DISTINCT cr.asset_id
-  FROM canonical_routes cr
-  JOIN context_tasks ctx ON ctx.task_id=cr.task_id
-  WHERE cr.asset_id IS NOT NULL AND cr.provenance_sources @> '["traffic"]'::jsonb
-  UNION
+  -- Closure verdicts only (out_of_budget / blocked / not_confirmed): those are
+  -- explicit "stop here" decisions and they close the whole surface subtree.
+  -- verified is deliberately NOT here: autoVerifyFindingSurfaces writes a
+  -- host-level verified verdict for every finding, which used to blanket the
+  -- whole host subtree as tested (task 144: 3 verdicts -> 476/476 = 100%).
+  -- A finding's own assets are already covered by the anchors branch above.
   SELECT DISTINCT a.id
   FROM assets a
   JOIN surface_verdict sv ON (
@@ -67,8 +68,17 @@ tested AS (
     OR (COALESCE(a.url,'') <> '' AND COALESCE(a.url,'') LIKE '%' || sv.surface || '%')
   )
   JOIN context_tasks ctx ON ctx.task_id=sv.task_id
-  WHERE sv.verdict IN ('verified','not_confirmed','blocked','out_of_budget')
+  WHERE sv.verdict IN ('not_confirmed','blocked','out_of_budget')
     AND (COALESCE(a.root_domain,'') <> '' OR COALESCE(a.domain,'') <> '' OR COALESCE(a.url,'') <> '')
+),
+-- In-scope assets whose canonical route was merely OBSERVED in captured traffic.
+-- Seeing a URL in a capture is not evidence it was examined: reported separately
+-- and never folded into tested.
+traffic_observed AS (
+  SELECT DISTINCT cr.asset_id
+  FROM canonical_routes cr
+  JOIN context_tasks ctx ON ctx.task_id=cr.task_id
+  WHERE cr.asset_id IS NOT NULL AND cr.provenance_sources @> '["traffic"]'::jsonb
 )`
 
 // scopeTargetCTE selects every asset that BELONGS to the current task's (and its
@@ -170,6 +180,10 @@ FROM target GROUP BY target.type ORDER BY target.type`, taskID)
 	var expID int64
 	logDiscarded("TaskCoverageWithSources exploration_id task_id="+strconv.FormatInt(taskID, 10), s.db.QueryRow(`SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1`, taskID).Scan(&expID))
 	cov.ObservedTemplates = s.db.ObservedTemplateCount(expID)
+	var traffic int
+	logDiscarded("TaskCoverageWithSources traffic_observed task_id="+strconv.FormatInt(taskID, 10), s.db.QueryRow(`WITH `+contextCoverageCTE+`
+SELECT count(*) FROM target WHERE id IN (SELECT asset_id FROM traffic_observed)`, taskID).Scan(&traffic))
+	cov.TrafficObserved = traffic
 	return cov, nil
 }
 
