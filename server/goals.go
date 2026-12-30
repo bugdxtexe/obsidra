@@ -217,6 +217,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); err != nil {
 			return false, err
 		}
+		s.engine.syncTaskDeadline(t)
 		s.touchBrowserLeaseActivity(leaseIDs)
 		s.startAdmittedTask(t, "resume")
 		return false, nil
@@ -255,6 +256,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused bool) (queued
 		}
 		return false, err
 	}
+	s.engine.syncTaskDeadline(t)
 	s.touchBrowserLeaseActivity(leaseIDs)
 	if isTerminalStatus(lifecycle.Status) && status == "running" {
 		// ApplyTaskAdmission reset this revived run's persisted clock (done and failed as
@@ -438,6 +440,7 @@ func (s *Server) reconcileConcurrency() {
 			s.engine.decInflight(task.ID)
 			continue
 		}
+		s.engine.syncTaskDeadline(task)
 		s.startAdmittedTask(task, mode)
 		s.engine.decInflight(task.ID)
 		slots--

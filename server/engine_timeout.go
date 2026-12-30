@@ -89,6 +89,39 @@ func (e *Engine) taskDeadline(t *Task) int64 {
 	return 0
 }
 
+// taskPaused reports whether timeout work must stay frozen. The Engine map is
+// the live control-plane barrier; the lifecycle snapshot covers persisted pause
+// state restored by the manager.
+func (e *Engine) taskPaused(t *Task) bool {
+	if e == nil || t == nil {
+		return false
+	}
+	return e.IsPaused(t.ID) || t.lifecycleSnapshot().Paused
+}
+
+// syncTaskDeadline copies an admitted/revived task's persisted deadline into
+// the Engine's in-memory map. ApplyTaskAdmission shifts deadline_at by the
+// paused duration on resume; without this the coordinator would keep using the
+// old map entry and settle too early.
+func (e *Engine) syncTaskDeadline(t *Task) {
+	if e == nil || t == nil {
+		return
+	}
+	if dl := t.lifecycleSnapshot().DeadlineAt; dl > 0 {
+		e.deadline.Store(t.ID, dl)
+	} else {
+		e.deadline.Delete(t.ID)
+	}
+}
+
+// abortSettlementForPause releases the settlement gate when the user pauses a
+// task before its terminal CAS. The coordinator goroutine then exits; resume
+// calls startDeadlineCoordinator again with the restored deadline.
+func (e *Engine) abortSettlementForPause(taskID string) {
+	e.settling.Delete(taskID)
+	e.coordStarted.Delete(taskID)
+}
+
 // resetTimeoutRevival clears only the per-run timeout state after PostgreSQL has
 // atomically committed timeout -> running and reset first_run_at/deadline_at. The
 // configured TimeoutSeconds remains on Task, so the next real Planner/Worker run
@@ -164,8 +197,8 @@ func (e *Engine) ensureDeadlineCoordinator(t *Task, timeout int) {
 	e.startDeadlineCoordinator(e.coordinatorParentCtx(), t)
 }
 
-// deadlineCoordinator waits until the task's absolute deadline, then runs the settle
-// sequence. Absolute wall-clock: it keeps counting through pauses.
+// deadlineCoordinator waits until the task's deadline, then runs the settle
+// sequence. A pause freezes the budget; the coordinator waits until resume.
 func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 	for {
 		select {
@@ -175,6 +208,15 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 		}
 		if e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
 			return // already finished (goals met / failed) — nothing to time out
+		}
+		if e.IsDeleting(t.ID) {
+			return
+		}
+		if e.taskPaused(t) {
+			if sleepCtx(ctx, deadlinePollInterval) {
+				return
+			}
+			continue // paused tasks freeze their timeout budget
 		}
 		dl := e.taskDeadline(t)
 		if dl <= 0 {
@@ -200,7 +242,14 @@ func (e *Engine) deadlineCoordinator(ctx context.Context, t *Task) {
 
 // settleTask runs the ordered settle sequence once (§4 steps 1-6).
 func (e *Engine) settleTask(ctx context.Context, t *Task) {
+	if e.taskPaused(t) {
+		return
+	}
 	if !e.markSettling(t.ID) {
+		return
+	}
+	if e.taskPaused(t) {
+		e.abortSettlementForPause(t.ID)
 		return
 	}
 	log.Printf("[deadline] task %s hit the timeout, entering settlement", t.ID)
@@ -210,6 +259,10 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 	hardStop := time.Now().Add(settleDrainGrace)
 	hardCancelled := false
 	for e.inflightCount(t.ID) > 0 {
+		if e.taskPaused(t) {
+			e.abortSettlementForPause(t.ID)
+			return
+		}
 		if time.Now().After(hardStop) {
 			log.Printf("[deadline] task %s drain timed out (%s), hard-cancelling the running run", t.ID, settleDrainGrace)
 			e.cancelExec(t.ID, agent.AbortSettleDrainTimeout)
@@ -243,19 +296,35 @@ func (e *Engine) settleTask(ctx context.Context, t *Task) {
 			return
 		}
 	}
+	if e.taskPaused(t) {
+		e.abortSettlementForPause(t.ID)
+		return
+	}
 
 	// 5 A final planner round (task-timeout wording, last goal judgement, no new intents).
 	met := e.runFinalPlannerRound(ctx, t)
+	if e.taskPaused(t) {
+		e.abortSettlementForPause(t.ID)
+		return
+	}
 	if !e.beginTaskOperation(t.ID) {
 		return
 	}
 	defer e.decInflight(t.ID)
+	if e.taskPaused(t) {
+		e.abortSettlementForPause(t.ID)
+		return
+	}
 
 	// 6 Set the terminal state (guarded): met → done (completed); otherwise timeout. If the normal path already persisted done,
 	// the guard (SetTaskStatusGuarded) refuses to overwrite it and the completed semantics are kept.
 	status := "timeout"
 	if met {
 		status = "done"
+	}
+	if e.taskPaused(t) {
+		e.abortSettlementForPause(t.ID)
+		return
 	}
 	won, err := e.m.SetTaskStatusGuarded(t.ID, status)
 	switch {
@@ -313,6 +382,9 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 		if sleepCtx(ctx, finalPlannerWaitInterval) {
 			return false
 		}
+		if e.taskPaused(t) {
+			return false
+		}
 		if e.m != nil && isTerminalStatus(e.m.TaskStatus(t.ID)) {
 			return false
 		}
@@ -321,8 +393,9 @@ func (e *Engine) runFinalPlannerRound(ctx context.Context, t *Task) (met bool) {
 		}
 		planner, _ = e.snapshotFor(t)
 	}
-	// A standalone ctx (not tied to execCancel, so pause/hard cancel cannot interrupt this last round), with Final set to inject the task-timeout wording.
-	fctx := e.clockCtx(ctx, t, true)
+	// Use the task exec context so a user pause cancels this final round too;
+	// settleTask re-checks the pause barrier before the terminal CAS.
+	fctx := e.clockCtx(e.execContextFor(ctx, t.ID), t, true)
 	if !e.beginTaskOperation(t.ID) {
 		return false
 	}

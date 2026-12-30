@@ -1542,6 +1542,9 @@ func (m *Manager) ApplyTaskAdmission(id, expectedStatus, status string, queued b
 	    END,
 	    deadline_at=CASE
 	        WHEN $6 IN ('done','failed','timeout') AND $2 NOT IN ('done','failed','timeout') THEN NULL
+	        -- A user pause freezes the timeout budget: add the paused span on resume.
+	        WHEN paused AND paused_at IS NOT NULL AND deadline_at IS NOT NULL
+	            THEN deadline_at + (now() - paused_at)
 	        ELSE deadline_at
 	    END
 	WHERE id=$1 AND deleted_at IS NULL AND status=$6
