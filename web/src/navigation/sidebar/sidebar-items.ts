@@ -76,7 +76,7 @@ export const sidebarItems: NavGroup[] = [
     label: "Assets",
     icon: Boxes,
     items: [
-      { id: "assets", title: "Assets", url: "/function/assets", icon: Network },
+      { id: "assets", title: "Inventory", url: "/function/assets", icon: Network },
       { id: "sync", title: "Sources", url: "/function/sync", icon: FolderSync, hidden: true },
       { id: "recon", title: "Recon", url: "/function/recon", icon: ScanSearch, hidden: true },
       { id: "workspace", title: "Workspace", url: "/function/workspace", icon: FolderOpen },

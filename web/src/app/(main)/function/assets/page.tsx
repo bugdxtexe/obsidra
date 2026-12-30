@@ -343,7 +343,7 @@ export default function AssetsPage() {
     <div className="flex h-[calc(100vh-6rem)] min-h-0 flex-col gap-4">
       <PageHeader
         size="compact"
-        eyebrow="Functions / Assets"
+        eyebrow="Assets / Inventory"
         title="Assets"
         description="Companies, domains, IPs and endpoints collected across every hunt."
         actions={

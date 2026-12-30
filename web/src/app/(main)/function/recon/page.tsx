@@ -4,7 +4,7 @@ import * as React from "react";
 
 import Link from "next/link";
 
-import { PlayIcon, RefreshCwIcon, SearchIcon } from "lucide-react";
+import { PlayIcon, PlugZapIcon, RefreshCwIcon, SearchIcon } from "lucide-react";
 import { toast } from "sonner";
 
 import { AssetsWorkspaceTabs } from "@/components/assets-workspace-tabs";
@@ -337,85 +337,98 @@ export default function ReconPage() {
   return (
     <div className="flex h-full flex-col bg-background">
       <AssetsWorkspaceTabs className="border-b bg-background px-4 py-2" />
-      <div className="flex flex-wrap items-center gap-2 border-b bg-background px-4 py-2">
-        <span className="font-semibold">Recon</span>
-        <span className="text-muted-foreground text-sm">Mosaic verified hosts</span>
-        <span className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
-        <select
-          className={selectCls}
-          value={targetRoot}
-          onChange={(e) => setTargetRoot(e.target.value)}
-          aria-label="Target"
-        >
-          {targets.map((t) => (
-            <option key={t.root} value={t.root}>
-              {t.root}
-            </option>
-          ))}
-        </select>
-        <select className={selectCls} value={sort} onChange={(e) => setSort(e.target.value)} aria-label="Sort hosts">
-          <option value="host">Host A–Z</option>
-          <option value="status">Status</option>
-          <option value="title">Title</option>
-          <option value="sources">Most sources</option>
-          <option value="juicy">Juicy first</option>
-        </select>
-        <div className="relative">
-          <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-          <Input
-            placeholder="Filter hosts…"
-            value={hostQuery}
-            onChange={(e) => setHostQuery(e.target.value)}
-            className="h-8 w-44 pl-7"
-            aria-label="Filter hosts by name"
-          />
-        </div>
-        <div className="flex items-center gap-1" role="group" aria-label="Status filter">
-          {[
-            ["all", "All"],
-            ["2xx", "2xx"],
-            ["3xx", "3xx"],
-            ["4xx", "4xx"],
-            ["5xx", "5xx"],
-            ["none", "No response"],
-          ].map(([v, label]) => (
-            <button key={v} type="button" className={chip(statusFilter === v)} onClick={() => setStatusFilter(v)}>
-              {label}
-            </button>
-          ))}
-        </div>
-        <span className="ml-auto flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={syncNow} disabled={!targetRoot}>
-            Sync to Obsidra
-          </Button>
-          <Button variant="outline" size="sm" onClick={checkChanges} disabled={!targetRoot}>
-            Check changes
-          </Button>
-          <Button
-            variant={manageOpen ? "default" : "outline"}
-            size="sm"
-            onClick={() => setManageOpen((v) => !v)}
-            aria-expanded={manageOpen}
-          >
-            Manage
-          </Button>
-        </span>
-      </div>
-
       {!ready ? (
-        <div className="p-6">
-          <Card>
-            <CardContent className="py-8 text-center text-muted-foreground text-sm">
-              Mosaic data source is not ready. Configure it in{" "}
-              <Link href="/function/sync" className="underline">
-                Assets → Sources
-              </Link>
-              .
+        <div className="flex flex-1 items-center justify-center p-6">
+          <Card className="w-full max-w-lg">
+            <CardContent className="flex flex-col items-center gap-3 py-10 text-center">
+              <span className="flex size-10 items-center justify-center rounded-xl border bg-muted/40 text-muted-foreground">
+                <PlugZapIcon className="size-5" aria-hidden="true" />
+              </span>
+              <div className="space-y-1">
+                <h2 className="font-semibold text-base">Connect Mosaic to start recon</h2>
+                <p className="max-w-md text-muted-foreground text-sm">
+                  Verified hosts, screenshots and findings will appear here after the Mosaic source is configured.
+                </p>
+              </div>
+              <Button asChild size="sm" className="mt-1">
+                <Link href="/function/sync">Open Sources</Link>
+              </Button>
             </CardContent>
           </Card>
         </div>
       ) : (
         <>
+          <div className="flex flex-wrap items-center gap-2 border-b bg-background px-4 py-2">
+            <span className="font-semibold">Verified hosts</span>
+            <span className="text-muted-foreground text-sm">Mosaic</span>
+            <span className="mx-1 h-4 w-px bg-border" aria-hidden="true" />
+            <select
+              className={selectCls}
+              value={targetRoot}
+              onChange={(e) => setTargetRoot(e.target.value)}
+              aria-label="Target"
+              disabled={targets.length === 0}
+            >
+              {targets.length === 0 && <option value="">No targets</option>}
+              {targets.map((t) => (
+                <option key={t.root} value={t.root}>
+                  {t.root}
+                </option>
+              ))}
+            </select>
+            <select
+              className={selectCls}
+              value={sort}
+              onChange={(e) => setSort(e.target.value)}
+              aria-label="Sort hosts"
+            >
+              <option value="host">Host A–Z</option>
+              <option value="status">Status</option>
+              <option value="title">Title</option>
+              <option value="sources">Most sources</option>
+              <option value="juicy">Juicy first</option>
+            </select>
+            <div className="relative">
+              <SearchIcon className="pointer-events-none absolute top-1/2 left-2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                placeholder="Filter hosts…"
+                value={hostQuery}
+                onChange={(e) => setHostQuery(e.target.value)}
+                className="h-8 w-44 pl-7"
+                aria-label="Filter hosts by name"
+              />
+            </div>
+            <div className="flex items-center gap-1" role="group" aria-label="Status filter">
+              {[
+                ["all", "All"],
+                ["2xx", "2xx"],
+                ["3xx", "3xx"],
+                ["4xx", "4xx"],
+                ["5xx", "5xx"],
+                ["none", "No response"],
+              ].map(([v, label]) => (
+                <button key={v} type="button" className={chip(statusFilter === v)} onClick={() => setStatusFilter(v)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="ml-auto flex items-center gap-2">
+              <Button variant="outline" size="sm" onClick={syncNow} disabled={!targetRoot}>
+                Sync to Obsidra
+              </Button>
+              <Button variant="outline" size="sm" onClick={checkChanges} disabled={!targetRoot}>
+                Check changes
+              </Button>
+              <Button
+                variant={manageOpen ? "default" : "outline"}
+                size="sm"
+                onClick={() => setManageOpen((v) => !v)}
+                aria-expanded={manageOpen}
+              >
+                Manage
+              </Button>
+            </span>
+          </div>
           {manageOpen && (
             <div className="grid gap-3 border-b bg-muted/30 px-4 py-3 lg:grid-cols-3">
               <div className="space-y-2">
