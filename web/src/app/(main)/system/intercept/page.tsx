@@ -5,6 +5,7 @@ import * as React from "react";
 import { BotIcon, ListFilterIcon, PencilIcon, PlusIcon, ShieldAlertIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { InterceptWorkspaceTabs } from "@/components/intercept-workspace-tabs";
 import { PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -640,10 +641,12 @@ export default function InterceptPage() {
       {/* ---- header ---- */}
       <PageHeader
         size="compact"
-        eyebrow="System / Command interception"
+        eyebrow="Intercept / Command rules"
         title="Command interception"
         description="Tools are matched against the rules before they run; unmatched commands can go to the model for a verdict"
       />
+
+      <InterceptWorkspaceTabs />
 
       {/* ---- Intercept scope bar (shared by rule matching and the model fallback: tools outside it
              are touched by neither) ---- */}

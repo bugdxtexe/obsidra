@@ -5,6 +5,7 @@ import * as React from "react";
 import { BanIcon, PencilIcon, PlusIcon, Trash2Icon } from "lucide-react";
 import { toast } from "sonner";
 
+import { InterceptWorkspaceTabs } from "@/components/intercept-workspace-tabs";
 import { PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -181,10 +182,12 @@ export default function AssetInterceptPage() {
       {/* header */}
       <PageHeader
         size="compact"
-        eyebrow="System / Asset blocking"
+        eyebrow="Intercept / Asset blocking"
         title="Asset blocking"
         description="Asset blocklist for every hunt: matching domains, IPs, URLs and ranges are skipped and left untouched"
       />
+
+      <InterceptWorkspaceTabs />
 
       <div className="flex items-center justify-between gap-3">
         <p className="text-xs text-muted-foreground">
