@@ -118,7 +118,6 @@ func (s *Server) toolMobileScreenWalk() actool.CoreTool {
 			screens := make([]map[string]any, 0, maxScreens)
 			taps := make([]map[string]any, 0, maxScreens)
 			seen := map[string]bool{}
-			tapped := map[int]bool{}
 			stopped := "max_screens"
 			for step := 0; step < maxScreens; step++ {
 				if ctx.Err() != nil {
@@ -143,6 +142,10 @@ func (s *Server) toolMobileScreenWalk() actool.CoreTool {
 				}
 				seen[fp] = true
 				screens = append(screens, mobileScreenSummary(snap))
+				// Node ids ("nN") are indices into THIS snapshot: never carry a
+				// tapped set across screens, or an index reused on the next screen
+				// would be skipped as "already tapped".
+				tapped := map[int]bool{}
 				cands := mobileWalkCandidates(snap.Nodes, tapped, 1)
 				if len(cands) == 0 {
 					stopped = "no_candidate"
