@@ -326,25 +326,6 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 		bins[b] = err == nil
 	}
 
-	// 2. Local ADB reachability & connected devices
-	adbSocket := os.Getenv("ADB_SERVER_SOCKET")
-	adbReachable := false
-	var adbDevices []string
-	if bins["adb"] {
-		actx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		out, err := exec.CommandContext(actx, "adb", "devices").CombinedOutput()
-		cancel()
-		if err == nil && strings.Contains(string(out), "List of devices attached") {
-			adbReachable = true
-			for _, line := range strings.Split(string(out), "\n")[1:] {
-				fields := strings.Fields(line)
-				if len(fields) >= 2 && fields[1] == "device" {
-					adbDevices = append(adbDevices, fields[0])
-				}
-			}
-		}
-	}
-
 	// 3. Host device_agent (:8799) health + registered cloud real devices.
 	// /health returns 200 both for an authenticated caller (full inventory:
 	// cloud_devices/cloud_count) and for an unauthenticated one (minimal body).
@@ -382,6 +363,32 @@ func (s *Server) checkMobileDoctor(ctx context.Context) map[string]any {
 			agentAuthErr = "mobile_device_agent_token is not configured: the device agent answers only unauthenticated health, so every device/cloud call will 401"
 		} else {
 			agentAuthErr = "device-agent rejected the configured token: the --token passed to obsidra-device-agent must equal the plaintext mobile_device_agent_token setting (rotate both together)"
+		}
+	}
+
+	// Adopt the adb endpoint the device-agent advertises before probing adb: its
+	// adb server owns the cloud-device tunnels, while the container's
+	// ADB_SERVER_SOCKET default may point at a different adb server.
+	if v, ok := agentHealth["adb_server_socket"].(string); ok && strings.TrimSpace(v) != "" {
+		s.rememberDeviceAgentADBSocket(v)
+	}
+
+	// 2. Local ADB reachability & connected devices (against the adopted endpoint)
+	adbSocket := effectiveADBServerSocket()
+	adbReachable := false
+	var adbDevices []string
+	if bins["adb"] {
+		actx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		out, err := exec.CommandContext(actx, "adb", "devices").CombinedOutput()
+		cancel()
+		if err == nil && strings.Contains(string(out), "List of devices attached") {
+			adbReachable = true
+			for _, line := range strings.Split(string(out), "\n")[1:] {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 && fields[1] == "device" {
+					adbDevices = append(adbDevices, fields[0])
+				}
+			}
 		}
 	}
 

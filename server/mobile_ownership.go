@@ -172,6 +172,9 @@ func (s *Server) fetchMobileDeviceAgentHealth(ctx context.Context) (map[string]a
 			return nil, fmt.Errorf("device-agent rejected the auth token (unauthenticated minimal /health)")
 		}
 	}
+	if v, ok := health["adb_server_socket"].(string); ok && strings.TrimSpace(v) != "" {
+		s.rememberDeviceAgentADBSocket(v)
+	}
 	return health, nil
 }
 

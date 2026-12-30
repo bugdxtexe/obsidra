@@ -69,11 +69,7 @@ type AndroidStealthBrowseResult struct {
 // --- Pure-Go ADB wire protocol bridge to localabstract:<socket> --------------
 
 func parseADBServerAddr() string {
-	raw := strings.TrimSpace(os.Getenv("ADB_SERVER_SOCKET"))
-	if raw == "" {
-		return "host.docker.internal:5037"
-	}
-	raw = strings.TrimPrefix(raw, "tcp:")
+	raw := strings.TrimPrefix(effectiveADBServerSocket(), "tcp:")
 	if raw == "" {
 		return "host.docker.internal:5037"
 	}
@@ -659,7 +655,8 @@ func fetchCloudFleetRegions(ctx context.Context, base, token string) ([]cloudReg
 		return nil, fmt.Sprintf("device agent HTTP %d", resp.StatusCode)
 	}
 	var h struct {
-		CloudDevices []struct {
+		ADBServerSocket string `json:"adb_server_socket"`
+		CloudDevices    []struct {
 			ID              string `json:"id"`
 			Region          string `json:"region"`
 			LeasedBy        string `json:"leased_by"`
@@ -670,6 +667,7 @@ func fetchCloudFleetRegions(ctx context.Context, base, token string) ([]cloudReg
 	if json.Unmarshal(raw, &h) != nil {
 		return nil, "device agent returned an unreadable inventory"
 	}
+	noteDeviceAgentADBServerSocket(h.ADBServerSocket)
 	if h.CloudDevices == nil {
 		return nil, "device-agent rejected the auth token (unauthenticated minimal /health): the --token passed to obsidra-device-agent must equal the plaintext mobile_device_agent_token setting"
 	}
@@ -837,7 +835,8 @@ func fetchCloudDeviceLease(ctx context.Context, base, token, devID string) (clou
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512<<10))
 	var h struct {
-		CloudDevices []struct {
+		ADBServerSocket string `json:"adb_server_socket"`
+		CloudDevices    []struct {
 			ID             string `json:"id"`
 			PadCode        string `json:"pad_code"`
 			Serial         string `json:"serial"`
@@ -853,6 +852,7 @@ func fetchCloudDeviceLease(ctx context.Context, base, token, devID string) (clou
 	if json.Unmarshal(raw, &h) != nil {
 		return cloudDeviceLeaseInfo{}, false
 	}
+	noteDeviceAgentADBServerSocket(h.ADBServerSocket)
 	for _, d := range h.CloudDevices {
 		if strings.EqualFold(strings.TrimSpace(d.ID), devID) || strings.EqualFold(strings.TrimSpace(d.PadCode), devID) {
 			return cloudDeviceLeaseInfo{

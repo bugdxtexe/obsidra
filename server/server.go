@@ -414,8 +414,9 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		// Fill the tool cache for any enabled MCP that has none yet (notably the
 		// seeded browser MCP on first run). Async so it never blocks startup.
 		go s.discoverEmptyMCPsOnStartup()
-		go s.runMCPCacheRefreshLoop(s.ctx) // TTL verification of MCP tool caches
-		logSink.SetDB(ctx, m.pg)           // restore last 100 log rows and enable async persistence
+		go s.syncDeviceAgentADBSocket(s.ctx) // learn the adb endpoint the device-agent owns
+		go s.runMCPCacheRefreshLoop(s.ctx)   // TTL verification of MCP tool caches
+		logSink.SetDB(ctx, m.pg)             // restore last 100 log rows and enable async persistence
 	}
 	// precedence: persisted DB config > env.
 	if cfg, ok := s.loadLLMConfig(); ok {

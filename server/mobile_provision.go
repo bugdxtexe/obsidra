@@ -28,7 +28,10 @@ const (
 	settingMobileDevicePreference = "mobile_device_preference"
 	settingMobileVSPhoneToken     = "mobile_vsphone_token"
 	settingMobileVSPhoneUserID    = "mobile_vsphone_user_id"
-	mobileProvisionTimeout        = 7 * time.Minute
+	// settingMobileADBServerSocket remembers the adb server endpoint the
+	// device-agent advertised so a restart keeps targeting it.
+	settingMobileADBServerSocket = "mobile_adb_server_socket"
+	mobileProvisionTimeout       = 7 * time.Minute
 )
 
 // provisionedMobileDevice is what the host device agent returns: a ready, booted adb
@@ -82,6 +85,9 @@ type mobileDeviceResponse struct {
 	Meta                map[string]any `json:"meta,omitempty"`
 	CloudFallbackReason string         `json:"cloud_fallback_reason,omitempty"`
 	Error               string         `json:"error"`
+	// ADBServerSocket is the adb server endpoint the device-agent itself uses
+	// for the serial it just handed out (it owns the cloud-device tunnels).
+	ADBServerSocket string `json:"adb_server_socket,omitempty"`
 }
 
 // mobileDevicePreference returns "auto", "cloud", or "local" (default "auto").
@@ -189,6 +195,9 @@ func (s *Server) ensureMobileDeviceWithCapability(ctx context.Context, appRef, t
 	if err != nil {
 		return nil, err
 	}
+	if out.ADBServerSocket != "" {
+		s.rememberDeviceAgentADBSocket(out.ADBServerSocket)
+	}
 	// Region fallback: when a worker guesses a region (e.g. region="US") that has
 	// no synced cloud devices in the fleet (e.g. fleet is HK/KR/VN/UK), retry once
 	// with region="" so mobile testing proceeds instead of hard-failing HTTP 500.
@@ -295,6 +304,9 @@ func callDeviceAgentEnsure(ctx context.Context, base, token string, req mobileDe
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return mobileDeviceResponse{}, resp.StatusCode, raw, fmt.Errorf("device agent returned unreadable response (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(raw)))
 	}
+	// The device-agent owns the adb server that holds the device serials; adopt
+	// the endpoint it advertises before any adb command runs against the serial.
+	noteDeviceAgentADBServerSocket(out.ADBServerSocket)
 	return out, resp.StatusCode, raw, nil
 }
 

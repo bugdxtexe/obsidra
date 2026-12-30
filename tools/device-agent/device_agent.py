@@ -58,6 +58,23 @@ PAD_ADB_COOLDOWN_SECONDS = 600
 # IN-1: the agent installs APKs and mints VSPhone/rtc tokens, so it must never
 # start unauthenticated. A token shorter than this is refused at startup.
 MIN_TOKEN_LEN = 32
+# The adb server endpoint this agent uses (the one that owns the cloud-device SSH
+# tunnels and local emulators). Clients (Obsidra's adb commands, the mobile MCP
+# server) are told this in /health and /ensure so they talk to the SAME adb
+# server; the container-wide ADB_SERVER_SOCKET is only a deployment default and
+# may point at a different adb server when the agent's adb port is published
+# elsewhere (e.g. the host's own adb already owns :5037).
+DEFAULT_ADB_SERVER_SOCKET = "tcp:host.docker.internal:5037"
+
+
+def normalize_adb_server_socket(raw):
+    """Return a canonical ``tcp:host:port`` adb server socket, or the default."""
+    s = str(raw or "").strip()
+    if not s:
+        return DEFAULT_ADB_SERVER_SOCKET
+    if not s.startswith("tcp:"):
+        s = "tcp:" + s
+    return s
 MOBILE_PROXY_DEVICE_PORT = 8788
 DEFAULT_PROXY_REVERSE_PORT = 9088
 PROXY_REVERSE_PORT_ENV = "OBSIDRA_MOBILE_PROXY_HOST_PORT"
@@ -610,10 +627,14 @@ def _is_adb_transport_error(exc):
 
 
 class Provisioner:
-    def __init__(self, data_root, avd, boot_timeout, logger, start_adb=True):
+    def __init__(self, data_root, avd, boot_timeout, logger, start_adb=True, adb_advertise=None):
         self.data_root = os.path.abspath(data_root)
         self.avd = avd
         self.boot_timeout = boot_timeout
+        # Advertised to clients in /health and /ensure: the adb server endpoint
+        # that owns the device serials this agent hands out.
+        self.adb_advertise = normalize_adb_server_socket(
+            adb_advertise if adb_advertise is not None else os.environ.get("OBSIDRA_ADB_ADVERTISE"))
         self.adb = find_tool("adb", "ANDROID_HOME")
         self.emulator = find_tool("emulator", "ANDROID_HOME", optional=True)
         self.ssh = find_tool("ssh", optional=True)
@@ -2469,6 +2490,7 @@ class Provisioner:
             "proxy_mode": proxy_mode,
             "device_proxy": device_proxy,
             "proxy_reverse_port": parse_proxy_reverse_port(proxy_reverse_port) if device_type == "cloud_real" else 0,
+            "adb_server_socket": self.adb_advertise,
             "meta": meta,
         }
         if cloud_errors and device_type != "cloud_real":
@@ -2643,6 +2665,7 @@ class Provisioner:
             "adb_ok": adb_ok,
             "adb_recovery": adb_recovery,
             "adb_error": adb_error,
+            "adb_server_socket": self.adb_advertise,
             "avd": self.avd,
             "adb_devices": devs,
             "leases": leases,
@@ -2874,6 +2897,8 @@ def _build_arg_parser():
     ap.add_argument("--avd", default="mobile-mcp-pixel")
     ap.add_argument("--boot-timeout", type=int, default=300)
     ap.add_argument("--token", default=os.environ.get("OBSIDRA_DEVICE_TOKEN", ""))
+    ap.add_argument("--adb-advertise", default=os.environ.get("OBSIDRA_ADB_ADVERTISE", ""),
+                    help="adb server endpoint advertised to clients (host:port or tcp:host:port; default tcp:host.docker.internal:5037)")
     return ap
 
 
@@ -2890,7 +2915,8 @@ def main():
     TOKEN = args.token or None
     os.makedirs(os.path.join(os.path.abspath(args.data_root), "mobile"), exist_ok=True)
     PROVISIONER = Provisioner(args.data_root, args.avd, args.boot_timeout,
-                              lambda m: sys.stderr.write("device-agent: " + m + "\n"))
+                              lambda m: sys.stderr.write("device-agent: " + m + "\n"),
+                              adb_advertise=args.adb_advertise)
     # Start the adb-reverse target relay (container loopback -> host-published
     # Obsidra recorder) before serving; disable with OBSIDRA_MOBILE_PROXY_RELAY=0.
     if (os.environ.get("OBSIDRA_MOBILE_PROXY_RELAY") or "1").strip() not in ("0", "false", "off"):

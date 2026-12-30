@@ -326,6 +326,9 @@ func (s *Server) forwardDeviceAgentJSON(ctx context.Context, method, path string
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return resp.StatusCode, map[string]any{"ok": false, "error": strings.TrimSpace(string(raw))}, nil
 	}
+	if v, ok := out["adb_server_socket"].(string); ok && strings.TrimSpace(v) != "" {
+		s.rememberDeviceAgentADBSocket(v)
+	}
 	return resp.StatusCode, out, nil
 }
 

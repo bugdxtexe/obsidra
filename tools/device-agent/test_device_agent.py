@@ -326,6 +326,35 @@ class TestDeviceAgentCloud(unittest.TestCase):
         self.assertNotIn("package", lease)
         self.assertNotIn("com.secret.app", str(h))
 
+    def test_health_advertises_the_adb_server_endpoint_it_uses(self):
+        # The adb server that owns the cloud-device SSH tunnels is the one inside
+        # the device-agent. Clients (Obsidra's adb commands, the mobile MCP server)
+        # must be told which endpoint that is instead of assuming the host's adb.
+        p = self._make_prov()
+        with patch.object(p, "_devices", return_value=[]):
+            h = p.health()
+        self.assertEqual(h.get("adb_server_socket"), "tcp:host.docker.internal:5037")
+
+        with patch.object(device_agent, "find_tool", side_effect=lambda name, *a, **kw: "/usr/bin/" + name):
+            p2 = device_agent.Provisioner(self.tmp.name, "test-avd", 5, lambda m: None, start_adb=False,
+                                          adb_advertise="host.docker.internal:15037")
+        with patch.object(p2, "_devices", return_value=[]):
+            h2 = p2.health()
+        self.assertEqual(h2.get("adb_server_socket"), "tcp:host.docker.internal:15037")
+
+    def test_ensure_response_carries_the_adb_server_endpoint(self):
+        p = self._make_prov()
+        with patch.object(device_agent, "find_tool", side_effect=lambda name, *a, **kw: "/usr/bin/" + name):
+            p = device_agent.Provisioner(self.tmp.name, "test-avd", 5, lambda m: None, start_adb=False,
+                                         adb_advertise="tcp:host.docker.internal:15037")
+        with patch.object(p, "_devices", return_value=["emulator-5554"]), \
+             patch.object(p, "_booted", return_value=True), \
+             patch.object(p, "_probe_device_meta", return_value={"abi": "arm64-v8a", "is_emulator": True}), \
+             patch.object(p, "_run", return_value=FakeCompleted("package:com.example\n")):
+            out = p.ensure({"package": "com.example", "task_id": "1", "prefer": "local"})
+        self.assertTrue(out["ok"])
+        self.assertEqual(out.get("adb_server_socket"), "tcp:host.docker.internal:15037")
+
     def test_vsphone_fleet_sync_and_capability_matching(self):
         p = self._make_prov()
         secret_tok = "SECRET_VS_TOKEN_NEVER_ECHO"

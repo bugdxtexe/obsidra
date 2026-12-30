@@ -110,11 +110,15 @@ func (s *Server) seedMobileMCP() {
 // container. The legacy adb robot issues plain `adb -s <serial> ...` commands over the
 // same server, so every Android tool works; iOS continues to use mobilecli.
 func mobileMCPEnv() json.RawMessage {
+	adbSocket := effectiveADBServerSocket()
+	if adbSocket == "" {
+		adbSocket = defaultADBServerSocket
+	}
 	env, _ := json.Marshal(map[string]string{
 		"MOBILEMCP_DISABLE_TELEMETRY": "1",
 		"MOBILEMCP_LEGACY_ROBOT":      "1",
 		"MOBILEMCP_ALLOW_UNSAFE_URLS": "1",
-		"ADB_SERVER_SOCKET":           "tcp:host.docker.internal:5037",
+		"ADB_SERVER_SOCKET":           adbSocket,
 	})
 	return env
 }
