@@ -37,7 +37,6 @@ export default function AssetSyncPage() {
           size="compact"
           eyebrow="Assets / Sources"
           title="Sources"
-          accent="monitor"
           description="Connect Mosaic and import verified hosts, services and findings into the shared asset inventory."
         />
       </div>
