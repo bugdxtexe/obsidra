@@ -124,3 +124,57 @@ func pngDimensions(data []byte) (width, height int64, err error) {
 	}
 	return width, height, nil
 }
+
+// jpegDimensions reads the frame dimensions from the first JPEG SOF marker
+// without decoding pixel data. Live viewport frames use JPEG so a 6-8 fps
+// stream stays far smaller than PNG.
+func jpegDimensions(data []byte) (width, height int64, err error) {
+	if len(data) < 4 || data[0] != 0xFF || data[1] != 0xD8 {
+		return 0, 0, errors.New("browser artifact: bytes are not a jpeg")
+	}
+	i := 2
+	for i+1 < len(data) {
+		if data[i] != 0xFF {
+			i++
+			continue
+		}
+		for i < len(data) && data[i] == 0xFF {
+			i++
+		}
+		if i >= len(data) {
+			break
+		}
+		marker := data[i]
+		i++
+		switch marker {
+		case 0xD8, 0xD9, 0x01, 0xD0, 0xD1, 0xD2, 0xD3, 0xD4, 0xD5, 0xD6, 0xD7:
+			continue
+		case 0xDA:
+			return 0, 0, errors.New("browser artifact: jpeg has no SOF marker")
+		}
+		if i+2 > len(data) {
+			break
+		}
+		segmentLen := int(data[i])<<8 | int(data[i+1])
+		if segmentLen < 2 || i+segmentLen > len(data) {
+			return 0, 0, errors.New("browser artifact: jpeg segment is truncated")
+		}
+		isSOF := (marker >= 0xC0 && marker <= 0xC3) ||
+			(marker >= 0xC5 && marker <= 0xC7) ||
+			(marker >= 0xC9 && marker <= 0xCB) ||
+			(marker >= 0xCD && marker <= 0xCF)
+		if isSOF {
+			if segmentLen < 7 {
+				return 0, 0, errors.New("browser artifact: jpeg SOF segment is too short")
+			}
+			height = int64(data[i+3])<<8 | int64(data[i+4])
+			width = int64(data[i+5])<<8 | int64(data[i+6])
+			if width <= 0 || height <= 0 {
+				return 0, 0, errors.New("browser artifact: jpeg reports a zero dimension")
+			}
+			return width, height, nil
+		}
+		i += segmentLen
+	}
+	return 0, 0, errors.New("browser artifact: jpeg has no SOF marker")
+}

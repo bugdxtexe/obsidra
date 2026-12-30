@@ -43,6 +43,9 @@ export type TakeoverControlPayload =
   | { action: "type"; text: string }
   | { action: "key"; key: string; modifiers?: number }
   | { action: "scroll"; dx: number; dy: number }
+  | { action: "back" }
+  | { action: "forward" }
+  | { action: "reload" }
   | { action: "navigate"; url: string };
 
 export type TakeoverServerMessage =

@@ -35,7 +35,7 @@ func TestObscuraCDPLiveControllerCapabilityFrameAndControls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CaptureFrame: %v", err)
 	}
-	if frame.MIME != "image/png" || frame.Width != 8 || frame.Height != 6 || len(frame.Data) == 0 {
+	if frame.MIME != "image/jpeg" || frame.Width != 8 || frame.Height != 6 || len(frame.Data) == 0 {
 		t.Fatalf("frame = mime %q %dx%d bytes %d", frame.MIME, frame.Width, frame.Height, len(frame.Data))
 	}
 	if frame.CapturedAt.IsZero() {
@@ -51,6 +51,9 @@ func TestObscuraCDPLiveControllerCapabilityFrameAndControls(t *testing.T) {
 		{Kind: "type", Text: "secret-operator-input"},
 		{Kind: "key", Key: "Enter"},
 		{Kind: "scroll", DX: 0, DY: 120},
+		{Kind: "back"},
+		{Kind: "forward"},
+		{Kind: "reload"},
 		{Kind: "navigate", URL: "https://scope.test/after-operator"},
 	}
 	for _, action := range actions {
@@ -61,7 +64,8 @@ func TestObscuraCDPLiveControllerCapabilityFrameAndControls(t *testing.T) {
 	fake.mu.Lock()
 	calls := append([]map[string]any(nil), fake.inputCalls...)
 	fake.mu.Unlock()
-	// click = mousePressed + mouseReleased; type = insertText; key = keyDown + keyUp; scroll uses Runtime.evaluate.
+	// click = mousePressed + mouseReleased; type = insertText; key = keyDown + keyUp.
+	// scroll/back/forward use Runtime.evaluate and reload uses Page.reload.
 	if len(calls) != 5 {
 		t.Fatalf("input calls = %d, want 5: %#v", len(calls), calls)
 	}

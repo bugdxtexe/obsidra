@@ -3,6 +3,7 @@
 import * as React from "react";
 
 import {
+  ArrowLeftIcon,
   ArrowRightIcon,
   CircleAlertIcon,
   CompassIcon,
@@ -16,6 +17,7 @@ import {
   PlayIcon,
   RefreshCwIcon,
   RotateCcwIcon,
+  RotateCwIcon,
   ShieldCheckIcon,
   WifiOffIcon,
 } from "lucide-react";
@@ -29,6 +31,13 @@ import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { usePolling } from "@/hooks/use-polling";
 import { api } from "@/lib/api";
+import {
+  effectiveTakeoverState,
+  isLeaseStreamable,
+  leaseCounts,
+  orderedLeases as orderLeaseViews,
+  selectLeaseId as pickLeaseId,
+} from "@/lib/browser-tab-model";
 import {
   parseTakeoverServerMessage,
   type TakeoverControlPayload,
@@ -48,7 +57,7 @@ import { cn } from "@/lib/utils";
 const LEASE_POLL_MS = 2000;
 const EVENTS_LIMIT = 50;
 // Frames arrive at most twice a second; three missed ticks marks the viewport stale.
-const FRAME_STALE_MS = 3500;
+const FRAME_STALE_MS = 2500;
 const ACK_TIMEOUT_MS = 10_000;
 const RECONNECT_BASE_MS = 800;
 const RECONNECT_MAX_MS = 6000;
@@ -316,13 +325,6 @@ function headerActionKinds(state: BrowserTakeoverState): ActionKind[] {
   }
 }
 
-function isLeaseStreamable(lease: BrowserLeaseView): boolean {
-  if (lease.status !== "active" && lease.status !== "degraded") return false;
-  if (lease.expires_at && Date.parse(lease.expires_at) <= Date.now()) return false;
-  const state = lease.takeover?.state ?? "agent_active";
-  return state === "agent_active" || state === "operator_paused" || state === "operator_controlled";
-}
-
 function primaryAction(state: BrowserTakeoverState): ActionKind | null {
   if (state === "agent_active" || state === "operator_paused") return "takeover";
   if (state === "operator_controlled") return "release_resume";
@@ -563,6 +565,9 @@ export function BrowserTab({ taskId }: { taskId: string }) {
   const [lastLoadedAt, setLastLoadedAt] = React.useState<number | null>(null);
   const [refreshing, setRefreshing] = React.useState(false);
   const [selectedLeaseId, setSelectedLeaseId] = React.useState<number | null>(null);
+  // Explicit history inspection only: null means "follow the live session".
+  // This keeps a released lease from being silently rendered as the live view.
+  const [pinnedHistoryId, setPinnedHistoryId] = React.useState<number | null>(null);
 
   const [busyAction, setBusyAction] = React.useState<ActionKind | null>(null);
   const [actionError, setActionError] = React.useState<string | null>(null);
@@ -594,6 +599,10 @@ export function BrowserTab({ taskId }: { taskId: string }) {
   const taskRef = React.useRef(taskId);
   taskRef.current = taskId;
   const lastTaskIdRef = React.useRef<string | null>(null);
+  const selectedLeaseIdRef = React.useRef<number | null>(null);
+  selectedLeaseIdRef.current = selectedLeaseId;
+  const pinnedHistoryRef = React.useRef<number | null>(null);
+  pinnedHistoryRef.current = pinnedHistoryId;
   const leasesSeqRef = React.useRef(0);
   const eventsSeqRef = React.useRef(0);
   const prevSelectedRef = React.useRef<number | null>(null);
@@ -623,11 +632,14 @@ export function BrowserTab({ taskId }: { taskId: string }) {
         setLeases(res.leases);
         setLoadError(null);
         setLastLoadedAt(Date.now());
-        setSelectedLeaseId((prev) => {
-          if (prev !== null && res.leases.some((lease) => lease.id === prev)) return prev;
-          const preferred = res.leases.find((lease) => isLeaseStreamable(lease));
-          return preferred?.id ?? res.leases[0]?.id ?? null;
-        });
+        const pinned = pinnedHistoryRef.current;
+        if (pinned !== null && !res.leases.some((lease) => lease.id === pinned)) {
+          pinnedHistoryRef.current = null;
+          setPinnedHistoryId(null);
+        }
+        const next = pickLeaseId(res.leases, selectedLeaseIdRef.current, pinned);
+        selectedLeaseIdRef.current = next;
+        setSelectedLeaseId(next);
       } catch (error) {
         if (options?.signal?.aborted || seq !== leasesSeqRef.current || taskRef.current !== taskId) return;
         setLoadError(errorMessage(error, "Failed to load browser leases"));
@@ -665,23 +677,31 @@ export function BrowserTab({ taskId }: { taskId: string }) {
     () => leases.find((lease) => lease.id === selectedLeaseId) ?? null,
     [leases, selectedLeaseId],
   );
+  const liveLeases = React.useMemo(() => leases.filter((lease) => isLeaseStreamable(lease, nowMs)), [leases, nowMs]);
+  const historyLeases = React.useMemo(
+    () => leases.filter((lease) => !isLeaseStreamable(lease, nowMs)),
+    [leases, nowMs],
+  );
+  const counts = React.useMemo(() => leaseCounts(leases, nowMs), [leases, nowMs]);
   const takeover = selectedLease?.takeover ?? null;
-  const takeoverState: BrowserTakeoverState = takeover?.state ?? "agent_active";
+  const takeoverState: BrowserTakeoverState = effectiveTakeoverState(selectedLease, nowMs);
   liveStateRef.current = takeoverState;
-  const leaseLiveEligible = selectedLease !== null && isLeaseStreamable(selectedLease);
+  const leaseLiveEligible = selectedLease !== null && isLeaseStreamable(selectedLease, nowMs);
+  const leaseHasActiveStatus =
+    selectedLease !== null &&
+    (selectedLease.status === "active" || selectedLease.status === "degraded") &&
+    (!selectedLease.expires_at || Date.parse(selectedLease.expires_at) > nowMs);
+  const historyInspect = selectedLease !== null && !leaseLiveEligible && !leaseHasActiveStatus;
   // Agent-active leases stream read-only so the operator can watch the agent
   // work; controls remain locked until an operator takeover is active.
   const liveStream =
     selectedLeaseId !== null &&
+    leaseLiveEligible &&
     (takeoverState === "agent_active"
       ? leaseLiveEligible
       : takeoverState === "operator_paused" || takeoverState === "operator_controlled");
   const streamRequested = liveStream && !streamPaused;
-  const orderedLeases = React.useMemo(
-    () => [...leases].sort((a, b) => Number(isLeaseStreamable(b)) - Number(isLeaseStreamable(a)) || b.id - a.id),
-    [leases],
-  );
-  const historyLeases = React.useMemo(() => leases.filter((lease) => !isLeaseStreamable(lease)), [leases]);
+  const orderedLeases = React.useMemo(() => orderLeaseViews(leases, nowMs), [leases, nowMs]);
   const selectedStateKey = selectedLease
     ? `${selectedLease.id}:${takeoverState}:${takeover?.checkpoint_status ?? "none"}:${takeover?.checkpoint_seq ?? ""}`
     : "";
@@ -696,6 +716,9 @@ export function BrowserTab({ taskId }: { taskId: string }) {
     prevSelectedRef.current = null;
     setLeases([]);
     setSelectedLeaseId(null);
+    setPinnedHistoryId(null);
+    pinnedHistoryRef.current = null;
+    selectedLeaseIdRef.current = null;
     setLoading(true);
     setLoadError(null);
     setLastLoadedAt(null);
@@ -1024,6 +1047,10 @@ export function BrowserTab({ taskId }: { taskId: string }) {
   }, []);
 
   const controlled = takeoverState === "operator_controlled";
+  // Start the editable URL bar from the page the agent left behind.
+  React.useEffect(() => {
+    if (controlled) setUrlInput((current) => current || page?.url || "");
+  }, [controlled, page?.url]);
   // Controls are only useful when this operator actually holds control. Keep
   // read-only viewing clean: no disabled input forms in Audit/Session.
   React.useEffect(() => {
@@ -1338,10 +1365,6 @@ export function BrowserTab({ taskId }: { taskId: string }) {
 
   const reversedEvents = React.useMemo(() => [...events].reverse(), [events]);
   const primaryKind = selectedLease ? primaryAction(takeoverState) : null;
-  const leaseHasActiveStatus =
-    selectedLease !== null &&
-    (selectedLease.status === "active" || selectedLease.status === "degraded") &&
-    (!selectedLease.expires_at || Date.parse(selectedLease.expires_at) > nowMs);
   const sideTabs: Array<{ id: "controls" | "audit" | "session"; label: string; icon: React.ReactNode }> = [
     ...(controlled
       ? [
@@ -1396,21 +1419,33 @@ export function BrowserTab({ taskId }: { taskId: string }) {
             onChange={(event) => {
               const next = Number(event.target.value);
               if (Number.isFinite(next) && next > 0) {
+                const chosen = leases.find((lease) => lease.id === next);
+                if (chosen && isLeaseStreamable(chosen, nowMs)) {
+                  pinnedHistoryRef.current = null;
+                  setPinnedHistoryId(null);
+                } else {
+                  pinnedHistoryRef.current = next;
+                  setPinnedHistoryId(next);
+                }
                 setSelectedLeaseId(next);
                 setShowHistory(false);
+              } else {
+                pinnedHistoryRef.current = null;
+                setPinnedHistoryId(null);
+                setSelectedLeaseId(null);
               }
             }}
             disabled={leases.length === 0}
             className="h-8 max-w-[min(100%,340px)] rounded-md border border-input bg-background px-2 font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-ring disabled:cursor-not-allowed disabled:opacity-50"
           >
             {selectedLeaseId === null && (
-              <option value="">{leases.length === 0 ? "No browser leases" : "Select lease"}</option>
+              <option value="">{counts.live === 0 ? "No active browser session" : "Select browser"}</option>
             )}
             {orderedLeases.map((lease) => {
-              const state: BrowserTakeoverState = lease.takeover?.state ?? "agent_active";
+              const state = effectiveTakeoverState(lease, nowMs);
               return (
                 <option key={lease.id} value={lease.id}>
-                  {`Lease #${lease.id} · ${safeLabel(lease.engine || "unknown", 24)} · ${lease.status} · ${STATE_LABELS[state]}`}
+                  {`Lease #${lease.id} · ${safeLabel(lease.profile_slot || lease.engine || "unknown", 28)} · ${lease.status} · ${STATE_LABELS[state]}`}
                 </option>
               );
             })}
@@ -1473,7 +1508,7 @@ export function BrowserTab({ taskId }: { taskId: string }) {
             title="Refresh leases and audit events"
           >
             <RefreshCwIcon className={cn("size-3.5", refreshing && "animate-spin")} />
-            Sync ({leases.length})
+            Sync ({counts.live} live)
           </Button>
           {historyLeases.length > 0 && (
             <Button
@@ -1487,6 +1522,23 @@ export function BrowserTab({ taskId }: { taskId: string }) {
             >
               <HistoryIcon className="size-3.5" />
               History ({historyLeases.length})
+            </Button>
+          )}
+          {pinnedHistoryId !== null && liveLeases.length > 0 && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="h-8 gap-1.5 px-2.5 text-xs"
+              onClick={() => {
+                const next = pickLeaseId(leases, null, null, nowMs);
+                pinnedHistoryRef.current = null;
+                setPinnedHistoryId(null);
+                setSelectedLeaseId(next);
+              }}
+            >
+              <PlayIcon className="size-3.5" />
+              Back to live
             </Button>
           )}
           {selectedLease && (
@@ -1531,12 +1583,14 @@ export function BrowserTab({ taskId }: { taskId: string }) {
           </div>
           <div className="mt-2 grid gap-2 sm:grid-cols-2">
             {historyLeases.map((lease) => {
-              const state: BrowserTakeoverState = lease.takeover?.state ?? "agent_active";
+              const state = effectiveTakeoverState(lease, nowMs);
               return (
                 <button
                   key={lease.id}
                   type="button"
                   onClick={() => {
+                    pinnedHistoryRef.current = lease.id;
+                    setPinnedHistoryId(lease.id);
                     setSelectedLeaseId(lease.id);
                     setShowHistory(false);
                   }}
@@ -1562,6 +1616,45 @@ export function BrowserTab({ taskId }: { taskId: string }) {
         </div>
       )}
 
+      {liveLeases.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-card px-2.5 py-1.5">
+          <span className="mr-1 text-[11px] font-medium text-muted-foreground">
+            Live sessions ({liveLeases.length})
+          </span>
+          {orderLeaseViews(liveLeases, nowMs).map((lease) => {
+            const state = effectiveTakeoverState(lease, nowMs);
+            const active = selectedLeaseId === lease.id && pinnedHistoryId === null;
+            return (
+              <button
+                key={lease.id}
+                type="button"
+                aria-pressed={active}
+                onClick={() => {
+                  pinnedHistoryRef.current = null;
+                  setPinnedHistoryId(null);
+                  setSelectedLeaseId(lease.id);
+                  setShowHistory(false);
+                }}
+                className={cn(
+                  "inline-flex max-w-full items-center gap-1.5 rounded-md border px-2 py-1 text-[11px] transition-colors",
+                  active
+                    ? "border-primary/60 bg-primary/10 text-foreground"
+                    : "border-border bg-background/50 text-muted-foreground hover:border-primary/40 hover:text-foreground",
+                )}
+                title={`Follow ${safeLabel(lease.profile_slot || lease.engine || "browser", 64)} (lease #${lease.id})`}
+              >
+                <MonitorIcon className="size-3 shrink-0" aria-hidden="true" />
+                <span className="max-w-[180px] truncate">
+                  {safeLabel(lease.profile_slot || lease.engine || "session", 24)}
+                </span>
+                <span className="font-mono text-[10px] opacity-70">#{lease.id}</span>
+                <span className="hidden text-[10px] opacity-75 sm:inline">{STATE_LABELS[state]}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
       {loading && leases.length === 0 ? (
         <div className="flex min-h-[360px] flex-col items-center justify-center gap-2 rounded-lg border border-border bg-card p-10 text-center text-muted-foreground">
           <Spinner className="size-4" />
@@ -1578,6 +1671,33 @@ export function BrowserTab({ taskId }: { taskId: string }) {
             </p>
           </div>
         )
+      ) : !selectedLease ? (
+        <div className="flex min-h-[360px] flex-col items-center justify-center gap-3 rounded-lg border border-dashed border-border bg-card p-10 text-center">
+          <MonitorIcon className="size-5 text-muted-foreground" />
+          <p className="text-sm font-medium">No active browser session</p>
+          <p className="max-w-md text-xs text-muted-foreground">
+            The agent has no live browser lease right now — it may be paused, between browser steps, or the session was
+            released. A live view appears automatically when a worker opens a new session.
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              onClick={() => void refreshLeases({ manual: true })}
+              disabled={refreshing}
+            >
+              {refreshing ? <Spinner data-icon="inline-start" /> : <RefreshCwIcon data-icon="inline-start" />}
+              Refresh leases
+            </Button>
+            {historyLeases.length > 0 && (
+              <Button type="button" size="sm" variant="ghost" onClick={() => setShowHistory(true)}>
+                <HistoryIcon data-icon="inline-start" />
+                View history ({historyLeases.length})
+              </Button>
+            )}
+          </div>
+        </div>
       ) : selectedLease ? (
         <div className={cn("grid grid-cols-1 gap-4", showSidePanel && "lg:grid-cols-12")}>
           {/* Main stage */}
@@ -1585,7 +1705,7 @@ export function BrowserTab({ taskId }: { taskId: string }) {
             className={cn(
               "flex min-w-0 flex-col overflow-hidden rounded-lg border bg-card",
               controlled ? "border-amber-500/50" : "border-border",
-              showSidePanel ? "lg:col-span-7 xl:col-span-8" : "mx-auto w-full max-w-5xl",
+              showSidePanel ? "lg:col-span-8 xl:col-span-9" : "w-full",
             )}
           >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
@@ -1593,12 +1713,17 @@ export function BrowserTab({ taskId }: { taskId: string }) {
                 <div className="flex flex-wrap items-center gap-2 text-xs font-medium">
                   <span className="inline-flex items-center gap-1.5">
                     <MonitorIcon className="size-4 text-muted-foreground" aria-hidden="true" />
-                    Live browser
+                    {historyInspect ? "Browser session" : "Live browser"}
                   </span>
                   <span className="rounded border border-border bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                     {safeLabel(selectedLease.engine || "unknown", 32)}
                   </span>
-                  {liveStream && !streamPaused ? (
+                  {historyInspect ? (
+                    <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
+                      <HistoryIcon className="size-3" />
+                      History
+                    </span>
+                  ) : liveStream && !streamPaused ? (
                     <ConnectionBadge live={liveStream} status={wsStatus} fresh={frameFresh} />
                   ) : (
                     <span className="inline-flex items-center gap-1 rounded-full border border-border bg-muted px-2 py-0.5 text-[11px] text-muted-foreground">
@@ -1659,38 +1784,76 @@ export function BrowserTab({ taskId }: { taskId: string }) {
               </div>
             </div>
 
-            {controlled && (
+            {!historyInspect && (
               <form
                 noValidate
-                className="flex items-center gap-1.5 border-b border-border bg-muted/30 px-3 py-1.5"
+                className="flex items-center gap-1 border-b border-border bg-muted/30 px-2 py-1.5 sm:gap-1.5 sm:px-3"
                 onSubmit={(event) => {
                   event.preventDefault();
                   handleSendNavigate();
                 }}
               >
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 w-7 shrink-0 p-0"
+                  disabled={!canSend}
+                  onClick={() => sendControl({ action: "back" }, "back")}
+                  title={canSend ? "Back" : "Take over the browser to navigate history"}
+                  aria-label="Back"
+                >
+                  <ArrowLeftIcon className="size-3.5" />
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 w-7 shrink-0 p-0"
+                  disabled={!canSend}
+                  onClick={() => sendControl({ action: "forward" }, "forward")}
+                  title={canSend ? "Forward" : "Take over the browser to navigate history"}
+                  aria-label="Forward"
+                >
+                  <ArrowRightIcon className="size-3.5" />
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  className="h-7 w-7 shrink-0 p-0"
+                  disabled={!canSend}
+                  onClick={() => sendControl({ action: "reload" }, "reload")}
+                  title={canSend ? "Reload page" : "Take over the browser to reload"}
+                  aria-label="Reload"
+                >
+                  <RotateCwIcon className="size-3.5" />
+                </Button>
                 <CompassIcon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden="true" />
                 <Input
                   id={urlInputId}
                   type="url"
-                  value={urlInput}
+                  value={controlled ? urlInput : (page?.url ?? "")}
                   onChange={(event) => {
+                    if (!controlled) return;
                     setUrlInput(event.target.value);
                     if (controlError) setControlError(null);
                   }}
-                  placeholder="Open a URL inside task scope (https://…)"
+                  placeholder={controlled ? "Open a URL inside task scope (https://…)" : "Waiting for a page URL…"}
                   aria-label="Open URL in the live browser"
                   autoComplete="off"
                   autoCorrect="off"
                   autoCapitalize="off"
                   spellCheck={false}
-                  disabled={!canSend}
-                  className="h-7 flex-1 font-mono text-xs"
+                  readOnly={!controlled}
+                  disabled={controlled && !streamOpen}
+                  className="h-7 min-w-0 flex-1 font-mono text-xs"
                 />
                 <Button
                   type="submit"
                   size="sm"
                   variant="outline"
-                  className="h-7 px-2.5"
+                  className="h-7 shrink-0 px-2.5"
                   disabled={!canSend || urlInput.trim().length === 0}
                 >
                   Go
@@ -1703,8 +1866,61 @@ export function BrowserTab({ taskId }: { taskId: string }) {
               </p>
             )}
 
-            <div className="relative flex min-h-[360px] flex-1 items-center justify-center bg-black/90 lg:min-h-[520px]">
-              {streamRequested ? (
+            <div
+              className={cn(
+                "relative flex min-h-[240px] flex-1 items-center justify-center sm:min-h-[320px] lg:min-h-[480px]",
+                historyInspect ? "bg-muted/20" : "bg-black/90",
+              )}
+            >
+              {historyInspect ? (
+                <div className="flex flex-col items-center gap-3 px-6 py-12 text-center">
+                  <HistoryIcon className="size-6 text-muted-foreground" />
+                  <p className="text-sm font-medium text-foreground">
+                    Lease #{selectedLease.id} is {safeLabel(selectedLease.status, 32)}
+                  </p>
+                  <p className="max-w-md text-xs text-muted-foreground">
+                    {selectedLease.takeover_unavailable_reason
+                      ? safeLabel(selectedLease.takeover_unavailable_reason, 180)
+                      : "This browser session has ended and is kept in history. It is not a live browser viewport."}
+                  </p>
+                  <p className="max-w-md text-xs text-muted-foreground">
+                    A fresh live view appears automatically when a worker opens a new browser session.
+                  </p>
+                  <div className="mt-1 flex flex-wrap items-center justify-center gap-2">
+                    {liveLeases.length > 0 && (
+                      <Button
+                        type="button"
+                        size="sm"
+                        onClick={() => {
+                          const next = pickLeaseId(leases, null, null, nowMs);
+                          pinnedHistoryRef.current = null;
+                          setPinnedHistoryId(null);
+                          setSelectedLeaseId(next);
+                        }}
+                      >
+                        <PlayIcon data-icon="inline-start" />
+                        Back to live
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => void refreshLeases({ manual: true })}
+                      disabled={refreshing}
+                    >
+                      {refreshing ? <Spinner data-icon="inline-start" /> : <RefreshCwIcon data-icon="inline-start" />}
+                      Refresh leases
+                    </Button>
+                    {historyLeases.length > 0 && (
+                      <Button type="button" size="sm" variant="ghost" onClick={() => setShowHistory(true)}>
+                        <HistoryIcon data-icon="inline-start" />
+                        History ({historyLeases.length})
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              ) : streamRequested ? (
                 frame ? (
                   <div
                     ref={viewportRef}
@@ -1747,7 +1963,7 @@ export function BrowserTab({ taskId }: { taskId: string }) {
                       alt={frameFresh ? "Live browser viewport" : "Last captured browser frame (stale)"}
                       draggable={false}
                       className={cn(
-                        "block max-h-[70vh] w-full select-none object-contain",
+                        "block max-h-[76vh] w-full select-none object-contain",
                         !frameFresh && "opacity-35 grayscale",
                       )}
                     />
@@ -1899,7 +2115,7 @@ export function BrowserTab({ taskId }: { taskId: string }) {
 
           {/* Collapsible side workbench: Controls / Audit / Session. */}
           {showSidePanel && (
-            <aside className="flex min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-card lg:col-span-5 lg:max-h-[calc(100vh-11rem)] xl:col-span-4">
+            <aside className="flex min-w-0 flex-col overflow-hidden rounded-lg border border-border bg-card lg:col-span-4 lg:max-h-[calc(100vh-11rem)] xl:col-span-3">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3 py-2">
                 <div className="flex items-center gap-1">
                   {sideTabs.map((tab) => (

@@ -28,7 +28,7 @@ var (
 	browserTakeoverMaxDuration    = 60 * time.Minute
 	browserTakeoverDisconnectWait = 10 * time.Second
 	browserTakeoverWatchInterval  = 5 * time.Second
-	browserTakeoverFrameInterval  = 500 * time.Millisecond
+	browserTakeoverFrameInterval  = 150 * time.Millisecond
 )
 
 const browserTakeoverActor = "obsidra"
@@ -78,6 +78,11 @@ func applyBrowserTakeoverEnv() {
 	if raw := strings.TrimSpace(os.Getenv("OBSIDRA_BROWSER_TAKEOVER_MAX_DURATION")); raw != "" {
 		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
 			browserTakeoverMaxDuration = d
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("OBSIDRA_BROWSER_FRAME_INTERVAL")); raw != "" {
+		if d, err := time.ParseDuration(raw); err == nil && d > 0 {
+			browserTakeoverFrameInterval = d
 		}
 	}
 }

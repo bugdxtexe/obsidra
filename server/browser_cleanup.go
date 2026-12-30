@@ -317,6 +317,7 @@ func (s *Server) stopBrowserLeaseEngine(ctx context.Context, leaseID int64) erro
 	if err := stack.sup.CloseLease(ctx, leaseID); err != nil {
 		return fmt.Errorf("close supervised lease: %w", err)
 	}
+	stack.clearLeaseHolders(leaseID)
 	if !tracked {
 		present, err := browserCleanupOrphanContainerPresent(ctx, leaseID)
 		if err != nil {

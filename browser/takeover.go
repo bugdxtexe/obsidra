@@ -102,6 +102,8 @@ func validateControlAction(action ControlAction) error {
 		if action.DX < -maxLiveScroll || action.DX > maxLiveScroll || action.DY < -maxLiveScroll || action.DY > maxLiveScroll {
 			return ErrLiveControlInvalid
 		}
+	case "back", "forward", "reload":
+		// Browser navigation buttons carry no operator input.
 	case "navigate":
 		u, err := url.Parse(strings.TrimSpace(action.URL))
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
@@ -113,14 +115,15 @@ func validateControlAction(action ControlAction) error {
 	return nil
 }
 
-// CaptureFrame captures a bounded PNG viewport frame through CDP. It never
-// writes the frame to the artifact/evidence tree; live frames are transient.
+// CaptureFrame captures a bounded JPEG viewport frame through CDP. JPEG keeps
+// the higher-rate live stream small; it never writes the frame to the
+// artifact/evidence tree, so live frames stay transient.
 func (s *cdpSession) CaptureFrame(ctx context.Context) (Frame, error) {
 	var res struct {
 		Data string `json:"data"`
 	}
 	if err := s.conn.call(ctx, s.sessionID, "Page.captureScreenshot", map[string]any{
-		"format": "png", "fromSurface": true,
+		"format": "jpeg", "quality": 65, "fromSurface": true,
 	}, &res); err != nil {
 		return Frame{}, fmt.Errorf("%w: %v", ErrLiveFrameUnavailable, err)
 	}
@@ -131,13 +134,13 @@ func (s *cdpSession) CaptureFrame(ctx context.Context) (Frame, error) {
 	if len(data) > MaxLiveFrameBytes {
 		return Frame{}, ErrLiveFrameTooLarge
 	}
-	width, height, err := pngDimensions(data)
+	width, height, err := jpegDimensions(data)
 	if err != nil {
 		return Frame{}, fmt.Errorf("%w: %v", ErrLiveFrameUnavailable, err)
 	}
 	info, _ := s.PageInfo(ctx)
 	return Frame{
-		Data: data, MIME: "image/png", Width: int(width), Height: int(height),
+		Data: data, MIME: "image/jpeg", Width: int(width), Height: int(height),
 		PageURL: info.URL, PageTitle: info.Title, CapturedAt: time.Now().UTC(),
 	}, nil
 }
@@ -207,6 +210,21 @@ func (s *cdpSession) Control(ctx context.Context, action ControlAction) error {
 		expr := fmt.Sprintf("window.scrollBy(%d,%d)", action.DX, action.DY)
 		if _, err := s.Evaluate(ctx, expr); err != nil {
 			return fmt.Errorf("%w: scroll", ErrLiveControlInvalid)
+		}
+		return nil
+	case "back":
+		if _, err := s.Evaluate(ctx, "history.back()"); err != nil {
+			return fmt.Errorf("%w: back", ErrLiveControlInvalid)
+		}
+		return nil
+	case "forward":
+		if _, err := s.Evaluate(ctx, "history.forward()"); err != nil {
+			return fmt.Errorf("%w: forward", ErrLiveControlInvalid)
+		}
+		return nil
+	case "reload":
+		if err := s.conn.call(ctx, s.sessionID, "Page.reload", map[string]any{}, nil); err != nil {
+			return fmt.Errorf("%w: reload", ErrLiveControlInvalid)
 		}
 		return nil
 	case "navigate":

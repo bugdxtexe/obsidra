@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/jpeg"
 	"image/png"
 	"net/http"
 	"net/http/httptest"
@@ -140,6 +141,21 @@ func testPNGBytes(t *testing.T, width, height int) []byte {
 	return buf.Bytes()
 }
 
+func testJPEGBytes(t *testing.T, width, height int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, width, height))
+	for y := 0; y < height; y++ {
+		for x := 0; x < width; x++ {
+			img.Set(x, y, color.RGBA{R: 0xB0, G: 0x00, B: 0x1E, A: 0xFF})
+		}
+	}
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 80}); err != nil {
+		t.Fatalf("encode test jpeg: %v", err)
+	}
+	return buf.Bytes()
+}
+
 // canonJSON re-encodes JSON through a generic value so comparisons ignore
 // key order and float formatting.
 func canonJSON(t *testing.T, raw []byte) string {
@@ -214,6 +230,7 @@ type fakeBrowserState struct {
 	cookies      []map[string]any
 	localStorage map[string]map[string]string
 	png          []byte
+	jpeg         []byte
 	// uaOverride holds the last Emulation.setUserAgentOverride params
 	// (userAgent, platform, userAgentMetadata) or nil for the browser
 	// default identity, which mirrors requestpolicy's default Chrome UA.
@@ -457,10 +474,12 @@ type fakeCDPServer struct {
 
 func newFakeCDPServer(t *testing.T, bearer string, openVersionAuth bool) *fakeCDPServer {
 	t.Helper()
+	state := newFakeBrowserState(testPNGBytes(t, 8, 6))
+	state.jpeg = testJPEGBytes(t, 8, 6)
 	f := &fakeCDPServer{
 		bearer:          bearer,
 		openVersionAuth: openVersionAuth,
-		state:           newFakeBrowserState(testPNGBytes(t, 8, 6)),
+		state:           state,
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/json/version", f.handleVersion)
@@ -578,11 +597,17 @@ func (f *fakeCDPServer) handleWebSocket(w http.ResponseWriter, r *http.Request) 
 			f.state.navigate(rawURL)
 			_ = conn.WriteJSON(map[string]any{"method": "Page.frameNavigated", "params": map[string]any{"frame": map[string]any{"id": "frame-1", "url": rawURL}}})
 			f.respond(conn, req.ID, map[string]any{"frameId": "frame-1", "loaderId": "loader-1"})
+		case "Page.reload":
+			f.respond(conn, req.ID, map[string]any{})
 		case "Runtime.evaluate":
 			expr, _ := req.Params["expression"].(string)
 			f.respond(conn, req.ID, map[string]any{"result": map[string]any{"type": "object", "value": f.state.evaluateValue(expr)}})
 		case "Page.captureScreenshot":
-			f.respond(conn, req.ID, map[string]any{"data": base64.StdEncoding.EncodeToString(f.state.png)})
+			imageBytes := f.state.png
+			if format, _ := req.Params["format"].(string); format == "jpeg" {
+				imageBytes = f.state.jpeg
+			}
+			f.respond(conn, req.ID, map[string]any{"data": base64.StdEncoding.EncodeToString(imageBytes)})
 		case "Input.dispatchMouseEvent", "Input.insertText", "Input.dispatchKeyEvent":
 			f.mu.Lock()
 			f.inputCalls = append(f.inputCalls, map[string]any{"method": req.Method, "params": req.Params})

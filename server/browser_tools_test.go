@@ -1085,6 +1085,55 @@ func TestBrowserSessionLeaseBindingRefusesForeignTaskLease(t *testing.T) {
 	}
 }
 
+func TestBrowserSessionCloseKeepsSharedLeaseWhileAnotherWorkerHoldsIt(t *testing.T) {
+	skipBrowserSessionDB(t)
+	fixture := newBrowserE2EFixture(t)
+	tool := fixture.tool(t)
+	intentB, err := fixture.manager.PG().Exploration(fixture.expID).AddIntent(map[string]any{"summary": "second browser worker"}, 5, nil, "planner")
+	if err != nil {
+		t.Fatalf("create second worker intent: %v", err)
+	}
+	workerCtx := func(intentID int64) context.Context {
+		ctx := agent.WithRunInfo(context.Background(), agent.RunInfo{
+			TaskID: fixture.taskID, ExplorationID: fixture.expID, IntentID: intentID,
+		})
+		return intercept.WithTaskContext(ctx, fixture.taskRef, "worker", nil)
+	}
+	ctxA, ctxB := workerCtx(fixture.intentID), workerCtx(intentB)
+
+	openA, text, isErr := callBrowserSession(t, tool, ctxA, `{"action":"open","engine":"e2e-engine","profile_slot":"shared"}`)
+	if isErr || openA.LeaseID <= 0 {
+		t.Fatalf("open A = %s", text)
+	}
+	openB, text, isErr := callBrowserSession(t, tool, ctxB, `{"action":"open","engine":"e2e-engine","profile_slot":"shared"}`)
+	if isErr || openB.LeaseID != openA.LeaseID {
+		t.Fatalf("open B = %s, want the same shared lease %d", text, openA.LeaseID)
+	}
+
+	// Worker A closing its use must not tear down the shared browser while B
+	// still holds it.
+	closedA, text, isErr := callBrowserSession(t, tool, ctxA, fmt.Sprintf(`{"action":"close","lease_id":%d}`, openA.LeaseID))
+	if isErr || closedA.Status == "released" || !strings.Contains(text, `"released":false`) {
+		t.Fatalf("close A = %s", text)
+	}
+	if status, _, _ := fixture.leaseRow(t, openA.LeaseID); status != "active" {
+		t.Fatalf("lease after A close = %q, want active", status)
+	}
+	statusB, text, isErr := callBrowserSession(t, tool, ctxB, fmt.Sprintf(`{"action":"status","lease_id":%d}`, openA.LeaseID))
+	if isErr || statusB.Session == nil || !statusB.Session.Live {
+		t.Fatalf("status B after A close = %s", text)
+	}
+
+	// The last holder releases the lease normally.
+	closedB, text, isErr := callBrowserSession(t, tool, ctxB, fmt.Sprintf(`{"action":"close","lease_id":%d}`, openA.LeaseID))
+	if isErr || closedB.Status != "released" {
+		t.Fatalf("close B = %s", text)
+	}
+	if status, _, _ := fixture.leaseRow(t, openA.LeaseID); status != "released" {
+		t.Fatalf("lease after B close = %q, want released", status)
+	}
+}
+
 // --- Test 4: the end-to-end chain --------------------------------------------
 
 func TestIntegrationBrowserSessionEndToEnd(t *testing.T) {

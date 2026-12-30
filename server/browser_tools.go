@@ -108,6 +108,14 @@ type browserSessionStack struct {
 	handlesMu sync.Mutex
 	handles   map[int64]browser.LiveSession
 
+	// holders tracks which worker intents are currently using each shared
+	// lease. browser_session open derives one live lease per profile slot, so
+	// several workers can share it. A worker's close removes only its own
+	// holder; the engine is closed and the lease released when the last
+	// holder leaves (or when task cleanup closes the lease).
+	holdersMu sync.Mutex
+	holders   map[int64]map[string]struct{}
+
 	// The one-use authorization registry: what was asked (operation id ->
 	// request), what a human approved and is waiting for its token to be
 	// presented, and what has been performed (replay refuses). RAM-only,
@@ -212,6 +220,7 @@ func (m *Manager) browserSessionStackOf() *browserSessionStack {
 		pg:           m.pg,
 		engines:      engines,
 		handles:      map[int64]browser.LiveSession{},
+		holders:      map[int64]map[string]struct{}{},
 		authAsks:     map[string]browserSessionAuthRequest{},
 		authApproved: map[string]browserSessionAuthRequest{},
 		authConsumed: map[string]time.Time{},
@@ -270,6 +279,60 @@ func (st *browserSessionStack) engineNames() []string {
 func (st *browserSessionStack) engineNamed(name string) (browser.Backend, bool) {
 	backend, ok := st.engines[name]
 	return backend, ok
+}
+
+func browserLeaseHolderKey(runInfo agent.RunInfo) string {
+	if runInfo.IntentID > 0 {
+		return "intent:" + strconv.FormatInt(runInfo.IntentID, 10)
+	}
+	if session := strings.TrimSpace(runInfo.SessionID); session != "" {
+		return "session:" + session
+	}
+	return "task:" + strconv.FormatInt(runInfo.TaskID, 10)
+}
+
+func (st *browserSessionStack) addLeaseHolder(leaseID int64, runInfo agent.RunInfo) int {
+	if st == nil || leaseID <= 0 {
+		return 0
+	}
+	key := browserLeaseHolderKey(runInfo)
+	st.holdersMu.Lock()
+	defer st.holdersMu.Unlock()
+	if st.holders == nil {
+		st.holders = map[int64]map[string]struct{}{}
+	}
+	if st.holders[leaseID] == nil {
+		st.holders[leaseID] = map[string]struct{}{}
+	}
+	st.holders[leaseID][key] = struct{}{}
+	return len(st.holders[leaseID])
+}
+
+func (st *browserSessionStack) removeLeaseHolder(leaseID int64, runInfo agent.RunInfo) int {
+	if st == nil || leaseID <= 0 {
+		return 0
+	}
+	key := browserLeaseHolderKey(runInfo)
+	st.holdersMu.Lock()
+	defer st.holdersMu.Unlock()
+	if st.holders == nil {
+		return 0
+	}
+	delete(st.holders[leaseID], key)
+	remaining := len(st.holders[leaseID])
+	if remaining == 0 {
+		delete(st.holders, leaseID)
+	}
+	return remaining
+}
+
+func (st *browserSessionStack) clearLeaseHolders(leaseID int64) {
+	if st == nil || leaseID <= 0 {
+		return
+	}
+	st.holdersMu.Lock()
+	delete(st.holders, leaseID)
+	st.holdersMu.Unlock()
 }
 
 // shutdown stops every supervised engine (the manager's Close calls it, so a
@@ -501,6 +564,11 @@ func (s *Server) browserSessionTaskLease(action string, runInfo agent.RunInfo, l
 	if row.taskID != runInfo.TaskID {
 		return browserLeaseRow{}, browserSessionError(action,
 			"browser lease "+strconv.FormatInt(leaseID, 10)+" belongs to another task"), false
+	}
+	if action != "status" && action != "close" {
+		if stack := s.m.browserSessionStackOf(); stack != nil {
+			stack.addLeaseHolder(row.id, runInfo)
+		}
 	}
 	return row, empty, true
 }
@@ -1213,6 +1281,7 @@ func (s *Server) browserSessionOpenLease(ctx context.Context, runInfo agent.RunI
 	if !opened {
 		return openFail, nil
 	}
+	stack.addLeaseHolder(row.id, runInfo)
 	report, auditErr := browser.AuditIdentity(session)
 	if auditErr != nil {
 		report = browser.IdentityReport{Degraded: true, Consistent: false,
@@ -2112,6 +2181,13 @@ func (s *Server) browserSessionClose(ctx context.Context, runInfo agent.RunInfo,
 	} else if tk != nil {
 		return browserSessionError(action, fmt.Sprintf("browser lease %d is held by operator takeover state %s; the operator must release it before the agent can close it", row.id, tk.State)), nil
 	}
+	remaining := stack.removeLeaseHolder(row.id, runInfo)
+	if remaining > 0 {
+		return browserSessionJSON(map[string]any{
+			"action": "close", "lease_id": row.id, "status": row.status, "released": false, "holders": remaining,
+			"note": "other workers still hold this browser lease; the shared session stays open",
+		}, false)
+	}
 	// Stop the engine session this process holds, then release the row.
 	if err := stack.closeSession(ctx, row.id); err != nil {
 		return browserSessionError(action, "the browser session could not be closed"), nil
@@ -2123,6 +2199,7 @@ func (s *Server) browserSessionClose(ctx context.Context, runInfo agent.RunInfo,
 		return browserSessionError(action, "the browser lease could not be released"), nil
 	}
 	s.takeoverRuntime().forgetLease(row.id)
+	stack.clearLeaseHolders(row.id)
 	return browserSessionJSON(map[string]any{
 		"action": action, "lease_id": row.id, "status": pgdb.BrowserLeaseStatusReleased,
 	}, false)
