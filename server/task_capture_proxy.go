@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"obsidra/traffic"
 )
@@ -75,5 +76,9 @@ func (m *Manager) EnsureTaskCaptureProxy(taskID int64) error {
 		log.Printf("[traffic] task %d capture proxy upstream refresh failed: %v", taskID, err)
 	}
 	go m.serveTaskProxy(taskID, tr, "traffic")
+	if err := waitTaskProxyReady(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 3*time.Second); err != nil {
+		m.StopTaskJump(taskID)
+		return fmt.Errorf("task capture proxy did not start: %w", err)
+	}
 	return nil
 }

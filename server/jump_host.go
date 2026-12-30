@@ -195,6 +195,10 @@ func (m *Manager) StartTaskJump(taskID int64, raw, password string) error {
 	m.jumps[taskID] = &taskJump{addr: addr, ca: tr.CACertPath(), tr: tr, socksLn: socksLn, ssh: sshClient}
 	m.jumpMu.Unlock()
 	go m.serveTaskProxy(taskID, tr, "jump")
+	if err := waitTaskProxyReady(addr, 3*time.Second); err != nil {
+		m.StopTaskJump(taskID)
+		return fmt.Errorf("jump capture proxy did not start: %w", err)
+	}
 	log.Printf("[jump] task %d egress via %s (capture proxy %s)", taskID, upstream.Redacted(), addr)
 	return nil
 }
@@ -226,6 +230,30 @@ func (m *Manager) serveTaskProxy(taskID int64, tr *traffic.Traffic, kind string)
 		_ = removed.ssh.Close()
 	}
 	log.Printf("[%s] task %d dead proxy cleaned up", kind, taskID)
+}
+
+// waitTaskProxyReady waits until the proxy listener accepts TCP connections.
+// Task proxy startup is asynchronous (Traffic.Start blocks); callers must not
+// hand the address to a browser/HTTP client before the listener is bound.
+func waitTaskProxyReady(addr string, timeout time.Duration) error {
+	dialAddr := addr
+	if host, port, err := net.SplitHostPort(addr); err == nil && (host == "" || host == "0.0.0.0" || host == "::") {
+		dialAddr = net.JoinHostPort("127.0.0.1", port)
+	}
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		conn, err := net.DialTimeout("tcp", dialAddr, 100*time.Millisecond)
+		if err == nil {
+			_ = conn.Close()
+			return nil
+		}
+		lastErr = err
+		if time.Now().After(deadline) {
+			return fmt.Errorf("listener %s not ready: %w", dialAddr, lastErr)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 }
 
 // StopTaskJump tears down a task's jump proxy (idempotent).

@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"obsidra/traffic"
 )
@@ -97,6 +98,10 @@ func (m *Manager) StartTaskEgressPool(taskID int64, proxies []string) error {
 	m.jumps[taskID] = &taskJump{addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), ca: tr.CACertPath(), tr: tr}
 	m.jumpMu.Unlock()
 	go m.serveTaskProxy(taskID, tr, "egress")
+	if err := waitTaskProxyReady(net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), 3*time.Second); err != nil {
+		m.StopTaskJump(taskID)
+		return fmt.Errorf("egress pool capture proxy did not start: %w", err)
+	}
 	log.Printf("[egress] task %d rotating egress over %d proxies (capture proxy %s, all interfaces)", taskID, len(pool.urls), addr)
 	return nil
 }
