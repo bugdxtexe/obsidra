@@ -1136,6 +1136,41 @@ FROM hypotheses WHERE task_id = $1 ORDER BY confidence DESC, id DESC LIMIT $2`, 
 // (before the task-scope filter), so callers can distinguish a complete read
 // from a failed/partial one without treating out-of-scope routes as dropped
 // denominator work.
+// CountTaskCanonicalRoutes returns the task's full canonical route count. The
+// canonical-surface API returns at most 300 rows; this is the true denominator
+// shown next to the capped list.
+func (d *DB) CountTaskCanonicalRoutes(ctx context.Context, taskID int64) (int, error) {
+	if d == nil || taskID <= 0 {
+		return 0, nil
+	}
+	var n int
+	err := d.QueryRowContext(ctx, `SELECT count(*) FROM canonical_routes WHERE task_id = $1`, taskID).Scan(&n)
+	return n, err
+}
+
+// CountTaskCanonicalRoutesByMethod returns the task's full canonical route counts
+// per HTTP method (the list endpoint only returns the first 300 rows).
+func (d *DB) CountTaskCanonicalRoutesByMethod(ctx context.Context, taskID int64) (map[string]int, error) {
+	out := map[string]int{}
+	if d == nil || taskID <= 0 {
+		return out, nil
+	}
+	rows, err := d.QueryContext(ctx, `SELECT method, count(*) FROM canonical_routes WHERE task_id = $1 GROUP BY method`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var m string
+		var n int
+		if err := rows.Scan(&m, &n); err != nil {
+			return nil, err
+		}
+		out[CanonicalMethodLabel(m)] += n
+	}
+	return out, rows.Err()
+}
+
 func (d *DB) ListTaskCanonicalSurfaceAll(ctx context.Context, taskID int64) (routes []CanonicalRoute, inputs []CanonicalInput, examined int, err error) {
 	if d == nil || taskID <= 0 {
 		return nil, nil, 0, nil

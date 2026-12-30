@@ -263,12 +263,30 @@ func (s *Server) taskCanonicalSurface(w http.ResponseWriter, r *http.Request) {
 			openHyps++
 		}
 	}
+	// The route list is capped at 300 rows; report the task's true canonical route
+	// count so the UI never presents the page size as the surface size (task 144:
+	// 559 canonical routes shown as "300 routes / ALL 300").
+	routesTotal := len(routes)
+	if n, cerr := s.m.pg.CountTaskCanonicalRoutes(r.Context(), taskID); cerr == nil {
+		routesTotal = n
+	} else {
+		fmt.Printf("[canonical-surface] route total task=%d: %v\n", taskID, cerr)
+	}
+	if routesTotal > len(routes) {
+		// The per-method counts above only saw the capped page; replace them with
+		// the full task counts so filter chips do not undercount.
+		if full, merr := s.m.pg.CountTaskCanonicalRoutesByMethod(r.Context(), taskID); merr == nil && len(full) > 0 {
+			byMethod = full
+		}
+	}
 	writeJSON(w, 200, map[string]any{
 		"routes":     routes,
 		"inputs":     inputs,
 		"hypotheses": hypotheses,
 		"summary": map[string]any{
 			"total_routes":       len(routes),
+			"routes_total":       routesTotal,
+			"routes_shown":       len(routes),
 			"total_inputs":       len(inputs),
 			"object_id_inputs":   objectIDs,
 			"state_token_inputs": stateTokens,
