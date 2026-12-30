@@ -284,6 +284,70 @@ class TestVSPhoneAKSKAuth(unittest.TestCase):
         self.assertEqual(auth["pad_adb_auth"], "none")
         self.assertFalse(auth["pad_adb_ready"])
 
+    def test_aksk_instance_not_found_is_pad_specific_and_skips_expired_web_token(self):
+        p = self.p
+        self._register("PAD_STALE")
+        p.vsphone_account = {
+            "token": "EXPIRED_WEB_TOKEN",
+            "user_id": "59334283",
+            "access_key": "AK_TEST",
+            "secret_key": "SK_TEST",
+        }
+        web_calls = []
+
+        def fake_v2(path, body, timeout=25):
+            if path == "/vsphone/api/padApi/openOnlineAdb":
+                return {"code": 2020, "msg": "Instance not found", "data": None}
+            raise AssertionError("unexpected AK/SK path: " + path)
+
+        def fake_web(path, body=None, timeout=20):
+            web_calls.append(path)
+            return {"code": 2017, "msg": "Login expired, please log in again"}
+
+        with patch.object(p, "_vs_v2_post", side_effect=fake_v2), \
+             patch.object(p, "_vsphone_api_call", side_effect=fake_web), \
+             patch.object(device_agent.time, "sleep", return_value=None):
+            with self.assertRaisesRegex(RuntimeError, "Instance not found"):
+                p._refresh_vsphone_pad_adb_locked("PAD_STALE")
+
+        self.assertEqual(web_calls, [], "pad-specific Instance not found must not call the expired web token")
+        self.assertNotIn("PAD_STALE", p.cloud_devices)
+        self.assertEqual(p.vsphone_auth_error, "")
+        self.assertFalse(p._is_vsphone_auth_failure(
+            RuntimeError("code=2020 Instance not found; code=2017 Login expired, please log in again")))
+
+    def test_instance_not_found_skips_stale_candidate_and_uses_next_pad(self):
+        p = self.p
+        p.vsphone_account = {"access_key": "AK_TEST", "secret_key": "SK_TEST"}
+        self._register("PAD_A_STALE")
+        self._register("PAD_Z_LIVE")
+        for pad in ("PAD_A_STALE", "PAD_Z_LIVE"):
+            p.cloud_devices[pad].update({
+                "region": "Hong Kong",
+                "country_code": "HK",
+                "android_version": "17",
+                "ssh_host": "h",
+                "ssh_key": "k",
+            })
+        attempts = []
+
+        def fake_connect(dev_id):
+            attempts.append(dev_id)
+            if dev_id == "PAD_A_STALE":
+                raise RuntimeError(
+                    "vsphone padAdb failed for PAD_A_STALE: AK/SK padApi: "
+                    "vsphone AK/SK openOnlineAdb failed for PAD_A_STALE (code=2020 msg=Instance not found)")
+            return "localhost:5555", {"android_version": "17", "region": "Hong Kong"}
+
+        with patch.object(p, "_connect_cloud_locked", side_effect=fake_connect), \
+             patch.object(p, "_devices", return_value=[]):
+            out = p.connect_cloud_device({"region": "Hong Kong", "android_version": ">=17", "task_id": "task-x"})
+
+        self.assertEqual(attempts, ["PAD_A_STALE", "PAD_Z_LIVE"])
+        self.assertEqual(out["device"]["id"], "PAD_Z_LIVE")
+        self.assertNotIn("PAD_A_STALE", p.cloud_devices)
+        self.assertEqual(p.vsphone_auth_error, "")
+
 
 if __name__ == "__main__":
     unittest.main()

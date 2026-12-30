@@ -1125,6 +1125,7 @@ class Provisioner:
         data = None
         auth_source = ""
         errors = []
+        aksk_failed_non_auth = False
         # 1. Permanent AK/SK path via official `vs api adb` (request 7-day / 10080-min TTL)
         if self.vs_cli:
             try:
@@ -1174,10 +1175,16 @@ class Provisioner:
                     auth_source = "AK/SK padApi"
                 except Exception as exc:
                     errors.append("AK/SK padApi: %s" % exc)
+                    if not self._is_vsphone_auth_failure(exc):
+                        aksk_failed_non_auth = True
                     self.log("vsphone AK/SK padAdb for %s failed: %s" % (pad_code, exc))
 
         # 3. Web token fallback if CLI and AK/SK are unavailable or failed.
-        if data is None:
+        # Do not fall back when AK/SK failed for a pad-specific reason (e.g.
+        # 2020 Instance not found): an expired web token would add a misleading
+        # 2017 Login expired error and turn a single stale pad into a global
+        # auth failure that aborts the whole candidate loop.
+        if data is None and not aksk_failed_non_auth:
             if not (self.vsphone_account.get("token") or "").strip():
                 errors.append("web token: not configured")
             else:
@@ -1205,7 +1212,10 @@ class Provisioner:
         if data is None:
             detail = "; ".join(errors[:4]) if errors else "no usable VSPhone credentials"
             err_text = "vsphone padAdb failed for %s: %s" % (pad_code, detail)
-            if self._is_vsphone_auth_failure(err_text):
+            if self._is_vsphone_pad_missing_error(err_text):
+                with self.lock:
+                    self._drop_stale_cloud_device_locked(dev_id, err_text)
+            elif self._is_vsphone_auth_failure(err_text):
                 with self.lock:
                     self.vsphone_auth_error = err_text[:300]
             raise RuntimeError(err_text)
@@ -2301,8 +2311,36 @@ class Provisioner:
         return any(m in msg for m in _PAD_ADB_FAILURE_MARKERS)
 
     def _is_vsphone_auth_failure(self, exc):
+        if self._is_vsphone_pad_missing_error(exc):
+            return False
         msg = str(exc).lower()
         return any(m in msg for m in _VS_AUTH_FAILURE_MARKERS)
+
+    def _is_vsphone_pad_missing_error(self, exc):
+        msg = str(exc).lower()
+        return "code=2020" in msg or "instance not found" in msg
+
+    def _drop_stale_cloud_device_locked(self, dev_id, reason):
+        dev = self.cloud_devices.get(dev_id)
+        if not dev:
+            return
+        serial = self._cloud_serial(dev)
+        leased = (
+            dev_id in self.leases
+            or any(str(l.get("device_id") or "") == dev_id for l in self.leases.values())
+            or (serial and serial in self.leases)
+            or self._tunnel_alive(dev_id)
+        )
+        if leased:
+            dev["stale"] = True
+            dev["unavailable_reason"] = str(reason)[:200]
+            self._save_cloud_devices()
+            self.log("cloud device %s is missing at VSPhone (%s); keeping leased/tunnelled record"
+                     % (dev_id, str(reason)[:160]))
+            return
+        self.cloud_devices.pop(dev_id, None)
+        self._save_cloud_devices()
+        self.log("removed stale cloud device %s: %s" % (dev_id, str(reason)[:160]))
 
     def _note_cloud_connect_failure(self, dev_id, exc):
         """Count consecutive padAdb failures; cool the pad down at the threshold.
@@ -2311,6 +2349,10 @@ class Provisioner:
         are already retried by the connect loops and must not sideline a pad.
         """
         if not dev_id:
+            return
+        if self._is_vsphone_pad_missing_error(exc):
+            with self.lock:
+                self._drop_stale_cloud_device_locked(dev_id, str(exc))
             return
         if self._is_vsphone_auth_failure(exc):
             # Global auth/config failure (e.g. VSPhone code=2017 Login expired,
@@ -2371,6 +2413,8 @@ class Provisioner:
             connected = set(self._devices())
         can_refresh = self._has_vs_refresh_auth()
         for dev_id, dev in sorted(self.cloud_devices.items()):
+            if dev.get("stale"):
+                continue
             if not match_android_version(dev, android_version):
                 continue
             if not match_region(dev, region):
