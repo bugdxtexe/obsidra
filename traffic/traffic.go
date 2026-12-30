@@ -4719,21 +4719,30 @@ func (t *Traffic) PruneOlderThan(ctx context.Context, cutoffUnix int64, limit in
 		limit = 5000
 	}
 	t.wmu.Lock()
-	defer t.wmu.Unlock()
 	tx, err := t.db.BeginTx(ctx, nil)
 	if err != nil {
+		t.wmu.Unlock()
 		return 0, err
 	}
-	defer tx.Rollback() //nolint:errcheck // no-op once committed
-	n, err := t.deleteWhere(tx, `id IN (SELECT id FROM exchanges WHERE ts < ? ORDER BY ts ASC LIMIT ?)`, cutoffUnix, limit)
-	if err != nil {
-		return 0, err
+	n, derr := t.deleteWhere(tx, `id IN (SELECT id FROM exchanges WHERE ts < ? ORDER BY ts ASC LIMIT ?)`, cutoffUnix, limit)
+	if derr != nil {
+		_ = tx.Rollback()
+		t.wmu.Unlock()
+		return 0, derr
 	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
+	if cerr := tx.Commit(); cerr != nil {
+		t.wmu.Unlock()
+		return 0, cerr
 	}
+	t.wmu.Unlock()
 	if n > 0 {
 		t.reclaim()
+		// Blob files referenced only by the pruned exchanges would otherwise stay
+		// on disk forever: DeleteHost/DeleteAll run the same GC after a delete.
+		// Runs after wmu is released (the filesystem walk can take minutes).
+		if gerr := t.gcBlobs(); gerr != nil {
+			return n, gerr
+		}
 	}
 	return n, nil
 }
