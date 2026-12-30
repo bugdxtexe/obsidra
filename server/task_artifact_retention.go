@@ -42,18 +42,24 @@ func taskArtifactPrunable(status string, newestMod, now time.Time, days int) boo
 	return now.Sub(newestMod) > time.Duration(days)*24*time.Hour
 }
 
-// taskStatusForRetention reads the task's status; "" means no row (missing) or
-// the lookup was not possible. Pure DB read.
+// taskStatusRetentionUnknown is the status sentinel returned when the task
+// lookup could not be performed (no DB, query error). It is deliberately not a
+// terminal status: a failed lookup must never look like a missing task, or an
+// active task's artifacts would become prunable during a DB hiccup.
+const taskStatusRetentionUnknown = "unknown"
+
+// taskStatusForRetention reads the task's status: "" means no row exists
+// (deleted/missing task), taskStatusRetentionUnknown means the lookup failed.
 func (s *Server) taskStatusForRetention(ctx context.Context, id int64) string {
 	if s == nil || s.m == nil || s.m.pg == nil {
-		return ""
+		return taskStatusRetentionUnknown
 	}
 	var status string
 	if err := s.m.pg.QueryRowContext(ctx, `SELECT status FROM tasks WHERE id=$1`, id).Scan(&status); err != nil {
 		if err == sql.ErrNoRows {
 			return ""
 		}
-		return ""
+		return taskStatusRetentionUnknown
 	}
 	return strings.TrimSpace(status)
 }
@@ -62,7 +68,16 @@ func (s *Server) taskStatusForRetention(ctx context.Context, id int64) string {
 // terminal or missing and whose newest file is older than days. Returns the
 // number of directories removed.
 func (s *Server) pruneOldTaskArtifacts(ctx context.Context, days int) (int, error) {
+	return s.pruneOldTaskArtifactsWith(ctx, days, s.taskStatusForRetention)
+}
+
+// pruneOldTaskArtifactsWith is pruneOldTaskArtifacts with an injectable status
+// lookup so the directory rules are testable without a database.
+func (s *Server) pruneOldTaskArtifactsWith(ctx context.Context, days int, statusFor func(context.Context, int64) string) (int, error) {
 	if s == nil || s.m == nil || days <= 0 || strings.TrimSpace(s.m.dir) == "" {
+		return 0, nil
+	}
+	if statusFor == nil {
 		return 0, nil
 	}
 	root := filepath.Join(s.m.dir, "tasks")
@@ -91,7 +106,7 @@ func (s *Server) pruneOldTaskArtifacts(ctx context.Context, days int) (int, erro
 		if !ok {
 			continue
 		}
-		status := s.taskStatusForRetention(ctx, id)
+		status := statusFor(ctx, id)
 		if !taskArtifactPrunable(status, newest, now, days) {
 			continue
 		}
