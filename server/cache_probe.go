@@ -85,17 +85,38 @@ type cacheDeceptionProbe struct {
 //     static-looking URL AND the anonymous request got the same body hash
 //     (a shared cache served the authenticated page to anon)
 //   - deception_candidate: dynamic content served for the static-looking URL
+//   - spa_fallback: the same dynamic body is what the server returns for a
+//     random unknown static path too (SPA catch-all routing, not deception)
 //   - no_deception: static content, error, redirect, or a different anon body
-func classifyCacheDeception(authStatus int, authCT, authSHA string, anonStatus int, anonSHA string, sessionUsed bool) string {
+//
+// controlSHA is the body hash of an anonymous GET to a guaranteed-nonexistent
+// static path on the same host ("" when that control could not be fetched).
+func classifyCacheDeception(authStatus int, authCT, authSHA string, anonStatus int, anonSHA string, sessionUsed bool, controlSHA string) string {
 	ct := strings.ToLower(authCT)
 	dynamic := strings.Contains(ct, "html") || strings.Contains(ct, "json")
-	if authStatus == 200 && dynamic {
-		if sessionUsed && anonStatus == 200 && authSHA != "" && authSHA == anonSHA {
-			return "cached_leak"
-		}
-		return "deception_candidate"
+	if authStatus != 200 || !dynamic {
+		return "no_deception"
 	}
-	return "no_deception"
+	if controlSHA != "" && authSHA != "" && controlSHA == authSHA {
+		return "spa_fallback"
+	}
+	if sessionUsed && anonStatus == 200 && authSHA != "" && authSHA == anonSHA {
+		return "cached_leak"
+	}
+	return "deception_candidate"
+}
+
+// cacheProbeControlURL returns a static-looking URL that should not exist on the
+// host (an SPA catch-all answers it with the same shell as any unknown path).
+func cacheProbeControlURL(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	u2 := *u
+	u2.Path = strings.TrimRight(u.Path, "/") + "/__obsidra_cache_probe_nonexistent__.css"
+	u2.RawQuery = ""
+	return u2.String()
 }
 
 func cacheProbeVerdict(results []cacheDeceptionProbe) string {
@@ -161,6 +182,17 @@ func (s *Server) toolCacheProbe() actool.CoreTool {
 			get := func(target, sess string) (map[string]any, error) {
 				return s.executeWorkbenchHTTP(ctx, taskID, probeReq{Method: "GET", URL: target, Session: sess, FollowRedirects: false, TimeoutSec: 20, MaxBodyBytes: 128 << 10})
 			}
+			// SPA catch-all control: an anonymous GET to a random nonexistent static
+			// path. If it returns the same body as a variant, that body is the public
+			// shell, not cache deception.
+			controlSHA := ""
+			if cu := cacheProbeControlURL(rawURL); cu != "" {
+				if resp, cerr := get(cu, ""); cerr == nil {
+					if st, _ := resp["status"].(int); st == 200 {
+						controlSHA, _ = resp["sha256"].(string)
+					}
+				}
+			}
 			results := make([]cacheDeceptionProbe, 0, len(variants))
 			for _, v := range variants {
 				r := cacheDeceptionProbe{URL: v}
@@ -185,11 +217,11 @@ func (s *Server) toolCacheProbe() actool.CoreTool {
 					}
 					r.AnonSHA, _ = anonResp["sha256"].(string)
 				}
-				r.Verdict = classifyCacheDeception(r.AuthStatus, r.AuthContentType, r.AuthSHA, r.AnonStatus, r.AnonSHA, session != "")
+				r.Verdict = classifyCacheDeception(r.AuthStatus, r.AuthContentType, r.AuthSHA, r.AnonStatus, r.AnonSHA, session != "", controlSHA)
 				results = append(results, r)
 			}
 			out := map[string]any{
-				"action": "probe", "url": rawURL, "session_used": session != "",
+				"action": "probe", "url": rawURL, "session_used": session != "", "spa_control_sha": controlSHA,
 				"results": results, "verdict": cacheProbeVerdict(results),
 				"note": "Lead, not a finding: cached_leak means an authenticated request got dynamic content for a static-looking URL and the anonymous request got the same body hash — a shared cache served the authenticated page. Confirm the cache (Age/X-Cache/CF-Cache-Status), the victim identity and the data before report_finding.",
 			}
