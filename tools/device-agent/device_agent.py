@@ -1891,7 +1891,22 @@ class Provisioner:
             return False
         if owner == task_id:
             return True
-        return owner.startswith("stealth-" + task_id + "-")
+        def stealth_ref(value):
+            prefix = "stealth-"
+            if not value.startswith(prefix):
+                return ""
+            rest = value[len(prefix):]
+            i = rest.rfind("-")
+            if i <= 0 or i == len(rest) - 1:
+                return ""
+            base, suffix = rest[:i], rest[i + 1:]
+            if not all(c in "0123456789abcdef" for c in suffix):
+                return ""
+            return base
+
+        owner_ref = stealth_ref(owner) or owner
+        task_ref = stealth_ref(task_id) or task_id
+        return owner_ref == task_ref
 
     def _check_lease_conflict_locked(self, dev_id, task_id, force=False):
         """Prevent double-booking a pad already leased or reserved by another task."""

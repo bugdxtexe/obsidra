@@ -348,6 +348,17 @@ class TestVSPhoneAKSKAuth(unittest.TestCase):
         self.assertNotIn("PAD_A_STALE", p.cloud_devices)
         self.assertEqual(p.vsphone_auth_error, "")
 
+    def test_stealth_owner_matches_same_task_and_rejects_other_task(self):
+        p = self.p
+        self._register("PAD_STEALTH")
+        p.leases["localhost:63831"] = {"task_id": "stealth-151-e4b469", "device_id": "PAD_STEALTH"}
+        # A fresh stealth owner for the same task ref must reuse/replace its own lease.
+        p._check_lease_conflict_locked("PAD_STEALTH", "stealth-151-abcdef")
+        p._check_lease_conflict_locked("PAD_STEALTH", "151")
+        # A different task must still be refused.
+        with self.assertRaisesRegex(RuntimeError, "currently leased by task"):
+            p._check_lease_conflict_locked("PAD_STEALTH", "stealth-152-abcdef")
+
 
 if __name__ == "__main__":
     unittest.main()
