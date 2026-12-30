@@ -2,7 +2,15 @@
 
 import * as React from "react";
 
-import { RefreshCwIcon, ShieldCheckIcon, UsersIcon } from "lucide-react";
+import {
+  ChevronDownIcon,
+  ChevronRightIcon,
+  FingerprintIcon,
+  ListChecksIcon,
+  RefreshCwIcon,
+  ShieldCheckIcon,
+  UsersIcon,
+} from "lucide-react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -11,21 +19,53 @@ import { api } from "@/lib/api";
 import type { TaskAuthMatrixData } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-const RELATION_LABELS: Record<string, string> = {
-  cross_tenant: "cross-tenant",
-  same_tenant_peer: "same-tenant peer",
-  unauthenticated: "unauthenticated",
-  lower_role: "lower role",
-  higher_role: "higher role",
-  owner: "owner",
+import { METHOD_STYLES } from "./http-method-styles";
+
+const RELATION_META: Record<string, { label: string; bar: string; chip: string }> = {
+  cross_tenant: {
+    label: "cross-tenant",
+    bar: "bg-rose-400",
+    chip: "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300",
+  },
+  same_tenant_peer: {
+    label: "same-tenant peer",
+    bar: "bg-amber-400",
+    chip: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+  },
+  unauthenticated: {
+    label: "unauthenticated",
+    bar: "bg-slate-400",
+    chip: "border-slate-500/30 bg-slate-500/10 text-slate-700 dark:text-slate-300",
+  },
+  lower_role: {
+    label: "lower role",
+    bar: "bg-sky-400",
+    chip: "border-sky-500/30 bg-sky-500/10 text-sky-700 dark:text-sky-300",
+  },
+  higher_role: {
+    label: "higher role",
+    bar: "bg-fuchsia-400",
+    chip: "border-fuchsia-500/30 bg-fuchsia-500/10 text-fuchsia-700 dark:text-fuchsia-300",
+  },
+  owner: {
+    label: "owner",
+    bar: "bg-emerald-400",
+    chip: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+  },
 };
+
+function relationMeta(relation: string) {
+  return (
+    RELATION_META[relation] ?? {
+      label: relation.replace(/_/g, " "),
+      bar: "bg-primary",
+      chip: "border-border bg-muted text-foreground",
+    }
+  );
+}
 
 function fmtCount(n: number): string {
   return n.toLocaleString("en-US");
-}
-
-function relationLabel(relation: string): string {
-  return RELATION_LABELS[relation] ?? relation.replace(/_/g, " ");
 }
 
 export function AuthMatrixCard({ taskId }: { taskId: string }) {
@@ -33,7 +73,7 @@ export function AuthMatrixCard({ taskId }: { taskId: string }) {
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState("");
   const [loadedTaskId, setLoadedTaskId] = React.useState<string | null>(null);
-  const [showAllPrincipals, setShowAllPrincipals] = React.useState(false);
+  const [expandedCells, setExpandedCells] = React.useState<Set<number>>(() => new Set());
   const requestSeq = React.useRef(0);
 
   const load = React.useCallback(async () => {
@@ -59,6 +99,7 @@ export function AuthMatrixCard({ taskId }: { taskId: string }) {
     setData(null);
     setLoadedTaskId(null);
     setError("");
+    setExpandedCells(new Set());
     void load();
     return () => {
       requestSeq.current += 1;
@@ -91,10 +132,22 @@ export function AuthMatrixCard({ taskId }: { taskId: string }) {
   const relations = React.useMemo(
     () =>
       matrix?.by_relation
-        ? Object.entries(matrix.by_relation).sort((a, b) => b[1] - a[1])
+        ? Object.entries(matrix.by_relation)
+            .filter(([, count]) => count > 0)
+            .sort((a, b) => b[1] - a[1])
         : [],
     [matrix],
   );
+  const requestedAccountCount = requestedRoles.reduce((sum, group) => sum + group.count, 0);
+
+  const toggleCell = (cellId: number) => {
+    setExpandedCells((prev) => {
+      const next = new Set(prev);
+      if (next.has(cellId)) next.delete(cellId);
+      else next.add(cellId);
+      return next;
+    });
+  };
 
   return (
     <Card>
@@ -145,25 +198,66 @@ export function AuthMatrixCard({ taskId }: { taskId: string }) {
             {data.note && <p className="text-muted-foreground">{data.note}</p>}
 
             {matrix && matrix.total > 0 && (
-              <div className="rounded-md border border-border/70 px-2.5 py-2">
-                {testedCells === 0 ? (
-                  <div className="flex flex-col gap-1">
-                    <p>
-                      <strong className="tabular-nums">{fmtCount(matrix.total)}</strong> candidate checks are queued —{" "}
-                      <strong>none tested yet</strong>.
-                    </p>
-                    <p className="text-muted-foreground">
-                      {(matrix.routes ?? 0) > 0 && (matrix.objects ?? 0) > 0 && (matrix.actors ?? 0) > 0
-                        ? `Planned across ${fmtCount(matrix.routes ?? 0)} routes × ${fmtCount(matrix.objects ?? 0)} observed objects × ${fmtCount(matrix.actors ?? 0)} traffic principals. `
-                        : ""}
-                      {relations.map(([rel, count]) => `${relationLabel(rel)} ${fmtCount(count)}`).join(" · ")}
-                    </p>
-                  </div>
-                ) : (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                  <span>
+                    {testedCells === 0 ? (
+                      <>
+                        <strong className="tabular-nums">{fmtCount(matrix.total)}</strong> candidate checks queued —{" "}
+                        <strong>none tested yet</strong>
+                      </>
+                    ) : (
+                      <>
+                        <strong className="tabular-nums">{fmtCount(testedCells)}</strong> tested ·{" "}
+                        <strong className="tabular-nums">{fmtCount(matrix.untested)}</strong> queued
+                      </>
+                    )}
+                  </span>
+                  {(matrix.routes ?? 0) > 0 && (matrix.objects ?? 0) > 0 && (matrix.actors ?? 0) > 0 && (
+                    <span className="text-muted-foreground font-mono text-[11px] tabular-nums">
+                      {fmtCount(matrix.routes ?? 0)} routes × {fmtCount(matrix.objects ?? 0)} objects ×{" "}
+                      {fmtCount(matrix.actors ?? 0)} principals
+                    </span>
+                  )}
+                </div>
+                {relations.length > 0 && (
+                  <>
+                    <div className="flex h-2 w-full overflow-hidden rounded-full bg-muted">
+                      {relations.map(([rel, count]) => {
+                        const meta = relationMeta(rel);
+                        const pct = Math.max(2, Math.round((count / Math.max(1, matrix.total)) * 100));
+                        return (
+                          <span
+                            key={rel}
+                            className={cn("h-full", meta.bar)}
+                            style={{ width: `${pct}%` }}
+                            title={`${meta.label}: ${fmtCount(count)} (${Math.round((count / matrix.total) * 100)}%)`}
+                          />
+                        );
+                      })}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {relations.map(([rel, count]) => {
+                        const meta = relationMeta(rel);
+                        return (
+                          <span
+                            key={rel}
+                            className={cn(
+                              "inline-flex items-center gap-1.5 rounded-md border px-2 py-0.5 text-[11px]",
+                              meta.chip,
+                            )}
+                          >
+                            <span className={cn("size-2 rounded-full", meta.bar)} />
+                            <span>{meta.label}</span>
+                            <span className="font-mono text-[10px] tabular-nums opacity-80">{fmtCount(count)}</span>
+                          </span>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+                {testedCells > 0 && (
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge variant="secondary" className="font-mono tabular-nums">
-                      tested {fmtCount(testedCells)} / {fmtCount(matrix.total)}
-                    </Badge>
                     <Badge variant="outline" className="font-mono tabular-nums">
                       enforced {fmtCount(matrix.enforced)}
                     </Badge>
@@ -183,161 +277,232 @@ export function AuthMatrixCard({ taskId }: { taskId: string }) {
                         blocked env {fmtCount(matrix.blocked_env)}
                       </Badge>
                     )}
-                    <Badge variant="outline" className="font-mono tabular-nums">
-                      queued {fmtCount(matrix.untested)}
-                    </Badge>
                   </div>
                 )}
               </div>
             )}
 
-            <div className="grid gap-3 md:grid-cols-2">
-              <div className="rounded-md border border-border/70 p-2.5">
-                <div className="mb-2 flex items-center gap-1.5 font-medium">
+            <div className="flex flex-col gap-1.5">
+              <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                <span className="flex items-center gap-1.5 font-medium">
                   <UsersIcon className="size-3.5 text-muted-foreground" />
                   Vault roles
-                </div>
-                {requestedRoles.length === 0 ? (
-                  <p className="text-muted-foreground">No task-linked vault accounts yet.</p>
-                ) : (
-                  <div className="flex flex-col gap-2">
-                    {requestedRoles.map((group) => (
-                      <div key={group.role} className="flex flex-col gap-1">
-                        <div className="flex items-center gap-2">
-                          <Badge variant="secondary" className="font-mono">
-                            {group.role}
-                          </Badge>
-                          <span className="text-muted-foreground tabular-nums">
-                            {group.count} {group.count === 1 ? "account" : "accounts"}
-                          </span>
-                        </div>
-                        {group.accounts.map((account) => (
-                          <div
-                            key={account.id}
-                            title={account.id}
-                            className="flex flex-wrap items-center gap-1.5 pl-1 text-[11px]"
-                          >
-                            {account.email ? (
-                              <span>{account.email}</span>
-                            ) : (
-                              <span className="font-mono text-muted-foreground">{account.id}</span>
-                            )}
-                            {account.has_live_session && <Badge variant="outline">live session</Badge>}
-                          </div>
-                        ))}
-                      </div>
-                    ))}
-                    {missingRoles.length > 0 && (
-                      <p className="text-muted-foreground text-[11px]">
-                        {missingRoles.length === requestedRoles.length
-                          ? "None of these vault roles has a traffic-linked principal yet."
-                          : `No traffic-linked principal yet: ${missingRoles.join(", ")}.`}
-                      </p>
-                    )}
-                  </div>
-                )}
+                </span>
+                <span className="text-muted-foreground font-mono text-[11px] tabular-nums">
+                  {requestedRoles.length} roles · {requestedAccountCount}{" "}
+                  {requestedAccountCount === 1 ? "account" : "accounts"}
+                </span>
               </div>
+              {requestedRoles.length === 0 ? (
+                <p className="text-muted-foreground py-2 text-center text-xs">No task-linked vault accounts yet.</p>
+              ) : (
+                <div className="divide-y rounded-lg border">
+                  {requestedRoles.map((group) => {
+                    const missing = missingRoles.includes(group.role);
+                    return (
+                      <div
+                        key={group.role}
+                        className="flex flex-wrap items-center gap-2 bg-card/50 px-3 py-2 text-xs transition-colors hover:bg-accent/25"
+                      >
+                        <Badge variant="secondary" className="shrink-0 font-mono">
+                          {group.role}
+                        </Badge>
+                        <span className="text-muted-foreground shrink-0 font-mono text-[11px] tabular-nums">
+                          {group.count} {group.count === 1 ? "account" : "accounts"}
+                        </span>
+                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                          {group.accounts.map((account) => (
+                            <span
+                              key={account.id}
+                              title={account.id}
+                              className="inline-flex items-center gap-1 font-mono text-[11px]"
+                            >
+                              <span className="text-foreground/90 break-all">{account.email || account.id}</span>
+                              {account.has_live_session && (
+                                <span className="inline-flex items-center rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
+                                  live session
+                                </span>
+                              )}
+                            </span>
+                          ))}
+                        </div>
+                        {missing ? (
+                          <span className="text-muted-foreground inline-flex shrink-0 items-center rounded border border-border bg-muted/40 px-1.5 py-0.5 font-mono text-[10px]">
+                            no traffic link
+                          </span>
+                        ) : (
+                          <span className="inline-flex shrink-0 items-center rounded border border-emerald-500/30 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700 dark:text-emerald-300">
+                            linked
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
 
-              <div className="rounded-md border border-border/70 p-2.5">
-                <div className="mb-2 flex items-center gap-1.5 font-medium">
+            <div className="flex flex-col gap-1.5">
+              <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                <span className="flex items-center gap-1.5 font-medium">
                   <ShieldCheckIcon className="size-3.5 text-muted-foreground" />
                   Traffic-observed principals
-                </div>
-                {observed.length === 0 ? (
-                  <p className="text-muted-foreground">No traffic-observed principals yet.</p>
-                ) : (
-                  <div className="flex flex-col gap-2">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      {observedByRole.map(([role, list]) => (
-                        <Badge key={role} variant="secondary" className="font-mono">
-                          {role} ×{list.length}
-                        </Badge>
-                      ))}
-                      <span className="text-muted-foreground">
-                        {linked.length === 0
-                          ? "none linked to a vault account yet"
-                          : `${linked.length} linked to a vault account`}
-                      </span>
-                    </div>
-                    {linked.length > 0 && (
-                      <div className="flex flex-col gap-1">
-                        {linked.map((principal) => (
-                          <div key={principal.id} className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                            <Badge variant="secondary" className="font-mono">
-                              {principal.role_label}
-                            </Badge>
-                            {principal.tenant_label && !/^principal_[0-9a-f]+$/i.test(principal.tenant_label) && (
-                              <span>{principal.tenant_label}</span>
-                            )}
-                            {principal.host && (
-                              <span className="font-mono text-muted-foreground">{principal.host}</span>
-                            )}
-                            <span className="font-mono text-muted-foreground">
-                              vault:{principal.vault_account_ref}
-                            </span>
-                            <Badge variant={principal.session_status === "active" ? "outline" : "destructive"}>
-                              {principal.session_status}
-                            </Badge>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                    <button
-                      type="button"
-                      className="text-muted-foreground w-fit text-[11px] underline"
-                      onClick={() => setShowAllPrincipals((v) => !v)}
-                    >
-                      {showAllPrincipals ? "Hide principal ids" : `Show ${fmtCount(observed.length)} principal ids`}
-                    </button>
-                    {showAllPrincipals && (
-                      <div className="flex max-h-48 flex-col gap-1.5 overflow-y-auto">
-                        {observedByRole.map(([role, list]) => (
-                          <div key={role} className="flex flex-col gap-1">
-                            <div className="flex items-center gap-2">
-                              <Badge variant="secondary" className="font-mono">
-                                {role}
-                              </Badge>
-                              <span className="text-muted-foreground tabular-nums">×{list.length}</span>
-                            </div>
-                            <div className="flex flex-wrap gap-1">
-                              {list.map((principal) => (
-                                <span key={principal.id} className="font-mono text-[11px] text-muted-foreground">
-                                  #{principal.id}
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
+                </span>
+                <span className="text-muted-foreground font-mono text-[11px] tabular-nums">
+                  {fmtCount(observed.length)} observed
+                </span>
               </div>
+              {observed.length === 0 ? (
+                <p className="text-muted-foreground py-2 text-center text-xs">No traffic-observed principals yet.</p>
+              ) : (
+                <div className="divide-y rounded-lg border">
+                  <div className="flex flex-wrap items-center gap-2 bg-card/50 px-3 py-2 text-xs">
+                    {observedByRole.map(([role, list]) => (
+                      <span
+                        key={role}
+                        className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2 py-0.5 font-mono text-[11px]"
+                      >
+                        <span>{role}</span>
+                        <span className="text-muted-foreground tabular-nums">×{fmtCount(list.length)}</span>
+                      </span>
+                    ))}
+                    <span className="text-muted-foreground ml-auto font-mono text-[10px]">
+                      {linked.length === 0
+                        ? "none linked to a vault account"
+                        : `${fmtCount(linked.length)} linked to a vault account`}
+                    </span>
+                  </div>
+                  {linked.map((principal) => (
+                    <div
+                      key={principal.id}
+                      className="flex flex-wrap items-center gap-2 bg-card/50 px-3 py-2 text-xs transition-colors hover:bg-accent/25"
+                    >
+                      <Badge variant="secondary" className="shrink-0 font-mono">
+                        {principal.role_label}
+                      </Badge>
+                      {principal.tenant_label && !/^principal_[0-9a-f]+$/i.test(principal.tenant_label) && (
+                        <span className="font-mono text-[11px]">{principal.tenant_label}</span>
+                      )}
+                      {principal.host && (
+                        <span className="text-muted-foreground font-mono text-[11px]">{principal.host}</span>
+                      )}
+                      <span className="text-muted-foreground ml-auto font-mono text-[10px]">
+                        vault:{principal.vault_account_ref}
+                      </span>
+                      <Badge variant={principal.session_status === "active" ? "outline" : "destructive"}>
+                        {principal.session_status}
+                      </Badge>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {cells.length > 0 && (
-              <div className="rounded-md border border-border/70 p-2.5">
-                <div className="mb-2 flex flex-wrap items-center gap-2 font-medium">
-                  Queued checks
-                  <span className="text-muted-foreground font-normal tabular-nums">
+              <div className="flex flex-col gap-1.5">
+                <div className="flex flex-wrap items-baseline justify-between gap-2 text-xs">
+                  <span className="flex items-center gap-1.5 font-medium">
+                    <ListChecksIcon className="size-3.5 text-muted-foreground" />
+                    Queued checks
+                  </span>
+                  <span className="text-muted-foreground font-mono text-[11px] tabular-nums">
                     first {cells.length} of {fmtCount(matrix?.untested ?? cells.length)}
                   </span>
                 </div>
-                <div className="flex flex-col gap-1.5">
-                  {cells.map((cell) => (
-                    <div key={cell.cell_id} className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
-                      <Badge variant="outline">{cell.method}</Badge>
-                      <span className="break-all">
-                        {cell.authority}
-                        {cell.path_template}
-                      </span>
-                      <Badge variant="secondary">{relationLabel(cell.relation)}</Badge>
-                      {cell.actor_role && <span className="text-muted-foreground">as {cell.actor_role}</span>}
-                      {cell.object_identifier && (
-                        <span className="text-muted-foreground">object {cell.object_identifier}</span>
-                      )}
-                    </div>
-                  ))}
+                <div className="max-h-[420px] divide-y overflow-y-auto rounded-lg border">
+                  {cells.map((cell) => {
+                    const m = (cell.method || "GET").toUpperCase();
+                    const meta = relationMeta(cell.relation);
+                    const isExpanded = expandedCells.has(cell.cell_id);
+                    return (
+                      <div key={cell.cell_id} className="bg-card/50 transition-colors hover:bg-accent/25">
+                        <div
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => toggleCell(cell.cell_id)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" || e.key === " ") {
+                              e.preventDefault();
+                              toggleCell(cell.cell_id);
+                            }
+                          }}
+                          className="flex cursor-pointer flex-wrap items-center gap-2 px-3 py-2 text-xs"
+                        >
+                          {isExpanded ? (
+                            <ChevronDownIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                          ) : (
+                            <ChevronRightIcon className="size-3.5 shrink-0 text-muted-foreground" />
+                          )}
+                          <span
+                            className={cn(
+                              "inline-flex w-14 shrink-0 items-center justify-center rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold",
+                              METHOD_STYLES[m] ?? METHOD_STYLES.OPTIONS,
+                            )}
+                          >
+                            {m}
+                          </span>
+                          <span className="text-muted-foreground shrink-0 font-mono text-[11px]">{cell.authority}</span>
+                          <span className="min-w-0 flex-1 truncate font-mono text-xs font-medium text-foreground">
+                            {cell.path_template}
+                          </span>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span
+                              className={cn(
+                                "inline-flex items-center rounded border px-1.5 py-0.5 font-mono text-[10px]",
+                                meta.chip,
+                              )}
+                            >
+                              {meta.label}
+                            </span>
+                            {cell.actor_role && (
+                              <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+                                as {cell.actor_role}
+                              </span>
+                            )}
+                            {(cell.object_type || cell.object_identifier) && (
+                              <span className="inline-flex items-center gap-1 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 font-mono text-[10px] text-amber-700 dark:text-amber-300">
+                                <FingerprintIcon className="size-2.5" />
+                                {cell.object_type || "object"}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                        {isExpanded && (
+                          <div className="border-t bg-muted/20 px-8 py-2.5 text-xs">
+                            <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-muted-foreground">
+                              <span>
+                                relation <strong className="text-foreground">{meta.label}</strong>
+                              </span>
+                              {cell.object_type && (
+                                <span>
+                                  object type <strong className="text-foreground">{cell.object_type}</strong>
+                                </span>
+                              )}
+                              {cell.object_identifier && (
+                                <span>
+                                  object <strong className="text-foreground">{cell.object_identifier}</strong>
+                                </span>
+                              )}
+                              {cell.actor_role && (
+                                <span>
+                                  actor <strong className="text-foreground">{cell.actor_role}</strong>
+                                </span>
+                              )}
+                              {cell.actor_tenant && !/^principal_[0-9a-f]+$/i.test(cell.actor_tenant) && (
+                                <span>
+                                  tenant <strong className="text-foreground">{cell.actor_tenant}</strong>
+                                </span>
+                              )}
+                              <span>
+                                verdict <strong className="text-foreground">{cell.verdict}</strong>
+                              </span>
+                              <span>cell #{cell.cell_id}</span>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               </div>
             )}
