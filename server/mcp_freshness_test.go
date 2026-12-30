@@ -92,13 +92,21 @@ func TestSyncMCPToolCachePersistsSchemaAndFreshnessEvenWhenUnchanged(t *testing.
 	syncMCPToolCache(e.pg, m, ts)
 	cached, _ = e.pg.MCPToolsDetailed(id)
 	live := mcpToolCacheLive(ts)
+	liveByName := make(map[string]db.MCPTool, len(live))
+	for _, tool := range live {
+		liveByName[tool.Name] = tool
+	}
 	for i := range cached {
 		if cached[i].Name == ts[0].Name() {
 			if canonicalJSON(cached[i].Schema) == canonicalJSON(json.RawMessage(drift)) {
 				t.Fatalf("schema drift was not repaired: %s", cached[i].Schema)
 			}
-			if canonicalJSON(cached[i].Schema) != canonicalJSON(live[i].Schema) {
-				t.Fatalf("restored schema = %s, want %s", cached[i].Schema, live[i].Schema)
+			want, ok := liveByName[cached[i].Name]
+			if !ok {
+				t.Fatalf("live tool %q not found in platform tool list", cached[i].Name)
+			}
+			if canonicalJSON(cached[i].Schema) != canonicalJSON(want.Schema) {
+				t.Fatalf("restored schema = %s, want %s", cached[i].Schema, want.Schema)
 			}
 		}
 	}
