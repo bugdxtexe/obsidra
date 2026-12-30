@@ -1224,6 +1224,12 @@ func (r *accountToolRuntime) roleCoverage(ctx context.Context, in accountToolInp
 			matrix = cov["matrix"]
 			if principals, ok := cov["observed_principals"].([]map[string]any); ok {
 				for _, p := range principals {
+					// Only vault-linked principals count: an unlinked traffic
+					// principal's role_label (member, device) is a heuristic and
+					// must not be compared with vault role names (user, zota1...).
+					if ref, _ := p["vault_account_ref"].(string); strings.TrimSpace(ref) == "" {
+						continue
+					}
 					if role, _ := p["role_label"].(string); strings.TrimSpace(role) != "" {
 						observedRoles[strings.ToLower(strings.TrimSpace(role))] = true
 					}

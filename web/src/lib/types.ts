@@ -190,6 +190,9 @@ export interface TaskAuthMatrixData {
     blocked_env: number;
     by_verdict?: Record<string, number>;
     by_relation?: Record<string, number>;
+    routes?: number;
+    objects?: number;
+    actors?: number;
   } | null;
   missing_roles: string[];
   untested_cells: AuthMatrixCell[] | null;

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -188,6 +189,17 @@ GROUP BY c.verdict, c.relation`, mArgs...)
 	for _, key := range []string{"untested", "enforced", "anomaly_candidate", "confirmed_bypass", "blocked_env"} {
 		matrix[key] = byVerdict[key]
 	}
+	// Distinct dimensions behind the cell count, so the UI can explain why the
+	// queue is large (routes x observed objects x traffic principals).
+	var routesN, objectsN, actorsN int
+	logDiscarded("RoleCoverageForTask matrix dimensions task_id="+strconv.FormatInt(taskID, 10), d.QueryRowContext(ctx, `
+SELECT count(DISTINCT c.route_id), count(DISTINCT c.object_id), count(DISTINCT c.actor_principal_id)
+FROM auth_matrix_cells c
+JOIN canonical_routes r ON r.id=c.route_id
+WHERE c.task_id=$1`+mFilter, mArgs...).Scan(&routesN, &objectsN, &actorsN))
+	matrix["routes"] = routesN
+	matrix["objects"] = objectsN
+	matrix["actors"] = actorsN
 	return map[string]any{
 		"host":                host,
 		"observed_principals": principals,

@@ -71,20 +71,11 @@ func (s *Server) taskAuthMatrix(w http.ResponseWriter, r *http.Request) {
 			"role": role, "count": len(roles[role]), "accounts": roles[role],
 		})
 	}
-	observedRoles := map[string]bool{}
-	if principals, ok := coverage["observed_principals"].([]map[string]any); ok {
-		for _, p := range principals {
-			if role, _ := p["role_label"].(string); strings.TrimSpace(role) != "" {
-				observedRoles[strings.ToLower(strings.TrimSpace(role))] = true
-			}
-		}
+	var principals []map[string]any
+	if ps, ok := coverage["observed_principals"].([]map[string]any); ok {
+		principals = ps
 	}
-	missing := make([]string, 0)
-	for _, role := range roleNames {
-		if !observedRoles[strings.ToLower(strings.TrimSpace(role))] {
-			missing = append(missing, role)
-		}
-	}
+	missing := missingVaultRoles(roleNames, principals)
 	cells, cerr := s.m.pg.ListUntestedAuthMatrixCellsForHost(r.Context(), taskID, host, 12)
 	if cerr != nil {
 		cells = nil
@@ -99,4 +90,29 @@ func (s *Server) taskAuthMatrix(w http.ResponseWriter, r *http.Request) {
 		"untested_cells":      cells,
 		"note":                note,
 	})
+}
+
+// missingVaultRoles reports which vault roles have no traffic principal linked
+// to a vault account. Only principals carrying a vault_account_ref count: the
+// role_label of an unlinked traffic principal is a heuristic (member, device)
+// and comparing it with vault role names (user, zota1...) marked every vault
+// role as "missing" even when hundreds of principals were observed.
+func missingVaultRoles(roleNames []string, principals []map[string]any) []string {
+	linked := map[string]bool{}
+	for _, p := range principals {
+		ref, _ := p["vault_account_ref"].(string)
+		if strings.TrimSpace(ref) == "" {
+			continue
+		}
+		if role, _ := p["role_label"].(string); strings.TrimSpace(role) != "" {
+			linked[strings.ToLower(strings.TrimSpace(role))] = true
+		}
+	}
+	missing := make([]string, 0)
+	for _, role := range roleNames {
+		if !linked[strings.ToLower(strings.TrimSpace(role))] {
+			missing = append(missing, role)
+		}
+	}
+	return missing
 }
