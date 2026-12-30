@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -250,4 +251,37 @@ func TestDeadTaskCaptureProxyIsCleanedAndReplaced(t *testing.T) {
 	if !ok || addr2 == "" || addr2 == addr1 {
 		t.Fatalf("re-resolved task proxy = %q (ok=%v), want a fresh address different from %q", addr2, ok, addr1)
 	}
+}
+
+func TestLiveTaskCaptureProxyUsesGlobalUpstream(t *testing.T) {
+	globalProxy := strings.TrimSpace(os.Getenv("OBSIDRA_LIVE_GLOBAL_PROXY"))
+	target := strings.TrimSpace(os.Getenv("OBSIDRA_LIVE_TASK_PROXY_TARGET"))
+	if globalProxy == "" || target == "" {
+		t.Skip("set OBSIDRA_LIVE_GLOBAL_PROXY and OBSIDRA_LIVE_TASK_PROXY_TARGET to verify the live egress path")
+	}
+	dir := t.TempDir()
+	tr, err := traffic.Open(filepath.Join(dir, "traffic"), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	m := &Manager{dir: dir, traffic: tr, globalProxy: globalProxy}
+	if err := m.EnsureTaskCaptureProxy(42); err != nil {
+		t.Fatal(err)
+	}
+	defer m.CloseJumps()
+	addr, _, ok := m.TaskProxy(42)
+	if !ok || addr == "" {
+		t.Fatal("EnsureTaskCaptureProxy did not register a task proxy")
+	}
+	resp, err := taskProxyHTTPClient(addr).Get(target)
+	if err != nil {
+		t.Fatalf("live task proxy request: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusBadGateway {
+		t.Fatalf("live task proxy still returns 502 through global upstream: %s", body)
+	}
+	t.Logf("live task proxy reached %s via global upstream: status=%d", target, resp.StatusCode)
 }
