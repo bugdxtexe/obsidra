@@ -207,3 +207,47 @@ func TestDedicatedTaskProxyTracksGlobalUpstreamChange(t *testing.T) {
 		t.Fatalf("upstream hits = %d/%d, want both used", hits1.Load(), hits2.Load())
 	}
 }
+
+func TestDeadTaskCaptureProxyIsCleanedAndReplaced(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := traffic.Open(filepath.Join(dir, "traffic"), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	m := &Manager{dir: dir, traffic: tr}
+	if err := m.EnsureTaskCaptureProxy(9); err != nil {
+		t.Fatal(err)
+	}
+	defer m.CloseJumps()
+	addr1, _, ok := m.TaskProxy(9)
+	if !ok || addr1 == "" {
+		t.Fatal("EnsureTaskCaptureProxy did not register a task proxy")
+	}
+	m.jumpMu.Lock()
+	first := m.jumps[9]
+	m.jumpMu.Unlock()
+	if first == nil || first.tr == nil {
+		t.Fatal("task proxy registry has no Traffic instance")
+	}
+	if err := first.tr.Stop(); err != nil {
+		t.Fatalf("stop task proxy listener: %v", err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if _, _, ok := m.TaskProxy(9); !ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("dead task capture proxy was not removed from the registry")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := m.EnsureTaskCaptureProxy(9); err != nil {
+		t.Fatalf("re-resolve task capture proxy: %v", err)
+	}
+	addr2, _, ok := m.TaskProxy(9)
+	if !ok || addr2 == "" || addr2 == addr1 {
+		t.Fatalf("re-resolved task proxy = %q (ok=%v), want a fresh address different from %q", addr2, ok, addr1)
+	}
+}

@@ -49,11 +49,6 @@ func (m *Manager) EnsureTaskCaptureProxy(taskID int64) error {
 		return fmt.Errorf("task capture proxy upstream: %w", err)
 	}
 	tr.SetPolicyTaskID(taskID)
-	go func() {
-		if err := tr.Start(); err != nil {
-			log.Printf("[traffic] task %d capture proxy stopped: %v", taskID, err)
-		}
-	}()
 
 	m.jumpMu.Lock()
 	if m.jumps == nil {
@@ -79,5 +74,6 @@ func (m *Manager) EnsureTaskCaptureProxy(taskID int64) error {
 	if err := tr.SetUpstreamProxy(m.GlobalProxy()); err != nil {
 		log.Printf("[traffic] task %d capture proxy upstream refresh failed: %v", taskID, err)
 	}
+	go m.serveTaskProxy(taskID, tr, "traffic")
 	return nil
 }

@@ -88,12 +88,6 @@ func (m *Manager) StartTaskEgressPool(taskID int64, proxies []string) error {
 	// TR-13: pool proxies get the task's host policies like jump proxies.
 	tr.SetPolicyTaskID(taskID)
 	tr.SetUpstreamPicker(pool.pick)
-	go func() {
-		if err := tr.Start(); err != nil {
-			log.Printf("[egress] task %d pool proxy stopped: %v", taskID, err)
-		}
-	}()
-
 	m.jumpMu.Lock()
 	if m.jumps == nil {
 		m.jumps = map[int64]*taskJump{}
@@ -102,6 +96,7 @@ func (m *Manager) StartTaskEgressPool(taskID int64, proxies []string) error {
 	// existing teardown path work unchanged.
 	m.jumps[taskID] = &taskJump{addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)), ca: tr.CACertPath(), tr: tr}
 	m.jumpMu.Unlock()
+	go m.serveTaskProxy(taskID, tr, "egress")
 	log.Printf("[egress] task %d rotating egress over %d proxies (capture proxy %s, all interfaces)", taskID, len(pool.urls), addr)
 	return nil
 }

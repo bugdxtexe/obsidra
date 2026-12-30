@@ -188,20 +188,44 @@ func (m *Manager) StartTaskJump(taskID int64, raw, password string) error {
 		}
 		return fmt.Errorf("jump upstream: %w", err)
 	}
-	go func() {
-		if err := tr.Start(); err != nil {
-			log.Printf("[jump] task %d proxy stopped: %v", taskID, err)
-		}
-	}()
-
 	m.jumpMu.Lock()
 	if m.jumps == nil {
 		m.jumps = map[int64]*taskJump{}
 	}
 	m.jumps[taskID] = &taskJump{addr: addr, ca: tr.CACertPath(), tr: tr, socksLn: socksLn, ssh: sshClient}
 	m.jumpMu.Unlock()
+	go m.serveTaskProxy(taskID, tr, "jump")
 	log.Printf("[jump] task %d egress via %s (capture proxy %s)", taskID, upstream.Redacted(), addr)
 	return nil
+}
+
+// serveTaskProxy runs a task-scoped capture proxy and removes its registry
+// entry when the listener ends, so TaskProxy/EnsureTaskCaptureProxy resolve a
+// fresh proxy instead of returning a dead address forever.
+func (m *Manager) serveTaskProxy(taskID int64, tr *traffic.Traffic, kind string) {
+	if err := tr.Start(); err != nil {
+		log.Printf("[%s] task %d proxy stopped: %v", kind, taskID, err)
+	}
+	m.jumpMu.Lock()
+	j := m.jumps[taskID]
+	removed := (*taskJump)(nil)
+	if j != nil && j.tr == tr {
+		removed = j
+		delete(m.jumps, taskID)
+	}
+	m.jumpMu.Unlock()
+	if removed == nil {
+		return
+	}
+	_ = removed.tr.Stop()
+	_ = removed.tr.Close()
+	if removed.socksLn != nil {
+		_ = removed.socksLn.Close()
+	}
+	if removed.ssh != nil {
+		_ = removed.ssh.Close()
+	}
+	log.Printf("[%s] task %d dead proxy cleaned up", kind, taskID)
 }
 
 // StopTaskJump tears down a task's jump proxy (idempotent).
