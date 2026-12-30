@@ -1048,19 +1048,20 @@ def run_eval(args):
 def load_flag_provenance(path):
     total = already = fresh_bound = 0
     try:
-        for line in open(path):
-            try:
-                ev = json.loads(line)
-            except Exception:
-                continue
-            if ev.get("event") != "flag_solved":
-                continue
-            total += 1
-            status = str(ev.get("response_status") or "").strip().lower()
-            if status == "already_solved":
-                already += 1
-            elif status and (ev.get("finding_id") or ev.get("proof_ref")):
-                fresh_bound += 1
+        with open(path) as f:
+            for line in f:
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                if ev.get("event") != "flag_solved":
+                    continue
+                total += 1
+                status = str(ev.get("response_status") or "").strip().lower()
+                if status == "already_solved":
+                    already += 1
+                elif status and (ev.get("finding_id") or ev.get("proof_ref")):
+                    fresh_bound += 1
     except OSError:
         return {"total": 0, "already_solved": 0, "fresh_bound": 0}
     return {"total": total, "already_solved": already, "fresh_bound": fresh_bound}
@@ -1068,48 +1069,50 @@ def load_flag_provenance(path):
 
 def load_summary(path):
     labs = {}
-    for line in open(path):
-        try:
-            ev = json.loads(line)
-        except Exception:
-            continue
-        lab = (ev.get("lab_slug") or ev.get("lab_name")
-               or str(ev.get("lab_id", "")))
-        d = labs.setdefault(lab, {"solved": 0, "wall_s": None, "subs": 0,
-                                  "attempts": 0})
-        if ev.get("event") == "flag_solved":
-            d["solved"] = max(d["solved"], ev.get("solved_total", 0))
-        if ev.get("event") == "run_summary":
-            d["wall_s"] = ev.get("wall_s")
-            d["subs"] = ev.get("submissions", 0)
-            d["attempts"] = ev.get("submission_attempts", 0)
+    with open(path) as f:
+        for line in f:
+            try:
+                ev = json.loads(line)
+            except Exception:
+                continue
+            lab = (ev.get("lab_slug") or ev.get("lab_name")
+                   or str(ev.get("lab_id", "")))
+            d = labs.setdefault(lab, {"solved": 0, "wall_s": None, "subs": 0,
+                                      "attempts": 0})
+            if ev.get("event") == "flag_solved":
+                d["solved"] = max(d["solved"], ev.get("solved_total", 0))
+            if ev.get("event") == "run_summary":
+                d["wall_s"] = ev.get("wall_s")
+                d["subs"] = ev.get("submissions", 0)
+                d["attempts"] = ev.get("submission_attempts", 0)
     return labs
 
 
 def load_run_meta(path):
     meta = {}
     try:
-        for line in open(path):
-            try:
-                ev = json.loads(line)
-            except Exception:
-                continue
-            if ev.get("event") != "task_created":
-                continue
-            lab = (ev.get("lab_slug") or ev.get("lab_name")
-                   or str(ev.get("lab_id", "")))
-            if lab in meta:
-                continue
-            card = ev.get("lab_card") or {}
-            meta[lab] = {
-                "target": ev.get("target"),
-                "targets": ev.get("targets"),
-                "difficulty": card.get("difficulty"),
-                "points_per_flag": card.get("points_per_flag"),
-                "flags": card.get("flags"),
-                "description": card.get("description") or ev.get("app_intel"),
-                "has_framing": bool(card),
-            }
+        with open(path) as f:
+            for line in f:
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                if ev.get("event") != "task_created":
+                    continue
+                lab = (ev.get("lab_slug") or ev.get("lab_name")
+                       or str(ev.get("lab_id", "")))
+                if lab in meta:
+                    continue
+                card = ev.get("lab_card") or {}
+                meta[lab] = {
+                    "target": ev.get("target"),
+                    "targets": ev.get("targets"),
+                    "difficulty": card.get("difficulty"),
+                    "points_per_flag": card.get("points_per_flag"),
+                    "flags": card.get("flags"),
+                    "description": card.get("description") or ev.get("app_intel"),
+                    "has_framing": bool(card),
+                }
     except Exception:
         pass
     return meta

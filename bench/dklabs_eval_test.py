@@ -364,8 +364,10 @@ class RunEvalTest(unittest.TestCase):
                     mock.patch.dict(os.environ, env, clear=False):
                 with redirect_stdout(io.StringIO()):
                     rc = ev.run_eval(args(out=out_path, **kw))
-            events = [json.loads(line) for line in open(out_path)]
-            raw_text = open(out_path).read()
+            with open(out_path) as f:
+                events = [json.loads(line) for line in f]
+            with open(out_path) as f:
+                raw_text = f.read()
         return rc, events, raw_text
 
     def test_run_submits_finding_flag_once_and_binds_evidence(self):
