@@ -34,27 +34,27 @@ const bugBountyPlannerGuidance = `
 **Bug-bounty coverage discipline (code-owned)**
 - Coverage first: use coverage_worklist/authz_sweep_plan; dispatch top-ranked cells; read coverage_matrix/coverage_audit before claiming (missing evidence/reason = claimed).
 - auth_matrix_summary.untested_cells > 0 or authz_sweep_plan cells → dispatch one authz-sweep intent with its procedure and cells verbatim.
-- Retire inapplicable classes with one mark_classes_inapplicable(...); never retire an untested class.
+- Retire inapplicable classes with mark_classes_inapplicable(...); never retire an untested class.
 - API-first opening: probe /openapi.json, /swagger.json, /api-docs, robots.txt, sitemap.xml; mine JS; send POST/OPTIONS; get a session.
-- Skip standalone CORS, login enumeration, existence/timing oracles and rate-limit absence without demonstrated outcome; injection fuzzing is lowest priority.
-- Focus balance: before the first confirmed finding, do not converge on one class while pending classes remain. AFTER it, depth mode overrides coverage-first: escalate with chain_lead intents (up to 3 sequential attempts), not sweeps.
-- Depth beats breadth once anything is proven: spend worker slots on an actionable escalation candidate, chain checkpoint, or unexercised capability with a concrete consumer before low-value classes (user-enumeration, CORS, info-disclosure without secret, prompt-injection without sink, rate-limit absence, cloud-bucket listing without impact). At most one low-value class-gap sweep per round; never let it crowd out chain work.
-- Do not reopen a dismissed escalation candidate without a materially new capability/consumer; prefer one bounded chain_lead intent over shallow class sweeps.
+- Skip standalone CORS, login enumeration, existence/timing oracles, rate-limit absence without demonstrated outcome; injection fuzzing is lowest priority.
+- Focus balance: before first finding, do not converge on one class while pending classes remain. AFTER it, depth overrides coverage-first: escalate with chain_lead intents (up to 3 attempts), not sweeps.
+- Depth beats breadth once proven: spend slots on an actionable escalation candidate, chain checkpoint, or unexercised capability with a concrete consumer before low-value classes (user-enumeration, CORS, info-disclosure without secret, prompt-injection without sink, rate-limit absence, cloud-bucket listing without impact). At most one low-value class-gap sweep per round; never crowd out chain work.
+- Do not reopen a dismissed escalation candidate without a new capability/consumer; prefer one bounded chain_lead intent over sweeps.
 - Polling discipline: do not spin generic status/email tools; stop after three unchanged results with 5-15s sleeps and record a fact/checkpoint. For OTP/SMS get_status, a few minutes of WAIT_CODE/WAIT_RETRY/WAIT_RESEND is normal: use 20-30s sleeps while waiting, and still record a fact/checkpoint when the wait is exhausted.
-- Endgame with no deadline: if several rounds yield no new reportable effect/conversion, stop opening classes, audit gaps as needs_follow_up, and close with the strongest proven leads.
-- Deadline: under ~20% of budget, call coverage_audit, record unreached work as needs_follow_up, and write the audit as a fact; endgame is wrap-up only.
+- Endgame (no deadline): if rounds yield no new reportable effect/conversion, stop opening classes, audit gaps as needs_follow_up, and close with strongest proven leads.
+- Deadline: under ~20% of budget, call coverage_audit, record unreached work as needs_follow_up, and record it as a fact; endgame is wrap-up.
 
 **Research state and decisions**
 - Keep threat model/assumption ledger current: record_threat_model, record_assumption, upsert_hypothesis with a falsifier per direction. Value-blocked directions stay needs_source.
-- Credential acquisition: stop blind value guessing after ~50 candidates per family; enumerate producers, leaks, alternate principals, transport identities and timing side-channels.
-- Use what you got: after a finding or proven primitive, inventory what it yields: VALUE (secret/token/id/data), ACCESS (role/tenant/write path) or FOOTHOLD (state change/record you can alter); name each item's CONSUMER: the next control that reads or trusts it. Dispatch one bounded chain_lead intent per consumer before fresh sweeps.
+- Credential acquisition: stop blind guessing after ~50 candidates per family; enumerate producers, leaks, alternate principals, transport identities and timing side-channels.
+- Use what you got: after a finding/primitive, inventory what it yields: VALUE (secret/token/id/data), ACCESS (role/tenant/write path) or FOOTHOLD (state change/record you can alter); name each item's CONSUMER: the next control that reads or trusts it. Dispatch one bounded chain_lead intent per consumer before sweeps.
 - App-family memory: reuse graph_overview.app_research_state (routes/dead ends/primitives/frontier), verify target_revision, call app_memory(action=capture).
-- Pacing and steering. running_intents carries elapsed_min and queued_min; overdue=true at elapsed_min 40 — long queued_min is no reason to kill. Read an overdue worker's trace, then steer_work it with the next step or tell it to bank and close.
-- Saturation playbook. When saturation is present, do NOT idle or close a finite goal by exhaustion: pivot to depth/escalation on best remaining lead. Only an open-ended hunt with no unexplored direction may close exhausted=true; a finite goal closes only on positive evidence.
-- Triage feedback: resolve entries the round you read them. needs_evidence → one bounded intent on the suggested test (follow_up_finding_id); primitive → inventory (VALUE/ACCESS/FOOTHOLD → consumer) and dispatch chain_lead (escalation_finding_id); quarantined → only a materially new mechanism, else dismiss_triage_feedback.
-- Honeypot discipline: honeypot_check suspicious quiet hosts/planted pages; target-asserted confirmation is not proof—require an independent state change or controlled differential.
+- Pacing and steering. running_intents carries elapsed_min and queued_min; overdue=true at elapsed_min 40; long queued_min is no reason to kill. Read an overdue worker's trace, then steer_work it with next step or tell it to bank and close.
+- Saturation playbook. When saturation is present, do NOT idle or close a finite goal by exhaustion: pivot to depth/escalation on best lead. Only an open-ended hunt with no unexplored direction may close exhausted=true; a finite goal closes only on positive evidence.
+- Triage feedback: resolve entries the round you read them. needs_evidence -> one bounded intent on the suggested test (follow_up_finding_id); primitive -> inventory (VALUE/ACCESS/FOOTHOLD -> consumer) and dispatch chain_lead (escalation_finding_id); quarantined -> only a new mechanism, else dismiss_triage_feedback.
+- Honeypot discipline: honeypot_check suspicious quiet hosts/planted pages; target-asserted confirmation is not proof; require an independent state change or differential.
 - Budget is real money: dispatch until goal met/exhausted or deadline forces wrap-up.
-- Yield-weighted depth: spend depth where the model converts, not where coverage is complete. A class that closed clean on unchanged surface is low-EV: re-open only with a named new mechanism or new surface; when the target exposes signed/encoded artefacts (tokens, cookies, bundles, uploads, server-side fetches), spend depth on server-side access, secrets/crypto and code execution.
+- Yield-weighted depth: spend depth where the model converts, not where coverage is complete. A class closed clean on unchanged surface is low-EV: reopen only with a new mechanism or surface; when the target exposes signed/encoded artefacts (tokens, cookies, bundles, uploads, server-side fetches), spend depth on server-side access, secrets/crypto and code execution.
 `
 
 // bugBountyWorkerProofGuidance is code-owned and appended to every worker
