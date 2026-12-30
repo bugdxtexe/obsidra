@@ -116,6 +116,18 @@ services:
       OBSIDRA_BROWSER_CA: ${OBSIDRA_BROWSER_CA:-/app/data/traffic/_ca/mitmproxy-ca-cert.pem}
       OBSIDRA_BROWSER_CA_VOLUME: ${OBSIDRA_BROWSER_CA_VOLUME:-obsidra-data}
       OBSIDRA_BROWSER_CA_SUBPATH: ${OBSIDRA_BROWSER_CA_SUBPATH:-traffic/_ca/mitmproxy-ca-cert.pem}
+      # Self-hosted Browser API: dedicated CDP gateway (host loopback by
+      # default; put TLS/reverse-proxy in front before exposing publicly).
+      OBSIDRA_BROWSER_API_ADDR: ${OBSIDRA_BROWSER_API_ADDR:-:9222}
+      OBSIDRA_BROWSER_API_PUBLIC_URL: ${OBSIDRA_BROWSER_API_PUBLIC_URL:-ws://127.0.0.1:9222}
+      OBSIDRA_BROWSER_API_IMAGE: ${OBSIDRA_BROWSER_API_IMAGE:-h4ckf0r0day/obscura@sha256:e70c2abc925f2194c9338762075432c69328032cae220d77393f1495e90c601a}
+      OBSIDRA_BROWSER_API_NETWORK: ${OBSIDRA_BROWSER_API_NETWORK:-obsidra_default}
+      OBSIDRA_BROWSER_API_PROFILE_VOLUME: ${OBSIDRA_BROWSER_API_PROFILE_VOLUME:-obsidra-data}
+      OBSIDRA_BROWSER_API_PROFILE_SUBDIR: ${OBSIDRA_BROWSER_API_PROFILE_SUBDIR:-browser-api-profiles}
+      OBSIDRA_BROWSER_API_SESSION_TTL: ${OBSIDRA_BROWSER_API_SESSION_TTL:-30m}
+      OBSIDRA_BROWSER_API_MAX_SESSIONS: ${OBSIDRA_BROWSER_API_MAX_SESSIONS:-4}
+      OBSIDRA_BROWSER_API_MEMORY: ${OBSIDRA_BROWSER_API_MEMORY:-1g}
+      OBSIDRA_BROWSER_API_CPUS: ${OBSIDRA_BROWSER_API_CPUS:-1}
       # At-rest encryption for stored secrets (provider keys, the SMTP/IMAP password,
       # platform tokens). The key file lives in the mounted data dir so the container can
       # read it and it stays out of the repository; without it those secrets are plaintext.
@@ -146,6 +158,8 @@ services:
       - "127.0.0.1:9090:9090"
       - "127.0.0.1:8788:8788"
       - "127.0.0.1:8787:8787"
+      # Browser API CDP gateway (ws://127.0.0.1:9222 by default).
+      - "127.0.0.1:9222:9222"
       # Out-of-band DNS collaborator, opt-in: uncomment together with
       # OBSIDRA_OOB_DNS_ADDR=:53 below. Port 53 is often already taken on the host
       # (systemd-resolved, dnsmasq), so the mapping is not enabled by default and a

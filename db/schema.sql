@@ -4355,3 +4355,83 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_sms_task_bindings_active_account
     ON sms_task_bindings(account_id) WHERE released_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_sms_task_bindings_task
     ON sms_task_bindings(task_id, released_at, expires_at);
+
+-- =====================================================================
+-- X. Self-hosted Browser API (schema v85)
+-- Accounts are browser logins; profiles are independent persistent browser
+-- identities; sessions hold the single-active-connection profile lock and
+-- the per-session CDP traffic counters. Passwords are derived from the
+-- server key + password_nonce and are never stored here.
+-- =====================================================================
+CREATE TABLE IF NOT EXISTS browser_api_accounts (
+    id              BIGSERIAL PRIMARY KEY,
+    login           TEXT NOT NULL UNIQUE,
+    password_nonce  TEXT NOT NULL,
+    name            TEXT NOT NULL DEFAULT '',
+    proxy_mode      TEXT NOT NULL DEFAULT 'none'
+                    CHECK (proxy_mode IN ('none', 'custom_proxy')),
+    custom_proxy    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status          TEXT NOT NULL DEFAULT 'active'
+                    CHECK (status IN ('active', 'disabled')),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+DROP TRIGGER IF EXISTS trg_browser_api_accounts_upd ON browser_api_accounts;
+CREATE TRIGGER trg_browser_api_accounts_upd BEFORE UPDATE ON browser_api_accounts
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS browser_api_profiles (
+    id                BIGSERIAL PRIMARY KEY,
+    account_id        BIGINT NOT NULL REFERENCES browser_api_accounts(id) ON DELETE CASCADE,
+    profile_id        TEXT NOT NULL,
+    name              TEXT NOT NULL DEFAULT '',
+    is_default        BOOLEAN NOT NULL DEFAULT false,
+    proxy_mode        TEXT NOT NULL DEFAULT 'inherit'
+                      CHECK (proxy_mode IN ('inherit', 'none', 'custom_proxy')),
+    custom_proxy      JSONB NOT NULL DEFAULT '{}'::jsonb,
+    country           TEXT NOT NULL DEFAULT '',
+    timezone          TEXT NOT NULL DEFAULT '',
+    geolocation       TEXT NOT NULL DEFAULT '',
+    fingerprint_seed  BIGINT,
+    platform          TEXT NOT NULL DEFAULT '',
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_used_at      TIMESTAMPTZ,
+    cdp_bytes_in      BIGINT NOT NULL DEFAULT 0,
+    cdp_bytes_out     BIGINT NOT NULL DEFAULT 0,
+    request_count     BIGINT NOT NULL DEFAULT 0,
+    UNIQUE (account_id, profile_id),
+    CHECK (profile_id ~ '^[A-Za-z0-9_]{1,64}$')
+);
+CREATE INDEX IF NOT EXISTS idx_browser_api_profiles_account
+    ON browser_api_profiles(account_id, id);
+DROP TRIGGER IF EXISTS trg_browser_api_profiles_upd ON browser_api_profiles;
+CREATE TRIGGER trg_browser_api_profiles_upd BEFORE UPDATE ON browser_api_profiles
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+CREATE TABLE IF NOT EXISTS browser_api_sessions (
+    id              BIGSERIAL PRIMARY KEY,
+    account_id      BIGINT NOT NULL REFERENCES browser_api_accounts(id) ON DELETE CASCADE,
+    profile_id      BIGINT NOT NULL REFERENCES browser_api_profiles(id) ON DELETE CASCADE,
+    container_name  TEXT NOT NULL,
+    status          TEXT NOT NULL DEFAULT 'starting'
+                    CHECK (status IN ('starting', 'active', 'ended', 'expired', 'failed')),
+    client_addr     TEXT NOT NULL DEFAULT '',
+    started_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at      TIMESTAMPTZ NOT NULL,
+    ended_at        TIMESTAMPTZ,
+    cdp_bytes_in    BIGINT NOT NULL DEFAULT 0,
+    cdp_bytes_out   BIGINT NOT NULL DEFAULT 0,
+    request_count   BIGINT NOT NULL DEFAULT 0,
+    last_error      TEXT NOT NULL DEFAULT '',
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_browser_api_sessions_live
+    ON browser_api_sessions(profile_id) WHERE status IN ('starting', 'active');
+CREATE INDEX IF NOT EXISTS idx_browser_api_sessions_account
+    ON browser_api_sessions(account_id, id DESC);
+CREATE INDEX IF NOT EXISTS idx_browser_api_sessions_profile
+    ON browser_api_sessions(profile_id, id DESC);
+DROP TRIGGER IF EXISTS trg_browser_api_sessions_upd ON browser_api_sessions;
+CREATE TRIGGER trg_browser_api_sessions_upd BEFORE UPDATE ON browser_api_sessions
+    FOR EACH ROW EXECUTE FUNCTION set_updated_at();

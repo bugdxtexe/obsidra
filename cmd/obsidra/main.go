@@ -210,6 +210,33 @@ func run() int {
 		}
 	}()
 
+	// Self-hosted Browser API gateway (2Captcha-style CDP connection URIs).
+	// Disabled unless OBSIDRA_BROWSER_API_ADDR is set; the control-plane
+	// routes under /api/browser/* are always available on the console API.
+	browserAPIAddr := strings.TrimSpace(os.Getenv("OBSIDRA_BROWSER_API_ADDR"))
+	var browserAPIHTTP *http.Server
+	if browserAPIAddr != "" {
+		if err := srv.StartBrowserAPI(ctx); err != nil {
+			log.Fatalf("[browser-api] start: %v", err)
+		}
+		handler, err := srv.BrowserAPIHandler()
+		if err != nil {
+			log.Fatalf("[browser-api] handler: %v", err)
+		}
+		browserAPIHTTP = &http.Server{
+			Addr:              browserAPIAddr,
+			Handler:           handler,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       120 * time.Second,
+		}
+		go func() {
+			log.Printf("[browser-api] CDP gateway listening on %s", browserAPIAddr)
+			if err := browserAPIHTTP.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+				log.Printf("[browser-api] gateway stopped: %v", err)
+			}
+		}()
+	}
+
 	// The DNS collaborator is opt-in and must never take the console down: a port 53
 	// that is already taken (systemd-resolved, another agent) is a configuration problem
 	// for the operator to see, not a reason to stop serving the UI.
@@ -224,6 +251,12 @@ func run() int {
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutdownCtx)
+	if browserAPIHTTP != nil {
+		browserAPICtx, cancelBrowserAPI := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = browserAPIHTTP.Shutdown(browserAPICtx)
+		srv.ShutdownBrowserAPI(browserAPICtx)
+		cancelBrowserAPI()
+	}
 	srv.StopOOBDNS()
 	// Persist the shutdown recovery synchronously: the process is about to exit, so the
 	// per-intent goroutines' own requeue branch may never run. Running intents of live

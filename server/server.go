@@ -27,6 +27,7 @@ import (
 	"obsidra/account"
 	"obsidra/agent"
 	"obsidra/archivestore"
+	"obsidra/browserapi"
 	"obsidra/db"
 	"obsidra/egress"
 	"obsidra/intercept"
@@ -85,6 +86,11 @@ type Server struct {
 	// counts; initialized lazily by takeoverRuntime().
 	takeoverOnce sync.Once
 	takeoverRT   *browserTakeoverRuntime
+
+	// Self-hosted Browser API (accounts, profiles, CDP gateway). Initialized
+	// lazily because most deployments never expose the gateway listener.
+	browserAPIMu sync.Mutex
+	browserAPI   *browserapi.Service
 
 	cfgMu     sync.Mutex
 	chatAgent *agent.ChatAgent // conversational runner for the chat page; nil w/o LLM
@@ -909,6 +915,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/auth/sse-ticket", s.authSseTicket)
 
 	mux.HandleFunc("GET /api/health", s.health)
+	mux.HandleFunc("GET /api/browser/status", s.browserAPIStatus)
+	mux.HandleFunc("GET /api/browser/accounts", s.browserAPIListAccounts)
+	mux.HandleFunc("POST /api/browser/accounts", s.browserAPICreateAccount)
+	mux.HandleFunc("PUT /api/browser/accounts", s.browserAPIUpdateAccount)
+	mux.HandleFunc("DELETE /api/browser/accounts", s.browserAPIDeleteAccount)
+	mux.HandleFunc("GET /api/browser/profiles", s.browserAPIListProfiles)
+	mux.HandleFunc("POST /api/browser/profiles", s.browserAPICreateProfile)
+	mux.HandleFunc("PUT /api/browser/profiles", s.browserAPIUpdateProfile)
+	mux.HandleFunc("DELETE /api/browser/profiles", s.browserAPIDeleteProfile)
+	mux.HandleFunc("POST /api/browser/connection", s.browserAPIConnection)
+	mux.HandleFunc("GET /api/browser/sessions", s.browserAPIListSessions)
 	mux.HandleFunc("GET /api/stats", s.stats)
 	mux.HandleFunc("GET /api/system/metrics", s.systemMetrics)
 	mux.HandleFunc("GET /api/logs", s.getLogs)
