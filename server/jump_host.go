@@ -17,11 +17,12 @@ import (
 // taskJump is a task's mandatory egress: a capture proxy whose upstream is the
 // jump host and which shares the recording store and CA with the process-wide one.
 type taskJump struct {
-	addr    string
-	ca      string
-	tr      *traffic.Traffic
-	socksLn net.Listener
-	ssh     *ssh.Client
+	addr             string
+	ca               string
+	tr               *traffic.Traffic
+	socksLn          net.Listener
+	ssh              *ssh.Client
+	dedicatedCapture bool
 }
 
 type jumpSpec struct {

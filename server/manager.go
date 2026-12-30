@@ -1041,9 +1041,35 @@ func (m *Manager) SetGlobalProxy(raw string) error {
 			return err
 		}
 	}
+	// Dedicated task capture proxies are separate Traffic instances. Keep
+	// their upstream in sync too; jump-host and rotating-pool proxies own
+	// their own upstream and must not be overwritten here.
+	m.applyGlobalProxyToDedicatedTaskProxies(raw)
 	// Keep the browser MCP's egress in sync with the new global proxy too.
 	m.syncBrowserMCPProxy()
 	return nil
+}
+
+// applyGlobalProxyToDedicatedTaskProxies updates only the secondary proxies
+// started by EnsureTaskCaptureProxy. A jump-host proxy or rotating egress pool
+// sets its own upstream/picker and is deliberately excluded.
+func (m *Manager) applyGlobalProxyToDedicatedTaskProxies(raw string) {
+	if m == nil {
+		return
+	}
+	m.jumpMu.Lock()
+	proxies := make([]*traffic.Traffic, 0, len(m.jumps))
+	for _, j := range m.jumps {
+		if j != nil && j.dedicatedCapture && j.tr != nil {
+			proxies = append(proxies, j.tr)
+		}
+	}
+	m.jumpMu.Unlock()
+	for _, tr := range proxies {
+		if err := tr.SetUpstreamProxy(raw); err != nil {
+			log.Printf("[proxy] dedicated task capture proxy upstream update failed: %v", err)
+		}
+	}
 }
 
 // RequeueInterruptedIntents persists the shutdown recovery: running intents of live

@@ -40,6 +40,14 @@ func (m *Manager) EnsureTaskCaptureProxy(taskID int64) error {
 	if err != nil {
 		return fmt.Errorf("task capture proxy: %w", err)
 	}
+	// A dedicated task proxy is a second capture instance, not a jump or
+	// egress-pool proxy. It must still exit through the configured global
+	// upstream: dialing direct from the host can fail (or leak the host IP)
+	// when the target is only reachable through the global egress proxy.
+	if err := tr.SetUpstreamProxy(m.GlobalProxy()); err != nil {
+		_ = tr.Close()
+		return fmt.Errorf("task capture proxy upstream: %w", err)
+	}
 	tr.SetPolicyTaskID(taskID)
 	go func() {
 		if err := tr.Start(); err != nil {
@@ -58,10 +66,18 @@ func (m *Manager) EnsureTaskCaptureProxy(taskID int64) error {
 		return nil
 	}
 	m.jumps[taskID] = &taskJump{
-		addr: net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
-		ca:   tr.CACertPath(),
-		tr:   tr,
+		addr:             net.JoinHostPort("127.0.0.1", strconv.Itoa(port)),
+		ca:               tr.CACertPath(),
+		tr:               tr,
+		dedicatedCapture: true,
 	}
 	m.jumpMu.Unlock()
+	// Close the race with a concurrent SetGlobalProxy: if the setting changed
+	// between the pre-start read and the registration above, apply the latest
+	// value now; a later change will find this entry through
+	// applyGlobalProxyToDedicatedTaskProxies.
+	if err := tr.SetUpstreamProxy(m.GlobalProxy()); err != nil {
+		log.Printf("[traffic] task %d capture proxy upstream refresh failed: %v", taskID, err)
+	}
 	return nil
 }

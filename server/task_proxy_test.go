@@ -1,10 +1,15 @@
 package server
 
 import (
+	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -76,5 +81,129 @@ func TestEnsureTaskCaptureProxyAttributesBrowserTraffic(t *testing.T) {
 			t.Fatalf("no attributed browser fallback exchange recorded: %v", err)
 		}
 		time.Sleep(25 * time.Millisecond)
+	}
+}
+
+func newMarkerUpstreamProxy(t *testing.T, marker string, hits *atomic.Int32) *httptest.Server {
+	t.Helper()
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(marker))
+	}))
+	t.Cleanup(target.Close)
+	targetAddr := strings.TrimPrefix(target.URL, "http://")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		if r.Method != http.MethodConnect {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(marker))
+			return
+		}
+		dest, err := net.DialTimeout("tcp", targetAddr, 2*time.Second)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			_ = dest.Close()
+			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		conn, rw, err := hj.Hijack()
+		if err != nil {
+			_ = dest.Close()
+			return
+		}
+		defer conn.Close()
+		defer dest.Close()
+		if _, err := fmt.Fprintf(conn, "HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil {
+			return
+		}
+		go func() {
+			_, _ = io.Copy(dest, rw)
+			_ = dest.Close()
+		}()
+		_, _ = io.Copy(conn, dest)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func taskProxyHTTPClient(addr string) *http.Client {
+	pu, _ := url.Parse("http://" + addr)
+	return &http.Client{
+		Transport: &http.Transport{Proxy: http.ProxyURL(pu), DisableKeepAlives: true},
+		Timeout:   5 * time.Second,
+	}
+}
+
+func TestEnsureTaskCaptureProxyInheritsGlobalUpstream(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := traffic.Open(filepath.Join(dir, "traffic"), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	var hits atomic.Int32
+	upstream := newMarkerUpstreamProxy(t, "via-global-upstream", &hits)
+	m := &Manager{dir: dir, traffic: tr, globalProxy: upstream.URL}
+	if err := m.EnsureTaskCaptureProxy(7); err != nil {
+		t.Fatal(err)
+	}
+	defer m.CloseJumps()
+	addr, _, ok := m.TaskProxy(7)
+	if !ok || addr == "" {
+		t.Fatal("EnsureTaskCaptureProxy did not register a task proxy")
+	}
+	resp, err := taskProxyHTTPClient(addr).Get("http://target.invalid/only-via-upstream")
+	if err != nil {
+		t.Fatalf("request through task capture proxy: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != "via-global-upstream" || hits.Load() == 0 {
+		t.Fatalf("task proxy response = %d %q, upstream hits=%d; want global upstream path", resp.StatusCode, body, hits.Load())
+	}
+}
+
+func TestDedicatedTaskProxyTracksGlobalUpstreamChange(t *testing.T) {
+	dir := t.TempDir()
+	tr, err := traffic.Open(filepath.Join(dir, "traffic"), "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Close()
+	var hits1, hits2 atomic.Int32
+	upstream1 := newMarkerUpstreamProxy(t, "upstream-one", &hits1)
+	upstream2 := newMarkerUpstreamProxy(t, "upstream-two", &hits2)
+	m := &Manager{dir: dir, traffic: tr, globalProxy: upstream1.URL}
+	if err := m.EnsureTaskCaptureProxy(8); err != nil {
+		t.Fatal(err)
+	}
+	defer m.CloseJumps()
+	addr, _, ok := m.TaskProxy(8)
+	if !ok || addr == "" {
+		t.Fatal("EnsureTaskCaptureProxy did not register a task proxy")
+	}
+	get := func() string {
+		t.Helper()
+		resp, err := taskProxyHTTPClient(addr).Get("http://target.invalid/switch-upstream")
+		if err != nil {
+			t.Fatalf("request through task capture proxy: %v", err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		return string(body)
+	}
+	if got := get(); got != "upstream-one" {
+		t.Fatalf("initial task proxy response = %q, want upstream-one", got)
+	}
+	m.applyGlobalProxyToDedicatedTaskProxies(upstream2.URL)
+	if got := get(); got != "upstream-two" {
+		t.Fatalf("updated task proxy response = %q, want upstream-two", got)
+	}
+	if hits1.Load() == 0 || hits2.Load() == 0 {
+		t.Fatalf("upstream hits = %d/%d, want both used", hits1.Load(), hits2.Load())
 	}
 }
