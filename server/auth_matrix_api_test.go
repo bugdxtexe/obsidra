@@ -3,6 +3,8 @@ package server
 import (
 	"reflect"
 	"testing"
+
+	"obsidra/account"
 )
 
 // TestMissingVaultRolesOnlyCountsVaultLinkedPrincipals is the regression guard
@@ -32,5 +34,39 @@ func TestMissingVaultRolesOnlyCountsVaultLinkedPrincipals(t *testing.T) {
 	})
 	if !reflect.DeepEqual(unlinked, roleNames) {
 		t.Fatalf("missing vault roles with no linked principal = %v, want %v", unlinked, roleNames)
+	}
+}
+
+// TestVaultRecordBelongsToTaskScopesUnscopedAccountsToTaskHosts is the
+// regression guard for the "zota1..zota4 / no traffic link" rows on task 145:
+// those are the only unscoped (task_id 0) vault records, all on
+// dashboard.metapwn.com. The overview calls the auth-matrix endpoint without a
+// host filter, and the old filter admitted every task_id 0 record regardless of
+// host. An unscoped record is now relevant only when its host is one of the
+// task's hosts (exact, or a subdomain of a scoped root domain).
+func TestVaultRecordBelongsToTaskScopesUnscopedAccountsToTaskHosts(t *testing.T) {
+	basecampHosts := []string{"app.basecamp.com", "mcp.basecamp.com"}
+	cases := []struct {
+		name      string
+		rec       account.PublicAccount
+		host      string
+		taskHosts []string
+		want      bool
+	}{
+		{"task-linked account on task host", account.PublicAccount{TaskID: 145, Host: "app.basecamp.com"}, "", basecampHosts, true},
+		{"unscoped record on unrelated host (zota1 case)", account.PublicAccount{TaskID: 0, Host: "dashboard.metapwn.com"}, "", basecampHosts, false},
+		{"unscoped record on task host", account.PublicAccount{TaskID: 0, Host: "app.basecamp.com"}, "", basecampHosts, true},
+		{"unscoped record on subdomain of scoped root domain", account.PublicAccount{TaskID: 0, Host: "api.basecamp.com"}, "", []string{"basecamp.com"}, true},
+		{"unscoped record on suffix-lookalike host", account.PublicAccount{TaskID: 0, Host: "notbasecamp.com"}, "", []string{"basecamp.com"}, false},
+		{"unscoped record on suffix-lookalike host 2", account.PublicAccount{TaskID: 0, Host: "basecamp.com.evil.test"}, "", []string{"basecamp.com"}, false},
+		{"record linked to another task", account.PublicAccount{TaskID: 9, Host: "app.basecamp.com"}, "", basecampHosts, false},
+		{"explicit host filter still matches unrelated task's record", account.PublicAccount{TaskID: 9, Host: "dashboard.metapwn.com"}, "dashboard.metapwn.com", basecampHosts, false},
+		{"explicit host filter excludes task record on other host", account.PublicAccount{TaskID: 145, Host: "app.basecamp.com"}, "mcp.basecamp.com", basecampHosts, false},
+		{"explicit host filter matches unscoped record", account.PublicAccount{TaskID: 0, Host: "dashboard.metapwn.com"}, "dashboard.metapwn.com", basecampHosts, true},
+	}
+	for _, tc := range cases {
+		if got := vaultRecordBelongsToTask(tc.rec, 145, tc.host, tc.taskHosts); got != tc.want {
+			t.Errorf("%s: vaultRecordBelongsToTask = %v, want %v", tc.name, got, tc.want)
+		}
 	}
 }

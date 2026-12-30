@@ -207,6 +207,48 @@ WHERE c.task_id=$1`+mFilter, mArgs...).Scan(&routesN, &objectsN, &actorsN))
 	}, nil
 }
 
+// TaskVaultHosts returns the lower-case hostnames (and root domains, matched as
+// suffixes) that a task's vault accounts may legitimately belong to: declared
+// task_scope domains, in-scope asset domains, canonical route authorities and
+// observed traffic hosts. Used to scope global (task_id 0) vault records to the
+// task on surfaces that do not pass an explicit host filter.
+func (d *DB) TaskVaultHosts(ctx context.Context, taskID int64) ([]string, error) {
+	if d == nil || taskID <= 0 {
+		return nil, nil
+	}
+	rows, err := d.QueryContext(ctx, `
+SELECT lower(domain) FROM task_scope WHERE task_id=$1 AND COALESCE(domain,'')<>''
+UNION
+SELECT lower(a.domain) FROM assets a JOIN task_scope ts ON ts.task_id=$1 AND (
+     (ts.kind='root_domain' AND a.root_domain=ts.domain)
+  OR (ts.kind='subdomain' AND a.domain=ts.domain)
+  OR (ts.kind='company' AND a.company_id=ts.company_id))
+WHERE COALESCE(a.domain,'')<>''
+UNION
+SELECT lower(split_part(authority, ':', 1)) FROM canonical_routes WHERE task_id=$1 AND COALESCE(authority,'')<>''
+UNION
+SELECT lower(host) FROM observations WHERE exploration_id=(SELECT COALESCE(exploration_id,0) FROM tasks WHERE id=$1) AND COALESCE(host,'')<>''`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make([]string, 0, 8)
+	seen := map[string]bool{}
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		h = strings.TrimSpace(h)
+		if h == "" || seen[h] {
+			continue
+		}
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
 // AuthMatrixProbeResolution is the resolved cell coordinate for one AuthMatrix
 // replay result. OK=false means the result could not be attributed to a
 // canonical route/principal in this task and must not be persisted.

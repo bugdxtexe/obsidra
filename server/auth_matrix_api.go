@@ -5,6 +5,8 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"obsidra/account"
 )
 
 // taskAuthMatrix returns the operator-facing role coverage and authorization
@@ -41,12 +43,19 @@ func (s *Server) taskAuthMatrix(w http.ResponseWriter, r *http.Request) {
 	} else if records, lerr := vault.List(); lerr != nil {
 		note = "test-account vault could not be read; showing observed principals and matrix cells only"
 	} else {
-		for _, rec := range records {
-			if rec.TaskID != 0 && rec.TaskID != taskID {
-				continue
+		// The overview calls this endpoint without a host filter. Unscoped
+		// (task_id 0) vault records are global, so they must be matched against
+		// the task's own hosts: without this, 4 unrelated dashboard.metapwn.com
+		// accounts (roles zota1..zota4, Oct 22) were listed as vault roles of a
+		// basecamp task (145).
+		var taskHosts []string
+		if host == "" {
+			if hs, herr := s.m.pg.TaskVaultHosts(r.Context(), taskID); herr == nil {
+				taskHosts = hs
 			}
-			recHost, ok := vaultHost(rec.Host)
-			if host != "" && (!ok || recHost != host) {
+		}
+		for _, rec := range records {
+			if !vaultRecordBelongsToTask(rec, taskID, host, taskHosts) {
 				continue
 			}
 			role := strings.TrimSpace(rec.Role)
@@ -115,4 +124,37 @@ func missingVaultRoles(roleNames []string, principals []map[string]any) []string
 		}
 	}
 	return missing
+}
+
+// vaultRecordBelongsToTask reports whether a vault account is relevant to the
+// auth-matrix card of taskID.
+//   - With an explicit host filter: the record's host must match, and the record
+//     must be linked to the task or unscoped (task_id 0).
+//   - Without a host filter: a record linked to the task is relevant; an
+//     unscoped (task_id 0) global record is relevant only when its host is one
+//     of the task's hosts (exact, or a subdomain of a scoped root domain).
+//     Records linked to another task are never relevant.
+func vaultRecordBelongsToTask(rec account.PublicAccount, taskID int64, host string, taskHosts []string) bool {
+	recHost, hostOK := vaultHost(rec.Host)
+	if host != "" {
+		if !hostOK || recHost != host {
+			return false
+		}
+		return rec.TaskID == 0 || rec.TaskID == taskID
+	}
+	if rec.TaskID != 0 {
+		return rec.TaskID == taskID
+	}
+	if !hostOK {
+		return false
+	}
+	for _, h := range taskHosts {
+		if h == "" {
+			continue
+		}
+		if recHost == h || strings.HasSuffix(recHost, "."+h) {
+			return true
+		}
+	}
+	return false
 }
