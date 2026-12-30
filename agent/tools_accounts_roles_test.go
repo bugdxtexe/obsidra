@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -109,4 +110,70 @@ func TestObsidraTestAccountLeaseRetriesNextCandidateAfterRace(t *testing.T) {
 func int64ToString(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
+}
+
+// TestObsidraTestAccountRoleCoverageScopesVaultToTask is the regression guard
+// for the agent-facing side of the "zota1..zota4" bug: the vault is shared by
+// every task (466 accounts across dozens of targets). Without a task scope,
+// role_coverage listed every vault record as a "requested role" of the current
+// task — including 4 unscoped dashboard.metapwn.com accounts (zota1..zota4)
+// and accounts linked to other tasks.
+func TestObsidraTestAccountRoleCoverageScopesVaultToTask(t *testing.T) {
+	prev := CurrentAccountRoleCoverageForTask()
+	t.Cleanup(func() { SetAccountRoleCoverageForTask(prev) })
+
+	vault := newFakeAccountVault(
+		account.Account{ID: "task-user", Host: "app.basecamp.com", Role: "user", Email: "u@example.test", TaskID: 145},
+		account.Account{ID: "other-task-admin", Host: "app.basecamp.com", Role: "admin", Email: "a@example.test", TaskID: 99},
+		account.Account{ID: "zota1", Host: "dashboard.metapwn.com", Role: "zota1", Email: "z1@metapwn.com"},
+		account.Account{ID: "unscoped-task-host", Host: "mcp.basecamp.com", Role: "guest", Email: "g@example.test"},
+	)
+	SetAccountRoleCoverageForTask(func(_ context.Context, taskID int64, host string) (map[string]any, error) {
+		return map[string]any{
+			"observed_principals": []map[string]any{},
+			"matrix":              map[string]any{"total": 0},
+			"task_hosts":          []string{"app.basecamp.com", "mcp.basecamp.com"},
+		}, nil
+	})
+	tool := newObsidraTestAccountTool(accountToolDependencies{
+		loadVault: func() (accountVault, error) { return vault, nil },
+	})
+	ctx := WithRunInfo(context.Background(), RunInfo{TaskID: 145})
+
+	roleNames := func(raw string) []string {
+		var out struct {
+			RequestedRoles []struct {
+				Role string `json:"role"`
+			} `json:"requested_roles"`
+		}
+		if err := json.Unmarshal([]byte(raw), &out); err != nil {
+			t.Fatalf("decode role_coverage: %v: %s", err, raw)
+		}
+		names := make([]string, 0, len(out.RequestedRoles))
+		for _, r := range out.RequestedRoles {
+			names = append(names, r.Role)
+		}
+		return names
+	}
+
+	// No host filter: task-linked accounts + unscoped accounts on a task host.
+	result, err := tool.Call(ctx, json.RawMessage(`{"action":"role_coverage"}`), nil)
+	if err != nil || result.IsError {
+		t.Fatalf("role_coverage failed: err=%v result=%s", err, result.Flatten())
+	}
+	got := roleNames(result.Flatten())
+	want := []string{"guest", "user"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("role_coverage roles without host = %v, want %v (zota1 and other-task admin must not appear)", got, want)
+	}
+
+	// Host filter: only accounts on that host that belong to this task (or are unscoped).
+	result, err = tool.Call(ctx, json.RawMessage(`{"action":"role_coverage","host":"app.basecamp.com"}`), nil)
+	if err != nil || result.IsError {
+		t.Fatalf("role_coverage with host failed: err=%v result=%s", err, result.Flatten())
+	}
+	got = roleNames(result.Flatten())
+	if !reflect.DeepEqual(got, []string{"user"}) {
+		t.Fatalf("role_coverage roles for host=app.basecamp.com = %v, want [user] (other-task admin excluded, guest is on another host)", got)
+	}
 }

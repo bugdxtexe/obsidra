@@ -200,10 +200,18 @@ WHERE c.task_id=$1`+mFilter, mArgs...).Scan(&routesN, &objectsN, &actorsN))
 	matrix["routes"] = routesN
 	matrix["objects"] = objectsN
 	matrix["actors"] = actorsN
+	// task_hosts lets task-scoped callers (the agent's role_coverage tool) scope
+	// unscoped (task_id 0) global vault records to the task's hosts, exactly as
+	// the HTTP handler does with TaskVaultHosts.
+	taskHosts, herr := d.TaskVaultHosts(ctx, taskID)
+	if herr != nil {
+		taskHosts = nil
+	}
 	return map[string]any{
 		"host":                host,
 		"observed_principals": principals,
 		"matrix":              matrix,
+		"task_hosts":          taskHosts,
 	}, nil
 }
 

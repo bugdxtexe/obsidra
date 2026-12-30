@@ -1182,9 +1182,44 @@ func (r *accountToolRuntime) roleCoverage(ctx context.Context, in accountToolInp
 		}
 		hostFilter = host
 	}
-	if hostFilter != "" {
-		records = accountToolFilterHost(records, hostFilter)
+	var observed any
+	var matrix any
+	observedRoles := map[string]bool{}
+	var taskHosts []string
+	note := "vault roles are requested roles; observed principals are traffic/session-attributed and matrix counts come from auth_matrix_cells."
+	taskID := RunInfoFrom(ctx).TaskID
+	if taskID > 0 && r.deps.roleCoverage != nil {
+		cov, cerr := r.deps.roleCoverage(ctx, taskID, hostFilter)
+		if cerr != nil {
+			return accountToolError("observed principal and matrix coverage could not be read")
+		}
+		if cov != nil {
+			observed = cov["observed_principals"]
+			matrix = cov["matrix"]
+			taskHosts = accountToolStringSlice(cov["task_hosts"])
+			if principals, ok := cov["observed_principals"].([]map[string]any); ok {
+				for _, p := range principals {
+					// Only vault-linked principals count: an unlinked traffic
+					// principal's role_label (member, device) is a heuristic and
+					// must not be compared with vault role names (user, zota1...).
+					if ref, _ := p["vault_account_ref"].(string); strings.TrimSpace(ref) == "" {
+						continue
+					}
+					if role, _ := p["role_label"].(string); strings.TrimSpace(role) != "" {
+						observedRoles[strings.ToLower(strings.TrimSpace(role))] = true
+					}
+				}
+			}
+		}
 	}
+	// Only the vault accounts that belong to this task: records linked to the
+	// task, plus unscoped (task_id 0) global records whose host is one of the
+	// task's hosts. The vault is shared by every task (466 accounts across
+	// dozens of targets); without this, role_coverage without a host listed all
+	// of them — e.g. 4 unrelated dashboard.metapwn.com accounts (zota1..zota4)
+	// as "requested roles" of a basecamp task. Mirrors the overview card's
+	// server-side vaultRecordBelongsToTask.
+	records = accountToolVaultRecordsForTask(records, taskID, hostFilter, taskHosts)
 	byRole := map[string][]map[string]any{}
 	for _, record := range records {
 		role := strings.TrimSpace(record.Role)
@@ -1209,34 +1244,6 @@ func (r *accountToolRuntime) roleCoverage(ctx context.Context, in accountToolInp
 		})
 	}
 
-	var observed any
-	var matrix any
-	observedRoles := map[string]bool{}
-	note := "vault roles are requested roles; observed principals are traffic/session-attributed and matrix counts come from auth_matrix_cells."
-	taskID := RunInfoFrom(ctx).TaskID
-	if taskID > 0 && r.deps.roleCoverage != nil {
-		cov, cerr := r.deps.roleCoverage(ctx, taskID, hostFilter)
-		if cerr != nil {
-			return accountToolError("observed principal and matrix coverage could not be read")
-		}
-		if cov != nil {
-			observed = cov["observed_principals"]
-			matrix = cov["matrix"]
-			if principals, ok := cov["observed_principals"].([]map[string]any); ok {
-				for _, p := range principals {
-					// Only vault-linked principals count: an unlinked traffic
-					// principal's role_label (member, device) is a heuristic and
-					// must not be compared with vault role names (user, zota1...).
-					if ref, _ := p["vault_account_ref"].(string); strings.TrimSpace(ref) == "" {
-						continue
-					}
-					if role, _ := p["role_label"].(string); strings.TrimSpace(role) != "" {
-						observedRoles[strings.ToLower(strings.TrimSpace(role))] = true
-					}
-				}
-			}
-		}
-	}
 	if observed == nil {
 		note += " Observed principal/matrix data is unavailable on this deployment or outside a task context; only vault roles are reported."
 	}
@@ -2074,4 +2081,72 @@ func accountToolOwner(ctx context.Context, supplied string) string {
 		return "chat-" + info.SessionID
 	}
 	return strings.TrimSpace(supplied)
+}
+
+// accountToolStringSlice converts a []string / []any value from a coverage map.
+func accountToolStringSlice(v any) []string {
+	switch hs := v.(type) {
+	case []string:
+		return hs
+	case []any:
+		out := make([]string, 0, len(hs))
+		for _, h := range hs {
+			if s, ok := h.(string); ok {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// accountToolVaultRecordsForTask keeps the vault accounts relevant to one task.
+//   - With an explicit host filter: the record's host must match, and the
+//     record must be linked to the task or unscoped (task_id 0).
+//   - Without a host filter: task-linked records are relevant; an unscoped
+//     record only when its host is one of the task's hosts (exact, or a
+//     subdomain of a scoped root domain).
+//   - Records linked to another task are never relevant.
+//   - Without a task context (taskID <= 0) the legacy inventory view is kept:
+//     host filter only.
+//
+// Mirrors server.vaultRecordBelongsToTask so the agent tool and the overview
+// Role & Authorization Matrix card agree on which vault roles a task has.
+func accountToolVaultRecordsForTask(records []account.PublicAccount, taskID int64, hostFilter string, taskHosts []string) []account.PublicAccount {
+	if taskID <= 0 {
+		return accountToolFilterHost(records, hostFilter)
+	}
+	out := make([]account.PublicAccount, 0, len(records))
+	for _, rec := range records {
+		recHost, valid := accountToolHost(accountToolInput{Host: rec.Host})
+		if hostFilter != "" {
+			if !valid || recHost != hostFilter {
+				continue
+			}
+			if rec.TaskID == 0 || rec.TaskID == taskID {
+				out = append(out, rec)
+			}
+			continue
+		}
+		if rec.TaskID != 0 {
+			if rec.TaskID == taskID {
+				out = append(out, rec)
+			}
+			continue
+		}
+		if !valid {
+			continue
+		}
+		for _, h := range taskHosts {
+			h = strings.ToLower(strings.TrimSpace(h))
+			if h == "" {
+				continue
+			}
+			if recHost == h || strings.HasSuffix(recHost, "."+h) {
+				out = append(out, rec)
+				break
+			}
+		}
+	}
+	return out
 }
