@@ -34,11 +34,17 @@ export function FindingRetestPanel({
   findingName,
   readOnly = false,
   onCompleted,
+  title = "Retests",
+  description = "Verify the current state in a separate session; conclusions and evidence are kept.",
+  actions,
 }: {
   findingId: string;
   findingName?: string;
   readOnly?: boolean;
   onCompleted?: () => void;
+  title?: string;
+  description?: string;
+  actions?: React.ReactNode;
 }) {
   const [items, setItems] = React.useState<FindingRetest[] | null>(null);
   const [error, setError] = React.useState("");
@@ -82,25 +88,26 @@ export function FindingRetestPanel({
     <section className="flex flex-col gap-3">
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="flex flex-col gap-1">
-          <h3 className="font-medium text-sm">Retests</h3>
-          <p className="text-muted-foreground text-xs">
-            Verify the current state in a separate session; conclusions and evidence are kept.
-          </p>
+          <h3 className="font-medium text-sm">{title}</h3>
+          <p className="text-muted-foreground text-xs">{description}</p>
         </div>
-        {running?.conversation_id != null ? (
-          <Button asChild variant="outline" size="sm">
-            <Link href={`/chat?c=${running.conversation_id}`} title="Open the running retest session">
-              <Spinner data-icon="inline-start" aria-hidden="true" />
-              Retesting
-            </Link>
-          </Button>
-        ) : null}
-        {!running && !readOnly ? (
-          <Button size="sm" onClick={() => setOpen(true)} disabled={items === null || !!error}>
-            <RotateCcwIcon data-icon="inline-start" />
-            Start retest
-          </Button>
-        ) : null}
+        <div className="flex flex-wrap items-center gap-2">
+          {actions}
+          {running?.conversation_id != null ? (
+            <Button asChild variant="outline" size="sm">
+              <Link href={`/chat?c=${running.conversation_id}`} title="Open the running retest session">
+                <Spinner data-icon="inline-start" aria-hidden="true" />
+                Retesting
+              </Link>
+            </Button>
+          ) : null}
+          {!running && !readOnly ? (
+            <Button size="sm" onClick={() => setOpen(true)} disabled={items === null || !!error}>
+              <RotateCcwIcon data-icon="inline-start" />
+              Start retest
+            </Button>
+          ) : null}
+        </div>
       </div>
       <div className="flex flex-col gap-3">
         {error ? (

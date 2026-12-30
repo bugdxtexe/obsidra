@@ -173,32 +173,6 @@ export function RetestsTab({ taskId }: { taskId: string }) {
               <div className="flex flex-wrap items-start justify-between gap-2">
                 <h2 className="min-w-0 flex-1 break-words font-medium">{findingLabel(selected)}</h2>
                 <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={!canFollowUp}
-                    title={
-                      canFollowUp
-                        ? "Create a priority-10 deepen intent for this finding"
-                        : "Deepen needs a standalone finding record"
-                    }
-                    onClick={() => setFollowUpMode("deepen")}
-                  >
-                    <FlaskConicalIcon data-icon="inline-start" /> Deepen
-                  </Button>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={!canFollowUp}
-                    title={
-                      canFollowUp
-                        ? "Create a priority-10 escalation intent for this finding"
-                        : "Escalate needs a standalone finding record"
-                    }
-                    onClick={() => setFollowUpMode("escalate")}
-                  >
-                    <TrendingUpIcon data-icon="inline-start" /> Escalate
-                  </Button>
                   <Button asChild variant="ghost" size="sm">
                     <Link href={`/function/findings/detail?id=${selectedFindingId}`}>
                       Finding details <ArrowUpRightIcon data-icon="inline-end" />
@@ -248,6 +222,38 @@ export function RetestsTab({ taskId }: { taskId: string }) {
               findingId={selected.finding_id || selected.id}
               findingName={findingLabel(selected)}
               onCompleted={refresh}
+              title="Follow up"
+              description="Deepen, escalate, or retest this finding. Each action runs separately and preserves the original finding."
+              actions={
+                <>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!canFollowUp}
+                    title={
+                      canFollowUp
+                        ? "Create a priority-10 deepen intent for this finding"
+                        : "Deepen needs a standalone finding record"
+                    }
+                    onClick={() => setFollowUpMode("deepen")}
+                  >
+                    <FlaskConicalIcon data-icon="inline-start" /> Deepen
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    disabled={!canFollowUp}
+                    title={
+                      canFollowUp
+                        ? "Create a priority-10 escalation intent for this finding"
+                        : "Escalate needs a standalone finding record"
+                    }
+                    onClick={() => setFollowUpMode("escalate")}
+                  >
+                    <TrendingUpIcon data-icon="inline-start" /> Escalate
+                  </Button>
+                </>
+              }
             />
           </div>
         ) : null}
