@@ -43,3 +43,26 @@ func TestDomXssMarkerExecuted(t *testing.T) {
 		}
 	}
 }
+
+func TestDomXssMarkerValueExecutedHandlesSpecialCharacters(t *testing.T) {
+	if !domXssMarkerValueExecuted("1") || !domXssMarkerValueExecuted("true") {
+		t.Fatal("marker values 1/true must be recognised")
+	}
+	// A marker containing a quote used to build invalid JSON via string
+	// concatenation and report executed=false.
+	if domXssMarkerValueExecuted(`1"`) || domXssMarkerValueExecuted(`x\`) {
+		t.Fatal("non-marker strings must not be recognised")
+	}
+	if domXssMarkerValueExecuted("") || domXssMarkerValueExecuted("0") {
+		t.Fatal("empty/0 markers must not be recognised")
+	}
+	// The old construction (`"` + value + `"`) is invalid JSON for a value
+	// containing a quote, so the old code path read it as "not executed".
+	var str string
+	if err := json.Unmarshal([]byte(`"`+`1"`+`"`), &str); err == nil {
+		t.Fatal("test premise broken: concatenated value unexpectedly valid JSON")
+	}
+	if domXssMarkerExecuted(json.RawMessage(`"` + `1"` + `"`)) {
+		t.Fatal("malformed concatenated JSON must not be read as the marker")
+	}
+}

@@ -35,6 +35,19 @@ func xssTestURL(rawURL, param, payload string) (string, error) {
 	return u.String(), nil
 }
 
+// domXssMarkerValueExecuted reports whether a marker string read from the page
+// (the Evaluate result already decoded to a Go string) is the execution marker.
+// The value is JSON-marshalled before parsing, so a marker that contains a
+// quote or backslash is not misread (the old `"` + value + `"` concatenation
+// produced invalid JSON and silently reported executed=false).
+func domXssMarkerValueExecuted(v string) bool {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return false
+	}
+	return domXssMarkerExecuted(b)
+}
+
 // domXssMarkerExecuted reports whether the probe evaluation returned the
 // marker value the payload sets (1 / true / "1"). The evaluate result is JSON.
 func domXssMarkerExecuted(raw json.RawMessage) bool {
@@ -120,8 +133,8 @@ func (s *Server) browserSessionDOMXssCheck(ctx context.Context, runInfo agent.Ru
 	if !aok {
 		return browserSessionError(action, "the execution marker could not be read after the payload navigation"), nil
 	}
-	afterMarker := domXssMarkerExecuted(json.RawMessage(`"` + afterRaw + `"`))
-	baselineExecuted := strings.TrimSpace(baseline) == "1" || strings.EqualFold(strings.TrimSpace(baseline), "true")
+	afterMarker := domXssMarkerValueExecuted(afterRaw)
+	baselineExecuted := domXssMarkerValueExecuted(baseline)
 	executed := afterMarker && !baselineExecuted
 	return browserSessionJSON(map[string]any{
 		"action": action, "status": "performed", "lease_id": row.id,
