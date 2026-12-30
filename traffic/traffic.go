@@ -479,20 +479,23 @@ func (t *Traffic) walCheckpointLoop() {
 		case <-t.closed:
 			return
 		case <-ticker.C:
-			// A 59GB WAL on a 91%-full disk cannot be checkpointed safely: copying
-			// frames into index.sqlite can need up to the WAL size in free space and
-			// would fill the disk (ENOSPC), breaking capture for every task. Defer
-			// with a clear, rate-limited warning until the operator frees space;
-			// never start a checkpoint that cannot fit.
-			if walBytes, serr := sqliteFileSize(filepath.Join(t.dir, "_index", "index.sqlite-wal")); serr == nil && walBytes > 0 {
+			// Space guard: defer only while free space is below the small floor
+			// (walMinFreeForCheckpoint). The old rule deferred whenever free < WAL
+			// size, which deadlocked the WAL: once the WAL outgrew free space no
+			// checkpoint ever ran again and it grew until ENOSPC (2026-12-27).
+			// A PASSIVE checkpoint writes frames back into existing pages; measured
+			// DB growth was ~0.6% of the WAL, not "up to the WAL size".
+			var walBytes int64
+			if sz, serr := sqliteFileSize(filepath.Join(t.dir, "_index", "index.sqlite-wal")); serr == nil && sz > 0 {
+				walBytes = sz
 				if free, ferr := diskFreeBytes(filepath.Join(t.dir, "_index")); ferr == nil {
 					if deferCheckpoint, critical := walCheckpointDeferral(free, walBytes); deferCheckpoint {
 						if time.Since(t.lastWalDeferLog) > 5*time.Minute {
 							t.lastWalDeferLog = time.Now()
 							if critical {
-								log.Printf("[traffic] WAL CRITICAL: checkpoint deferred, free=%d MiB < wal=%d MiB (>= 8 GiB); free disk space now or the WAL keeps growing until ENOSPC", free>>20, walBytes>>20)
+								log.Printf("[traffic] WAL CRITICAL: checkpoint deferred, free=%d MiB < floor=%d MiB (wal=%d MiB >= 8 GiB); free disk space now", free>>20, walMinFreeForCheckpoint>>20, walBytes>>20)
 							} else {
-								log.Printf("[traffic] wal checkpoint deferred: free=%d MiB < wal=%d MiB; free disk space before the WAL can be checkpointed", free>>20, walBytes>>20)
+								log.Printf("[traffic] wal checkpoint deferred: free=%d MiB < floor=%d MiB (wal=%d MiB)", free>>20, walMinFreeForCheckpoint>>20, walBytes>>20)
 							}
 						}
 						continue
@@ -514,6 +517,23 @@ func (t *Traffic) walCheckpointLoop() {
 					log.Printf("[traffic] wal checkpoint failed after %s: %v", time.Since(start).Round(time.Second), err)
 				} else if d := time.Since(start); d > 2*time.Second {
 					log.Printf("[traffic] slow wal checkpoint (%s): busy=%d log=%d checkpointed=%d", d, busy, logFrames, checkpointed)
+				}
+				// PASSIVE leaves the WAL file at its high-water mark (frames are
+				// reused from the start). For a large WAL, give the space back with
+				// a TRUNCATE checkpoint on a bounded deadline; a busy result just
+				// means a reader is still holding a snapshot and the next tick retries.
+				if err == nil && walBytes >= walTruncateThresholdBytes {
+					tctx, tcancel := context.WithTimeout(lifeCtx, 2*time.Minute)
+					var tbusy, tlog, tckpt int
+					terr := conn.QueryRowContext(tctx, `PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&tbusy, &tlog, &tckpt)
+					tcancel()
+					if terr != nil {
+						log.Printf("[traffic] wal truncate checkpoint failed: %v", terr)
+					} else if tbusy != 0 {
+						log.Printf("[traffic] wal truncate checkpoint busy (readers hold a snapshot): log=%d checkpointed=%d", tlog, tckpt)
+					} else {
+						log.Printf("[traffic] wal truncated after checkpoint: log=%d checkpointed=%d frames", tlog, tckpt)
+					}
 				}
 			}
 			cancel()
