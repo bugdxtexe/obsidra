@@ -44,19 +44,26 @@ func normalizeWSProbeURL(raw string) (string, error) {
 	return "", fmt.Errorf("url must use ws:// or wss://")
 }
 
+// wsOwnOrigin returns the http(s) origin equivalent to a ws(s) URL — the
+// same-origin control the probe compares against. Derived from the URL itself
+// so a caller-supplied origins list can never change which value is the control.
+func wsOwnOrigin(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u == nil || u.Host == "" {
+		return ""
+	}
+	scheme := "https"
+	if strings.EqualFold(u.Scheme, "ws") {
+		scheme = "http"
+	}
+	return scheme + "://" + u.Host
+}
+
 // wsOriginCandidates builds the Origin list: caller-supplied extras first, then
 // https://evil.example, null, and the endpoint's own origin last (the control).
 // Bounded to 6 entries.
 func wsOriginCandidates(rawURL string, extra []string) []string {
-	u, _ := url.Parse(rawURL)
-	scheme := "https"
-	if u != nil && strings.EqualFold(u.Scheme, "ws") {
-		scheme = "http"
-	}
-	own := ""
-	if u != nil {
-		own = scheme + "://" + u.Host
-	}
+	own := wsOwnOrigin(rawURL)
 	out := make([]string, 0, 6)
 	seen := map[string]bool{}
 	add := func(o string) {
@@ -76,9 +83,8 @@ func wsOriginCandidates(rawURL string, extra []string) []string {
 	return out
 }
 
-// probeWebSocketOrigins dials the endpoint once per Origin candidate. The
-// endpoint's own origin is always last (see wsOriginCandidates) so the verdict
-// can use it as the control.
+// probeWebSocketOrigins dials the endpoint once per Origin candidate; the
+// verdict compares the results against wsOwnOrigin(rawURL).
 func probeWebSocketOrigins(ctx context.Context, rawURL string, origins []string, timeout time.Duration) []wsOriginResult {
 	if timeout <= 0 {
 		timeout = 8 * time.Second
@@ -116,15 +122,15 @@ func probeWebSocketOrigins(ctx context.Context, rawURL string, origins []string,
 //   - origin_checked: the own-origin control upgraded and every foreign Origin was refused
 //   - control_rejected: the own-origin control did not upgrade (auth/route problem — inconclusive)
 //   - inconclusive: anything else (e.g. the endpoint did not answer)
-func classifyWSOriginProbe(origins []string, results []wsOriginResult) string {
-	if len(origins) == 0 || len(results) == 0 {
+func classifyWSOriginProbe(own string, results []wsOriginResult) string {
+	own = strings.TrimSpace(own)
+	if own == "" || len(results) == 0 {
 		return "inconclusive"
 	}
-	own := origins[len(origins)-1]
 	controlUpgraded := false
 	foreignUpgraded := false
 	for _, r := range results {
-		if r.Origin == own {
+		if strings.EqualFold(strings.TrimSpace(r.Origin), own) {
 			controlUpgraded = r.Upgraded
 			continue
 		}
@@ -189,7 +195,7 @@ func (s *Server) toolWebSocketProbe() actool.CoreTool {
 			}
 			origins := wsOriginCandidates(wsURL, a.Origins)
 			results := probeWebSocketOrigins(ctx, wsURL, origins, timeout)
-			verdict := classifyWSOriginProbe(origins, results)
+			verdict := classifyWSOriginProbe(wsOwnOrigin(wsURL), results)
 			out := map[string]any{
 				"action": "probe", "url": wsURL, "origins": origins, "results": results, "verdict": verdict,
 				"note": "Lead, not a finding: cross_origin_accepted means a foreign Origin got 101 while the endpoint's own origin also upgraded — confirm the socket carries session-authenticated data/actions before report_finding. control_rejected means the endpoint refused its own origin too (auth or route), so the probe is inconclusive.",

@@ -37,7 +37,7 @@ func TestWebSocketOriginProbeFlagsCrossOriginAcceptance(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 	origins := wsOriginCandidates(wsURL, nil)
 	results := probeWebSocketOrigins(context.Background(), wsURL, origins, 3*time.Second)
-	if got := classifyWSOriginProbe(origins, results); got != "cross_origin_accepted" {
+	if got := classifyWSOriginProbe(wsOwnOrigin(wsURL), results); got != "cross_origin_accepted" {
 		t.Fatalf("verdict = %q, want cross_origin_accepted (results=%+v)", got, results)
 	}
 }
@@ -48,7 +48,7 @@ func TestWebSocketOriginProbeSeesOriginChecked(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
 	origins := wsOriginCandidates(wsURL, nil)
 	results := probeWebSocketOrigins(context.Background(), wsURL, origins, 3*time.Second)
-	if got := classifyWSOriginProbe(origins, results); got != "origin_checked" {
+	if got := classifyWSOriginProbe(wsOwnOrigin(wsURL), results); got != "origin_checked" {
 		t.Fatalf("verdict = %q, want origin_checked (results=%+v)", got, results)
 	}
 }
@@ -62,5 +62,24 @@ func TestNormalizeWSProbeURLRejectsNonWS(t *testing.T) {
 	}
 	if got, err := normalizeWSProbeURL(" wss://x.test/ws "); err != nil || got != "wss://x.test/ws" {
 		t.Fatalf("got %q %v", got, err)
+	}
+}
+
+func TestWSOriginProbeClassifiesByURLOriginEvenIfCallerPassesOwnOrigin(t *testing.T) {
+	srv := newWSServer(t, false) // same-origin only
+	defer srv.Close()
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http")
+	own := wsOwnOrigin(wsURL)
+	// Caller supplies the endpoint's own origin as an "extra": it lands FIRST in
+	// the candidate list (dedupe keeps first-seen), so a classifier that assumed
+	// "own origin is last" would use null as the control and answer
+	// control_rejected. The URL-derived control gives the right answer.
+	origins := wsOriginCandidates(wsURL, []string{own})
+	if len(origins) == 0 || origins[0] != own {
+		t.Fatalf("candidate order changed: %v", origins)
+	}
+	results := probeWebSocketOrigins(context.Background(), wsURL, origins, 3*time.Second)
+	if got := classifyWSOriginProbe(own, results); got != "origin_checked" {
+		t.Fatalf("verdict = %q, want origin_checked (results=%+v)", got, results)
 	}
 }
