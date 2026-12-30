@@ -655,21 +655,23 @@ func (s *Server) mobileVSPhoneRefresh(w http.ResponseWriter, r *http.Request) {
 	akskConfigured := strings.TrimSpace(ak) != "" && strings.TrimSpace(sk) != ""
 	var command, key, expireTime string
 	var akskErr, tokenErr string
+	allowWebFallback := true
 	if akskConfigured {
 		var err error
 		command, key, expireTime, err = s.vsphonePadAdbAKSK(r.Context(), padCode)
 		if err != nil {
 			akskErr = err.Error()
+			allowWebFallback = vsphoneAKSKFailureAllowsWebFallback(err)
 		}
 	}
 	if command == "" || key == "" {
-		if strings.TrimSpace(token) != "" {
+		if allowWebFallback && strings.TrimSpace(token) != "" {
 			var err error
 			command, key, expireTime, err = s.vsphonePadAdbWeb(r.Context(), token, userID, padCode)
 			if err != nil {
 				tokenErr = err.Error()
 			}
-		} else {
+		} else if allowWebFallback {
 			tokenErr = "vsphone_token is not configured"
 		}
 	}
@@ -708,6 +710,28 @@ func (s *Server) mobileVSPhoneRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, code, out)
+}
+
+// vsphoneAKSKFailureAllowsWebFallback reports whether a failed AK/SK padAdb
+// attempt should fall back to the legacy web token. Global auth failures may
+// benefit from a valid web session, but a pad-specific failure (for example
+// 2020 Instance not found for a stale pad) cannot: trying the expired web
+// token only appends a misleading 2017 Login expired error.
+func vsphoneAKSKFailureAllowsWebFallback(err error) bool {
+	if err == nil {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"login expired", "code=2017", "code=2031", "code=401", "code=403",
+		"token expired", "token invalid", "invalid key", "invalid signature",
+		"signature mismatch", "unauthorized", "please log in again",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) vsphonePadAdbAKSK(ctx context.Context, padCode string) (command, key, expireTime string, err error) {

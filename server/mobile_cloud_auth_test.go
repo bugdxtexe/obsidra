@@ -307,6 +307,49 @@ func TestVSPhoneRefreshFallsBackToWebTokenWhenAKSKFails(t *testing.T) {
 	}
 }
 
+func TestVSPhoneRefreshStalePadDoesNotFallbackToExpiredWebToken(t *testing.T) {
+	f := newAPIFixture(t)
+	deleteMobileAuthSettings(t, f)
+	t.Cleanup(func() { deleteMobileAuthSettings(t, f) })
+	s := &Server{m: &Manager{pg: f.pg, dir: t.TempDir()}}
+
+	fakeAKSK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 2020, "msg": "Instance not found"})
+	}))
+	defer fakeAKSK.Close()
+	webCalls := 0
+	fakeWeb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		webCalls++
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 2017, "msg": "Login expired, please log in again"})
+	}))
+	defer fakeWeb.Close()
+	prevAKSKBase, prevWebHost, prevSleep := vsphoneAKSKBase, vsphoneWebHost, vsphoneAKSKRetrySleep
+	vsphoneAKSKBase, vsphoneWebHost, vsphoneAKSKRetrySleep = fakeAKSK.URL, fakeWeb.URL, 0
+	t.Cleanup(func() {
+		vsphoneAKSKBase, vsphoneWebHost, vsphoneAKSKRetrySleep = prevAKSKBase, prevWebHost, prevSleep
+	})
+	_ = f.pg.SetSetting(settingMobileDeviceAgentURL, fakeAKSK.URL)
+	_ = f.pg.SetSetting(settingMobileVSPhoneAccessKey, "AK_TEST")
+	_ = f.pg.SetSetting(settingMobileVSPhoneSecretKey, "SK_TEST")
+	_ = f.pg.SetSetting(settingMobileVSPhoneToken, "EXPIRED_WEB_TOKEN")
+
+	mux := http.NewServeMux()
+	s.registerMobileCloudRoutes(mux)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/mobile/cloud/vsphone/refresh",
+		strings.NewReader(`{"pad_code":"STALE_PAD","connect":false}`)))
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("stale pad refresh status=%d body=%s, want 502", rec.Code, rec.Body.String())
+	}
+	if webCalls != 0 {
+		t.Fatalf("stale pad refresh called expired web token %d times", webCalls)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "Instance not found") || strings.Contains(body, "Login expired") {
+		t.Fatalf("stale pad refresh body = %s, want clean Instance not found without Login expired", body)
+	}
+}
+
 func TestMobileVSPhoneSyncForwardsAKSKWithoutTokenOrLeak(t *testing.T) {
 	f := newAPIFixture(t)
 	deleteMobileAuthSettings(t, f)
