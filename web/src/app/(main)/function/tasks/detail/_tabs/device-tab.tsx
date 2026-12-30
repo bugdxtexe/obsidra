@@ -307,12 +307,6 @@ function shortTime(ts: string): string {
   return ts.slice(0, 8);
 }
 
-function authHeaders(): Record<string, string> | undefined {
-  if (typeof window === "undefined") return undefined;
-  const tok = localStorage.getItem("obsidra_token");
-  return tok ? { Authorization: `Bearer ${tok}` } : undefined;
-}
-
 /** Split an Annex-B byte buffer into raw NAL unit payloads (without 00 00 00 01 start codes). */
 function splitAnnexBNALs(buf: Uint8Array): Uint8Array[] {
   const starts: Array<{ start: number; len: number }> = [];
@@ -470,7 +464,6 @@ function LiveDeviceCanvas({
         const resp = await fetch(api.mobile.screenshotUrl(serial, "jpeg"), {
           signal: ac.signal,
           credentials: "include",
-          headers: authHeaders(),
         });
         if (!resp.ok || cancelled) return;
         const blob = await resp.blob();
@@ -510,7 +503,6 @@ function LiveDeviceCanvas({
           const resp = await fetch(api.mobile.streamUrl(serial), {
             signal: ac.signal,
             credentials: "include",
-            headers: authHeaders(),
           });
           if (!resp.ok || !resp.body) {
             throw new Error(`HTTP ${resp.status}`);
@@ -617,7 +609,6 @@ function LiveDeviceCanvas({
           const resp = await fetch(api.mobile.h264StreamUrl(serial), {
             signal: ac.signal,
             credentials: "include",
-            headers: authHeaders(),
           });
           if (!resp.ok || !resp.body) {
             throw new Error(`HTTP ${resp.status}`);
