@@ -16,6 +16,7 @@ export function AuthMatrixCard({ taskId }: { taskId: string }) {
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState("");
   const [loadedTaskId, setLoadedTaskId] = React.useState<string | null>(null);
+  const [showAllPrincipals, setShowAllPrincipals] = React.useState(false);
   const requestSeq = React.useRef(0);
 
   const load = React.useCallback(async () => {
@@ -53,6 +54,19 @@ export function AuthMatrixCard({ taskId }: { taskId: string }) {
   const cells = data?.untested_cells ?? [];
   const missingRoles = data?.missing_roles ?? [];
   const ready = loadedTaskId === taskId && data !== null;
+  // 42 rows of "member #54513 principal_64fedb8a active" is noise: group by role,
+  // show the first few, and only show a tenant label when it is not the generated
+  // principal_<hex> placeholder.
+  const observedByRole = React.useMemo(() => {
+    const groups = new Map<string, typeof observed>();
+    for (const principal of observed) {
+      const role = principal.role_label || "unknown";
+      const list = groups.get(role) ?? [];
+      list.push(principal);
+      groups.set(role, list);
+    }
+    return Array.from(groups.entries()).sort((a, b) => b[1].length - a[1].length);
+  }, [observed]);
 
   return (
     <Card>
@@ -107,9 +121,6 @@ export function AuthMatrixCard({ taskId }: { taskId: string }) {
           <div className="flex flex-wrap items-center gap-1.5">
             <Badge variant="secondary" className="font-mono tabular-nums">
               total {matrix.total}
-            </Badge>
-            <Badge variant="outline" className="font-mono tabular-nums">
-              untested {matrix.untested}
             </Badge>
             <Badge variant="outline" className="font-mono tabular-nums">
               enforced {matrix.enforced}
@@ -178,22 +189,43 @@ export function AuthMatrixCard({ taskId }: { taskId: string }) {
             {observed.length === 0 ? (
               <p className="text-muted-foreground">No traffic-observed principals yet.</p>
             ) : (
-              <div className="flex flex-col gap-1.5">
-                {observed.map((principal) => (
-                  <div key={principal.id} className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                    <Badge variant="secondary" className="font-mono">
-                      {principal.role_label}
-                    </Badge>
-                    <span className="font-mono text-muted-foreground">#{principal.id}</span>
-                    <span>{principal.tenant_label}</span>
-                    <Badge variant={principal.session_status === "active" ? "outline" : "destructive"}>
-                      {principal.session_status}
-                    </Badge>
-                    {principal.vault_account_ref && (
-                      <span className="font-mono text-muted-foreground">vault:{principal.vault_account_ref}</span>
-                    )}
-                  </div>
-                ))}
+              <div className="flex flex-col gap-2">
+                {observedByRole.map(([role, list]) => {
+                  const visible = showAllPrincipals ? list : list.slice(0, 3);
+                  return (
+                    <div key={role} className="flex flex-col gap-1">
+                      <div className="flex items-center gap-2">
+                        <Badge variant="secondary" className="font-mono">
+                          {role}
+                        </Badge>
+                        <span className="text-muted-foreground tabular-nums">×{list.length}</span>
+                      </div>
+                      {visible.map((principal) => (
+                        <div key={principal.id} className="flex flex-wrap items-center gap-1.5 pl-1 text-[11px]">
+                          <span className="font-mono text-muted-foreground">#{principal.id}</span>
+                          {principal.tenant_label && !/^principal_[0-9a-f]+$/i.test(principal.tenant_label) && (
+                            <span>{principal.tenant_label}</span>
+                          )}
+                          <Badge variant={principal.session_status === "active" ? "outline" : "destructive"}>
+                            {principal.session_status}
+                          </Badge>
+                          {principal.vault_account_ref && (
+                            <span className="font-mono text-muted-foreground">vault:{principal.vault_account_ref}</span>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })}
+                {observed.length > 3 && (
+                  <button
+                    type="button"
+                    className="text-muted-foreground w-fit text-[11px] underline"
+                    onClick={() => setShowAllPrincipals((v) => !v)}
+                  >
+                    {showAllPrincipals ? "Show fewer" : `Show all ${observed.length}`}
+                  </button>
+                )}
               </div>
             )}
           </div>

@@ -123,6 +123,8 @@ export interface CanonicalSurfaceData {
   hypotheses: CanonicalHypothesis[];
   summary: {
     total_routes: number;
+    routes_total?: number;
+    routes_shown?: number;
     total_inputs: number;
     object_id_inputs: number;
     state_token_inputs: number;

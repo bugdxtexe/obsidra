@@ -141,6 +141,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     pct: number | null;
     by_type: { type: string; total: number; tested: number }[];
     observed_templates?: number;
+    traffic_observed?: number;
   } | null>(null);
   // Intent ids being rerun ("__all__" means the whole batch); drives button disable + spinner.
   const [rerunning, setRerunning] = React.useState<Set<string>>(new Set());
@@ -843,9 +844,11 @@ export function OverviewTab({ taskId }: { taskId: string }) {
         <Card>
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
-              <TargetIcon className="size-4 text-emerald-500" /> Asset test coverage
-              <span className="text-muted-foreground text-xs font-normal">(rough estimate, for reference only)</span>
+              <TargetIcon className="size-4 text-emerald-500" /> Asset coverage
             </CardTitle>
+            <CardDescription>
+              Examined = anchored to a fact or finding, or closed by a surface verdict.
+            </CardDescription>
           </CardHeader>
           <CardContent className="flex flex-col gap-3">
             <div className="flex items-baseline gap-3">
@@ -853,7 +856,7 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 {coverage.pct != null ? Math.round(coverage.pct * 100) + "%" : "n/a"}
               </span>
               <span className="text-muted-foreground text-sm">
-                Tested {coverage.tested} / in scope {coverage.denominator}
+                {coverage.tested} of {coverage.denominator} in-scope assets examined
               </span>
             </div>
             {coverage.pct != null && <Progress value={Math.round(coverage.pct * 100)} />}
@@ -869,12 +872,13 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                 ))}
               </div>
             )}
-            {(coverage.observed_templates ?? 0) > 0 && (
-              <p className="text-xs text-muted-foreground">
-                {coverage.observed_templates} distinct request templates observed (route-level figure; asset coverage
-                above counts any fact anchor).
-              </p>
-            )}
+            <p className="text-xs text-muted-foreground">
+              {(coverage.traffic_observed ?? 0) > 0
+                ? `${coverage.traffic_observed} more in-scope assets were only seen in captured traffic — observed, not examined.`
+                : "No in-scope assets are observed only through captured traffic."}
+              {(coverage.observed_templates ?? 0) > 0 &&
+                ` ${coverage.observed_templates} distinct request templates recorded in facts.`}
+            </p>
           </CardContent>
         </Card>
       )}
@@ -1010,7 +1014,15 @@ export function OverviewTab({ taskId }: { taskId: string }) {
           {/* Scope list */}
           {scope.length > 0 ? (
             <div className="flex flex-col gap-1.5">
-              {scope.map((row) => (
+              {scope
+                .filter((row) => {
+                  // A subdomain row whose value is the root domain itself (auto-created
+                  // alongside the root_domain row) is the same host listed twice.
+                  if (row.kind !== "subdomain") return true;
+                  const value = scopeValue(row).toLowerCase();
+                  return !scope.some((r) => r.kind === "root_domain" && scopeValue(r).toLowerCase() === value);
+                })
+                .map((row) => (
                 <div key={row.id} className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 text-sm">
                   <span className="bg-muted text-muted-foreground shrink-0 rounded px-1.5 py-0.5 text-xs">
                     {SCOPE_KIND_LABELS[row.kind]}

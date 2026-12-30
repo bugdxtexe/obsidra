@@ -486,6 +486,8 @@ export const api = {
       tested: number;
       pct: number | null;
       by_type: { type: string; total: number; tested: number }[];
+      observed_templates?: number;
+      traffic_observed?: number;
     }>(`/tasks/${id}/coverage`),
   // Asset coverage graph: all in-scope assets + root-domain/company nodes used for edges, including tested/in_scope.
   taskCoverageGraph: (id: string) => get<CoverageGraphData>(`/tasks/${id}/coverage-graph`),

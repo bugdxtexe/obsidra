@@ -169,6 +169,8 @@ export function CanonicalSurfaceCard({ taskId }: { taskId: string }) {
 
   const summary = data?.summary;
   const totalRoutes = summary?.total_routes ?? 0;
+  const routesTotal = summary?.routes_total ?? totalRoutes;
+  const routesShown = summary?.routes_shown ?? totalRoutes;
   const totalInputs = summary?.total_inputs ?? 0;
   const objectIDs = summary?.object_id_inputs ?? 0;
   const stateTokens = summary?.state_token_inputs ?? 0;
@@ -203,7 +205,8 @@ export function CanonicalSurfaceCard({ taskId }: { taskId: string }) {
           </div>
           <div className="flex flex-wrap items-center gap-1.5 text-xs">
             <span className="rounded-md border bg-muted/40 px-2 py-0.5 font-mono tabular-nums">
-              <strong>{totalRoutes}</strong> routes
+              <strong>{routesTotal}</strong> routes
+              {routesShown < routesTotal ? ` (${routesShown} shown)` : ""}
             </span>
             <span className="rounded-md border bg-muted/40 px-2 py-0.5 font-mono tabular-nums">
               <strong>{totalInputs}</strong> inputs
@@ -287,7 +290,7 @@ export function CanonicalSurfaceCard({ taskId }: { taskId: string }) {
           <div className="flex flex-wrap items-center gap-1">
             {methods.map((m) => {
               const active = methodFilter === m;
-              const count = m === "ALL" ? totalRoutes : (byMethod[m] ?? 0);
+              const count = m === "ALL" ? routesTotal : (byMethod[m] ?? 0);
               return (
                 <button
                   type="button"
@@ -509,6 +512,12 @@ export function CanonicalSurfaceCard({ taskId }: { taskId: string }) {
                 </div>
               );
             })}
+            {filteredRoutes.length > 120 && (
+              <p className="text-muted-foreground px-3 py-2 text-center text-[11px]">
+                Showing the first 120 of {filteredRoutes.length} matching routes
+                {routesShown < routesTotal ? ` (the list is capped at ${routesShown} of ${routesTotal})` : ""}.
+              </p>
+            )}
           </div>
         ) : (
           <p className="text-muted-foreground py-3 text-center text-xs">

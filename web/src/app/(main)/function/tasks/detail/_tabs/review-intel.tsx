@@ -67,10 +67,16 @@ export function ReviewIntelSection({ taskId }: { taskId: string }) {
           {intel && (
             <>
               <div className="grid grid-cols-2 gap-2">
-                <IntelStat label="Qualifying findings" value={intel.qualifying_findings} />
+                {/* Once the task settled, the Settlement review card shows findings,
+                    goals and facts; the rollup only adds the distinct-issue count. */}
+                {!review && (
+                  <>
+                    <IntelStat label="Qualifying findings" value={intel.qualifying_findings} />
+                    <IntelStat label="Goals" value={`${intel.met_goals}/${intel.met_goals + intel.open_goals}`} />
+                    <IntelStat label="Confirmed facts" value={intel.confirmed_facts} />
+                  </>
+                )}
                 <IntelStat label="Distinct issues" value={intel.finding_cases} />
-                <IntelStat label="Goals" value={`${intel.met_goals}/${intel.met_goals + intel.open_goals}`} />
-                <IntelStat label="Confirmed facts" value={intel.confirmed_facts} />
               </div>
               {classes.length > 0 && (
                 <div className="flex flex-wrap gap-1.5">
