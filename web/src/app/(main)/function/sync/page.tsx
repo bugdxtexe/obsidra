@@ -2,9 +2,12 @@
 
 import * as React from "react";
 
+import Link from "next/link";
+
 import { AlertCircleIcon, CheckCircle2Icon, DownloadIcon, PlugZapIcon, RefreshCwIcon, SearchIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { AssetsWorkspaceTabs } from "@/components/assets-workspace-tabs";
 import { PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -32,20 +35,14 @@ export default function AssetSyncPage() {
       <div className="mb-4">
         <PageHeader
           size="compact"
-          eyebrow="Functions / Asset sync"
-          title="Asset sync"
+          eyebrow="Assets / Sources"
+          title="Sources"
           accent="monitor"
-          description="Import assets from external data sources"
+          description="Connect Mosaic and import verified hosts, services and findings into the shared asset inventory."
         />
       </div>
-      <Tabs defaultValue="mosaic">
-        <TabsList>
-          <TabsTrigger value="mosaic">Mosaic</TabsTrigger>
-        </TabsList>
-        <TabsContent value="mosaic" className="mt-4">
-          <MosaicPanel />
-        </TabsContent>
-      </Tabs>
+      <AssetsWorkspaceTabs className="mb-4" />
+      <MosaicPanel />
     </div>
   );
 }
@@ -205,7 +202,11 @@ function MosaicPanel() {
             (status.agent_bindings ?? 0) === 0 && (
               <p className="text-amber-800 dark:text-amber-400 text-sm">
                 Reachable, but not bound to any agent: the sync works, while agents cannot call Mosaic tools until you
-                enable this MCP in System → MCP / agent visibility.
+                enable this MCP in{" "}
+                <Link href="/system/mcp" className="underline">
+                  System → MCP
+                </Link>{" "}
+                / agent visibility.
               </p>
             )
           )}

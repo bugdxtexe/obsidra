@@ -19,6 +19,7 @@ import {
 import { toast } from "sonner";
 
 import { AssetDslSearch } from "@/components/asset-dsl-search";
+import { AssetsWorkspaceTabs } from "@/components/assets-workspace-tabs";
 import { CountUp } from "@/components/fx/count-up";
 import { PageHeader } from "@/components/page-header";
 import { ScopeTextEditor } from "@/components/scope-text-editor";
@@ -359,6 +360,8 @@ export default function AssetsPage() {
           </div>
         }
       />
+
+      <AssetsWorkspaceTabs className="px-0.5" />
 
       <Tabs value={tab} onValueChange={setTab} className="flex min-h-0 flex-1 flex-col gap-4">
         {/* Summary strip: counts come from the same company and count endpoints the tabs use. */}

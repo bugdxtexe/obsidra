@@ -7,6 +7,7 @@ import Link from "next/link";
 import { PlayIcon, RefreshCwIcon, SearchIcon } from "lucide-react";
 import { toast } from "sonner";
 
+import { AssetsWorkspaceTabs } from "@/components/assets-workspace-tabs";
 import { ContentValue } from "@/components/content/content-value";
 import { PageHeader } from "@/components/page-header";
 import { Badge } from "@/components/ui/badge";
@@ -185,7 +186,7 @@ export default function ReconPage() {
         (r.programs?.length ? ` · programs: ${r.programs.join(", ")}` : "");
       setSyncMsg(msg);
       toast.success(msg);
-      if (r.errors?.length) toast.error(`${r.errors.length} sync errors (see Asset Sync → Mosaic)`);
+      if (r.errors?.length) toast.error(`${r.errors.length} sync errors (see Assets → Sources)`);
     } catch (e) {
       setSyncMsg("");
       toast.error(`Sync failed: ${(e as Error).message}`);
@@ -335,6 +336,7 @@ export default function ReconPage() {
 
   return (
     <div className="flex h-full flex-col bg-background">
+      <AssetsWorkspaceTabs className="border-b bg-background px-4 py-2" />
       <div className="flex flex-wrap items-center gap-2 border-b bg-background px-4 py-2">
         <span className="font-semibold">Recon</span>
         <span className="text-muted-foreground text-sm">Mosaic verified hosts</span>
@@ -406,7 +408,7 @@ export default function ReconPage() {
             <CardContent className="py-8 text-center text-muted-foreground text-sm">
               Mosaic data source is not ready. Configure it in{" "}
               <Link href="/function/sync" className="underline">
-                Asset Sync → Mosaic
+                Assets → Sources
               </Link>
               .
             </CardContent>

@@ -43,6 +43,8 @@ export interface NavItem {
   badge?: NavBadge;
   disabled?: boolean;
   newTab?: boolean;
+  /** Reachable from the Assets workspace tabs/search, not repeated in the sidebar. */
+  hidden?: boolean;
 }
 
 /**
@@ -75,8 +77,8 @@ export const sidebarItems: NavGroup[] = [
     icon: Boxes,
     items: [
       { id: "assets", title: "Assets", url: "/function/assets", icon: Network },
-      { id: "sync", title: "Asset Sync", url: "/function/sync", icon: FolderSync },
-      { id: "recon", title: "Recon", url: "/function/recon", icon: ScanSearch },
+      { id: "sync", title: "Sources", url: "/function/sync", icon: FolderSync, hidden: true },
+      { id: "recon", title: "Recon", url: "/function/recon", icon: ScanSearch, hidden: true },
       { id: "workspace", title: "Workspace", url: "/function/workspace", icon: FolderOpen },
       { id: "programs", title: "Programs", url: "/function/programs", icon: Radar },
       { id: "accounts", title: "Test accounts", url: "/function/accounts", icon: KeyRound },

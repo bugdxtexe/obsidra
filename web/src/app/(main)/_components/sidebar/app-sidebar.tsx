@@ -28,6 +28,8 @@ import { NavUser } from "./nav-user";
  * Every existing route keeps its href; only grouping, order, and two labels
  * (Agent → Agents, Skill → Skills) change. Any item missing from this list
  * falls through to SYSTEM so a future route is never silently dropped.
+ * Items marked hidden (the Assets Sources/Recon subroutes) stay searchable
+ * but are not duplicated in the sidebar.
  */
 const NAV_SECTIONS: readonly {
   id: string;
@@ -44,7 +46,7 @@ const NAV_SECTIONS: readonly {
   },
   {
     id: "intel",
-    label: "Intel",
+    label: "Assets",
     icon: Radar,
     itemIds: ["assets", "sync", "recon", "programs", "hunt-board"],
   },
@@ -77,13 +79,14 @@ function buildNavGroups(): NavGroup[] {
       const item = byId.get(id);
       if (!item) continue;
       placed.add(id);
+      if (item.hidden) continue;
       const title = section.renames?.[id];
       items.push(title ? { ...item, title } : item);
     }
     return { id: section.id, label: section.label, icon: section.icon, items };
   });
 
-  const unplaced = sidebarItems.flatMap((group) => group.items).filter((item) => !placed.has(item.id));
+  const unplaced = sidebarItems.flatMap((group) => group.items).filter((item) => !placed.has(item.id) && !item.hidden);
   if (unplaced.length > 0) {
     const system = groups[groups.length - 1];
     if (system) system.items.push(...unplaced);
