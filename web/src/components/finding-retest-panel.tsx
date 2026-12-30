@@ -11,6 +11,8 @@ import { Markdown } from "@/components/markdown";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Empty, EmptyDescription, EmptyHeader, EmptyTitle } from "@/components/ui/empty";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Spinner } from "@/components/ui/spinner";
 import { api } from "@/lib/api";
@@ -37,6 +39,8 @@ export function FindingRetestPanel({
   title = "Retests",
   description = "Verify the current state in a separate session; conclusions and evidence are kept.",
   actions,
+  emptyTitle = "No retest records yet",
+  emptyDescription = "Once a fix is deployed, start a retest and compare the new evidence with the old.",
 }: {
   findingId: string;
   findingName?: string;
@@ -45,6 +49,8 @@ export function FindingRetestPanel({
   title?: string;
   description?: string;
   actions?: React.ReactNode;
+  emptyTitle?: string;
+  emptyDescription?: string;
 }) {
   const [items, setItems] = React.useState<FindingRetest[] | null>(null);
   const [error, setError] = React.useState("");
@@ -85,11 +91,11 @@ export function FindingRetestPanel({
   const running = items?.find(active);
 
   return (
-    <section className="flex flex-col gap-3">
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex flex-col gap-1">
-          <h3 className="font-medium text-sm">{title}</h3>
-          <p className="text-muted-foreground text-xs">{description}</p>
+    <Card>
+      <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
+        <div className="flex flex-col gap-1.5">
+          <CardTitle>{title}</CardTitle>
+          <CardDescription>{description}</CardDescription>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           {actions}
@@ -108,8 +114,8 @@ export function FindingRetestPanel({
             </Button>
           ) : null}
         </div>
-      </div>
-      <div className="flex flex-col gap-3">
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
         {error ? (
           <Alert variant="destructive">
             <AlertDescription>
@@ -122,9 +128,12 @@ export function FindingRetestPanel({
         ) : null}
         {!error && items === null ? <Skeleton className="h-16 w-full" /> : null}
         {!error && items?.length === 0 ? (
-          <p className="text-muted-foreground text-sm">
-            No retests yet. Once a fix is deployed, start one to compare the new evidence with the old.
-          </p>
+          <Empty className="p-4">
+            <EmptyHeader>
+              <EmptyTitle>{emptyTitle}</EmptyTitle>
+              <EmptyDescription>{emptyDescription}</EmptyDescription>
+            </EmptyHeader>
+          </Empty>
         ) : null}
         {!error && items
           ? items.map((item, index) => (
@@ -168,7 +177,7 @@ export function FindingRetestPanel({
               </div>
             ))
           : null}
-      </div>
+      </CardContent>
       {open ? (
         <FindingRetestDialog
           findingId={findingId}
@@ -184,6 +193,6 @@ export function FindingRetestPanel({
           }}
         />
       ) : null}
-    </section>
+    </Card>
   );
 }
