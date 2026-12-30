@@ -72,6 +72,14 @@ type LiveController interface {
 	PageInfo(ctx context.Context) (PageInfo, error)
 }
 
+// LiveFrameStreamer is the optional event-driven frame capability. Engines
+// that can push frames (for example Obscura CDP via Page.startScreencast) implement
+// it; the server uses it when present and otherwise falls back to CaptureFrame
+// polling.
+type LiveFrameStreamer interface {
+	StreamFrames(ctx context.Context, emit func(Frame) error) error
+}
+
 // ValidateControlAction exposes the bounded action validation to server
 // adapters without exposing operator input in errors.
 func ValidateControlAction(action ControlAction) error { return validateControlAction(action) }

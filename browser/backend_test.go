@@ -470,6 +470,11 @@ type fakeCDPServer struct {
 	closedTarget  bool
 	closedConn    bool
 	inputCalls    []map[string]any
+
+	screencastStarted     bool
+	screencastStopped     bool
+	screencastAcks        []int
+	screencastUnsupported bool
 }
 
 func newFakeCDPServer(t *testing.T, bearer string, openVersionAuth bool) *fakeCDPServer {
@@ -608,6 +613,35 @@ func (f *fakeCDPServer) handleWebSocket(w http.ResponseWriter, r *http.Request) 
 				imageBytes = f.state.jpeg
 			}
 			f.respond(conn, req.ID, map[string]any{"data": base64.StdEncoding.EncodeToString(imageBytes)})
+		case "Page.startScreencast":
+			if f.screencastUnsupported {
+				f.respondError(conn, req.ID, -32601, "method not found: Page.startScreencast")
+				continue
+			}
+			f.mu.Lock()
+			f.screencastStarted = true
+			imageBytes := f.state.jpeg
+			f.mu.Unlock()
+			f.respond(conn, req.ID, map[string]any{})
+			_ = conn.WriteJSON(map[string]any{
+				"method": "Page.screencastFrame", "sessionId": fakeCDPSessionID,
+				"params": map[string]any{
+					"data":      base64.StdEncoding.EncodeToString(imageBytes),
+					"sessionId": 1,
+					"metadata":  map[string]any{"deviceWidth": 8, "deviceHeight": 6},
+				},
+			})
+		case "Page.screencastFrameAck":
+			sessionID, _ := req.Params["sessionId"].(float64)
+			f.mu.Lock()
+			f.screencastAcks = append(f.screencastAcks, int(sessionID))
+			f.mu.Unlock()
+			f.respond(conn, req.ID, map[string]any{})
+		case "Page.stopScreencast":
+			f.mu.Lock()
+			f.screencastStopped = true
+			f.mu.Unlock()
+			f.respond(conn, req.ID, map[string]any{})
 		case "Input.dispatchMouseEvent", "Input.insertText", "Input.dispatchKeyEvent":
 			f.mu.Lock()
 			f.inputCalls = append(f.inputCalls, map[string]any{"method": req.Method, "params": req.Params})

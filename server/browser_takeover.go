@@ -240,10 +240,14 @@ func browserTakeoverLeaseStreamable(row browserLeaseRow) bool {
 }
 
 func browserTakeoverEngineCaps(engine string) (storage, live bool) {
-	// Keep this aligned with the engine capability contract. Obscura CDP is
-	// the checkpoint + live-control engine; Playwright MCP currently lacks
-	// storage state and is ineligible for takeover.
-	return strings.EqualFold(strings.TrimSpace(engine), browser.ObscuraCDPEngine), strings.EqualFold(strings.TrimSpace(engine), browser.ObscuraCDPEngine)
+	// Keep this aligned with the engine capability contract. Obscura CDP
+	// supports storage-state checkpoints and live control. Playwright MCP
+	// supports a read-only live view through the lease adapter but has no
+	// storage-state checkpoint surface, so operator takeover stays ineligible.
+	engine = strings.ToLower(strings.TrimSpace(engine))
+	storage = engine == browser.ObscuraCDPEngine
+	live = engine == browser.ObscuraCDPEngine || engine == browser.PlaywrightMCPEngine
+	return storage, live
 }
 
 func (s *Server) browserTakeoverLeaseRows(ctx context.Context, taskID int64) ([]browserLeaseRow, error) {
@@ -317,9 +321,12 @@ func (s *Server) browserTakeoverLeaseView(row browserLeaseRow, active *pgdb.Brow
 	case expired:
 		eligible = false
 		reason = "lease is expired"
-	case !storage || !live:
+	case !storage:
 		eligible = false
-		reason = "engine does not support storage-state checkpoints and live control"
+		reason = "engine does not support storage-state checkpoints"
+	case !live:
+		eligible = false
+		reason = "engine does not support live control"
 	case active != nil && active.State != pgdb.BrowserTakeoverPaused:
 		eligible = false
 		if active.Operator != actor {
@@ -462,7 +469,11 @@ func (s *Server) browserTakeoverStart(w http.ResponseWriter, r *http.Request, st
 	}
 	storage, live := browserTakeoverEngineCaps(row.engine)
 	if !storage || !live {
-		writeErr(w, http.StatusConflict, "browser engine does not support storage-state checkpoints and live control")
+		message := "browser engine does not support storage-state checkpoints and live control"
+		if !storage {
+			message = "browser engine does not support storage-state checkpoints"
+		}
+		writeErr(w, http.StatusConflict, message)
 		return
 	}
 	// Ensure the supervised session exists before granting view/control. This

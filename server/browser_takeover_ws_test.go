@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -22,6 +23,34 @@ type takeoverFakeLive struct {
 	actions []browser.ControlAction
 	frames  int
 	page    browser.PageInfo
+}
+
+type takeoverFakeStreamingLive struct {
+	takeoverFakeLive
+	streamErr error
+	polled    atomic.Int32
+	streamed  atomic.Int32
+}
+
+func (f *takeoverFakeStreamingLive) CaptureFrame(ctx context.Context) (browser.Frame, error) {
+	f.polled.Add(1)
+	return f.takeoverFakeLive.CaptureFrame(ctx)
+}
+
+func (f *takeoverFakeStreamingLive) StreamFrames(ctx context.Context, emit func(browser.Frame) error) error {
+	if f.streamErr != nil {
+		return f.streamErr
+	}
+	f.streamed.Add(1)
+	frame := browser.Frame{
+		Data: []byte("event-frame"), MIME: "image/jpeg", Width: 320, Height: 180,
+		PageURL: f.page.URL, PageTitle: f.page.Title, CapturedAt: time.Now().UTC(),
+	}
+	if err := emit(frame); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 func (f *takeoverFakeLive) CaptureFrame(ctx context.Context) (browser.Frame, error) {
@@ -86,6 +115,64 @@ func readTakeoverAck(t *testing.T, conn *websocket.Conn, id string) map[string]a
 		if msg["type"] == "ack" && msg["id"] == id {
 			return msg
 		}
+	}
+}
+
+func TestBrowserTakeoverEventFramesAvoidPolling(t *testing.T) {
+	f := newBrowserTakeoverFixture(t)
+	rt := f.server.takeoverRuntime()
+	rt.mu.Lock()
+	rt.frameInterval = 15 * time.Millisecond
+	rt.disconnectWait = 0
+	fake := &takeoverFakeStreamingLive{}
+	fake.page = browser.PageInfo{URL: "https://scope.test/live", Title: "Event stream"}
+	rt.testLive = func(ctx context.Context, leaseID int64) (browser.LiveController, error) { return fake, nil }
+	rt.mu.Unlock()
+
+	httpSrv := httptest.NewServer(f.server.Handler())
+	defer httpSrv.Close()
+	wsURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http") + f.leasePath("/takeover/stream")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": []string{"Bearer " + f.token}})
+	if err != nil {
+		t.Fatalf("dial stream: %v", err)
+	}
+	defer conn.Close()
+	_ = readTakeoverWS(t, conn, "state", 3*time.Second)
+	frame := readTakeoverWS(t, conn, "frame", 3*time.Second)
+	if frame["mime"] != "image/jpeg" || frame["width"] != float64(320) || frame["height"] != float64(180) {
+		t.Fatalf("event frame = %#v", frame)
+	}
+	if fake.streamed.Load() != 1 || fake.polled.Load() != 0 {
+		t.Fatalf("streamed=%d polled=%d, want event stream with no polling", fake.streamed.Load(), fake.polled.Load())
+	}
+}
+
+func TestBrowserTakeoverEventFrameFailureFallsBackToPolling(t *testing.T) {
+	f := newBrowserTakeoverFixture(t)
+	rt := f.server.takeoverRuntime()
+	rt.mu.Lock()
+	rt.frameInterval = 15 * time.Millisecond
+	rt.disconnectWait = 0
+	fake := &takeoverFakeStreamingLive{streamErr: browser.ErrLiveFrameUnavailable}
+	fake.page = browser.PageInfo{URL: "https://scope.test/fallback", Title: "Fallback"}
+	rt.testLive = func(ctx context.Context, leaseID int64) (browser.LiveController, error) { return fake, nil }
+	rt.mu.Unlock()
+
+	httpSrv := httptest.NewServer(f.server.Handler())
+	defer httpSrv.Close()
+	wsURL := "ws" + strings.TrimPrefix(httpSrv.URL, "http") + f.leasePath("/takeover/stream")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": []string{"Bearer " + f.token}})
+	if err != nil {
+		t.Fatalf("dial stream: %v", err)
+	}
+	defer conn.Close()
+	_ = readTakeoverWS(t, conn, "state", 3*time.Second)
+	frame := readTakeoverWS(t, conn, "frame", 3*time.Second)
+	if frame["mime"] != "image/png" || frame["width"] != float64(640) || frame["height"] != float64(360) {
+		t.Fatalf("fallback frame = %#v", frame)
+	}
+	if fake.polled.Load() == 0 {
+		t.Fatal("event stream failure did not fall back to CaptureFrame polling")
 	}
 }
 

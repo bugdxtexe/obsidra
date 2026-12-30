@@ -86,4 +86,38 @@ func TestLiveObscuraCDPAgainstRealEngine(t *testing.T) {
 	if shot.SHA256 == "" || shot.MIME != "image/png" {
 		t.Fatalf("screenshot artifact = %+v", shot)
 	}
+
+	streamer, ok := session.(LiveFrameStreamer)
+	if !ok {
+		t.Fatal("real Obscura CDP session does not implement LiveFrameStreamer")
+	}
+	streamCtx, stopStream := context.WithCancel(ctx)
+	defer stopStream()
+	frames := make(chan Frame, 1)
+	streamErr := make(chan error, 1)
+	go func() {
+		streamErr <- streamer.StreamFrames(streamCtx, func(frame Frame) error {
+			select {
+			case frames <- frame:
+			default:
+			}
+			return nil
+		})
+	}()
+	select {
+	case frame := <-frames:
+		if frame.MIME != "image/jpeg" || frame.Width <= 0 || frame.Height <= 0 || len(frame.Data) == 0 {
+			t.Fatalf("real screencast frame = %+v", frame)
+		}
+	case err := <-streamErr:
+		t.Fatalf("real Page.startScreencast stream failed: %v", err)
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for a real Page.screencastFrame")
+	}
+	stopStream()
+	select {
+	case <-streamErr:
+	case <-time.After(5 * time.Second):
+		t.Fatal("real Page.startScreencast stream did not stop")
+	}
 }

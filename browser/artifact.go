@@ -125,6 +125,21 @@ func pngDimensions(data []byte) (width, height int64, err error) {
 	return width, height, nil
 }
 
+// ImageDimensions sniffs a supported live-view image format and returns its
+// pixel dimensions. It is used by non-CDP live-view adapters that receive
+// screenshot bytes from another browser surface.
+func ImageDimensions(data []byte) (width, height int64, mime string, err error) {
+	if len(data) >= len(pngSignature) && string(data[:len(pngSignature)]) == string(pngSignature) {
+		w, h, e := pngDimensions(data)
+		return w, h, "image/png", e
+	}
+	if len(data) >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
+		w, h, e := jpegDimensions(data)
+		return w, h, "image/jpeg", e
+	}
+	return 0, 0, "", errors.New("browser artifact: unsupported image format")
+}
+
 // jpegDimensions reads the frame dimensions from the first JPEG SOF marker
 // without decoding pixel data. Live viewport frames use JPEG so a 6-8 fps
 // stream stays far smaller than PNG.

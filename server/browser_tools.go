@@ -108,6 +108,13 @@ type browserSessionStack struct {
 	handlesMu sync.Mutex
 	handles   map[int64]browser.LiveSession
 
+	// adopted holds sessions whose browser process is owned outside the
+	// supervisor (for example the per-run Playwright MCP stdio server). They
+	// are first-class lease sessions for live view, status and cleanup, but
+	// their process lifecycle stays with the owning MCP client.
+	adoptedMu sync.Mutex
+	adopted   map[int64]browser.LiveSession
+
 	// holders tracks which worker intents are currently using each shared
 	// lease. browser_session open derives one live lease per profile slot, so
 	// several workers can share it. A worker's close removes only its own
@@ -220,6 +227,7 @@ func (m *Manager) browserSessionStackOf() *browserSessionStack {
 		pg:           m.pg,
 		engines:      engines,
 		handles:      map[int64]browser.LiveSession{},
+		adopted:      map[int64]browser.LiveSession{},
 		holders:      map[int64]map[string]struct{}{},
 		authAsks:     map[string]browserSessionAuthRequest{},
 		authApproved: map[string]browserSessionAuthRequest{},
@@ -352,6 +360,9 @@ func (st *browserSessionStack) shutdown() {
 // (which reattaches or restarts from the newest checkpoint, sweeping crash
 // custody first).
 func (st *browserSessionStack) openSession(ctx context.Context, leaseID int64, owner string) (browser.LiveSession, error) {
+	if adopted, ok := st.adoptedSession(leaseID); ok {
+		return adopted, nil
+	}
 	st.handlesMu.Lock()
 	cached, held := st.handles[leaseID]
 	st.handlesMu.Unlock()
@@ -370,6 +381,47 @@ func (st *browserSessionStack) openSession(ctx context.Context, leaseID int64, o
 	return session, nil
 }
 
+func (st *browserSessionStack) adoptSession(leaseID int64, session browser.LiveSession) {
+	if st == nil || leaseID <= 0 || session == nil {
+		return
+	}
+	st.adoptedMu.Lock()
+	if st.adopted == nil {
+		st.adopted = map[int64]browser.LiveSession{}
+	}
+	st.adopted[leaseID] = session
+	st.adoptedMu.Unlock()
+}
+
+func (st *browserSessionStack) dropAdoptedSession(leaseID int64, session browser.LiveSession) {
+	if st == nil || leaseID <= 0 {
+		return
+	}
+	st.adoptedMu.Lock()
+	if current, ok := st.adopted[leaseID]; ok && (session == nil || current == session) {
+		delete(st.adopted, leaseID)
+	}
+	st.adoptedMu.Unlock()
+}
+
+func (st *browserSessionStack) adoptedSession(leaseID int64) (browser.LiveSession, bool) {
+	if st == nil || leaseID <= 0 {
+		return nil, false
+	}
+	st.adoptedMu.Lock()
+	session, ok := st.adopted[leaseID]
+	if ok {
+		select {
+		case <-session.Done():
+			delete(st.adopted, leaseID)
+			ok = false
+		default:
+		}
+	}
+	st.adoptedMu.Unlock()
+	return session, ok
+}
+
 func browserSessionHandleAlive(session browser.LiveSession) bool {
 	select {
 	case <-session.Done():
@@ -381,6 +433,10 @@ func browserSessionHandleAlive(session browser.LiveSession) bool {
 
 // closeSession closes a cached live handle and drops it from the cache.
 func (st *browserSessionStack) closeSession(ctx context.Context, leaseID int64) error {
+	if adopted, ok := st.adoptedSession(leaseID); ok {
+		st.dropAdoptedSession(leaseID, adopted)
+		return adopted.Close(ctx)
+	}
 	st.handlesMu.Lock()
 	handle, held := st.handles[leaseID]
 	delete(st.handles, leaseID)

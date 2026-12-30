@@ -37,6 +37,10 @@ docker run ... -e OBSCURA_CDP_TOKEN=<>=32-byte token> \
   name on a shared network, or by 127.0.0.1 with a published port; never mix).
 - `GET /json` lists page targets (`ws://.../devtools/page/<id>`); one `about:blank` page
   exists at startup.
+- `Page.startScreencast` / `Page.screencastFrame` / `Page.screencastFrameAck` were
+  verified live against the pinned engine: frames arrive as base64 JPEG and each
+  frame must be acknowledged before the next is emitted. The live console uses this
+  event-driven path and keeps screenshot polling as a fallback.
 - Global flags relevant to the planner: `--user-agent`, `--proxy`, `--stealth`,
   `--obey-robots`, `--storage-dir`, `--v8-flags`, `--font-dir`, `--quiet`,
   `--allow-private-network` (**default deny** — loopback/RFC1918/link-local are refused

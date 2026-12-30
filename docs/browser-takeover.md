@@ -9,9 +9,11 @@ then hand the same authenticated session back to the agent.
 
 Takeover requires a live lease in `active` or `degraded` status whose engine
 implements both storage-state checkpoints and `browser.LiveController`.
-**Obscura CDP** is the supported engine. Playwright MCP is shown as ineligible
-because the pinned default tool set has neither storage-state nor live-control
-capability. Awaiting-approval, blocked, expired, released, and failed leases are
+**Obscura CDP** is the supported takeover engine. Playwright MCP leases created
+by the seeded `browser` MCP tools are registered in the same lease registry and
+support a read-only live view through the MCP adapter, but the pinned default
+tool set has no storage-state checkpoint surface, so operator takeover remains
+ineligible. Awaiting-approval, blocked, expired, released, and failed leases are
 ineligible; takeover never approves or cancels a pending agent approval.
 
 The implementation is schema **v80** (`browser_takeovers`,
@@ -107,6 +109,15 @@ Transitions to `releasing`, `interrupted`, `blocked`, or `released` close the
 stream. A stream that starts agent-active and later becomes controlled uses the
 current takeover owner for disconnect-grace auto-release.
 
+Read-only live view also works for Playwright MCP leases. The seeded
+`mcp__browser__*` tools are wrapped so the first browser tool call acquires a
+`playwright-mcp` lease for the run/intent, registers an adapter over the same
+MCP client, and makes it visible in the Browser tab. Sensitive Playwright MCP
+actions are bound to that lease through the approval flow; when the MCP client
+closes, the lease is released. The adapter captures live frames through
+`browser_take_screenshot` and page metadata through `browser_snapshot`, so the
+polling fallback applies.
+
 Behind a reverse proxy, forward `Upgrade`/`Connection` for this path; the
 README nginx example includes a regex location for
 `^/api/tasks/[^/]+/browser/leases/[^/]+/takeover/stream$` with
@@ -117,8 +128,11 @@ WebSocket.
 
 ### WebSocket messages
 
-Server → client: `state`, `frame` (base64 PNG, bounded 1.5 MiB encoded, at most
-2 fps), `ack`, `error`, `heartbeat` (20s). Client → server:
+Server → client: `state`, `frame` (base64 JPEG/PNG, bounded 1.5 MiB encoded),
+`ack`, `error`, `heartbeat` (20s). Obscura CDP streams frames event-driven via
+`Page.startScreencast` with `Page.screencastFrameAck`; the server falls back to
+`Page.captureScreenshot` polling when the engine rejects or ends the screencast.
+Playwright MCP leases use screenshot polling. Client → server:
 `{"type":"control","id":"…","action":"click|type|key|scroll|navigate",…}`.
 Controls are accepted only from the recorded controller in
 `operator_controlled`. Navigation is checked by the same task

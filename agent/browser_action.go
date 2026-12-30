@@ -33,6 +33,28 @@ var browserActionMu sync.RWMutex
 // otherwise bypass the scope gate entirely.
 var BrowserNavigationCheck func(ctx context.Context, rawURL string) error
 
+type browserLeaseHintKey struct{}
+
+// WithBrowserLeaseHint marks the lease a browser MCP call belongs to. The
+// Playwright MCP tools do not accept a lease_id argument in their schema, so
+// the server's MCP wrapper puts the resolved lease in the call context before
+// the sensitive-action filter runs; the authorizer binds approval to it.
+func WithBrowserLeaseHint(ctx context.Context, leaseID int64) context.Context {
+	if leaseID <= 0 {
+		return ctx
+	}
+	return context.WithValue(ctx, browserLeaseHintKey{}, leaseID)
+}
+
+// BrowserLeaseHintFrom returns the lease hint attached by WithBrowserLeaseHint.
+func BrowserLeaseHintFrom(ctx context.Context) int64 {
+	if ctx == nil {
+		return 0
+	}
+	id, _ := ctx.Value(browserLeaseHintKey{}).(int64)
+	return id
+}
+
 // SetAuthorizeBrowserAction installs (or clears) the browser action
 // authorizer.
 func SetAuthorizeBrowserAction(fn BrowserActionAuthorizer) {

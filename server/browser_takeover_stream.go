@@ -198,11 +198,62 @@ func (s *Server) browserTakeoverFrameLoop(ctx context.Context, writer *browserTa
 		interval = browserTakeoverFrameInterval
 	}
 	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
+	defer func() { ticker.Stop() }()
 	heartbeat := time.NewTicker(browserTakeoverHeartbeat)
 	defer heartbeat.Stop()
+
+	var frameCh <-chan browser.Frame
+	var streamErrCh <-chan error
+	var streamDone chan struct{}
+	var cancelStream context.CancelFunc
+	if streamer, ok := lc.(browser.LiveFrameStreamer); ok {
+		frames := make(chan browser.Frame, 1)
+		errs := make(chan error, 1)
+		streamCtx, cancel := context.WithCancel(ctx)
+		done := make(chan struct{})
+		cancelStream = cancel
+		streamDone = done
+		frameCh = frames
+		streamErrCh = errs
+		go func() {
+			defer close(done)
+			errs <- streamer.StreamFrames(streamCtx, func(frame browser.Frame) error {
+				select {
+				case frames <- frame:
+				default:
+					select {
+					case <-frames:
+					default:
+					}
+					select {
+					case frames <- frame:
+					default:
+					}
+				}
+				return nil
+			})
+		}()
+	}
+	stopStream := func() {
+		if cancelStream != nil {
+			cancelStream()
+		}
+		if streamDone != nil {
+			select {
+			case <-streamDone:
+			case <-time.After(time.Second):
+			}
+		}
+		cancelStream = nil
+		streamDone = nil
+		frameCh = nil
+		streamErrCh = nil
+	}
+	defer stopStream()
+
 	var seq int64
 	lastState := ""
+	framesAllowed := true
 	for {
 		select {
 		case <-ctx.Done():
@@ -211,6 +262,24 @@ func (s *Server) browserTakeoverFrameLoop(ctx context.Context, writer *browserTa
 			if err := writer.send(map[string]any{"type": "heartbeat", "ts": time.Now().UTC()}); err != nil {
 				return
 			}
+		case err := <-streamErrCh:
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				log.Printf("[browser-takeover] lease=%d event frames unavailable, falling back to polling: %v", leaseID, err)
+			}
+			stopStream()
+			continue
+		case frame := <-frameCh:
+			if !framesAllowed {
+				continue
+			}
+			seq++
+			if err := writer.send(browserTakeoverFrameMessage(frame, seq)); err != nil {
+				return
+			}
+			continue
 		case <-ticker.C:
 		}
 		active, err := s.m.pg.BrowserTakeovers().ActiveForLease(ctx, leaseID)
@@ -228,6 +297,7 @@ func (s *Server) browserTakeoverFrameLoop(ctx context.Context, writer *browserTa
 				return
 			}
 		}
+		framesAllowed = active == nil || active.State == pgdb.BrowserTakeoverPaused || active.State == pgdb.BrowserTakeoverControlled
 		if active == nil {
 			// Agent-active read-only view: keep streaming only while the lease
 			// remains active/degraded and unexpired.
@@ -237,6 +307,11 @@ func (s *Server) browserTakeoverFrameLoop(ctx context.Context, writer *browserTa
 				return
 			}
 		} else if active.State != pgdb.BrowserTakeoverPaused && active.State != pgdb.BrowserTakeoverControlled {
+			continue
+		}
+		if frameCh != nil {
+			// Event-driven frames are already flowing; the ticker only checks
+			// state, lease validity and heartbeat while a stream is active.
 			continue
 		}
 		lock := s.takeoverRuntime().leaseLock(leaseID)
@@ -263,14 +338,18 @@ func (s *Server) browserTakeoverFrameLoop(ctx context.Context, writer *browserTa
 			continue
 		}
 		seq++
-		if err := writer.send(map[string]any{
-			"type": "frame", "seq": seq, "mime": frame.MIME, "width": frame.Width, "height": frame.Height,
-			"data":        base64.StdEncoding.EncodeToString(frame.Data),
-			"page":        map[string]any{"url": frame.PageURL, "title": frame.PageTitle},
-			"captured_at": frame.CapturedAt,
-		}); err != nil {
+		if err := writer.send(browserTakeoverFrameMessage(frame, seq)); err != nil {
 			return
 		}
+	}
+}
+
+func browserTakeoverFrameMessage(frame browser.Frame, seq int64) map[string]any {
+	return map[string]any{
+		"type": "frame", "seq": seq, "mime": frame.MIME, "width": frame.Width, "height": frame.Height,
+		"data":        base64.StdEncoding.EncodeToString(frame.Data),
+		"page":        map[string]any{"url": frame.PageURL, "title": frame.PageTitle},
+		"captured_at": frame.CapturedAt,
 	}
 }
 

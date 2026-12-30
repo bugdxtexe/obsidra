@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"log"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -149,12 +150,26 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 						mcp = browserMCPWithProxy(m, addr, ca)
 					}
 				}
+				browserOutputDir := ""
+				if mcp.Name == browserMCPName {
+					if dir, derr := os.MkdirTemp("", "obsidra-browser-mcp-*"); derr == nil {
+						browserOutputDir = dir
+						mcp = browserMCPWithOutputDir(mcp, dir)
+					} else {
+						log.Printf("[mcp] %s output dir unavailable: %v", m.Name, derr)
+					}
+				}
 				cl, err := connectMCPWithRetry(ctx, mcp)
 				if err != nil {
 					log.Printf("[mcp] %s connection failed: %v", m.Name, err)
 					continue
 				}
-				closers = append(closers, cl)
+				closer := &onceCloser{fn: cl.Close}
+				closers = append(closers, closer)
+				if browserOutputDir != "" {
+					dir := browserOutputDir
+					closers = append(closers, &onceCloser{fn: func() error { return os.RemoveAll(dir) }})
+				}
 				ts, err := cl.Tools(ctx)
 				if err != nil {
 					log.Printf("[mcp] %s tools/list failed: %v", m.Name, err)
@@ -166,6 +181,7 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 				// enforce. Without this the seeded (stdio) browser MCP server
 				// served state-changing browser tools with no approval flow.
 				wrapSensitive := !sensitiveCallEnforcingClient(cl)
+				filtered := make([]actool.CoreTool, 0, len(ts))
 				for _, t := range ts {
 					if !mcpToolAllowed(m.Name, t.Name()) {
 						continue // e.g. 2captcha scraping/search: admitted servers only
@@ -173,6 +189,19 @@ func wireAgentAugment(pg *db.DB, skillDir string, hostTools func() ([]actool.Cor
 					if wrapSensitive {
 						t = wrapSensitiveMCPTool(t, m.Name)
 					}
+					filtered = append(filtered, t)
+				}
+				if browserMCPLeaseHook != nil && isBrowserMCPServer(mcp, ts) {
+					var browserCleanup func()
+					filtered, browserCleanup = browserMCPLeaseHook(ctx, closer.Close, mcp, ts, filtered, browserOutputDir)
+					if browserCleanup != nil {
+						closers = append(closers, &onceCloser{fn: func() error {
+							browserCleanup()
+							return nil
+						}})
+					}
+				}
+				for _, t := range filtered {
 					extra = append(extra, t)
 					if mcpToolsDeferred(m.Name) {
 						allNames = append(allNames, t.Name()) // schema withheld, discovered via SearchExtraTools

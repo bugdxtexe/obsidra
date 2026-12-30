@@ -376,6 +376,9 @@ func browserActionAuthorizerWithLookup(
 		if len(metadata) > 0 {
 			_ = json.Unmarshal(metadata, &hint)
 		}
+		if leaseHint := agent.BrowserLeaseHintFrom(ctx); leaseHint > 0 {
+			hint.LeaseID = leaseHint
+		}
 		ri := agent.RunInfoFrom(ctx)
 		if hint.LeaseID > 0 {
 			if ri.TaskID > 0 && lookupTaskOwner != nil {

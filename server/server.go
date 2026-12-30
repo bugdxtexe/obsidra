@@ -374,6 +374,7 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		wireToolsWithAccounts(m)                                     // domain catalog plus account-action authorization through the real approval workflow
 		wireVisionApproval(m)                                        // every analyze_image call is approved before image bytes leave
 		wireBrowserPolicy(m)                                         // browser scope gate surfaces + non-blocking approval + nested-MCP sensitive-call filter
+		wireBrowserMCPLease(m, s)                                    // route Playwright MCP browser tools through the shared browser lease registry
 		seedPrompts(m.pg)                                            // seed built-in agent default prompt bodies into agent_prompts (only when empty)
 		s.seedOrchestrationTools()
 		s.removeAttackChainGuideResidue()  // attack-chain guide removal: tool row + worker prompt paragraph

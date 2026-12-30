@@ -25,6 +25,10 @@ func mcpEvaluateJSON(text string) json.RawMessage {
 	return quoted
 }
 
+// MCPEvaluateJSON exposes the Playwright MCP evaluate-result normalizer to
+// non-CDP browser adapters that drive the same MCP tool surface.
+func MCPEvaluateJSON(text string) json.RawMessage { return mcpEvaluateJSON(text) }
+
 // extractMCPResultSection returns the value from a Playwright-style tool report:
 // the lines after a "### Result" heading and before the next "### " heading. Text
 // without that heading is returned unchanged, so servers that answer with the

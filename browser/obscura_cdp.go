@@ -281,6 +281,7 @@ type cdpConn struct {
 	mu      sync.Mutex
 	nextID  int64
 	pending map[int64]chan cdpCallResult
+	subs    map[*cdpEventSub]struct{}
 	done    chan struct{}
 
 	closeOnce sync.Once
@@ -291,6 +292,7 @@ func newCDPConn(ws *websocket.Conn) *cdpConn {
 	conn := &cdpConn{
 		ws:      ws,
 		pending: map[int64]chan cdpCallResult{},
+		subs:    map[*cdpEventSub]struct{}{},
 		done:    make(chan struct{}),
 	}
 	go conn.readLoop()
@@ -298,7 +300,10 @@ func newCDPConn(ws *websocket.Conn) *cdpConn {
 }
 
 func (c *cdpConn) readLoop() {
-	defer close(c.done)
+	defer func() {
+		c.closeSubscribers()
+		close(c.done)
+	}()
 	for {
 		var frame cdpFrame
 		if err := c.ws.ReadJSON(&frame); err != nil {
@@ -306,7 +311,8 @@ func (c *cdpConn) readLoop() {
 			return
 		}
 		if frame.Method != "" && frame.ID == 0 {
-			continue // protocol event, not a response
+			c.dispatchEvent(&frame)
+			continue
 		}
 		c.mu.Lock()
 		ch := c.pending[frame.ID]
@@ -316,6 +322,72 @@ func (c *cdpConn) readLoop() {
 			ch <- cdpCallResult{frame: &frame}
 		}
 	}
+}
+
+// cdpEventSub is one bounded subscription to a CDP protocol event for a
+// flattened target session. Delivery is non-blocking: the read loop must never
+// stall on a slow consumer, so a full subscription drops its oldest queued
+// event and keeps the newest.
+type cdpEventSub struct {
+	sessionID string
+	method    string
+	ch        chan cdpFrame
+}
+
+func (c *cdpConn) subscribe(sessionID, method string, buffer int) (<-chan cdpFrame, func()) {
+	if buffer < 1 {
+		buffer = 1
+	}
+	sub := &cdpEventSub{sessionID: sessionID, method: method, ch: make(chan cdpFrame, buffer)}
+	c.mu.Lock()
+	if c.subs == nil {
+		c.subs = map[*cdpEventSub]struct{}{}
+	}
+	c.subs[sub] = struct{}{}
+	c.mu.Unlock()
+	var once sync.Once
+	unsubscribe := func() {
+		once.Do(func() {
+			c.mu.Lock()
+			if _, ok := c.subs[sub]; ok {
+				delete(c.subs, sub)
+				close(sub.ch)
+			}
+			c.mu.Unlock()
+		})
+	}
+	return sub.ch, unsubscribe
+}
+
+func (c *cdpConn) dispatchEvent(frame *cdpFrame) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for sub := range c.subs {
+		if sub.sessionID != frame.SessionID || sub.method != frame.Method {
+			continue
+		}
+		select {
+		case sub.ch <- *frame:
+		default:
+			select {
+			case <-sub.ch:
+			default:
+			}
+			select {
+			case sub.ch <- *frame:
+			default:
+			}
+		}
+	}
+}
+
+func (c *cdpConn) closeSubscribers() {
+	c.mu.Lock()
+	for sub := range c.subs {
+		delete(c.subs, sub)
+		close(sub.ch)
+	}
+	c.mu.Unlock()
 }
 
 func (c *cdpConn) failPending(err error) {
@@ -388,13 +460,15 @@ func (c *cdpConn) Close() error {
 // implemented with the real Storage and DOMStorage domains, so v1
 // checkpoints are Obscura-backed.
 type cdpSession struct {
-	conn      *cdpConn
-	targetID  string
-	sessionID string
-	ua        string
-	lease     db.BrowserLease
-	closeOnce sync.Once
-	closeErr  error
+	conn         *cdpConn
+	targetID     string
+	sessionID    string
+	ua           string
+	lease        db.BrowserLease
+	closeOnce    sync.Once
+	closeErr     error
+	screencastMu sync.Mutex
+	screencast   *screencastHub
 	// domStorageUnsupported is set once the engine answers "Unknown domain:
 	// DOMStorage" (the pinned Obscura build has no DOMStorage domain). The
 	// checkpoint still exports cookies; skipping the unsupported domain after
