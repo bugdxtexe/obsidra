@@ -91,7 +91,9 @@ func (s *Server) backfillJSAnalysisVersions(ctx context.Context) {
 		return
 	}
 	rows, err := s.m.pg.QueryContext(ctx, `
-SELECT DISTINCT f.task_id, t.exploration_id
+SELECT f.task_id, t.exploration_id,
+       count(*) AS files,
+       count(*) FILTER (WHERE lower(f.url) LIKE '%.map%') AS maps
 FROM js_files f
 JOIN tasks t ON t.id = f.task_id
 JOIN LATERAL (
@@ -103,7 +105,9 @@ JOIN LATERAL (
 ) r ON true
 WHERE f.task_id IS NOT NULL
   AND t.exploration_id > 0
-  AND (r.version IS NULL OR r.version <> $1)`, jsanalysis.DefaultAnalyzerVersion)
+  AND (r.version IS NULL OR r.version <> $1)
+GROUP BY f.task_id, t.exploration_id
+ORDER BY maps DESC, files DESC`, jsanalysis.DefaultAnalyzerVersion)
 	if err != nil {
 		log.Printf("[js-backfill] task query failed: %v", err)
 		return

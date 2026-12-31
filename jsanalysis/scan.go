@@ -54,6 +54,8 @@ var secretPatterns = []secretPattern{
 	{"mailgun_key", regexp.MustCompile(`\bkey-[0-9a-f]{32}\b`)},
 	{"aws_secret_access_key", regexp.MustCompile(`(?i)\baws[_-]?secret[_-]?access[_-]?key\b\s*[:=]\s*["']([A-Za-z0-9/+=]{40})["']`)},
 	{"azure_storage_account_key", regexp.MustCompile(`(?i)\bAccountKey=([A-Za-z0-9+/=]{40,100})`)},
+	{"jwt_signing_secret", regexp.MustCompile(`(?i)\b(?:jwt\.sign|jsonwebtoken\.sign)\s*\([^)]{0,300}?,\s*["']([^"'\s]{8,256})["']`)},
+	{"hmac_signing_secret", regexp.MustCompile(`(?i)\bcreateHmac\s*\(\s*["'][^"']+["']\s*,\s*["']([^"'\s]{8,256})["']`)},
 	{"db_conn_uri", regexp.MustCompile(`\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqps?)://[^:\s"'/]{2,40}:[^@\s"'/]{4,80}@[A-Za-z0-9.-]+`)},
 	{"jwt", regexp.MustCompile(`\beyJ[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\b`)},
 	{"private_key", regexp.MustCompile(`-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----`)},

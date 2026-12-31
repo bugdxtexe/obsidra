@@ -113,3 +113,26 @@ func TestExpandedCloudAndOAuthTokenPatterns(t *testing.T) {
 		}
 	}
 }
+
+func TestHardcodedSigningSecretsAreDetectedAndRedacted(t *testing.T) {
+	const jwtSecret = "super-secret-jwt-signing-key"
+	const hmacSecret = "hmac-signing-secret-key"
+	body := `jwt.sign({sub:"user-1"}, "` + jwtSecret + `", {algorithm:"HS256"});
+const h = crypto.createHmac("sha256", "` + hmacSecret + `");`
+	result := analyzeBody(t, body)
+	kinds := map[string]bool{}
+	for _, finding := range result.SecretFindings {
+		if k, _ := finding["kind"].(string); k != "" {
+			kinds[k] = true
+		}
+	}
+	for _, kind := range []string{"jwt_signing_secret", "hmac_signing_secret"} {
+		if !kinds[kind] {
+			t.Errorf("missing %s in %+v", kind, result.SecretFindings)
+		}
+	}
+	redacted, count := RedactText(body)
+	if count == 0 || strings.Contains(redacted, jwtSecret) || strings.Contains(redacted, hmacSecret) {
+		t.Fatalf("signing secrets not redacted: count=%d text=%s", count, redacted)
+	}
+}

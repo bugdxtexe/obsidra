@@ -415,7 +415,7 @@ WHERE f.task_id = $1
     OR r.version <> $4
     OR COALESCE((f.metadata->>'auto_retry_attempts')::int, 0) < $2
   )
-ORDER BY f.id DESC
+ORDER BY (CASE WHEN lower(f.url) LIKE '%.map%' THEN 0 ELSE 1 END), f.id DESC
 LIMIT $3`, taskID, jsPipelineAutoRetryMaxAttempts, limit, jsanalysis.DefaultAnalyzerVersion)
 	if err != nil {
 		log.Printf("[js-pipeline] failed-record retry query task %d failed: %v", taskID, err)

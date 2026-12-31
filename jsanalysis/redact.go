@@ -111,6 +111,8 @@ var querySecretRedactPattern = regexp.MustCompile("(?i)([?&#](?:api[_-]?key|apik
 
 var authorizationRedactPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{12,})`)
 
+var signingSecretRedactPattern = regexp.MustCompile(`(?i)(\b(?:jwt\.sign|jsonwebtoken\.sign|createHmac)\s*\([^)]{0,300}?,\s*["'])([^"'\s]{8,256})(["'])`)
+
 // RedactText replaces unambiguous secret tokens and high-confidence credential
 // assignments inside JavaScript code snippets before returning them through
 // readback tools (`js_read`, `js_search`) or sending them to an LLM pass.
@@ -149,6 +151,14 @@ func RedactText(text string) (string, int) {
 		}
 		redacted++
 		return sub[1] + " " + redactedPlaceholder
+	})
+	out = signingSecretRedactPattern.ReplaceAllStringFunc(out, func(match string) string {
+		sub := signingSecretRedactPattern.FindStringSubmatch(match)
+		if len(sub) != 4 || sub[2] == redactedPlaceholder {
+			return match
+		}
+		redacted++
+		return sub[1] + redactedPlaceholder + sub[3]
 	})
 	return out, redacted
 }
