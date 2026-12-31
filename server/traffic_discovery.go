@@ -87,9 +87,6 @@ func (s *Server) backfillJSAnalysisVersions(ctx context.Context) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return
 	}
-	if v, _, _ := s.m.pg.GetSetting("js_backfill_v2"); v == "true" {
-		return
-	}
 	rows, err := s.m.pg.QueryContext(ctx, `
 SELECT f.task_id, t.exploration_id,
        count(*) AS files,
@@ -116,7 +113,8 @@ ORDER BY maps DESC, files DESC`, jsanalysis.DefaultAnalyzerVersion)
 	var targets []target
 	for rows.Next() {
 		var t target
-		if rows.Scan(&t.taskID, &t.expID) == nil {
+		var files, maps int64
+		if rows.Scan(&t.taskID, &t.expID, &files, &maps) == nil {
 			targets = append(targets, t)
 		}
 	}
