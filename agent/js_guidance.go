@@ -28,4 +28,18 @@ Then go DEEPER with the JS workbench tools instead of curling minified blobs:
   first-party bundle.
 - js_depconf_check: passively check extracted internal npm package names against
   registry.npmjs.org (HTTP 404 = unclaimed dependency-confusion candidate).
-Record facts with the file counts, reverse-engineered logic, and high-value leads.`
+Standalone .js.map files and inline source maps are unpacked into original sources;
+js_search now searches those source-map modules too, so use it to find internal routes,
+feature flags, client auth gates, signing keys, and hidden admin/impersonation flows.
+
+**Prioritize JS leads by bug-bounty value** (not raw hit count):
+- privileged_secrets / PRIVILEGED_JWT (service_role, admin, internal, elevated scopes)
+  and cloud/API keys are high-priority: verify liveness and whether the key reaches
+  privileged data or state. Public Supabase anon keys and publishable keys are expected
+  in client code; do not report them alone.
+- url_query_secret findings mean a credential-shaped query/fragment value was redacted
+  from a candidate URL; inspect the parameter and test whether the endpoint trusts it.
+- Source-map modules, hidden admin/debug routes, client_auth_gate leads, postMessage
+  origin flaws, DOM XSS/CSPT dataflows, GraphQL/server-action contracts, and dependency
+  confusion candidates are leads to prove against the server, not findings by themselves.
+- Record facts with file counts, the specific file_id/line, and which lead you escalated.`

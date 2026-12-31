@@ -314,7 +314,7 @@ element.innerHTML = config.routes;
 	if file.RecordID == 0 || file.RecordStatus != "analyzed" {
 		t.Fatalf("record pointer = %+v", file)
 	}
-	wantCounts := map[string]int{"candidates": 3, "chunks": 0, "secrets": 1, "sinks": 1, "http_calls": 3, "endpoint_params": 1, "hidden_params": 2, "hypotheses": 1}
+	wantCounts := map[string]int{"candidates": 3, "chunks": 0, "secrets": 1, "privileged_secrets": 0, "sinks": 1, "http_calls": 3, "endpoint_params": 1, "hidden_params": 2, "hypotheses": 1}
 	if !reflect.DeepEqual(file.Counts, wantCounts) {
 		t.Fatalf("candidate counts = %+v, want %+v", file.Counts, wantCounts)
 	}
@@ -337,7 +337,7 @@ element.innerHTML = config.routes;
 		}
 	}
 	if !reflect.DeepEqual(first.Totals, map[string]int{
-		"candidates": 3, "chunks": 0, "secrets": 1, "sinks": 1, "promoted": 1, "unpromoted": 2, "files": 1,
+		"candidates": 3, "chunks": 0, "secrets": 1, "privileged_secrets": 0, "sinks": 1, "promoted": 1, "unpromoted": 2, "files": 1,
 		"http_calls": 3, "endpoint_params": 1, "hidden_params": 2, "hypotheses": 1,
 	}) {
 		t.Fatalf("totals = %+v", first.Totals)

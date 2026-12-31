@@ -3,6 +3,8 @@ package jsanalysis
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -285,5 +287,62 @@ func TestStandaloneSourceMapUnpacksFirstPartyAndFiltersVendor(t *testing.T) {
 	}
 	if !foundDep {
 		t.Fatalf("expected corp-secret-sdk dependency confusion lead from sourcemap, got %+v", res.DependencyLeads)
+	}
+}
+
+func TestLargeStandaloneSourceMapIsClassifiedAndRecovered(t *testing.T) {
+	type sourceMapDoc struct {
+		Version        int      `json:"version"`
+		Sources        []string `json:"sources"`
+		SourcesContent []string `json:"sourcesContent"`
+		Mappings       string   `json:"mappings"`
+	}
+	doc := sourceMapDoc{Version: 3, Mappings: "AAAA"}
+	for i := 0; i < 80; i++ {
+		doc.Sources = append(doc.Sources, fmt.Sprintf("webpack:///./src/features/very/long/component/path/number-%03d/index.tsx", i))
+		doc.SourcesContent = append(doc.SourcesContent, fmt.Sprintf("export const value%d = %d;", i, i))
+	}
+	// Make the source list alone exceed the old 4 KiB detection window and put
+	// an endpoint in a later source body so only recovery can find it.
+	doc.Sources[79] = "webpack:///./src/features/admin/secret-panel/index.tsx"
+	doc.SourcesContent[79] = `export async function load() { return fetch("/api/internal/secret-panel"); }`
+	sm, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Sources) == 0 || len(sm) < 5000 {
+		t.Fatalf("fixture did not exceed the old 4 KiB window: %d bytes", len(sm))
+	}
+	file := testFile("https://app.example.com/assets/main.js.map", string(sm))
+	res, err := Analyze(file, sm, Options{BaseURL: file.URL})
+	if err != nil {
+		t.Fatalf("Analyze large source map: %v", err)
+	}
+	if res.Classification.Kind != BundleSourceMap {
+		t.Fatalf("classification = %q, want %q (reason=%q)", res.Classification.Kind, BundleSourceMap, res.Classification.Reason)
+	}
+	smMeta, _ := res.Analysis.Metadata["source_map"].(map[string]any)
+	if smMeta["recovered"] != true {
+		t.Fatalf("large source map was not recovered: %+v warnings=%v", smMeta, res.Warnings)
+	}
+	foundAdminModule := false
+	for _, m := range res.Modules {
+		if strings.Contains(m.Name, "admin/secret-panel") {
+			foundAdminModule = true
+			break
+		}
+	}
+	if !foundAdminModule {
+		t.Fatalf("recovered source-map module missing from modules: %+v", res.Modules)
+	}
+	foundEndpoint := false
+	for _, c := range res.Candidates {
+		if strings.Contains(c.URL, "/api/internal/secret-panel") {
+			foundEndpoint = true
+			break
+		}
+	}
+	if !foundEndpoint {
+		t.Fatalf("endpoint inside recovered source map was not extracted: %+v", res.Candidates)
 	}
 }

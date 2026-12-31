@@ -216,18 +216,25 @@ func Analyze(file File, body []byte, opts Options) (result Result, err error) {
 	if !contracts.empty() {
 		record.Metadata["contracts"] = contracts
 	}
+	privilegedSecrets := 0
+	for _, s := range scan.secrets {
+		if p, _ := s["privileged"].(bool); p {
+			privilegedSecrets++
+		}
+	}
 	record.Counts = map[string]any{
-		"bytes":            len(body),
-		"lines":            countLines(body),
-		"beautified_lines": beautifiedLines,
-		"candidates":       len(extraction.candidates),
-		"redacted_secrets": extraction.redactedSecrets,
-		"chunks":           len(chunks.chunks),
-		"secrets":          len(scan.secrets),
-		"sinks":            len(scan.sinks),
-		"dep_leads":        len(depLeads),
-		"dataflow_leads":   len(dataflows),
-		"modules":          len(modules),
+		"bytes":              len(body),
+		"lines":              countLines(body),
+		"beautified_lines":   beautifiedLines,
+		"candidates":         len(extraction.candidates),
+		"redacted_secrets":   extraction.redactedSecrets,
+		"chunks":             len(chunks.chunks),
+		"secrets":            len(scan.secrets),
+		"privileged_secrets": privilegedSecrets,
+		"sinks":              len(scan.sinks),
+		"dep_leads":          len(depLeads),
+		"dataflow_leads":     len(dataflows),
+		"modules":            len(modules),
 	}
 	for key, value := range contractCounts(contracts) {
 		record.Counts[key] = value

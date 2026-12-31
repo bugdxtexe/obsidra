@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"obsidra/db"
+	"obsidra/jsanalysis"
 	"obsidra/traffic"
 )
 
@@ -25,6 +26,19 @@ const trafficDiscoveryInterval = 2 * time.Minute
 // bridge behind "39k captured exchanges, 1.3k endpoint assets": the proxy saw
 // surfaces the asset graph never learned about.
 func (s *Server) startTrafficDiscoveryLoop(ctx context.Context) {
+	// Re-analyze existing protected JS bodies with a newer analyzer version in
+	// the background. This is separate from the active-task discovery loop so
+	// paused hunts also get the broader extraction without being resumed.
+	go func() {
+		timer := time.NewTimer(30 * time.Second)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		s.backfillJSAnalysisVersions(ctx)
+	}()
 	go func() {
 		// Do not compete with startup restores or the first planner round.
 		timer := time.NewTimer(20 * time.Second)
@@ -64,6 +78,70 @@ func (s *Server) startTrafficDiscoveryLoop(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// backfillJSAnalysisVersions upgrades js_files whose latest analysis record is
+// missing or from an older analyzer version. It processes tasks independently
+// and persists a completion flag so restarts do not redo finished work.
+func (s *Server) backfillJSAnalysisVersions(ctx context.Context) {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	if v, _, _ := s.m.pg.GetSetting("js_backfill_v2"); v == "true" {
+		return
+	}
+	rows, err := s.m.pg.QueryContext(ctx, `
+SELECT DISTINCT f.task_id, t.exploration_id
+FROM js_files f
+JOIN tasks t ON t.id = f.task_id
+JOIN LATERAL (
+  SELECT version
+  FROM js_analysis_records
+  WHERE file_id = f.id
+  ORDER BY updated_at DESC, id DESC
+  LIMIT 1
+) r ON true
+WHERE f.task_id IS NOT NULL
+  AND t.exploration_id > 0
+  AND (r.version IS NULL OR r.version <> $1)`, jsanalysis.DefaultAnalyzerVersion)
+	if err != nil {
+		log.Printf("[js-backfill] task query failed: %v", err)
+		return
+	}
+	type target struct{ taskID, expID int64 }
+	var targets []target
+	for rows.Next() {
+		var t target
+		if rows.Scan(&t.taskID, &t.expID) == nil {
+			targets = append(targets, t)
+		}
+	}
+	rows.Close()
+	total := 0
+	for _, t := range targets {
+		if ctx.Err() != nil {
+			return
+		}
+		analyzedTask := 0
+		for ctx.Err() == nil {
+			n, _ := s.retryFailedJSAnalyses(ctx, t.taskID, t.expID, jsPipelineAutoRetryPerCycle)
+			if n == 0 {
+				break
+			}
+			analyzedTask += n
+			total += n
+		}
+		if analyzedTask > 0 {
+			_, _ = s.m.PG().SyncReconObservationsToCanonical(ctx, t.taskID)
+			log.Printf("[js-backfill] task %d re-analyzed %d JS bundle(s) with %s", t.taskID, analyzedTask, jsanalysis.DefaultAnalyzerVersion)
+		}
+	}
+	if ctx.Err() == nil {
+		if err := s.m.pg.SetSetting("js_backfill_v2", "true"); err != nil {
+			log.Printf("[js-backfill] completion flag failed: %v", err)
+		}
+		log.Printf("[js-backfill] analyzer %s upgrade complete: %d bundle(s)", jsanalysis.DefaultAnalyzerVersion, total)
+	}
 }
 
 // promoteCapturedEndpoints reads parameterized exchanges captured since `since`

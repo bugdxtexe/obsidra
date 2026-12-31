@@ -41,14 +41,30 @@ var secretPatterns = []secretPattern{
 	{"shopify_token", regexp.MustCompile(`\bshp(?:at|ca|pa|ss)_[0-9a-fA-F]{32}\b`)},
 	{"openai_api_key", regexp.MustCompile(`\bsk-(?:proj|svcacct|live)-[0-9A-Za-z_-]{20,200}\b`)},
 	{"anthropic_api_key", regexp.MustCompile(`\bsk-ant-[0-9A-Za-z_-]{20,200}\b`)},
+	{"openrouter_api_key", regexp.MustCompile(`\bsk-or-v1-[0-9A-Za-z_-]{20,200}\b`)},
+	{"groq_api_key", regexp.MustCompile(`\bgsk_[A-Za-z0-9]{20,200}\b`)},
+	{"xai_api_key", regexp.MustCompile(`\bxai-[A-Za-z0-9_-]{20,200}\b`)},
+	{"perplexity_api_key", regexp.MustCompile(`\bpplx-[A-Za-z0-9_-]{20,200}\b`)},
+	{"huggingface_token", regexp.MustCompile(`\bhf_[A-Za-z0-9]{20,200}\b`)},
+	{"replicate_token", regexp.MustCompile(`\br8_[A-Za-z0-9]{20,200}\b`)},
+	{"digitalocean_token", regexp.MustCompile(`\bdop_v1_[a-f0-9]{64}\b`)},
+	{"google_oauth_refresh_token", regexp.MustCompile(`\b1//0[0-9A-Za-z_-]{20,200}\b`)},
+	{"google_oauth_access_token", regexp.MustCompile(`\bya29\.[0-9A-Za-z_-]{20,200}\b`)},
 	{"supabase_token", regexp.MustCompile(`\bsbp_[0-9a-fA-F]{32,64}\b`)},
 	{"mailgun_key", regexp.MustCompile(`\bkey-[0-9a-f]{32}\b`)},
+	{"aws_secret_access_key", regexp.MustCompile(`(?i)\baws[_-]?secret[_-]?access[_-]?key\b\s*[:=]\s*["']([A-Za-z0-9/+=]{40})["']`)},
+	{"azure_storage_account_key", regexp.MustCompile(`(?i)\bAccountKey=([A-Za-z0-9+/=]{40,100})`)},
 	{"db_conn_uri", regexp.MustCompile(`\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|redis|amqps?)://[^:\s"'/]{2,40}:[^@\s"'/]{4,80}@[A-Za-z0-9.-]+`)},
 	{"jwt", regexp.MustCompile(`\beyJ[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\b`)},
 	{"private_key", regexp.MustCompile(`-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----`)},
 	{"basic_auth_url", regexp.MustCompile(`https?://[A-Za-z0-9._-]{2,40}:[^@\s"'/]{4,80}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)},
-	{"assigned_secret", regexp.MustCompile(`(?i)\b(?:api[_-]?key|apikey|secret|token|password|passwd|client_secret|signing_key)\b\s*[:=]\s*["']([^"'\s]{16,256})["']`)},
+	{"assigned_secret", regexp.MustCompile(`(?i)\b(?:api[_-]?key|apikey|secret|client[_-]?secret|signing[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|session[_-]?token|token|password|passwd|pwd)\b\s*[:=]\s*["']([^"'\s]{12,256})["']`)},
 }
+
+// urlQuerySecretPattern catches credentials embedded in URL query strings or
+// fragments (for example ?api_key=..., &token=..., #access_token=...). The
+// value is reported only as a fingerprint; readback redacts it.
+var urlQuerySecretPattern = regexp.MustCompile("(?i)([?&#](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|client[_-]?secret|password|passwd|pwd|sig|signature|auth|authorization|key)=)([^&\\s\"'<>`{}$]+)")
 
 type sinkPattern struct {
 	kind    string
@@ -130,15 +146,67 @@ func scanSecretsAndSinks(body []byte, sourceFile string) scanOutput {
 				}
 				continue
 			}
-			out.secrets = append(out.secrets, map[string]any{
+			entry := map[string]any{
 				"kind":        pattern.kind,
 				"source":      sourceFile,
 				"file":        sourceFile,
 				"line":        lines.lineAt(valueStart),
 				"fingerprint": fingerprint,
 				"length":      valueEnd - valueStart,
-			})
+			}
+			if pattern.kind == "jwt" {
+				for k, v := range jwtClaimMetadata(value) {
+					entry[k] = v
+				}
+			}
+			out.secrets = append(out.secrets, entry)
 		}
+	}
+	// Credential-shaped query/fragment values are redacted from candidate URLs
+	// during extraction; record them as safe secret findings too, otherwise the
+	// worker sees a redacted endpoint with no lead explaining why it matters.
+	for _, location := range urlQuerySecretPattern.FindAllSubmatchIndex(body, -1) {
+		if len(location) < 6 || location[4] < 0 || location[5] <= location[4] {
+			continue
+		}
+		valueStart, valueEnd := location[4], location[5]
+		if overlaps(valueStart, valueEnd) {
+			continue
+		}
+		value := string(body[valueStart:valueEnd])
+		lowerValue := strings.ToLower(value)
+		if len(value) < 6 || strings.HasPrefix(value, "{") || strings.HasPrefix(value, "$") ||
+			strings.ContainsAny(value, "<>") || lowerValue == "undefined" || lowerValue == "null" ||
+			lowerValue == "true" || lowerValue == "false" || lowerValue == "[redacted]" {
+			continue
+		}
+		param := strings.ToLower(strings.TrimSuffix(strings.TrimLeft(string(body[location[2]:location[3]]), "?&#"), "="))
+		if param == "" {
+			continue
+		}
+		fingerprint := secretFingerprint("url_query_secret", value)
+		if seenSecrets[fingerprint] {
+			continue
+		}
+		covered = append(covered, [2]int{valueStart, valueEnd})
+		seenSecrets[fingerprint] = true
+		if len(out.secrets) >= maxSecretFindings {
+			if !secretCapped {
+				secretCapped = true
+				out.warnings = append(out.warnings, "Secret findings were capped at the analysis limit, so later matches were not recorded.")
+				out.degraded = true
+			}
+			continue
+		}
+		out.secrets = append(out.secrets, map[string]any{
+			"kind":        "url_query_secret",
+			"source":      sourceFile,
+			"file":        sourceFile,
+			"line":        lines.lineAt(valueStart),
+			"param":       param,
+			"fingerprint": fingerprint,
+			"length":      valueEnd - valueStart,
+		})
 	}
 	seenSinks := map[string]bool{}
 	sinkCapped := false

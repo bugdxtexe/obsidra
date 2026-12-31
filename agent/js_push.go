@@ -86,7 +86,13 @@ func loadWorkerJSDossier(ctx context.Context, pg *db.DB, taskID int64, assets []
 	rows, err := pg.QueryContext(ctx, `
 SELECT f.id, f.url, r.sinks, r.secret_findings, r.metadata
 FROM js_files f
-JOIN js_analysis_records r ON r.file_id = f.id
+JOIN LATERAL (
+  SELECT sinks, secret_findings, metadata
+  FROM js_analysis_records
+  WHERE file_id = f.id
+  ORDER BY updated_at DESC, id DESC
+  LIMIT 1
+) r ON true
 WHERE f.task_id = $1
   AND coalesce(r.metadata->'classification'->>'kind', '') NOT IN ('vendor', 'waf_bot')
   AND (
@@ -138,9 +144,27 @@ LIMIT 20`, taskID)
 		var secKinds []string
 		seenSec := map[string]bool{}
 		for _, sec := range rawSec {
-			if k, _ := sec["kind"].(string); k != "" && !seenSec[k] {
-				seenSec[k] = true
-				secKinds = append(secKinds, k)
+			k, _ := sec["kind"].(string)
+			if k == "" {
+				continue
+			}
+			label := k
+			if k == "jwt" {
+				switch {
+				case sec["privileged"] == true:
+					label = "jwt(privileged)"
+				case sec["risk"] == "public":
+					label = "jwt(public)"
+				}
+			}
+			if k == "url_query_secret" {
+				if param, _ := sec["param"].(string); param != "" {
+					label = k + ":" + param
+				}
+			}
+			if !seenSec[label] {
+				seenSec[label] = true
+				secKinds = append(secKinds, label)
 			}
 		}
 

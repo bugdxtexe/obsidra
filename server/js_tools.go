@@ -56,7 +56,10 @@ const (
 	// Failed/degraded analysis records are retried by the automatic loop, but
 	// bounded so a permanently malformed bundle cannot burn budget forever.
 	jsPipelineAutoRetryMaxAttempts = 3
-	jsPipelineAutoRetryPerCycle    = 5
+	// Retry/upgrade budget per discovery cycle. Version upgrades (v1 -> v2)
+	// re-analyze existing bundles from protected storage; 25 matches the new
+	// bundle discovery rate so old source maps and secrets are not stranded.
+	jsPipelineAutoRetryPerCycle = 25
 )
 
 // jsProtectedSHAName is the only file name shape the protected task root
@@ -250,8 +253,8 @@ func jsCountField(counts map[string]any, key string) int {
 }
 
 func jsRecordCounts(record pgdb.JSAnalysisRecord) map[string]int {
-	counts := map[string]int{"candidates": 0, "chunks": 0, "secrets": 0, "sinks": 0}
-	for _, key := range []string{"candidates", "chunks", "secrets", "sinks"} {
+	counts := map[string]int{"candidates": 0, "chunks": 0, "secrets": 0, "privileged_secrets": 0, "sinks": 0}
+	for _, key := range []string{"candidates", "chunks", "secrets", "privileged_secrets", "sinks"} {
 		counts[key] = jsCountField(record.Counts, key)
 	}
 	for _, key := range []string{"http_calls", "endpoint_params", "auth_endpoints", "hidden_params", "graphql_ops", "server_actions", "hypotheses"} {
@@ -377,11 +380,12 @@ func (s *Server) integrateJSFileAnalysis(ctx context.Context, taskID, expID int6
 	s.markJSPipelineIntegrated(ctx, taskID, entry.RecordID)
 }
 
-// retryFailedJSAnalyses repairs failed/degraded analysis records and analyzed
-// records whose post-analysis integration never completed. It operates on the
-// task's registered js_files (protected bodies remain present), so a failure
-// stranded after the traffic export cursor moved past the bundle is still
-// retried. Attempts are bounded per js_files row.
+// retryFailedJSAnalyses repairs failed/degraded analysis records, records from
+// an older analyzer version, and analyzed records whose post-analysis
+// integration never completed. It operates on the task's registered js_files
+// (protected bodies remain present), so a failure stranded after the traffic
+// export cursor moved past the bundle is still retried. Attempts are bounded
+// per js_files row.
 func (s *Server) retryFailedJSAnalyses(ctx context.Context, taskID, expID int64, limit int) (analyzed, promoted int) {
 	if s == nil || s.m == nil || s.m.PG() == nil || s.m.PG().JavaScript() == nil || taskID <= 0 {
 		return 0, 0
@@ -393,7 +397,7 @@ func (s *Server) retryFailedJSAnalyses(ctx context.Context, taskID, expID int64,
 SELECT f.id
 FROM js_files f
 JOIN LATERAL (
-    SELECT id, status, metadata
+    SELECT id, version, status, metadata
     FROM js_analysis_records
     WHERE file_id = f.id
     ORDER BY updated_at DESC, id DESC
@@ -401,12 +405,18 @@ JOIN LATERAL (
 ) r ON true
 WHERE f.task_id = $1
   AND (
-    r.status IN ('failed', 'degraded')
+    r.id IS NULL
+    OR r.version <> $4
+    OR r.status IN ('failed', 'degraded')
     OR (r.status = 'analyzed' AND COALESCE(r.metadata->'pipeline_integration'->>'completed_at', '') = '')
   )
-  AND COALESCE((f.metadata->>'auto_retry_attempts')::int, 0) < $2
+  AND (
+    r.id IS NULL
+    OR r.version <> $4
+    OR COALESCE((f.metadata->>'auto_retry_attempts')::int, 0) < $2
+  )
 ORDER BY f.id DESC
-LIMIT $3`, taskID, jsPipelineAutoRetryMaxAttempts, limit)
+LIMIT $3`, taskID, jsPipelineAutoRetryMaxAttempts, limit, jsanalysis.DefaultAnalyzerVersion)
 	if err != nil {
 		log.Printf("[js-pipeline] failed-record retry query task %d failed: %v", taskID, err)
 		return 0, 0
@@ -594,7 +604,8 @@ SELECT COUNT(*) FROM js_files f
 JOIN js_analysis_records r ON r.file_id = f.id
 WHERE f.task_id = $1 AND f.sha256 = $2
   AND r.status = 'analyzed'
-  AND COALESCE(r.metadata->'pipeline_integration'->>'completed_at', '') <> ''`, taskID, rec.SHA256).Scan(&doneCount); err != nil {
+  AND r.version = $3
+  AND COALESCE(r.metadata->'pipeline_integration'->>'completed_at', '') <> ''`, taskID, rec.SHA256, jsanalysis.DefaultAnalyzerVersion).Scan(&doneCount); err != nil {
 			log.Printf("[js-pipeline] already-analyzed count task %d failed: %v", taskID, err)
 		}
 		if doneCount > 0 {
@@ -677,12 +688,30 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 	highlights := make([]string, 0, 12)
 	if len(secrets) > 0 {
 		kinds := map[string]int{}
+		privilegedJWT, publicJWT := 0, 0
 		for _, sec := range secrets {
-			if k, _ := sec["kind"].(string); k != "" {
+			k, _ := sec["kind"].(string)
+			if k == "jwt" {
+				if p, _ := sec["privileged"].(bool); p {
+					privilegedJWT++
+					continue
+				}
+				if risk, _ := sec["risk"].(string); risk == "public" {
+					publicJWT++
+					continue
+				}
+			}
+			if k != "" {
 				kinds[k]++
 			}
 		}
 		var parts []string
+		if privilegedJWT > 0 {
+			parts = append(parts, fmt.Sprintf("PRIVILEGED_JWT x%d", privilegedJWT))
+		}
+		if publicJWT > 0 {
+			parts = append(parts, fmt.Sprintf("public_jwt x%d", publicJWT))
+		}
 		for k, n := range kinds {
 			parts = append(parts, fmt.Sprintf("%s x%d", k, n))
 		}
@@ -796,9 +825,18 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 	}
 	// Opportunistically probe `<bundle>.js.map` on first-party bundles when no
 	// sourceMappingURL header was embedded (common in stripped production builds).
-	if !hasDeclaredMap && entry.Classification == jsanalysis.BundleFirstParty &&
-		(strings.HasSuffix(file.URL, ".js") || strings.HasSuffix(file.URL, ".mjs")) {
-		addTarget(file.URL + ".map")
+	if !hasDeclaredMap && entry.Classification == jsanalysis.BundleFirstParty {
+		if u, uerr := url.Parse(file.URL); uerr == nil {
+			p := strings.ToLower(u.Path)
+			if strings.HasSuffix(p, ".js") || strings.HasSuffix(p, ".mjs") {
+				probe := *u
+				probe.Path = u.Path + ".map"
+				probe.RawPath = ""
+				probe.RawQuery = ""
+				probe.Fragment = ""
+				addTarget(probe.String())
+			}
+		}
 	}
 	for _, ch := range chunks {
 		addTarget(ch)

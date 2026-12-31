@@ -497,7 +497,13 @@ func (s *Server) autoDeepRETaskJS(ctx context.Context, taskID, expID int64) int 
 	var alreadyDone int
 	_ = s.m.PG().QueryRowContext(ctx, `
 SELECT COUNT(*) FROM js_files f
-JOIN js_analysis_records r ON r.file_id = f.id
+JOIN LATERAL (
+  SELECT metadata
+  FROM js_analysis_records
+  WHERE file_id = f.id
+  ORDER BY updated_at DESC, id DESC
+  LIMIT 1
+) r ON true
 WHERE f.task_id = $1 AND r.metadata ? 'deep_re'
   AND NOT COALESCE((r.metadata->'deep_re'->>'partial')::boolean, false)`, taskID).Scan(&alreadyDone)
 	if alreadyDone >= jsDeepREMaxFilesPerTask {
@@ -508,7 +514,13 @@ WHERE f.task_id = $1 AND r.metadata ? 'deep_re'
 	rows, err := s.m.PG().QueryContext(ctx, `
 SELECT f.id, r.id
 FROM js_files f
-JOIN js_analysis_records r ON r.file_id = f.id
+JOIN LATERAL (
+  SELECT id, status, metadata, counts, version
+  FROM js_analysis_records
+  WHERE file_id = f.id
+  ORDER BY updated_at DESC, id DESC
+  LIMIT 1
+) r ON true
 WHERE f.task_id = $1
   AND r.status IN ('analyzed', 'degraded')
   AND NOT (COALESCE(r.metadata, '{}'::jsonb) ? 'deep_re_failed')

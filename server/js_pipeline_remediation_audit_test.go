@@ -339,3 +339,39 @@ WHERE id=$1`, recID); err != nil {
 		t.Fatalf("stranded failed record was not repaired/integrated: status=%q integration=%q", status, integrated)
 	}
 }
+
+func TestAutoJSPipelineReanalyzesOlderAnalyzerVersion(t *testing.T) {
+	f := newJSPipelineFixture(t, true)
+	body := []byte(`fetch("/api/v1/version-repair");`)
+	rawURL := fmt.Sprintf("https://static.%s/assets/version-repair.js", f.baseHost)
+	file, recID := seedJSPipelineAuditFile(t, f, rawURL, body, pgdb.JSStatusAnalyzed, map[string]any{
+		"classification": map[string]any{"kind": "first_party"},
+	})
+	// Simulate a complete old-version analysis: without version-aware dedupe
+	// the v2 analyzer would never revisit this bundle.
+	if _, err := f.manager.PG().Exec(`UPDATE js_analysis_records
+SET version='v1',
+    metadata = metadata || '{"pipeline_integration":{"completed_at":"2026-01-01T00:00:00Z"}}'::jsonb
+WHERE id=$1`, recID); err != nil {
+		t.Fatal(err)
+	}
+	analyzed, _ := f.server.autoRunTaskJSPipeline(context.Background(), f.taskID, f.expID, 25)
+	if analyzed != 1 {
+		t.Fatalf("auto pipeline analyzed=%d for an older-version record, want 1", analyzed)
+	}
+	var version, status, integrated string
+	if err := f.manager.PG().QueryRow(`SELECT version, status, COALESCE(metadata->'pipeline_integration'->>'completed_at','')
+FROM js_analysis_records WHERE file_id=$1 ORDER BY updated_at DESC, id DESC LIMIT 1`, file.ID).Scan(&version, &status, &integrated); err != nil {
+		t.Fatal(err)
+	}
+	if version != jsanalysis.DefaultAnalyzerVersion || status != pgdb.JSStatusAnalyzed || integrated == "" {
+		t.Fatalf("re-analyzed record = version=%q status=%q integrated=%q", version, status, integrated)
+	}
+	var records int
+	if err := f.manager.PG().QueryRow(`SELECT count(*) FROM js_analysis_records WHERE file_id=$1`, file.ID).Scan(&records); err != nil {
+		t.Fatal(err)
+	}
+	if records != 2 {
+		t.Fatalf("records after version upgrade = %d, want old v1 plus new v2", records)
+	}
+}

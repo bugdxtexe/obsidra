@@ -86,6 +86,15 @@ var secretValuePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\bSG\.[0-9A-Za-z_-]{16,}\.[0-9A-Za-z_-]{16,}\b`),
 	regexp.MustCompile(`\b(?:[sr]k_live_|whsec_)[0-9a-zA-Z]{16,}\b`),
 	regexp.MustCompile(`\bsk-(?:proj|svcacct|live|ant)-[0-9A-Za-z_-]{20,200}\b`),
+	regexp.MustCompile(`\bsk-or-v1-[0-9A-Za-z_-]{20,200}\b`),
+	regexp.MustCompile(`\bgsk_[A-Za-z0-9]{20,200}\b`),
+	regexp.MustCompile(`\bxai-[A-Za-z0-9_-]{20,200}\b`),
+	regexp.MustCompile(`\bpplx-[A-Za-z0-9_-]{20,200}\b`),
+	regexp.MustCompile(`\bhf_[A-Za-z0-9]{20,200}\b`),
+	regexp.MustCompile(`\br8_[A-Za-z0-9]{20,200}\b`),
+	regexp.MustCompile(`\bdop_v1_[a-f0-9]{64}\b`),
+	regexp.MustCompile(`\b1//0[0-9A-Za-z_-]{20,200}\b`),
+	regexp.MustCompile(`\bya29\.[0-9A-Za-z_-]{20,200}\b`),
 	regexp.MustCompile(`\bsbp_[0-9a-fA-F]{32,64}\b`),
 	regexp.MustCompile(`\bglpat-[0-9A-Za-z_-]{20,64}\b`),
 	regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`),
@@ -93,9 +102,14 @@ var secretValuePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`\beyJ[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\b`),
 	regexp.MustCompile(`-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----[\s\S]{0,900}?-----END [A-Z ]{0,32}PRIVATE KEY-----`),
 	regexp.MustCompile(`-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----`),
+	regexp.MustCompile(`(?i)\bAccountKey=([A-Za-z0-9+/=]{40,100})`),
 }
 
-var assignedSecretRedactPattern = regexp.MustCompile(`(?i)(\b(?:api[_-]?key|apikey|secret|client_secret|signing_key|private_key|access_token|refresh_token|auth_token|password|passwd)\b\s*[:=]\s*["'])([^"'\s]{16,256})(["'])`)
+var assignedSecretRedactPattern = regexp.MustCompile(`(?i)(\b(?:api[_-]?key|apikey|secret|client[_-]?secret|signing[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|session[_-]?token|token|password|passwd|pwd)\b\s*[:=]\s*["'])([^"'\s]{12,256})(["'])`)
+
+var querySecretRedactPattern = regexp.MustCompile("(?i)([?&#](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|client[_-]?secret|password|passwd|pwd|sig|signature|auth|authorization|key)=)([^&\\s\"'<>`{}$]+)")
+
+var authorizationRedactPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{12,})`)
 
 // RedactText replaces unambiguous secret tokens and high-confidence credential
 // assignments inside JavaScript code snippets before returning them through
@@ -119,6 +133,22 @@ func RedactText(text string) (string, int) {
 		}
 		redacted++
 		return sub[1] + redactedPlaceholder + sub[3]
+	})
+	out = querySecretRedactPattern.ReplaceAllStringFunc(out, func(match string) string {
+		sub := querySecretRedactPattern.FindStringSubmatch(match)
+		if len(sub) != 3 || sub[2] == redactedPlaceholder {
+			return match
+		}
+		redacted++
+		return sub[1] + redactedPlaceholder
+	})
+	out = authorizationRedactPattern.ReplaceAllStringFunc(out, func(match string) string {
+		sub := authorizationRedactPattern.FindStringSubmatch(match)
+		if len(sub) != 3 || sub[2] == redactedPlaceholder {
+			return match
+		}
+		redacted++
+		return sub[1] + " " + redactedPlaceholder
 	})
 	return out, redacted
 }

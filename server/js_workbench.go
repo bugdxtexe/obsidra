@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -186,6 +187,7 @@ ORDER BY f.id DESC`, runInfo.TaskID)
 				score := jsCountField(counts, "dataflow_leads")*5 +
 					jsCountField(counts, "dep_leads")*4 +
 					jsCountField(counts, "secrets")*4 +
+					jsCountField(counts, "privileged_secrets")*8 +
 					jsCountField(counts, "auth_endpoints")*4 +
 					jsCountField(counts, "hypotheses")*3 +
 					jsCountField(counts, "sinks")*2 +
@@ -279,7 +281,12 @@ func (s *Server) toolJSRead() actool.CoreTool {
 					return actool.Errorf(fmt.Sprintf("module %q was not found in file %d", want, args.FileID)), nil
 				}
 			} else {
-				sourceText = string(jsanalysis.BeautifyJS(body))
+				if len(mods) > 0 && jsanalysis.ClassifyBundle(file.URL, body).Kind == jsanalysis.BundleSourceMap {
+					sourceText = mods[0].Code
+					selectedModule = mods[0].Name
+				} else {
+					sourceText = string(jsanalysis.BeautifyJS(body))
+				}
 			}
 
 			startLine := args.StartLine
@@ -365,6 +372,7 @@ func (s *Server) toolJSSearch() actool.CoreTool {
 			type hit struct {
 				FileID  int64  `json:"file_id"`
 				URL     string `json:"url"`
+				Module  string `json:"module,omitempty"`
 				Line    int    `json:"line"`
 				Context string `json:"context"`
 			}
@@ -384,31 +392,57 @@ func (s *Server) toolJSSearch() actool.CoreTool {
 					}
 				}
 				searched++
-				beautified := string(jsanalysis.BeautifyJS(body))
-				lines := strings.Split(beautified, "\n")
+				searchTargets := []struct {
+					name string
+					text string
+				}{}
+				class := jsanalysis.ClassifyBundle(f.URL, body)
+				if class.Kind == jsanalysis.BundleSourceMap ||
+					bytes.Contains(body, []byte("webpackChunk")) ||
+					bytes.Contains(body, []byte("__webpack_require__")) ||
+					bytes.Contains(body, []byte("__webpack_modules__")) {
+					if mods := jsanalysis.UnpackModules(body, nil); len(mods) > 0 {
+						for _, m := range mods {
+							if m.Vendor && !args.IncludeVendor {
+								continue
+							}
+							searchTargets = append(searchTargets, struct{ name, text string }{m.Name, m.Code})
+						}
+					}
+				}
+				if len(searchTargets) == 0 {
+					searchTargets = append(searchTargets, struct{ name, text string }{"", string(jsanalysis.BeautifyJS(body))})
+				}
 				perFile := 0
-				for i, l := range lines {
+				for _, target := range searchTargets {
 					if len(hits) >= args.MaxMatches || perFile >= 12 {
 						break
 					}
-					matched := false
-					if re != nil {
-						matched = re.MatchString(l)
-					} else {
-						matched = strings.Contains(strings.ToLower(l), lowQuery)
+					lines := strings.Split(target.text, "\n")
+					for i, l := range lines {
+						if len(hits) >= args.MaxMatches || perFile >= 12 {
+							break
+						}
+						matched := false
+						if re != nil {
+							matched = re.MatchString(l)
+						} else {
+							matched = strings.Contains(strings.ToLower(l), lowQuery)
+						}
+						if !matched {
+							continue
+						}
+						perFile++
+						win, _ := jsanalysis.ExtractCodeWindow(target.text, max(1, i), 3)
+						redacted, _ := jsanalysis.RedactText(win)
+						hits = append(hits, hit{
+							FileID:  f.ID,
+							URL:     f.URL,
+							Module:  target.name,
+							Line:    i + 1,
+							Context: strings.TrimSpace(redacted),
+						})
 					}
-					if !matched {
-						continue
-					}
-					perFile++
-					win, _ := jsanalysis.ExtractCodeWindow(beautified, max(1, i), 3)
-					redacted, _ := jsanalysis.RedactText(win)
-					hits = append(hits, hit{
-						FileID:  f.ID,
-						URL:     f.URL,
-						Line:    i + 1,
-						Context: strings.TrimSpace(redacted),
-					})
 				}
 			}
 			return jsonResult(map[string]any{

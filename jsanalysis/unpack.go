@@ -50,12 +50,15 @@ func looksLikeStandaloneSourceMap(body []byte) bool {
 		return false
 	}
 	head := trimmed
-	if len(head) > 4096 {
-		head = head[:4096]
+	if len(head) > 64<<10 {
+		head = head[:64<<10]
 	}
 	return bytes.Contains(head, []byte(`"version"`)) &&
 		bytes.Contains(head, []byte(`"sources"`)) &&
-		(bytes.Contains(head, []byte(`"mappings"`)) || bytes.Contains(head, []byte(`"sourcesContent"`)))
+		// Large production source maps list hundreds of long source paths
+		// before sourcesContent/mappings, so checking only the first 4 KiB
+		// misclassified them as first-party JS and skipped recovery.
+		(bytes.Contains(trimmed, []byte(`"mappings"`)) || bytes.Contains(trimmed, []byte(`"sourcesContent"`)))
 }
 
 // sourceMapFile pairs one original source path with its recovered source body.
@@ -121,6 +124,13 @@ func UnpackModules(body []byte, smFiles []sourceMapFile) []LogicalModule {
 	if len(smFiles) == 0 && looksLikeStandaloneSourceMap(body) {
 		if parsed, err := parseSourceMapFiles(body); err == nil {
 			smFiles = parsed
+		}
+	}
+	// Inline source maps (data: URIs) are recoverable without a workspace, so
+	// js_read/js_search/js_deep_analyze can address their original modules too.
+	if len(smFiles) == 0 {
+		if sm := analyzeSourceMap(body, Options{}, referenceResolver{}); len(sm.files) > 0 {
+			smFiles = sm.files
 		}
 	}
 	var fromMap []LogicalModule
