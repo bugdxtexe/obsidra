@@ -903,6 +903,17 @@ func (s *Server) invalidateTaskAgents() {
 	s.taskAgentMu.Unlock()
 }
 
+// invalidateTaskAgent drops one task's cached planner/worker bundle so the next
+// run rebuilds it from current settings and program-policy headers.
+func (s *Server) invalidateTaskAgent(id string) {
+	if s == nil || id == "" {
+		return
+	}
+	s.taskAgentMu.Lock()
+	delete(s.taskAgents, id)
+	s.taskAgentMu.Unlock()
+}
+
 // workerVisibleSkills resolves the skill directories enabled for the worker
 // agent so auto-routing cannot inject skills the operator disabled. It is read
 // per run by the worker's prompt build, so visibility toggles apply without
@@ -1034,6 +1045,10 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	if uaSuffix != "" {
 		log.Printf("[policy] task %s: program-required User-Agent suffix %s applied to all agents", t.ID, uaSuffix)
 	}
+	policyHeaders := resolveTaskPolicyHeaders(s.m.pg, t)
+	if len(policyHeaders) > 0 {
+		log.Printf("[policy] task %s: resolved %d program-required researcher header(s) for agent guidance", t.ID, len(policyHeaders))
+	}
 	wk := agent.NewWorker(workerRuntime, "task-router", s.m.dir, tx, window, s.agentMaxTurns("worker"))
 	wk.SetVisibleSkillsResolver(s.workerVisibleSkills)
 	wk.SetVisionAnalyzer(visionAnalyze)
@@ -1054,6 +1069,7 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	wk.SetRunTimeout(time.Duration(s.agentRunSeconds("worker")) * time.Second)
 	wk.SetProxy(proxyAddr, proxyCA)
 	wk.SetUASuffix(uaSuffix)
+	wk.SetPolicyHeaders(policyHeaders)
 	wk.SetEgressProxies(t.EgressProxies)
 	wk.SetWebSearch(s.webSearchFor("worker"))
 	wk.SetConstraintInject(s.constraintInjectWorker) // operating-constraint injection for the worker (configurable, on by default)
@@ -1077,6 +1093,7 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	pl.SetSteerWork(s.engine.SteerWork)
 	pl.SetProxy(proxyAddr, proxyCA)
 	pl.SetUASuffix(uaSuffix)
+	pl.SetPolicyHeaders(policyHeaders)
 	pl.SetEgressProxies(t.EgressProxies)
 	pl.SetWebSearch(s.webSearchFor("planner"))
 	pl.SetConstraintInject(s.constraintInjectPlanner) // operating-constraint injection for the planner (configurable, on by default)
@@ -1104,6 +1121,7 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (platform-level switch, read every run)
 	main.SetProxy(proxyAddr, proxyCA)
 	main.SetUASuffix(uaSuffix)
+	main.SetPolicyHeaders(policyHeaders)
 	main.SetEgressProxies(t.EgressProxies)
 	main.SetWebSearch(s.webSearchFor("mainagent"))
 	main.SetSteerWork(s.engine.SteerWork) // steer_work: a human steering running work in real time

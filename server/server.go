@@ -4440,9 +4440,16 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, err.Error())
 			return
 		}
+		previous := hackeroneUsernameSettingValue(s.m.pg)
 		if err := s.m.pg.SetSetting(settingHackerOneUsername, user); err != nil {
 			writeErr(w, 500, err.Error())
 			return
+		}
+		if previous != user {
+			// Re-resolve wire-level researcher headers and rebuild agent prompts
+			// for active tasks so a mid-run handle correction takes effect without
+			// waiting for a restart.
+			s.reapplyTaskPolicyRuntimes()
 		}
 	}
 	if req.SubmissionFloorMinSeverity != nil {

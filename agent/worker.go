@@ -72,6 +72,7 @@ type Worker struct {
 	proxyAddr        string
 	proxyCACert      string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
 	uaSuffix         string            // program-required User-Agent suffix (e.g. "(h1)")
+	policyHeaders    map[string]string // resolved program-required researcher headers (e.g. HackerOne: handle)
 	egressProxies    []string          // per-task egress proxy pool (empty = instance-wide pool)
 	webSearch        WebSearchOpts     // web_search tool backend selection (off by default)
 	tx               *transcript.Store // raw LLM conversation persistence (nil = off)
@@ -457,6 +458,11 @@ func (w *Worker) SetProxy(addr, caCert string) { w.proxyAddr, w.proxyCACert = ad
 // SetUASuffix installs the program-required User-Agent suffix (e.g. "(h1)") so every
 // subprocess default and WebFetch identity carries it.
 func (w *Worker) SetUASuffix(s string) { w.uaSuffix = s }
+
+// SetPolicyHeaders installs the resolved program-required researcher headers
+// (for example HackerOne: bugdotexe) so the worker prompt states the exact
+// values instead of leaving the model to guess a placeholder.
+func (w *Worker) SetPolicyHeaders(headers map[string]string) { w.policyHeaders = headers }
 
 // SetOOB wires the out-of-band collaborator, making oob_create/oob_hits available to this
 // worker. nil keeps them out of the tool list entirely.
@@ -864,6 +870,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	sysBody := workerSystemForTask(taskID, w.proxyAddr, w.proxyCACert, w.workDir, runDir)
 	if w.uaSuffix != "" {
 		sysBody += uaSuffixGuidance(w.uaSuffix)
+	}
+	if guidance := policyHeadersGuidance(w.policyHeaders); guidance != "" {
+		sysBody += guidance
 	}
 	if w.lessonsBlock != "" {
 		sysBody += "\n\n" + frameLessonsBlock(w.lessonsBlock)

@@ -201,3 +201,26 @@ Requests to program APIs may only be sent when carrying the headers User-Agent: 
 		t.Fatalf("parseRequiredPolicyHeaders = %v, want X-HackerOne=bugdotexe and User-Agent=HackerOne/bugdotexe", hdrs)
 	}
 }
+
+func TestParseRequiredPolicyHeadersBareHackerOne(t *testing.T) {
+	t.Setenv("OBSIDRA_HACKERONE_USERNAME", "bugdotexe")
+	desc := "Every HTTP request sent during testing must include the following header:\n" +
+		"**`HackerOne: <your_handle>`**\n" +
+		"Requests to program APIs may only be sent when carrying the headers " +
+		"User-Agent: HackerOne/<researcher-handle> and X-HackerOne: <researcher-handle>."
+	hdrs := parseRequiredPolicyHeaders(nil, desc)
+	if hdrs["HackerOne"] != "bugdotexe" {
+		t.Fatalf("bare HackerOne header = %q, want bugdotexe (all headers: %v)", hdrs["HackerOne"], hdrs)
+	}
+	if hdrs["X-HackerOne"] != "bugdotexe" {
+		t.Fatalf("X-HackerOne header = %q, want bugdotexe (must not be truncated by bare match: %v)", hdrs["X-HackerOne"], hdrs)
+	}
+	if hdrs["User-Agent"] != "HackerOne/bugdotexe" {
+		t.Fatalf("User-Agent header = %q, want HackerOne/bugdotexe", hdrs["User-Agent"])
+	}
+
+	literal := parseRequiredPolicyHeaders(nil, "HackerOne: bugdotexe")
+	if literal["HackerOne"] != "bugdotexe" {
+		t.Fatalf("literal HackerOne header = %q, want bugdotexe", literal["HackerOne"])
+	}
+}

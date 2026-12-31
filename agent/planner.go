@@ -64,6 +64,7 @@ type Planner struct {
 	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
 	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
 	uaSuffix          string                                 // program-required User-Agent suffix (e.g. "(h1)")
+	policyHeaders     map[string]string                      // resolved program-required researcher headers (e.g. HackerOne: handle)
 	egressProxies     []string                               // per-task egress proxy pool (empty = instance-wide pool)
 	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
 	workDir           string                                 // shared work dir (surfaced in prompt as artifact-output target)
@@ -205,6 +206,10 @@ func (p *Planner) SetProxy(addr, caCert string) { p.proxyAddr, p.proxyCACert = a
 
 // SetUASuffix installs the program-required User-Agent suffix for this task.
 func (p *Planner) SetUASuffix(s string) { p.uaSuffix = s }
+
+// SetPolicyHeaders installs the resolved program-required researcher headers so
+// the planner states exact values in the guidance it generates.
+func (p *Planner) SetPolicyHeaders(headers map[string]string) { p.policyHeaders = headers }
 
 // SetEgressProxies installs this task's own egress pool; empty defers to the
 // instance-wide pool.
@@ -834,6 +839,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 	if p.uaSuffix != "" {
 		sysBody += uaSuffixGuidance(p.uaSuffix)
 	}
+	if guidance := policyHeadersGuidance(p.policyHeaders); guidance != "" {
+		sysBody += guidance
+	}
 	if p.proxyCACert == "" {
 		sysBody += captureOffGuidance
 	}
@@ -883,7 +891,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		DeepSeekSearchModel:   p.webSearch.DeepSeekModel,
 		WebSearchProxy:        p.webSearch.Proxy,
 		BashEnv:               withTaskSandbox(p.workDir, taskID, taskDir, withUASuffix(proxyEnvForTask(p.proxyAddr, p.proxyCACert, taskID), p.uaSuffix)), // Bash subcommands use the proxy and trust the CA by default
-		WorkingDir:            taskDir,                                                                                                     // this task's working directory <workDir>/tasks/<taskID>
+		WorkingDir:            taskDir,                                                                                                                    // this task's working directory <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(taskDir),
 		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:           maxDur,     // 0 = unlimited; with a deadline = time remaining to the deadline

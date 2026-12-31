@@ -1607,7 +1607,14 @@ func isPlaceholderIdentityHeaderValue(raw string) bool {
 	switch s {
 	case "researcher", "handle", "username", "h1username", "your-username", "your_username",
 		"yourh1username", "<handle>", "<username>", "<your-handle>", "<your-username>",
-		"<yourh1username>", "your-handle", "your_handle":
+		"<yourh1username>", "your-handle", "your_handle",
+		// Placeholders agents invent when a task description says
+		// "HackerOne: <your_handle>" but the resolved handle was not exposed
+		// to the prompt. These are not real researcher identities.
+		"h1_researcher", "h1-researcher", "h1researcher",
+		"researcher_alias", "researcher-alias", "researcheralias",
+		"h1_user", "h1-user", "h1user",
+		"hackerone_researcher", "hackerone-researcher", "hackeroneresearcher":
 		return true
 	}
 	return strings.HasPrefix(s, "<") && strings.HasSuffix(s, ">")

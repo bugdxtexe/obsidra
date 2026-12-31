@@ -35,6 +35,7 @@ type MainAgent struct {
 	proxyAddr      string                                 // recording proxy for WebFetch (empty = direct)
 	proxyCACert    string                                 // recording proxy's CA cert path (HTTPS verify)
 	uaSuffix       string                                 // program-required User-Agent suffix (e.g. "(h1)")
+	policyHeaders  map[string]string                      // resolved program-required researcher headers (e.g. HackerOne: handle)
 	egressProxies  []string                               // per-task egress proxy pool (empty = instance-wide pool)
 	webSearch      WebSearchOpts                          // web_search tool backend selection (off by default)
 	workDir        string                                 // shared work dir (surfaced in prompt as artifact-output target)
@@ -91,6 +92,10 @@ func (m *MainAgent) SetProxy(addr, caCert string) { m.proxyAddr, m.proxyCACert =
 
 // SetUASuffix installs the program-required User-Agent suffix for this task.
 func (m *MainAgent) SetUASuffix(s string) { m.uaSuffix = s }
+
+// SetPolicyHeaders installs the resolved program-required researcher headers so
+// the human-facing agent states exact values in its guidance.
+func (m *MainAgent) SetPolicyHeaders(headers map[string]string) { m.policyHeaders = headers }
 
 // SetEgressProxies installs this task's own egress pool; empty defers to the
 // instance-wide pool.
@@ -163,7 +168,14 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 	// This task's working directory <workDir>/tasks/<taskID>, created up front.
 	mainDir := ensureRunDir(m.workDir, taskID, 0)
 	ctx = intercept.WithReviewWorkingDirectory(ctx, mainDir)
-	system, boundary := deferredSystem(mainAgentSystem(goal, m.workDir, mainDir), def)
+	sysBody := mainAgentSystem(goal, m.workDir, mainDir)
+	if m.uaSuffix != "" {
+		sysBody += uaSuffixGuidance(m.uaSuffix)
+	}
+	if guidance := policyHeadersGuidance(m.policyHeaders); guidance != "" {
+		sysBody += guidance
+	}
+	system, boundary := deferredSystem(sysBody, def)
 	opts := agentcore.Options{
 		Provider:                 m.prov,
 		SystemPrompt:             system,
@@ -190,7 +202,7 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		DeepSeekSearchModel:   m.webSearch.DeepSeekModel,
 		WebSearchProxy:        m.webSearch.Proxy,
 		BashEnv:               withTaskSandbox(m.workDir, taskID, mainDir, withUASuffix(proxyEnvForTask(m.proxyAddr, m.proxyCACert, taskID), m.uaSuffix)), // Bash subcommands use the proxy and trust the CA by default
-		WorkingDir:            mainDir,                                                                                                     // this task's working directory <workDir>/tasks/<taskID>
+		WorkingDir:            mainDir,                                                                                                                    // this task's working directory <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(mainDir),
 		MaxTurns:              m.maxTurns,                             // 0 = unlimited (configurable in agent management)
 		Compaction:            compactionConfig(m.compactionWindow()), // long chats stay within the window

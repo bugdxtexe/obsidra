@@ -307,8 +307,11 @@ var (
 	oosHostTokenRe     = regexp.MustCompile(`^(?:\*\.)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)$`)
 	policyReqPerSecRe  = regexp.MustCompile(`(?i)\b(\d+(?:\.\d+)?)\s*(?:requests?|reqs?)\s*(?:/|per\s+)(?:s|sec|second)\b`)
 	policyReqPerMinRe  = regexp.MustCompile(`(?i)\b(\d+(?:\.\d+)?)\s*(?:requests?|reqs?)\s*(?:/|per\s+)(?:m|min|minute)\b`)
-	policyHeaderKeyRe  = regexp.MustCompile(`(?i)\b(X-HackerOne(?:-Research)?|X-Bugcrowd|X-Intigriti|X-YesWeHack)\s*:\s*([^\s,;."')]+)`)
-	policyH1UserAgent  = regexp.MustCompile(`(?i)User-Agent\s*:\s*HackerOne/([^\s,;."')]+)`)
+	// Bare `HackerOne:` is the header Stripchat (and some other programs) require;
+	// keep the X-HackerOne alternatives first so `X-HackerOne:` is never truncated
+	// to the bare `HackerOne` match.
+	policyHeaderKeyRe = regexp.MustCompile(`(?i)\b(X-HackerOne(?:-Research)?|X-Bugcrowd|X-Intigriti|X-YesWeHack|HackerOne)\s*:\s*([^\s,;."')]+)`)
+	policyH1UserAgent = regexp.MustCompile(`(?i)User-Agent\s*:\s*HackerOne/([^\s,;."')]+)`)
 )
 
 // parseOutOfScopeHosts extracts explicit out-of-scope hostnames listed under an
@@ -417,6 +420,34 @@ func parseRequiredPolicyHeaders(pg *pgdb.DB, text string) map[string]string {
 	return headers
 }
 
+// taskPolicyCorpus is the text used for program-policy extraction: the task
+// description plus any operation constraints persisted for it.
+func taskPolicyCorpus(t *Task) string {
+	if t == nil {
+		return ""
+	}
+	var corpus strings.Builder
+	corpus.WriteString(t.Description)
+	if t.Store != nil {
+		if cs, cerr := t.Store.ListConstraints(); cerr == nil {
+			for _, c := range cs {
+				corpus.WriteByte('\n')
+				corpus.WriteString(c.Text)
+			}
+		}
+	}
+	return corpus.String()
+}
+
+// resolveTaskPolicyHeaders returns the mandatory researcher headers for a task,
+// resolved against the operator's configured HackerOne handle.
+func resolveTaskPolicyHeaders(pg *pgdb.DB, t *Task) map[string]string {
+	if t == nil {
+		return nil
+	}
+	return parseRequiredPolicyHeaders(pg, taskPolicyCorpus(t))
+}
+
 // applyTaskPolicyRuntime enforces deterministic runtime policies for a task:
 //  1. Syncs explicit out-of-scope hostnames from description + linked company programs
 //     into task_scope_exclusion (hard-blocked by the guard even in warn mode).
@@ -467,17 +498,7 @@ WHERE ts.task_id = $1 AND ts.kind = 'company' AND cps.eligible_for_submission = 
 	if tr == nil || assets == nil {
 		return
 	}
-	var corpus strings.Builder
-	corpus.WriteString(t.Description)
-	if t.Store != nil {
-		if cs, cerr := t.Store.ListConstraints(); cerr == nil {
-			for _, c := range cs {
-				corpus.WriteByte('\n')
-				corpus.WriteString(c.Text)
-			}
-		}
-	}
-	fullText := corpus.String()
+	fullText := taskPolicyCorpus(t)
 	rps := parsePolicyRateLimitRPS(fullText)
 	headers := parseRequiredPolicyHeaders(pg, fullText)
 	if rps <= 0 && len(headers) == 0 {
@@ -511,4 +532,27 @@ WHERE ts.task_id = $1 AND ts.kind = 'company' AND cps.eligible_for_submission = 
 		log.Printf("[policy] task %d wired runtime traffic policy onto %d scope host(s): max_rps=%.2f required_headers=%d",
 			tid, registered, rps, len(headers))
 	}
+}
+
+// refreshTaskPolicyRuntime reapplies a task's program-policy headers and rate
+// limits, for example after the operator changes hackerone_username or resumes
+// a task whose cached agent prompts predate the change.
+func (s *Server) refreshTaskPolicyRuntime(t *Task) {
+	if s == nil || s.m == nil || t == nil {
+		return
+	}
+	applyTaskPolicyRuntime(s.m.pg, s.m.assets, s.m.traffic, t)
+}
+
+// reapplyTaskPolicyRuntimes refreshes every loaded task after a setting that
+// affects program-policy resolution changes. Agent bundles are invalidated so
+// the next planner/worker run receives the resolved handle in its prompt.
+func (s *Server) reapplyTaskPolicyRuntimes() {
+	if s == nil || s.m == nil {
+		return
+	}
+	for _, t := range s.m.List() {
+		s.refreshTaskPolicyRuntime(t)
+	}
+	s.invalidateTaskAgents()
 }

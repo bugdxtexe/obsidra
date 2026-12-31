@@ -153,6 +153,7 @@ func TestHostPolicyHeadersAndRateLimit(t *testing.T) {
 		Burst:  1,
 		RequiredHeaders: map[string]string{
 			"X-HackerOne": "bugdotexe",
+			"HackerOne":   "bugdotexe",
 			"User-Agent":  "HackerOne/bugdotexe",
 		},
 		ForceOverrideIdentityHeaders: true,
@@ -168,10 +169,16 @@ func TestHostPolicyHeadersAndRateLimit(t *testing.T) {
 	req.Header.Set("User-Agent", "Mozilla/5.0 Chrome/126.0")
 	// Opted-in researcher_alias task: placeholder "researcher" must be overridden to bugdotexe.
 	req.Header.Set("X-HackerOne", "researcher")
+	// A worker that guessed the placeholder from a raw "<your_handle>" policy must
+	// also be corrected on the wire.
+	req.Header.Set("HackerOne", "h1_researcher")
 	tr.applyHostPolicyHeaders(req.URL.Hostname(), req)
 
 	if got := req.Header.Get("X-HackerOne"); got != "bugdotexe" {
 		t.Fatalf("X-HackerOne = %q, want bugdotexe", got)
+	}
+	if got := req.Header.Get("HackerOne"); got != "bugdotexe" {
+		t.Fatalf("HackerOne = %q, want bugdotexe", got)
 	}
 	if got := req.Header.Get("User-Agent"); got != "HackerOne/bugdotexe" {
 		t.Fatalf("User-Agent = %q, want HackerOne/bugdotexe", got)

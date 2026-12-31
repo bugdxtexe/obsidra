@@ -149,6 +149,11 @@ func (s *Server) applyTaskControlWithOptions(t *Task, action string, pauseCause 
 		out.Paused, out.Status = true, "paused"
 		go s.reconcileConcurrency()
 	case "resume":
+		// Refresh deterministic policy headers/limits and rebuild cached agent
+		// prompts before the task admits new work. This picks up operator setting
+		// changes made while the task was paused (for example hackerone_username).
+		s.seedPolicyConstraints(t)
+		s.invalidateTaskAgent(t.ID)
 		queued, err := s.admitPausedTask(t)
 		if err != nil {
 			return out, err
