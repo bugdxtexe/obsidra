@@ -317,3 +317,23 @@ func TestTaskPackageExcludedEnforcesOOSPackage(t *testing.T) {
 		t.Fatal("APK URL must not be treated as a package id")
 	}
 }
+
+func TestParseProgramScopeExclusionClassifiesPathPackageAndHost(t *testing.T) {
+	cases := []struct {
+		ident, kind, value string
+	}{
+		{"https://stripchat.com/page*", "path", "stripchat.com/page*"},
+		{"https://stripchat.com/wiki", "path", "stripchat.com/wiki"},
+		{"stripchat.com/admin", "path", "stripchat.com/admin"},
+		{"https://stripchat.com/", "host", "stripchat.com"},
+		{"*.atlassian.net", "host", "atlassian.net"},
+		{"mta*.stripchat.com", "host", "mta*.stripchat.com"},
+		{"com.paypal.here", "package", "pkg:com.paypal.here"},
+	}
+	for _, tc := range cases {
+		kind, value := parseProgramScopeExclusion(tc.ident)
+		if kind != tc.kind || value != tc.value {
+			t.Errorf("parseProgramScopeExclusion(%q) = (%q, %q), want (%q, %q)", tc.ident, kind, value, tc.kind, tc.value)
+		}
+	}
+}

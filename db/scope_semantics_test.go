@@ -144,3 +144,33 @@ func TestPackageExclusionMatchesPackageOnly(t *testing.T) {
 		t.Fatalf("package rule must not act as a host exclusion: excluded=%v err=%v", excluded, err)
 	}
 }
+
+func TestPruneProgramScopeExclusionsRemovesStaleHostRow(t *testing.T) {
+	d := reviewDB(t)
+	task, err := d.CreateTaskWithOptions("program-scope", "goal", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	as := d.Assets()
+	if err := as.AddScopeExclusion(task.ID, "stripchat.com", "program out-of-scope exclusion (https://stripchat.com/page*)", "program"); err != nil {
+		t.Fatal(err)
+	}
+	if err := as.AddScopeExclusion(task.ID, "stripchat.com/wiki", "program out-of-scope path (https://stripchat.com/wiki)", "program"); err != nil {
+		t.Fatal(err)
+	}
+	if err := as.AddScopeExclusion(task.ID, "stripchat.com/keep", "description out-of-scope path", "policy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := as.PruneProgramScopeExclusions(task.ID, []string{"stripchat.com/wiki"}); err != nil {
+		t.Fatal(err)
+	}
+	if excluded, _, err := as.TaskExcludesHost(task.ID, "stripchat.com"); err != nil || excluded {
+		t.Fatalf("stale program host exclusion must be pruned: excluded=%v err=%v", excluded, err)
+	}
+	if excluded, _, err := as.TaskExcludesURL(task.ID, "https://stripchat.com/wiki"); err != nil || !excluded {
+		t.Fatalf("program path rule must remain enforced: excluded=%v err=%v", excluded, err)
+	}
+	if excluded, _, err := as.TaskExcludesURL(task.ID, "https://stripchat.com/keep"); err != nil || !excluded {
+		t.Fatalf("policy-sourced path rule must not be pruned: excluded=%v err=%v", excluded, err)
+	}
+}

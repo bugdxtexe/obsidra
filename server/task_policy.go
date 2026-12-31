@@ -436,6 +436,56 @@ func parseOutOfScopePackages(description string) []string {
 	return packages
 }
 
+// parseProgramScopeExclusion classifies one company_program_scope identifier as
+// a host, path-scoped host/path rule, or mobile package rule. Path-scoped
+// program entries must never become host-wide exclusions.
+func parseProgramScopeExclusion(ident string) (kind, value string) {
+	raw := strings.TrimSpace(ident)
+	low := strings.ToLower(raw)
+	switch {
+	case strings.HasPrefix(low, "https://"):
+		raw = raw[len("https://"):]
+	case strings.HasPrefix(low, "http://"):
+		raw = raw[len("http://"):]
+	}
+	if raw == "" {
+		return "", ""
+	}
+	if u, err := url.Parse("https://" + raw); err == nil && u.Hostname() != "" {
+		host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+		if isOutOfScopePackage(host) {
+			return "package", "pkg:" + host
+		}
+		if p := u.Path; p != "" && p != "/" {
+			if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 {
+				return "path", m[1] + p
+			}
+		}
+		host = strings.TrimPrefix(host, "*.")
+		if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 {
+			return "host", m[1]
+		}
+		return "", ""
+	}
+	if isOutOfScopePackage(raw) {
+		return "package", "pkg:" + strings.ToLower(raw)
+	}
+	if slash := strings.IndexByte(raw, '/'); slash > 0 {
+		host := strings.ToLower(strings.TrimSuffix(raw[:slash], "."))
+		p := raw[slash:]
+		if p != "" && p != "/" {
+			if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 {
+				return "path", m[1] + p
+			}
+		}
+	}
+	host := strings.TrimPrefix(strings.ToLower(strings.TrimSuffix(raw, ".")), "*.")
+	if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 {
+		return "host", m[1]
+	}
+	return "", ""
+}
+
 // taskPackageExcluded checks whether app is a mobile package explicitly listed
 // as out-of-scope for the task.
 func (s *Server) taskPackageExcluded(taskID int64, app string) (bool, string) {
@@ -617,20 +667,27 @@ JOIN company_programs cp ON cp.company_id = ts.company_id
 JOIN company_program_scope cps ON cps.company_program_id = cp.id
 WHERE ts.task_id = $1 AND ts.kind = 'company' AND cps.eligible_for_submission = false`, tid)
 			if qerr == nil {
+				programKeep := []string{}
 				for rows.Next() {
 					var ident string
 					if rows.Scan(&ident) == nil {
-						cand := strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(strings.TrimSpace(ident)), "https://"), "http://")
-						if slash := strings.IndexByte(cand, '/'); slash > 0 {
-							cand = cand[:slash]
+						kind, value := parseProgramScopeExclusion(ident)
+						if value == "" {
+							continue
 						}
-						cand = strings.TrimPrefix(cand, "*.")
-						if oosHostTokenRe.MatchString(cand) {
-							_ = assets.AddScopeExclusion(tid, cand, "program out-of-scope exclusion ("+ident+")", "program")
+						reason := "program out-of-scope exclusion (" + ident + ")"
+						switch kind {
+						case "path":
+							reason = "program out-of-scope path (" + ident + ")"
+						case "package":
+							reason = "program out-of-scope package (" + ident + ")"
 						}
+						_ = assets.AddScopeExclusion(tid, value, reason, "program")
+						programKeep = append(programKeep, strings.ToLower(value))
 					}
 				}
 				rows.Close()
+				_ = assets.PruneProgramScopeExclusions(tid, programKeep)
 			}
 		}
 	}

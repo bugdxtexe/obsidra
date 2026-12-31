@@ -1310,6 +1310,22 @@ WHERE task_id=$1 AND source='policy' AND reason LIKE 'description out-of-scope%'
 	return err
 }
 
+// PruneProgramScopeExclusions removes stale company-program-derived exclusions
+// that no longer match the program scope sync (for example a host-wide row
+// created from a path-scoped program entry such as https://host/page*).
+func (s *AssetStore) PruneProgramScopeExclusions(taskID int64, keep []string) error {
+	if s == nil || taskID <= 0 {
+		return nil
+	}
+	if keep == nil {
+		keep = []string{}
+	}
+	_, err := s.db.Exec(`DELETE FROM task_scope_exclusion
+WHERE task_id=$1 AND source='program' AND reason LIKE 'program out-of-scope%'
+  AND NOT (lower(domain) = ANY($2::text[]))`, taskID, keep)
+	return err
+}
+
 // TaskExcludesHost reports whether host matches an explicit out-of-scope exclusion row
 // in task_scope_exclusion for this task. Unlike general warn-mode scope notices, an
 // explicit exclusion MUST always be hard-blocked.
