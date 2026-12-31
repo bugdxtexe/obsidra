@@ -36,6 +36,8 @@ type MainAgent struct {
 	proxyCACert    string                                 // recording proxy's CA cert path (HTTPS verify)
 	uaSuffix       string                                 // program-required User-Agent suffix (e.g. "(h1)")
 	policyHeaders  map[string]string                      // resolved program-required researcher headers (e.g. HackerOne: handle)
+	hexBrainMCP    bool                                   // HexBrain MCP is enabled and directly visible to this agent
+	hexBrainSkill  bool                                   // the hexbrain skill is visible to this agent
 	egressProxies  []string                               // per-task egress proxy pool (empty = instance-wide pool)
 	webSearch      WebSearchOpts                          // web_search tool backend selection (off by default)
 	workDir        string                                 // shared work dir (surfaced in prompt as artifact-output target)
@@ -96,6 +98,13 @@ func (m *MainAgent) SetUASuffix(s string) { m.uaSuffix = s }
 // SetPolicyHeaders installs the resolved program-required researcher headers so
 // the human-facing agent states exact values in its guidance.
 func (m *MainAgent) SetPolicyHeaders(headers map[string]string) { m.policyHeaders = headers }
+
+// SetHexBrainAvailability records whether HexBrain's MCP and skill are visible
+// to the main agent so its prompt can surface the research tools when relevant.
+func (m *MainAgent) SetHexBrainAvailability(mcpVisible, skillVisible bool) {
+	m.hexBrainMCP = mcpVisible
+	m.hexBrainSkill = skillVisible
+}
 
 // SetEgressProxies installs this task's own egress pool; empty defers to the
 // instance-wide pool.
@@ -173,6 +182,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		sysBody += uaSuffixGuidance(m.uaSuffix)
 	}
 	if guidance := policyHeadersGuidance(m.policyHeaders); guidance != "" {
+		sysBody += guidance
+	}
+	if guidance := hexBrainGuidance(m.hexBrainMCP, m.hexBrainSkill); guidance != "" {
 		sysBody += guidance
 	}
 	system, boundary := deferredSystem(sysBody, def)

@@ -73,6 +73,8 @@ type Worker struct {
 	proxyCACert      string            // recording proxy's CA cert path (for WebFetch HTTPS verify)
 	uaSuffix         string            // program-required User-Agent suffix (e.g. "(h1)")
 	policyHeaders    map[string]string // resolved program-required researcher headers (e.g. HackerOne: handle)
+	hexBrainMCP      bool              // HexBrain MCP is enabled and directly visible to this agent
+	hexBrainSkill    bool              // the hexbrain skill is visible to this agent (unlocks its MCP tools)
 	egressProxies    []string          // per-task egress proxy pool (empty = instance-wide pool)
 	webSearch        WebSearchOpts     // web_search tool backend selection (off by default)
 	tx               *transcript.Store // raw LLM conversation persistence (nil = off)
@@ -463,6 +465,13 @@ func (w *Worker) SetUASuffix(s string) { w.uaSuffix = s }
 // (for example HackerOne: bugdotexe) so the worker prompt states the exact
 // values instead of leaving the model to guess a placeholder.
 func (w *Worker) SetPolicyHeaders(headers map[string]string) { w.policyHeaders = headers }
+
+// SetHexBrainAvailability records whether HexBrain's MCP and skill are visible
+// to this worker so the prompt can tell it when to load the research tools.
+func (w *Worker) SetHexBrainAvailability(mcpVisible, skillVisible bool) {
+	w.hexBrainMCP = mcpVisible
+	w.hexBrainSkill = skillVisible
+}
 
 // SetOOB wires the out-of-band collaborator, making oob_create/oob_hits available to this
 // worker. nil keeps them out of the tool list entirely.
@@ -872,6 +881,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		sysBody += uaSuffixGuidance(w.uaSuffix)
 	}
 	if guidance := policyHeadersGuidance(w.policyHeaders); guidance != "" {
+		sysBody += guidance
+	}
+	if guidance := hexBrainGuidance(w.hexBrainMCP, w.hexBrainSkill); guidance != "" {
 		sysBody += guidance
 	}
 	if w.lessonsBlock != "" {

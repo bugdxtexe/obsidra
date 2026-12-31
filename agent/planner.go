@@ -65,6 +65,8 @@ type Planner struct {
 	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
 	uaSuffix          string                                 // program-required User-Agent suffix (e.g. "(h1)")
 	policyHeaders     map[string]string                      // resolved program-required researcher headers (e.g. HackerOne: handle)
+	hexBrainMCP       bool                                   // HexBrain MCP is enabled and directly visible to this planner
+	hexBrainSkill     bool                                   // the hexbrain skill is visible to this planner
 	egressProxies     []string                               // per-task egress proxy pool (empty = instance-wide pool)
 	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
 	workDir           string                                 // shared work dir (surfaced in prompt as artifact-output target)
@@ -210,6 +212,13 @@ func (p *Planner) SetUASuffix(s string) { p.uaSuffix = s }
 // SetPolicyHeaders installs the resolved program-required researcher headers so
 // the planner states exact values in the guidance it generates.
 func (p *Planner) SetPolicyHeaders(headers map[string]string) { p.policyHeaders = headers }
+
+// SetHexBrainAvailability records whether HexBrain's MCP and skill are visible
+// to this planner so its prompt can surface the research tools when relevant.
+func (p *Planner) SetHexBrainAvailability(mcpVisible, skillVisible bool) {
+	p.hexBrainMCP = mcpVisible
+	p.hexBrainSkill = skillVisible
+}
 
 // SetEgressProxies installs this task's own egress pool; empty defers to the
 // instance-wide pool.
@@ -840,6 +849,9 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		sysBody += uaSuffixGuidance(p.uaSuffix)
 	}
 	if guidance := policyHeadersGuidance(p.policyHeaders); guidance != "" {
+		sysBody += guidance
+	}
+	if guidance := hexBrainGuidance(p.hexBrainMCP, p.hexBrainSkill); guidance != "" {
 		sysBody += guidance
 	}
 	if p.proxyCACert == "" {

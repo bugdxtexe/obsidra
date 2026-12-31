@@ -176,6 +176,62 @@ func TestSeedHexBrainSkillVisibilityGrantsDefaultAgentsOnce(t *testing.T) {
 	}
 }
 
+func TestHexBrainAvailabilityGuidesOnlyExposedAgents(t *testing.T) {
+	f := newAPIFixture(t)
+	cleanHexBrainSeedState(t, f)
+	cleanupHexBrainSeedState(t, f)
+
+	id, err := f.pg.SaveMCP(&db.MCPServer{
+		Name:      hexBrainMCPName,
+		Transport: "http",
+		URL:       hexBrainMCPDefaultURL,
+		Args:      json.RawMessage(`[]`),
+		Env:       json.RawMessage(`{}`),
+		Enabled:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_, _ = f.pg.Exec(`DELETE FROM agent_visibility WHERE resource_kind='mcp' AND resource_id=$1`, id)
+	})
+
+	planner, err := f.pg.GetAgentByKey("planner")
+	if err != nil || planner == nil {
+		t.Fatalf("planner agent: %v", err)
+	}
+	worker, err := f.pg.GetAgentByKey("worker")
+	if err != nil || worker == nil {
+		t.Fatalf("worker agent: %v", err)
+	}
+	if _, err := f.pg.Exec(
+		`INSERT INTO agent_visibility(agent_id,resource_kind,resource_id,enabled) VALUES ($1,'mcp',$2,true) ON CONFLICT DO NOTHING`,
+		planner.ID, id,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.pg.ToggleSkillVisibility(worker.ID, hexBrainSkillName, true); err != nil {
+		t.Fatal(err)
+	}
+
+	if mcp, skill := hexBrainAvailability(f.pg, "planner"); !mcp || skill {
+		t.Fatalf("planner availability = mcp:%v skill:%v, want direct MCP only", mcp, skill)
+	}
+	if mcp, skill := hexBrainAvailability(f.pg, "worker"); mcp || !skill {
+		t.Fatalf("worker availability = mcp:%v skill:%v, want skill-gated only", mcp, skill)
+	}
+	if mcp, skill := hexBrainAvailability(f.pg, "goals"); mcp || skill {
+		t.Fatalf("unbound goals agent availability = mcp:%v skill:%v, want none", mcp, skill)
+	}
+
+	if _, err := f.pg.Exec(`UPDATE mcp_servers SET enabled=false WHERE id=$1`, id); err != nil {
+		t.Fatal(err)
+	}
+	if mcp, skill := hexBrainAvailability(f.pg, "planner"); mcp || skill {
+		t.Fatalf("disabled HexBrain availability = mcp:%v skill:%v, want none", mcp, skill)
+	}
+}
+
 func TestBundledHexBrainSkillDeclaresMCP(t *testing.T) {
 	reg, err := loadSkillsConfined(filepath.Join("..", "skills"))
 	if err != nil || reg == nil {

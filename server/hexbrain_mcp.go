@@ -102,3 +102,89 @@ func (s *Server) seedHexBrainSkillVisibility() {
 	}
 	log.Printf("[skills] enabled the HexBrain skill for %v", defaultSkillAgents)
 }
+
+// hexBrainMCPVisible reports whether the HexBrain MCP server is enabled and
+// directly bound to agentKey. This gates the code-owned prompt guidance so a
+// disabled or unbound server is never advertised to an agent.
+func hexBrainMCPVisible(pg *db.DB, agentKey string) bool {
+	if pg == nil || strings.TrimSpace(agentKey) == "" {
+		return false
+	}
+	servers, err := pg.ListMCP()
+	if err != nil {
+		return false
+	}
+	var serverID int64
+	for _, srv := range servers {
+		if srv != nil && srv.Name == hexBrainMCPName && srv.Enabled {
+			serverID = srv.ID
+			break
+		}
+	}
+	if serverID == 0 {
+		return false
+	}
+	agent, err := pg.GetAgentByKey(agentKey)
+	if err != nil || agent == nil {
+		return false
+	}
+	ids, err := pg.AgentVisible(agent.ID, "mcp")
+	if err != nil {
+		return false
+	}
+	for _, id := range ids {
+		if id == serverID {
+			return true
+		}
+	}
+	return false
+}
+
+// hexBrainSkillVisible reports whether agentKey may invoke the bundled
+// hexbrain skill. Worker MCP tools are skill-gated, so the prompt must name the
+// Skill call when this is true; planner/mainagent have direct MCP visibility
+// and use SearchExtraTools instead.
+func hexBrainSkillVisible(pg *db.DB, agentKey string) bool {
+	if pg == nil || strings.TrimSpace(agentKey) == "" {
+		return false
+	}
+	agent, err := pg.GetAgentByKey(agentKey)
+	if err != nil || agent == nil {
+		return false
+	}
+	names, err := pg.AgentSkillNames(agent.ID)
+	if err != nil {
+		return false
+	}
+	for _, name := range names {
+		if name == hexBrainSkillName {
+			return true
+		}
+	}
+	return false
+}
+
+// hexBrainAvailability resolves whether HexBrain is enabled and exposed to an
+// agent either through a direct MCP binding or its visible skill. The two
+// visibility modes need different prompt guidance: direct MCP tools are
+// deferred-but-unlocked, while skill-gated tools stay locked until Skill loads.
+func hexBrainAvailability(pg *db.DB, agentKey string) (mcpVisible, skillVisible bool) {
+	if pg == nil {
+		return false, false
+	}
+	servers, err := pg.ListMCP()
+	if err != nil {
+		return false, false
+	}
+	enabled := false
+	for _, srv := range servers {
+		if srv != nil && srv.Name == hexBrainMCPName && srv.Enabled {
+			enabled = true
+			break
+		}
+	}
+	if !enabled {
+		return false, false
+	}
+	return hexBrainMCPVisible(pg, agentKey), hexBrainSkillVisible(pg, agentKey)
+}
