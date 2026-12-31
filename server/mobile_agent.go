@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/sha1"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -197,25 +198,54 @@ func (s *Server) upgradeMobilePentestHintBrief() {
 // mobile artifact (an .apk/.ipa reference, an explicit package/app-id label, or a
 // reverse-DNS token next to mobile context) so a normal web target never matches.
 var (
-	mobileArtifactRe     = regexp.MustCompile(`(?i)(?:https?://[^\s"'<>()]+|(?:\.{0,2}/)?[A-Za-z0-9_.\-/]+)\.(?:apk|ipa)\b`)
-	mobilePackageLabelRe = regexp.MustCompile(`(?i)\b(?:package(?:\s*name)?|app(?:\s*id|\s*package)?)\s*[:=]\s*([a-z][a-z0-9_]*\.[a-z0-9_][a-z0-9_.]*)`)
-	mobileBarePackageRe  = regexp.MustCompile(`\b[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){2,}\b`)
+	mobileArtifactRe        = regexp.MustCompile(`(?i)(?:https?://[^\s"'<>()]+|(?:\.{0,2}/)?[A-Za-z0-9_.\-/]+)\.(?:apk|ipa)\b`)
+	mobilePackageLabelRe    = regexp.MustCompile(`(?i)\b(?:package(?:\s*name)?|app(?:\s*id|\s*package)?)\s*[:=]\s*([a-z][a-z0-9_]*\.[a-z0-9_][a-z0-9_.]*)`)
+	mobileGooglePlayScopeRe = regexp.MustCompile(`(?mi)^\s*([a-z][a-z0-9_]*(?:\.[a-z0-9_]+)+)\s*\[\s*GOOGLE_PLAY_APP_ID\b`)
+	mobileAppleStoreScopeRe = regexp.MustCompile(`(?mi)^\s*(\d{6,12})\s*\[\s*APPLE_STORE_APP_ID\b`)
+	mobileBarePackageRe     = regexp.MustCompile(`\b[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){2,}\b`)
 )
 
 var mobileContextTerms = []string{"android", "apk", "ipa", "mobile", "emulator", "play store", "app store", "package name"}
 
-// mobileTargetFromText returns the mobile artifact/package the description names, or "".
-// Precedence: a concrete APK/IPA reference, then an explicitly labelled package, then a
-// reverse-DNS package only when the text also speaks about mobile.
-func mobileTargetFromText(text string) string {
+// mobileTargetsFromText returns every mobile artifact/package the description
+// names, in precedence order: concrete APK/IPA references, explicitly labelled
+// packages, explicit GOOGLE_PLAY_APP_ID / APPLE_STORE_APP_ID scope entries, then
+// reverse-DNS packages only when the text also speaks about mobile.
+func mobileTargetsFromText(text string) []string {
 	if strings.TrimSpace(text) == "" {
-		return ""
+		return nil
 	}
-	if m := mobileArtifactRe.FindString(text); m != "" {
-		return strings.TrimRight(m, ".,;:\"'()[]")
+	seen := map[string]bool{}
+	var out []string
+	add := func(raw string) {
+		cand := strings.TrimRight(strings.TrimSpace(raw), ".,;:\"'()[]")
+		if cand == "" {
+			return
+		}
+		key := strings.ToLower(cand)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		out = append(out, cand)
 	}
-	if m := mobilePackageLabelRe.FindStringSubmatch(text); len(m) > 1 {
-		return strings.TrimRight(m[1], ".,;:")
+	for _, m := range mobileArtifactRe.FindAllString(text, -1) {
+		add(m)
+	}
+	for _, m := range mobilePackageLabelRe.FindAllStringSubmatch(text, -1) {
+		if len(m) > 1 {
+			add(m[1])
+		}
+	}
+	for _, m := range mobileGooglePlayScopeRe.FindAllStringSubmatch(text, -1) {
+		if len(m) > 1 {
+			add(m[1])
+		}
+	}
+	for _, m := range mobileAppleStoreScopeRe.FindAllStringSubmatch(text, -1) {
+		if len(m) > 1 {
+			add("https://apps.apple.com/app/id" + m[1])
+		}
 	}
 	low := strings.ToLower(text)
 	ctx := false
@@ -226,7 +256,7 @@ func mobileTargetFromText(text string) string {
 		}
 	}
 	if !ctx {
-		return ""
+		return out
 	}
 	for _, loc := range mobileBarePackageRe.FindAllStringIndex(text, -1) {
 		cand := text[loc[0]:loc[1]]
@@ -249,9 +279,19 @@ func mobileTargetFromText(text string) string {
 		if strings.Contains(cand, "-") || (loc[1] < len(text) && text[loc[1]] == '-') {
 			continue
 		}
-		return cand
+		add(cand)
 	}
-	return ""
+	return out
+}
+
+// mobileTargetFromText returns the primary mobile target, preserving the
+// single-target contract used by device tools and older callers.
+func mobileTargetFromText(text string) string {
+	targets := mobileTargetsFromText(text)
+	if len(targets) == 0 {
+		return ""
+	}
+	return targets[0]
 }
 
 // looksLikeNetworkHost filters ordinary domains (gTLDs + 2-letter ccTLDs such as
@@ -288,8 +328,8 @@ func (s *Server) maybeAutoDispatchMobile(t *Task) {
 		return
 	}
 	text := strings.TrimSpace(t.Description + "\n" + t.goalText())
-	app := mobileTargetFromText(text)
-	if app == "" {
+	mobileTargets := mobileTargetsFromText(text)
+	if len(mobileTargets) == 0 {
 		return
 	}
 	if strings.Contains(strings.ToLower(text), "request_mobile_pentest") {
@@ -297,15 +337,15 @@ func (s *Server) maybeAutoDispatchMobile(t *Task) {
 	}
 	a, err := s.m.pg.GetAgentByKey(mobilePentestAgentKey)
 	if err != nil || a == nil || !a.Enabled {
-		log.Printf("[mobile] task #%s names mobile target %s but the mobile-pentest agent is unavailable", t.ID, app)
+		log.Printf("[mobile] task #%s names %d mobile target(s) (%s) but the mobile-pentest agent is unavailable", t.ID, len(mobileTargets), strings.Join(mobileTargets, ", "))
 		return
 	}
 	marker := "mobile_auto_dispatch_task_" + t.ID
 	if v, _, _ := s.m.pg.GetSetting(marker); v == "true" {
 		return
 	}
-	if err := s.m.pg.SetSetting(marker, "true"); err != nil {
-		log.Printf("[mobile] task #%s: recording the auto-dispatch marker: %v", t.ID, err)
+	if s.ctx != nil && s.ctx.Err() != nil {
+		log.Printf("[mobile] task #%s: server is shutting down; deferring auto-dispatch for %d target(s)", t.ID, len(mobileTargets))
 		return
 	}
 	taskID, err := strconv.ParseInt(t.ID, 10, 64)
@@ -316,10 +356,57 @@ func (s *Server) maybeAutoDispatchMobile(t *Task) {
 	if objective == "" {
 		objective = agent.DefaultHuntGoal
 	}
-	msg := fmt.Sprintf("%s\n\nAutomatic mobile dispatch (the task description names a mobile target, no handoff instruction was needed):\nApp/artifact: %s\nObjective: %s", mobilePentestHandoffMessage, app, objective)
-	msg += "\n\nPlatform recorder for the API behind the app: call mobile_ensure_device first — it wires the recording proxy automatically (adb reverse -> 127.0.0.1:8788 on cloud real devices, or 10.0.2.2:8788 on local emulators) and returns the exact serial and proxy address; the platform CA is /app/data/traffic/_ca/mitmproxy-ca-cert.cer (install it and bypass pinning before HTTPS capture). Then test the captured endpoints with the app's own tokens and two accounts (obsidra_test_account)."
-	msg += "\n\nDevice lifecycle is yours to decide: call mobile_ensure_device(task_id, app=<package or APK>) when you need a device (the platform connects a cloud real device or boots/reuses a local emulator and installs the artifact), and mobile_shutdown_device(task_id, serial=...) when mobile work is finished (cleans proxy/reverse and releases cloud tunnels cleanly, or stops local emulators). Do not claim a device is impossible because the worker container has no emulator binary: the platform owns the device agent."
-	s.StartTriggeredRun(mobilePentestAgentKey, "auto mobile dispatch · task#"+t.ID, msg, taskID, true, t.Description, t.goalText())
+	var dispatched []string
+	for _, app := range mobileTargets {
+		if s.ctx != nil && s.ctx.Err() != nil {
+			log.Printf("[mobile] task #%s: server is shutting down during auto-dispatch; leaving remaining targets pending", t.ID)
+			break
+		}
+		appMarker := mobileAutoDispatchAppMarker(t.ID, app)
+		if v, _, _ := s.m.pg.GetSetting(appMarker); v == "true" {
+			continue
+		}
+		msg := fmt.Sprintf("%s\n\nAutomatic mobile dispatch (the task description names a mobile target, no handoff instruction was needed):\nApp/artifact: %s\nObjective: %s", mobilePentestHandoffMessage, app, objective)
+		msg += "\n\nPlatform recorder for the API behind the app: call mobile_ensure_device first — it wires the recording proxy automatically (adb reverse -> 127.0.0.1:8788 on cloud real devices, or 10.0.2.2:8788 on local emulators) and returns the exact serial and proxy address; the platform CA is /app/data/traffic/_ca/mitmproxy-ca-cert.cer (install it and bypass pinning before HTTPS capture). Then test the captured endpoints with the app's own tokens and two accounts (obsidra_test_account)."
+		msg += "\n\nDevice lifecycle is yours to decide: call mobile_ensure_device(task_id, app=<package or APK>) when you need a device (the platform connects a cloud real device or boots/reuses a local emulator and installs the artifact), and mobile_shutdown_device(task_id, serial=...) when mobile work is finished (cleans proxy/reverse and releases cloud tunnels cleanly, or stops local emulators). Do not claim a device is impossible because the worker container has no emulator binary: the platform owns the device agent."
+		if !s.StartTriggeredRun(mobilePentestAgentKey, "auto mobile dispatch · task#"+t.ID+" · "+app, msg, taskID, true, t.Description, t.goalText()) {
+			log.Printf("[mobile] task #%s: mobile-pentest queue rejected auto-dispatch for %s; leaving it pending", t.ID, app)
+			if s.chatAgentRef() == nil {
+				break
+			}
+			continue
+		}
+		if err := s.m.pg.SetSetting(appMarker, "true"); err != nil {
+			log.Printf("[mobile] task #%s: recording auto-dispatch marker for %s: %v", t.ID, app, err)
+		}
+		dispatched = append(dispatched, app)
+	}
+	if len(dispatched) == 0 {
+		allDispatched := true
+		for _, app := range mobileTargets {
+			if v, _, _ := s.m.pg.GetSetting(mobileAutoDispatchAppMarker(t.ID, app)); v != "true" {
+				allDispatched = false
+				break
+			}
+		}
+		if allDispatched {
+			_ = s.m.pg.SetSetting(marker, "true")
+		}
+		log.Printf("[mobile] task #%s: no mobile auto-dispatch was enqueued for %d target(s)", t.ID, len(mobileTargets))
+		return
+	}
+	allDispatched := true
+	for _, app := range mobileTargets {
+		if v, _, _ := s.m.pg.GetSetting(mobileAutoDispatchAppMarker(t.ID, app)); v != "true" {
+			allDispatched = false
+			break
+		}
+	}
+	if allDispatched {
+		if err := s.m.pg.SetSetting(marker, "true"); err != nil {
+			log.Printf("[mobile] task #%s: recording the auto-dispatch marker: %v", t.ID, err)
+		}
+	}
 	targets := db.ParseTaskTargets(t.Description + "\n" + t.goalText())
 	scopeHint := ""
 	if len(targets) == 0 {
@@ -345,12 +432,38 @@ func (s *Server) maybeAutoDispatchMobile(t *Task) {
 		}
 	}
 	if t.Store != nil {
-		hint := fmt.Sprintf("The mobile lane is already running for %s: it was dispatched automatically because the task description names this mobile target. It hands confirmed issues to this task through add_task_hint as complete briefs: a hint is a brief, not a finding and does not trigger triage, so verify and register it with report_finding. Do not call request_mobile_pentest for it and do not duplicate the mobile static/dynamic analysis.", app)
+		hint := fmt.Sprintf("The mobile lane is already running for %s: it was dispatched automatically because the task description names these mobile targets. It hands confirmed issues to this task through add_task_hint as complete briefs: a hint is a brief, not a finding and does not trigger triage, so verify and register it with report_finding. Do not call request_mobile_pentest for them and do not duplicate the mobile static/dynamic analysis.", strings.Join(dispatched, ", "))
 		if _, herr := t.Store.AddNode(db.KindHint, map[string]any{"text": hint}, 0, "active", "system", nil); herr == nil {
 			t.NotifyHint([]string{hint})
 		}
 	}
-	log.Printf("[mobile] auto-dispatched the mobile-pentest agent for task #%s (target %s)", t.ID, app)
+	log.Printf("[mobile] auto-dispatched the mobile-pentest agent for task #%s (%d/%d target(s): %s)", t.ID, len(dispatched), len(mobileTargets), strings.Join(dispatched, ", "))
+}
+
+// mobileAutoDispatchAppMarker is the per-target one-shot marker used to retry
+// failed auto-dispatch without duplicating targets that already started.
+func mobileAutoDispatchAppMarker(taskID, app string) string {
+	sum := sha1.Sum([]byte(strings.ToLower(strings.TrimSpace(app))))
+	return fmt.Sprintf("mobile_auto_dispatch_task_%s_%x", taskID, sum[:6])
+}
+
+// retryPendingMobileAutoDispatch re-runs auto-dispatch for active tasks without
+// a marker. This covers tasks created while the server was shutting down and
+// tasks whose first auto-dispatch ran before the LLM provider was ready.
+func (s *Server) retryPendingMobileAutoDispatch() {
+	if s == nil || s.m == nil || s.m.pg == nil {
+		return
+	}
+	for _, t := range s.m.List() {
+		if t == nil || t.Store == nil {
+			continue
+		}
+		lc := t.lifecycleSnapshot()
+		if lc.Paused || isTerminalStatus(lc.Status) {
+			continue
+		}
+		s.maybeAutoDispatchMobile(t)
+	}
 }
 
 // seedMobileDeviceTools binds the worker-decided device lifecycle tools to the agents that

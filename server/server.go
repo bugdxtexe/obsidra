@@ -533,6 +533,9 @@ func (s *Server) restoreTaskRuntimes() {
 			s.engine.Run(s.ctx, t)
 		}
 	}
+	// Recover one-shot mobile auto-dispatch for active tasks that were created
+	// during a previous shutdown or before the LLM provider became ready.
+	go s.retryPendingMobileAutoDispatch()
 }
 
 // agentMaxTurns returns the configured max_turns for an agent key (0 = unlimited,
@@ -732,6 +735,9 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.llmOn = true
 	s.cfgMu.Unlock()
 	s.invalidateTaskAgents()
+	// A task created while the LLM was not ready (or while the server was
+	// restarting) may still need its one-shot mobile auto-dispatch.
+	go s.retryPendingMobileAutoDispatch()
 
 	// wake the active task so a task created while idle starts exploring.
 	if t := s.m.ActiveTask(); t != nil {

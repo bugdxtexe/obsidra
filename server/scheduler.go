@@ -702,11 +702,10 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 				if !containsFold(tr.ToolNames, e.Tool) {
 					continue
 				}
-				// Collapse duplicate request_mobile_pentest triggers for the same task
-				// arriving in the same poll window so two mobile-pentest agents never
-				// race over the same cloud device.
-				if (strings.EqualFold(e.Tool, "request_mobile_pentest") || strings.EqualFold(e.Tool, requestDeepReconToolName)) && e.TaskID > 0 {
-					dk := fmt.Sprintf("%s|%s|%d", tr.AgentKey, strings.ToLower(e.Tool), e.TaskID)
+				// Collapse duplicate tool triggers arriving in the same poll window.
+				// Mobile handoffs are keyed by app as well as task: two handoffs for
+				// different in-scope packages are separate work, not duplicates.
+				if dk, ok := toolTriggerDedupKey(tr.AgentKey, e.Tool, e.TaskID, e.ToolInput); ok {
 					if dedupToolFire[dk] {
 						continue
 					}
@@ -724,6 +723,37 @@ func (sc *Scheduler) fireToolCalls(triggers []*db.AgentTrigger) {
 			return fires
 		}, sc.dispatchFires)
 	sc.advanceWatermarkLogged(schedKeyLastToolCall, last, advanced)
+}
+
+// mobileHandoffAppKey extracts the normalized app/artifact identifier from a
+// request_mobile_pentest tool input. Empty means the input did not carry one;
+// callers fall back to task-level dedup so malformed duplicates still collapse.
+func mobileHandoffAppKey(toolInput string) string {
+	var in struct {
+		App string `json:"app"`
+	}
+	if err := json.Unmarshal([]byte(toolInput), &in); err != nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(in.App))
+}
+
+// toolTriggerDedupKey returns the in-poll-window dedup key for a tool-call
+// trigger and whether that tool participates in dedup. request_mobile_pentest
+// is per-app; deep recon remains per-task; other tools are not deduped here.
+func toolTriggerDedupKey(agentKey, tool string, taskID int64, toolInput string) (string, bool) {
+	if taskID <= 0 {
+		return "", false
+	}
+	low := strings.ToLower(strings.TrimSpace(tool))
+	switch low {
+	case "request_mobile_pentest":
+		return fmt.Sprintf("%s|%s|%d|%s", agentKey, low, taskID, mobileHandoffAppKey(toolInput)), true
+	case strings.ToLower(requestDeepReconToolName):
+		return fmt.Sprintf("%s|%s|%d", agentKey, low, taskID), true
+	default:
+		return "", false
+	}
 }
 
 // containsFold reports whether name is in set (case-insensitive).

@@ -600,11 +600,17 @@ func (s *Server) runConversationTurn(ctx context.Context, cancel context.CancelC
 	}
 	// precedence: the conversation agent's own binding → this conversation's pin → global.
 	ca := s.resolveChatAgent(c)
+	pg := s.m.pg
 	if ca == nil {
 		finishReason = s.chatUnavailableReason()
+		log.Printf("[conv %d] %s: %s", c.ID, c.AgentKey, finishReason)
+		if _, err := pg.AppendConvActivity(c.ID, db.Activity{Worker: c.AgentKey, Kind: "text", IsError: true,
+			Summary: "(error: " + finishReason + ")", Detail: finishReason}); err != nil {
+			log.Printf("[conv %d] append activity failed: %v", c.ID, err)
+		}
+		_ = pg.TouchConversation(c.ID)
 		return
 	}
-	pg := s.m.pg
 	maxTurns := s.agentMaxTurns(c.AgentKey)
 	maxDuration := time.Duration(s.agentRunSeconds(c.AgentKey)) * time.Second
 	webSearch := false
