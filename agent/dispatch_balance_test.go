@@ -15,6 +15,7 @@ func addIntentOutcome(t *testing.T, ts *ToolSet, payload map[string]any) (string
 		payload["experiment"] = map[string]any{
 			"expected_outcome": "observable target behavior changes", "value_estimate_usd": 1000.0,
 			"uncertainty_rationale": "test fixture", "falsifiers": []any{"control holds"},
+			"negative_control":         "same request without the suspect parameter or with the owner baseline",
 			"competing_hypothesis_ids": []any{},
 		}
 	}
@@ -54,6 +55,50 @@ func TestPlannerDispatchGuardCapsEscalations(t *testing.T) {
 	out, isErr = addIntentOutcome(t, ts, esc(9001, "A2"))
 	if !isErr || !strings.Contains(out, "already has an active escalation intent") {
 		t.Fatalf("duplicate escalation for the same finding must be refused, got isErr=%v: %s", isErr, out)
+	}
+}
+
+func TestPlannerDispatchGuardCapsLowYieldBreadth(t *testing.T) {
+	ts, d, _ := discoveryToolSet(t)
+	finishLatest := func() {
+		t.Helper()
+		var id int64
+		if err := d.QueryRow(`SELECT id FROM exploration_nodes WHERE kind='intent' ORDER BY id DESC LIMIT 1`).Scan(&id); err != nil {
+			t.Fatalf("find latest intent: %v", err)
+		}
+		if _, err := d.Exec(`UPDATE exploration_nodes SET state='done' WHERE id=$1`, id); err != nil {
+			t.Fatalf("settle intent %d: %v", id, err)
+		}
+	}
+	if out, isErr := addIntentOutcome(t, ts, map[string]any{
+		"summary": "Open redirect check on the login return URL", "vuln_class": "open-redirect",
+	}); isErr {
+		t.Fatalf("first low-yield intent refused: %s", out)
+	}
+	out, isErr := addIntentOutcome(t, ts, map[string]any{
+		"summary": "CORS check on the authenticated profile endpoint", "vuln_class": "cors",
+	})
+	if !isErr || !strings.Contains(out, "low-yield breadth cap") {
+		t.Fatalf("second active low-yield intent must hit the active cap, got isErr=%v: %s", isErr, out)
+	}
+	finishLatest()
+	for i := 0; i < 3; i++ {
+		if out, isErr := addIntentOutcome(t, ts, map[string]any{
+			"summary": fmt.Sprintf("Open redirect follow-up variant %d on login return URL", i), "vuln_class": "open-redirect",
+		}); isErr {
+			t.Fatalf("low-yield attempt %d within total cap refused: %s", i+2, out)
+		}
+		finishLatest()
+	}
+	out, isErr = addIntentOutcome(t, ts, map[string]any{
+		"summary": "Another open redirect sweep on login return URL", "vuln_class": "open-redirect",
+	})
+	if !isErr || !strings.Contains(out, "low-yield attempt cap") {
+		t.Fatalf("fifth low-yield attempt must hit the total cap, got isErr=%v: %s", isErr, out)
+	}
+	bal := ts.dispatchBalance()
+	if bal == nil || bal["max_active_low_yield"] != maxActiveLowYieldIntents || bal["low_yield_attempt_cap"] != maxLowYieldAttemptsPerClass {
+		t.Fatalf("dispatch balance missing low-yield caps: %+v", bal)
 	}
 }
 

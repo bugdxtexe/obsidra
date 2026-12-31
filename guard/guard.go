@@ -53,7 +53,11 @@ type Guard struct {
 	// program policy (task_scope_exclusion). Unlike unknown recon/CDN hosts (which warn
 	// in default ScopeModeWarn), explicit program exclusions are ALWAYS hard-blocked.
 	exclusionCheck func(taskID int64, host string) (excluded bool, reason string, err error)
-	scopeMode      string
+	// urlExclusionCheck reports whether a full URL matches a path-scoped explicit
+	// out-of-scope rule (e.g. https://host/wiki). Path rules must not become
+	// host-wide exclusions.
+	urlExclusionCheck func(taskID int64, rawURL string) (excluded bool, reason string, err error)
+	scopeMode         string
 	// policyLoader returns the task's sealed guard policy snapshot (Biaz guard
 	// sealing). nil preserves live-intercept behaviour for chat/conversation
 	// guards and bare tests; when set, a load/validation failure blocks the call
@@ -104,6 +108,11 @@ func (g *Guard) SetExclusionCheck(fn func(taskID int64, host string) (excluded b
 	g.exclusionCheck = fn
 }
 
+// SetURLExclusionCheck wires the per-task path-scoped out-of-scope deny check.
+func (g *Guard) SetURLExclusionCheck(fn func(taskID int64, rawURL string) (excluded bool, reason string, err error)) {
+	g.urlExclusionCheck = fn
+}
+
 // ScopeModeWarn records an out-of-scope destination and lets the call proceed;
 // ScopeModeBlock refuses it. Warn is the default: the operator sees the audit trail
 // and the agent keeps working instead of burning turns on a hostname list.
@@ -133,7 +142,10 @@ func DomainOfURL(raw string) string {
 // the URL-shaped tools are considered; package-install tooling hosts are exempted because
 // they are not target traffic. This is deliberately conservative: an unparseable command
 // stays ungated rather than blocking every shell call.
-func egressHosts(toolName string, input json.RawMessage, cmd string) []string {
+// egressURLs extracts the explicit URL candidates a tool call may reach. The
+// caller reduces them to hosts for scope checks and passes the raw URLs to the
+// path-scoped exclusion check.
+func egressURLs(toolName string, input json.RawMessage, cmd string) []string {
 	var urls []string
 	switch toolName {
 	case "Bash", "shell_open", "shell_send":
@@ -165,6 +177,11 @@ func egressHosts(toolName string, input json.RawMessage, cmd string) []string {
 		// host or a file tool's content cannot false-positive.
 		urls = genericEgressURLs(input)
 	}
+	return urls
+}
+
+func egressHosts(toolName string, input json.RawMessage, cmd string) []string {
+	urls := egressURLs(toolName, input, cmd)
 	var raw []string
 	// Reader/archive helpers are transport, not targets: authorize the URL they carry.
 	for _, u := range urls {
@@ -669,6 +686,17 @@ func (g *Guard) enforceScope(ctx context.Context, ev hook.Event, cmd string) (ho
 	taskID := runctx.From(ctx).TaskID
 	if taskID <= 0 {
 		return hook.Result{}, false
+	}
+	if g.urlExclusionCheck != nil {
+		for _, rawURL := range egressURLs(ev.ToolName, ev.Input, cmd) {
+			excluded, reason, err := g.urlExclusionCheck(taskID, rawURL)
+			if err != nil {
+				return g.block(ev.ToolName, "out-of-scope path exclusion check failed: "+err.Error(), cmd), true
+			}
+			if excluded {
+				return g.block(ev.ToolName, "program policy exclusion: "+rawURL+" is explicitly out of scope ("+reason+"); do not probe or target excluded paths", cmd), true
+			}
+		}
 	}
 	for _, host := range egressHosts(ev.ToolName, ev.Input, cmd) {
 		// 1. Explicit program out-of-scope exclusions ALWAYS hard-block (even in warn mode).

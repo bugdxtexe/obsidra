@@ -17,6 +17,7 @@ type AuthMatrixUntestedCell struct {
 	Method           string `json:"method"`
 	Authority        string `json:"authority"`
 	PathTemplate     string `json:"path_template"`
+	OwnerExchangeID  string `json:"owner_exchange_id,omitempty"`
 	ObjectID         *int64 `json:"object_id,omitempty"`
 	ObjectType       string `json:"object_type,omitempty"`
 	ObjectIdentifier string `json:"object_identifier,omitempty"`
@@ -52,6 +53,7 @@ func (d *DB) ListUntestedAuthMatrixCellsForHost(ctx context.Context, taskID int6
 	}
 	rows, err := d.QueryContext(ctx, `
 SELECT c.id, c.route_id, r.method, r.authority, r.path_template,
+       COALESCE(NULLIF(o.source_exchange_id, ''), r.first_exchange_id, ''),
        c.object_id, COALESCE(o.object_type, ''), COALESCE(o.object_identifier, ''),
        c.actor_principal_id, COALESCE(p.role_label, ''), COALESCE(p.tenant_label, ''),
        c.relation, c.verdict
@@ -79,7 +81,7 @@ LIMIT $2`, taskID, limit, strings.TrimSpace(host))
 			role    sql.NullString
 			tenant  sql.NullString
 		)
-		if err := rows.Scan(&cell.CellID, &cell.RouteID, &cell.Method, &cell.Authority, &cell.PathTemplate,
+		if err := rows.Scan(&cell.CellID, &cell.RouteID, &cell.Method, &cell.Authority, &cell.PathTemplate, &cell.OwnerExchangeID,
 			&object, &objType, &objID, &actor, &role, &tenant, &cell.Relation, &cell.Verdict); err != nil {
 			return nil, err
 		}

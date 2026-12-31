@@ -24,6 +24,7 @@ const (
 	experimentExpectedMax   = 500
 	experimentRationaleMax  = 1000
 	experimentFalsifierMax  = 300
+	experimentControlMax    = 500
 	experimentFalsifiersMax = 10
 	experimentHypothesesMax = 16
 )
@@ -42,6 +43,7 @@ type Experiment struct {
 	ValueEstimatePresent   bool             `json:"-"`
 	UncertaintyRationale   string           `json:"uncertainty_rationale"`
 	Falsifiers             []string         `json:"falsifiers"`
+	NegativeControl        string           `json:"negative_control,omitempty"`
 	CompetingHypothesisIDs []int64          `json:"competing_hypothesis_ids"`
 	Uncertainty            float64          `json:"uncertainty,omitempty"`
 	CostEstimateUSD        float64          `json:"cost_estimate_usd,omitempty"`
@@ -199,6 +201,13 @@ func ParseExperimentPayload(payload map[string]any) (exp *Experiment, present bo
 	}
 	exp.Falsifiers = fals
 	_ = falsPresent
+	if rawCtl, has := m["negative_control"]; has && rawCtl != nil {
+		ctl, ok := rawCtl.(string)
+		if !ok || strings.TrimSpace(ctl) == "" {
+			return nil, true, fmt.Errorf("%w: negative_control must be a non-empty string", ErrExperimentInvalid)
+		}
+		exp.NegativeControl = strings.TrimSpace(ctl)
+	}
 	comps, compsPresent, cerr := int64SliceFromMap(m, "competing_hypothesis_ids")
 	if cerr != nil {
 		return nil, true, cerr
@@ -296,6 +305,9 @@ func ValidateExperiment(exp *Experiment, required, alternativesExist bool) error
 		if strings.TrimSpace(f) == "" || utf8.RuneCountInString(f) > experimentFalsifierMax {
 			return fmt.Errorf("%w: falsifiers must be non-empty and <=%d characters", ErrExperimentInvalid, experimentFalsifierMax)
 		}
+	}
+	if exp.NegativeControl != "" && utf8.RuneCountInString(exp.NegativeControl) > experimentControlMax {
+		return fmt.Errorf("%w: negative_control must be <=%d characters", ErrExperimentInvalid, experimentControlMax)
 	}
 	// F3 (slice-4 review): an empty array cannot satisfy "alternatives exist";
 	// duplicate ids are rejected so the same id cannot inflate distinguishing power.

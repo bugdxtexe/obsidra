@@ -70,7 +70,8 @@ func TestBuildAuthzSweepPlanCarriesCellsAndProcedure(t *testing.T) {
 	pid := int64(5)
 	cells := []db.AuthMatrixUntestedCell{{
 		CellID: 9, RouteID: 3, Method: "GET", Authority: "app.example.com",
-		PathTemplate: "/api/orders/{id}", ObjectID: &oid, ObjectType: "order",
+		PathTemplate: "/api/orders/{id}", OwnerExchangeID: "1798000000000000000-1",
+		ObjectID: &oid, ObjectType: "order",
 		ObjectIdentifier: "order-77", ActorPrincipalID: &pid, ActorRole: "user",
 		ActorTenant: "tenant-b", Relation: "cross_tenant", Verdict: "untested",
 	}}
@@ -85,14 +86,44 @@ func TestBuildAuthzSweepPlanCarriesCellsAndProcedure(t *testing.T) {
 	if err != nil {
 		t.Fatalf("plan must marshal: %v", err)
 	}
-	for _, want := range []string{"cross_tenant", "order-77", "tenant-b"} {
+	for _, want := range []string{"cross_tenant", "order-77", "tenant-b", "1798000000000000000-1", "owner_exchange_id"} {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("plan missing cell context %q: %s", want, raw)
 		}
 	}
+	if !strings.Contains(authzSweepProcedure, "AuthMatrix") || !strings.Contains(authzSweepProcedure, "owner_exchange_id") {
+		t.Fatalf("authzSweepProcedure must direct workers to AuthMatrix via owner_exchange_id: %q", authzSweepProcedure)
+	}
 	if !strings.Contains(authzSweepProcedure, "two ordinary accounts in different tenants") ||
 		!strings.Contains(authzSweepProcedure, "every HTTP method") {
 		t.Fatalf("authzSweepProcedure lost its procedural contract: %q", authzSweepProcedure)
+	}
+}
+
+func TestCoverageWorklistCapsLowYieldClassGaps(t *testing.T) {
+	routes := []db.CanonicalRoute{
+		{ID: 1, Authority: "app.example.com", Method: "GET", PathTemplate: "/api/redirect"},
+		{ID: 2, Authority: "app.example.com", Method: "GET", PathTemplate: "/api/search"},
+		{ID: 3, Authority: "app.example.com", Method: "GET", PathTemplate: "/api/orders/{id}"},
+	}
+	for i := 0; i < 9; i++ {
+		routes = append(routes, db.CanonicalRoute{ID: int64(100 + i), Authority: "app.example.com", Method: "GET", PathTemplate: "/api/items/" + strings.Repeat("x", i+1)})
+	}
+	items := BuildCoverageWorklist(routes, nil, map[string]int{}, nil, 20)
+	lowYield := 0
+	for _, it := range items {
+		if it.YieldTier == "low_yield" {
+			lowYield++
+		}
+		if it.VulnClass == "open-redirect" && it.YieldTier != "low_yield" {
+			t.Fatalf("open-redirect must be tagged low_yield: %+v", it)
+		}
+		if it.VulnClass == "idor" && it.YieldTier != "impact_bearing" {
+			t.Fatalf("idor must be tagged impact_bearing: %+v", it)
+		}
+	}
+	if lowYield > maxLowYieldWorklistItems {
+		t.Fatalf("worklist returned %d low-yield class gaps, cap %d: %+v", lowYield, maxLowYieldWorklistItems, items)
 	}
 }
 

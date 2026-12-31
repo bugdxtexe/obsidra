@@ -19,16 +19,25 @@ const (
 	// maxEscalationAttemptsPerFinding allows sequential depth attempts after a
 	// negative result, each with a materially new hypothesis.
 	maxEscalationAttemptsPerFinding = 3
+	// maxActiveLowYieldIntents keeps cheap-but-low-payout classes from taking
+	// over the active worker pool.
+	maxActiveLowYieldIntents = 1
+	// maxLowYieldAttemptsPerClass caps non-chain attempts per low-yield class
+	// per task; escalation/follow-up/exploit intents are exempt because they
+	// are depth work on a concrete lead.
+	maxLowYieldAttemptsPerClass = 4
 )
 
 // activeIntentSnapshot is the minimal view of the open/running intents used by
 // the dispatch_balance overview block and the planner dispatch guard.
 type activeIntentSnapshot struct {
-	total        int
-	byClass      map[string]int
-	byCanon      map[string][]int64
-	escByFinding map[int64]int64
-	escTotal     int
+	total          int
+	byClass        map[string]int
+	byCanon        map[string][]int64
+	escByFinding   map[int64]int64
+	escTotal       int
+	lowYieldActive int
+	lowYieldTotal  map[string]int
 }
 
 // allIntentNodes pages through every intent instead of relying on a fixed
@@ -64,12 +73,13 @@ func (t *ToolSet) activeIntentSnapshot() *activeIntentSnapshot {
 	}
 	nodes := t.allIntentNodes()
 	s := &activeIntentSnapshot{
-		byClass:      map[string]int{},
-		byCanon:      map[string][]int64{},
-		escByFinding: map[int64]int64{},
+		byClass:       map[string]int{},
+		byCanon:       map[string][]int64{},
+		escByFinding:  map[int64]int64{},
+		lowYieldTotal: map[string]int{},
 	}
 	for _, n := range nodes {
-		if n == nil || n.Kind != db.KindIntent || (n.State != "open" && n.State != "running") {
+		if n == nil || n.Kind != db.KindIntent {
 			continue
 		}
 		var p map[string]any
@@ -79,8 +89,19 @@ func (t *ToolSet) activeIntentSnapshot() *activeIntentSnapshot {
 		if class == "" {
 			class = "unclassified"
 		}
+		kind, _ := p["kind"].(string)
+		lowYieldExempt := payloadInt64(p["escalation_finding_id"]) > 0 || payloadInt64(p["follow_up_finding_id"]) > 0 || kind == "exploit"
+		if db.IsLowYieldIntentClass(class) && !lowYieldExempt {
+			s.lowYieldTotal[class]++
+		}
+		if n.State != "open" && n.State != "running" {
+			continue
+		}
 		s.total++
 		s.byClass[class]++
+		if db.IsLowYieldIntentClass(class) && !lowYieldExempt {
+			s.lowYieldActive++
+		}
 		if key, ok := db.CanonicalCoverageClass(class); ok {
 			s.byCanon[key] = append(s.byCanon[key], n.ID)
 		}
@@ -109,6 +130,12 @@ func (t *ToolSet) dispatchBalance() map[string]any {
 		"active_escalation_intents": s.escTotal,
 		"max_escalation_intents":    maxActiveEscalationIntents,
 		"max_intents_per_class":     maxActiveIntentsPerClass,
+		"low_yield_active":          s.lowYieldActive,
+		"max_active_low_yield":      maxActiveLowYieldIntents,
+		"low_yield_attempt_cap":     maxLowYieldAttemptsPerClass,
+	}
+	if len(s.lowYieldTotal) > 0 {
+		out["low_yield_total_by_class"] = s.lowYieldTotal
 	}
 	if len(s.escByFinding) > 0 {
 		esc := map[string]int64{}
@@ -205,6 +232,21 @@ func (t *ToolSet) plannerDispatchGuard(class string, escalationFindingID, follow
 	if kind == "recon" || kind == "browser" || followUpFindingID > 0 {
 		return nil
 	}
+	key, ok := db.CanonicalCoverageClass(class)
+	if db.IsLowYieldIntentClass(class) && escalationFindingID == 0 && followUpFindingID == 0 && kind != "exploit" {
+		capClass := class
+		if ok {
+			capClass = key
+		}
+		if s.lowYieldActive >= maxActiveLowYieldIntents {
+			return fmt.Errorf("low-yield breadth cap: %d low-yield intent(s) are already open/running (cap %d); wait for them to settle or dispatch an impact-bearing class or a chain_lead escalation instead of another %q sweep",
+				s.lowYieldActive, maxActiveLowYieldIntents, capClass)
+		}
+		if s.lowYieldTotal[class] >= maxLowYieldAttemptsPerClass {
+			return fmt.Errorf("low-yield attempt cap: class %q already has %d non-chain attempts on this task (cap %d); record the negative and move to an impact-bearing class or attach a concrete chain hypothesis",
+				capClass, s.lowYieldTotal[class], maxLowYieldAttemptsPerClass)
+		}
+	}
 	if kind == "exploit" {
 		if fh, err := t.ts.FindingHealthDigest(); err == nil && fh.Counts["confirmed"]+fh.Counts[db.FindingPrimitive] > 0 {
 			return nil
@@ -214,7 +256,6 @@ func (t *ToolSet) plannerDispatchGuard(class string, escalationFindingID, follow
 	if m == nil || len(m.Pending) == 0 {
 		return nil
 	}
-	key, ok := db.CanonicalCoverageClass(class)
 	if !ok {
 		return nil
 	}

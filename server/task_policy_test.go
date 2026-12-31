@@ -168,16 +168,19 @@ https://legacy.example.org/admin
 	hosts := parseOutOfScopeHosts(desc2518)
 	want := map[string]bool{
 		"authenticator.cursor.sh": true,
-		"legacy.example.org":      true,
 		"blocked-partner.net":     true,
 	}
 	if len(hosts) != len(want) {
-		t.Fatalf("parseOutOfScopeHosts = %v, want 3 hosts", hosts)
+		t.Fatalf("parseOutOfScopeHosts = %v, want 2 host-scoped exclusions", hosts)
 	}
 	for _, h := range hosts {
 		if !want[h] {
 			t.Fatalf("unexpected OOS host %q in %v", h, hosts)
 		}
+	}
+	paths := parseOutOfScopePaths(desc2518)
+	if len(paths) != 1 || paths[0].Host != "legacy.example.org" || paths[0].Pattern != "/admin" {
+		t.Fatalf("parseOutOfScopePaths = %+v, want legacy.example.org/admin as a path rule", paths)
 	}
 
 	// Rate limit: picks strictest across RPS (2/s) and RPM (60/min = 1/s).
@@ -222,5 +225,95 @@ func TestParseRequiredPolicyHeadersBareHackerOne(t *testing.T) {
 	literal := parseRequiredPolicyHeaders(nil, "HackerOne: bugdotexe")
 	if literal["HackerOne"] != "bugdotexe" {
 		t.Fatalf("literal HackerOne header = %q, want bugdotexe", literal["HackerOne"])
+	}
+}
+
+func TestParseOutOfScopePathRulesDoNotExcludeHost(t *testing.T) {
+	desc := `In-scope assets:
+go.stripchat.com
+*.stripchat.com
+
+Out-of-scope assets (NOT authorized — do not test; listed only to avoid them):
+ext.stripchat.com
+https://stripchat.com/wiki
+pxl.stripchat.com
+https://stripchat.com/page*
+mta*.stripchat.com
+support.stripchat.com`
+	hosts := parseOutOfScopeHosts(desc)
+	wantHosts := map[string]bool{
+		"ext.stripchat.com":     true,
+		"pxl.stripchat.com":     true,
+		"mta*.stripchat.com":    true,
+		"support.stripchat.com": true,
+	}
+	for _, h := range hosts {
+		if h == "stripchat.com" {
+			t.Fatalf("path-scoped OOS URLs must not exclude the root host: %v", hosts)
+		}
+		delete(wantHosts, h)
+	}
+	if len(wantHosts) != 0 {
+		t.Fatalf("missing host exclusions %v; got %v", wantHosts, hosts)
+	}
+	paths := parseOutOfScopePaths(desc)
+	wantPaths := []oosPathRule{
+		{Host: "stripchat.com", Pattern: "/wiki"},
+		{Host: "stripchat.com", Pattern: "/page*"},
+	}
+	if len(paths) != len(wantPaths) {
+		t.Fatalf("path rules = %+v, want %+v", paths, wantPaths)
+	}
+	for i := range wantPaths {
+		if paths[i] != wantPaths[i] {
+			t.Fatalf("path rule[%d] = %+v, want %+v", i, paths[i], wantPaths[i])
+		}
+	}
+}
+
+func TestParseOutOfScopePackagesAreSeparatedFromHosts(t *testing.T) {
+	desc := `Out-of-scope assets (NOT authorized — do not test; listed only to avoid them):
+com.paypal.here
+com.paypal.herehd
+www.swiftcapital.com
+braintree.com
+*.atlassian.net
+https://stripchat.com/wiki`
+	hosts := parseOutOfScopeHosts(desc)
+	for _, h := range hosts {
+		if h == "com.paypal.here" || h == "com.paypal.herehd" {
+			t.Fatalf("mobile package id must not be stored as a host exclusion: %v", hosts)
+		}
+	}
+	pkgs := parseOutOfScopePackages(desc)
+	if len(pkgs) != 2 || pkgs[0] != "com.paypal.here" || pkgs[1] != "com.paypal.herehd" {
+		t.Fatalf("parseOutOfScopePackages = %v, want com.paypal.here and com.paypal.herehd", pkgs)
+	}
+	paths := parseOutOfScopePaths(desc)
+	if len(paths) != 1 || paths[0].Host != "stripchat.com" || paths[0].Pattern != "/wiki" {
+		t.Fatalf("parseOutOfScopePaths = %+v, want stripchat.com/wiki", paths)
+	}
+}
+
+func TestTaskPackageExcludedEnforcesOOSPackage(t *testing.T) {
+	f := newAPIFixture(t)
+	task, err := f.pg.CreateTask("test mobile package", "assess mobile app", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.pg.DeleteTask(task.ID) })
+	assets := f.pg.Assets()
+	if err := assets.AddScopeExclusion(task.ID, "pkg:com.paypal.here", "description out-of-scope package", "policy"); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: &Manager{pg: f.pg, assets: assets}}
+	if excluded, reason := s.taskPackageExcluded(task.ID, "com.paypal.here"); !excluded || reason == "" {
+		t.Fatalf("out-of-scope package must be excluded: excluded=%v reason=%q", excluded, reason)
+	}
+	if excluded, _ := s.taskPackageExcluded(task.ID, "com.other.app"); excluded {
+		t.Fatal("unrelated package must remain allowed")
+	}
+	if excluded, _ := s.taskPackageExcluded(task.ID, "https://app.example.test/app.apk"); excluded {
+		t.Fatal("APK URL must not be treated as a package id")
 	}
 }

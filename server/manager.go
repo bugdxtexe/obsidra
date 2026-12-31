@@ -1167,6 +1167,9 @@ func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Inter
 		g.SetExclusionCheck(func(taskID int64, host string) (bool, string, error) {
 			return assets.TaskExcludesHost(taskID, host)
 		})
+		g.SetURLExclusionCheck(func(taskID int64, rawURL string) (bool, string, error) {
+			return assets.TaskExcludesURL(taskID, rawURL)
+		})
 		g.SetScopeCheck(func(taskID int64, host string) (bool, bool, error) {
 			declared, err := assets.TaskDeclaresScope(taskID)
 			if err != nil || !declared {

@@ -81,6 +81,11 @@ func (s *Server) toolMobileEnsureDevice() actool.CoreTool {
 			if app == "" && strings.TrimSpace(a.DeviceID) == "" && strings.ToLower(strings.TrimSpace(a.Prefer)) != "cloud" {
 				return actool.Errorf("no mobile target in this task; pass app=<package or APK path/URL> or device_id=<pad_id>"), nil
 			}
+			if tid, perr := strconv.ParseInt(taskID, 10, 64); perr == nil && tid > 0 {
+				if excluded, reason := s.taskPackageExcluded(tid, app); excluded {
+					return actool.Errorf(fmt.Sprintf("app %s is explicitly out of scope (%s); do not test or install it", app, reason)), nil
+				}
+			}
 			// Root-based bootstrap (system CA + frida-server) is a deliberate escalation, NOT the
 			// default: rooting the device or leaving root-owned artifacts in /data/local/tmp trips
 			// root/tamper detection in hardened apps (live proof: Pay-Lite closes with "Root access

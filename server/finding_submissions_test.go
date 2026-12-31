@@ -1,0 +1,71 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"strconv"
+	"strings"
+	"testing"
+
+	actool "obsidra-sdk/tool"
+	"obsidra/runctx"
+)
+
+func TestFindingSubmissionToolGateAndStatus(t *testing.T) {
+	f := newAPIFixture(t)
+	task, err := f.pg.CreateTask("test https://app.example.test for idor", "find vulnerabilities", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.pg.DeleteTask(task.ID) })
+	f1, err := f.pg.AddFinding(task.ID, 0, "idor", "Read another tenant's order", "high", "GET /api/orders/123 returns another tenant's order", "evidence", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f2, err := f.pg.AddFinding(task.ID, 0, "IDOR", "Modify another tenant's order", "high", "PATCH /api/orders/456 lets an attacker change status", "evidence", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: &Manager{pg: f.pg, dir: t.TempDir()}}
+	ctx := runctx.With(context.Background(), runctx.Info{TaskID: task.ID})
+
+	call := func(raw string) (string, bool) {
+		t.Helper()
+		res, err := s.toolRecordFindingSubmission().Call(ctx, json.RawMessage(raw), &actool.ToolContext{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res.Flatten(), res.IsError
+	}
+	if out, isErr := call(`{"finding_id":` + strconv.FormatInt(f1, 10) + `,"status":"submitted","external_id":"H1-100"}`); isErr {
+		t.Fatalf("first submission must succeed: %s", out)
+	}
+	out, isErr := call(`{"finding_id":` + strconv.FormatInt(f2, 10) + `,"status":"submitted","external_id":"H1-101"}`)
+	if !isErr || !strings.Contains(out, "root-cause gate") {
+		t.Fatalf("second finding in the same root-cause cluster must be gated, got isErr=%v out=%s", isErr, out)
+	}
+	if out, isErr := call(`{"finding_id":` + strconv.FormatInt(f2, 10) + `,"status":"submitted","external_id":"H1-101","allow_duplicate_root_cause":true}`); isErr {
+		t.Fatalf("explicit override must allow submission: %s", out)
+	}
+	if out, isErr := call(`{"finding_id":` + strconv.FormatInt(f1, 10) + `,"status":"accepted","external_id":"H1-100"}`); isErr {
+		t.Fatalf("accepted transition must succeed: %s", out)
+	}
+	if out, isErr := call(`{"finding_id":` + strconv.FormatInt(f1, 10) + `,"status":"paid","external_id":"H1-100","payout":"USD 250"}`); isErr {
+		t.Fatalf("paid transition must succeed: %s", out)
+	}
+
+	res, err := s.toolFindingSubmissionStatus().Call(ctx, json.RawMessage(`{"finding_id":`+strconv.FormatInt(f1, 10)+`}`), &actool.ToolContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError || !strings.Contains(res.Flatten(), "USD 250") || !strings.Contains(res.Flatten(), "H1-100") {
+		t.Fatalf("submission status missing latest lifecycle: %s", res.Flatten())
+	}
+	res, err = s.toolRootCauseClusters().Call(ctx, json.RawMessage(`{}`), &actool.ToolContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.IsError || !strings.Contains(res.Flatten(), "clusters") || !strings.Contains(res.Flatten(), strconv.FormatInt(f1, 10)) {
+		t.Fatalf("root cause cluster tool output unexpected: %s", res.Flatten())
+	}
+}

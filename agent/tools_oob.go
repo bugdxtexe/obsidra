@@ -182,6 +182,29 @@ func oobSelfProbe(ctx context.Context, c OOBCollaborator, url string, taskID int
 	return false
 }
 
+// VerifyOOBCollaborator performs the same self-test as oob_create and reports
+// whether callbacks are actually recorded. It is used by task preflight so a
+// deployment with a configured-but-unserved callback URL is surfaced before
+// blind SSRF/XXE/command-injection work begins.
+func VerifyOOBCollaborator(ctx context.Context, c OOBCollaborator, taskID int64) (bool, string) {
+	if c == nil {
+		return false, "no OOB collaborator is configured"
+	}
+	base := strings.TrimSpace(c.OOBPublicURL())
+	if base == "" {
+		return false, "no public callback URL is configured (settings.oob_public_url)"
+	}
+	tok, err := c.NewOOBToken(ctx, taskID, "preflight liveness check", 5*time.Minute)
+	if err != nil {
+		return false, "minting a callback token failed: " + err.Error()
+	}
+	url := strings.TrimRight(base, "/") + "/oob/" + tok.Token
+	if !oobSelfProbe(ctx, c, url, taskID, tok.Token) {
+		return false, "callback URL is configured but a self-test request produced no recorded hit; blind classes cannot be proven until OOB delivery is fixed"
+	}
+	return true, ""
+}
+
 // visibleOOBHits drops the oob_create self-test probe: it is a liveness check,
 // not a callback from the target.
 func visibleOOBHits(hits []db.OOBHit) []db.OOBHit {

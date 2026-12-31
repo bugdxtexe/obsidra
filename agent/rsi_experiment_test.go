@@ -71,6 +71,27 @@ func TestAddIntentPlannerRequiresExperimentFields(t *testing.T) {
 	}
 }
 
+func TestAddIntentLowYieldRequiresNegativeControl(t *testing.T) {
+	ts, _, _ := rsiExperimentToolSet(t)
+	ctx := context.Background()
+	p := rsiAgentIntentPayload("Open redirect sweep on the login return parameter", true)
+	p["vuln_class"] = "open-redirect"
+	raw, _ := json.Marshal(p)
+	res, err := ts.addIntent().Call(ctx, raw, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError || !strings.Contains(res.Flatten(), "negative_control") {
+		t.Fatalf("low-yield planner intent without negative_control must be refused: isError=%v text=%s", res.IsError, res.Flatten())
+	}
+	p["experiment"].(map[string]any)["negative_control"] = "same login request with the return parameter removed returns 200 without a redirect"
+	raw, _ = json.Marshal(p)
+	res, err = ts.addIntent().Call(ctx, raw, nil)
+	if err != nil || res.IsError {
+		t.Fatalf("low-yield planner intent with negative_control must succeed: err=%v text=%s", err, res.Flatten())
+	}
+}
+
 func TestAddIntentStructuredVOIAndLegacyFlagging(t *testing.T) {
 	ts, d, task := rsiExperimentToolSet(t)
 	ctx := context.Background()

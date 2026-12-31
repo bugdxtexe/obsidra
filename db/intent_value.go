@@ -116,6 +116,35 @@ var intentClassPriors = map[string]classPrior{
 // starved below classic classes.
 var defaultPrior = classPrior{2200, 0.16}
 
+// lowYieldIntentClasses are classes that are cheap to test but usually pay
+// little as standalone findings and often end as duplicates/primitives. The
+// harness still allows them, but caps their breadth so impact-bearing classes
+// and depth escalation get the budget first.
+var lowYieldIntentClasses = map[string]bool{
+	"open-redirect":                true,
+	"cors":                         true,
+	"csrf":                         true,
+	"info-disclosure":              true,
+	"user-enumeration":             true,
+	"insufficient-anti-automation": true,
+	"captcha-bypass":               true,
+	"host-header-injection":        true,
+}
+
+// IsLowYieldIntentClass reports whether class is a low-yield breadth class.
+func IsLowYieldIntentClass(class string) bool {
+	return lowYieldIntentClasses[NormalizeIntentClass(class)]
+}
+
+// IntentClassYieldTier classifies a class as "low_yield" or "impact_bearing"
+// for worklist ranking and planner dispatch caps.
+func IntentClassYieldTier(class string) string {
+	if IsLowYieldIntentClass(class) {
+		return "low_yield"
+	}
+	return "impact_bearing"
+}
+
 // IntentValueInput is what the planner (or the store) can supply per intent.
 type IntentValueInput struct {
 	Class      string

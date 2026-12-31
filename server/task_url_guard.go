@@ -65,6 +65,11 @@ func (s *Server) checkTaskURL(taskID int64, rawURL string) error {
 		if s == nil || s.m == nil || s.m.Assets() == nil {
 			return fmt.Errorf("task scope authorization is unavailable")
 		}
+		if excluded, reason, xerr := s.m.Assets().TaskExcludesURL(taskID, rawURL); xerr != nil {
+			return fmt.Errorf("task scope path exclusion lookup failed: %w", xerr)
+		} else if excluded {
+			return fmt.Errorf("URL path is explicitly out of scope (%s)", reason)
+		}
 		allowed, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, u.Hostname())
 		if aerr != nil {
 			return fmt.Errorf("task scope authorization lookup failed: %w", aerr)

@@ -24,6 +24,7 @@ import (
 type CoverageWorkItem struct {
 	Kind            string  `json:"kind"` // class_gap | untested_object_id
 	VulnClass       string  `json:"vuln_class"`
+	YieldTier       string  `json:"yield_tier,omitempty"` // impact_bearing | low_yield
 	EVScore         float64 `json:"ev_score"`
 	RouteID         int64   `json:"route_id,omitempty"`
 	InputID         int64   `json:"input_id,omitempty"`
@@ -33,6 +34,10 @@ type CoverageWorkItem struct {
 	Reason          string  `json:"reason"`
 	SuggestedIntent string  `json:"suggested_intent,omitempty"`
 }
+
+// maxLowYieldWorklistItems bounds how many low-yield class gaps a worklist
+// returns so cheap-but-low-payout classes cannot crowd out impact-bearing work.
+const maxLowYieldWorklistItems = 1
 
 // dispatchedClassesForWorklist mirrors graph_overview's class_coverage
 // histogram: class named in the payload, or derived from the summary, plus
@@ -180,9 +185,16 @@ func BuildCoverageWorklist(routes []db.CanonicalRoute, inputs []db.CanonicalInpu
 			why = "observed route signals match this class and it is not covered across every matching host"
 		}
 		val := db.IntentValueOf(db.IntentValueInput{Class: class})
+		tier := db.IntentClassYieldTier(class)
+		if tier == "low_yield" {
+			// Low-yield standalone classes stay available, but rank behind
+			// impact-bearing work at the same surface unless they are chained.
+			val.Score = val.Score * 0.5
+		}
 		items = append(items, CoverageWorkItem{
 			Kind:            "class_gap",
 			VulnClass:       class,
+			YieldTier:       tier,
 			EVScore:         val.Score,
 			Reason:          why,
 			SuggestedIntent: clipCoverageRunes("Systematic "+class+" sweep: "+why, 280),
@@ -204,6 +216,7 @@ func BuildCoverageWorklist(routes []db.CanonicalRoute, inputs []db.CanonicalInpu
 		items = append(items, CoverageWorkItem{
 			Kind:      "untested_object_id",
 			VulnClass: "idor",
+			YieldTier: db.IntentClassYieldTier("idor"),
 			EVScore:   val.Score,
 			RouteID:   r.ID,
 			InputID:   in.ID,
@@ -232,10 +245,21 @@ func BuildCoverageWorklist(routes []db.CanonicalRoute, inputs []db.CanonicalInpu
 		}
 		return items[i].InputID < items[j].InputID
 	})
-	if len(items) > limit {
-		items = items[:limit]
+	filtered := make([]CoverageWorkItem, 0, limit)
+	lowYield := 0
+	for _, it := range items {
+		if it.Kind == "class_gap" && it.YieldTier == "low_yield" {
+			if lowYield >= maxLowYieldWorklistItems {
+				continue
+			}
+			lowYield++
+		}
+		filtered = append(filtered, it)
+		if len(filtered) >= limit {
+			break
+		}
 	}
-	return items
+	return filtered
 }
 
 // coverageWorklist is the planner/worker read that exposes the deterministic

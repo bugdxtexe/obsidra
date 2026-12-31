@@ -2,6 +2,7 @@ package server
 
 import (
 	"log"
+	"net/url"
 	"os"
 	"regexp"
 	"strconv"
@@ -304,7 +305,7 @@ func resolveTaskUASuffix(pg *pgdb.DB, description string) string {
 
 var (
 	oosAssetsHeadingRe = regexp.MustCompile(`(?i)^out[- ]of[- ]scope\s+assets\b`)
-	oosHostTokenRe     = regexp.MustCompile(`^(?:\*\.)?([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+)$`)
+	oosHostTokenRe     = regexp.MustCompile(`^(?:\*\.)?([a-z0-9*](?:[a-z0-9*-]{0,61}[a-z0-9*])?(?:\.[a-z0-9*](?:[a-z0-9*-]{0,61}[a-z0-9*])?)+)$`)
 	policyReqPerSecRe  = regexp.MustCompile(`(?i)\b(\d+(?:\.\d+)?)\s*(?:requests?|reqs?)\s*(?:/|per\s+)(?:s|sec|second)\b`)
 	policyReqPerMinRe  = regexp.MustCompile(`(?i)\b(\d+(?:\.\d+)?)\s*(?:requests?|reqs?)\s*(?:/|per\s+)(?:m|min|minute)\b`)
 	// Bare `HackerOne:` is the header Stripchat (and some other programs) require;
@@ -314,11 +315,22 @@ var (
 	policyH1UserAgent = regexp.MustCompile(`(?i)User-Agent\s*:\s*HackerOne/([^\s,;."')]+)`)
 )
 
-// parseOutOfScopeHosts extracts explicit out-of-scope hostnames listed under an
-// "Out-of-scope assets" section in the task description (e.g. authenticator.cursor.sh).
-func parseOutOfScopeHosts(description string) []string {
-	var out []string
-	seen := map[string]bool{}
+// oosPathRule is a path-scoped out-of-scope exclusion such as
+// https://stripchat.com/wiki or https://stripchat.com/page*. It must never be
+// flattened into a host-wide exclusion for the whole domain.
+type oosPathRule struct {
+	Host    string
+	Pattern string
+}
+
+// parseOutOfScopeRules extracts explicit out-of-scope entries from an
+// "Out-of-scope assets" section. Host entries and path-scoped entries are kept
+// separate so a rule for https://host/wiki does not exclude every subdomain of
+// host.
+func parseOutOfScopeRules(description string) (hosts []string, paths []oosPathRule, packages []string) {
+	seenHost := map[string]bool{}
+	seenPath := map[string]bool{}
+	seenPkg := map[string]bool{}
 	inOOS := false
 	for _, rawLine := range strings.Split(description, "\n") {
 		trimmed := strings.TrimSpace(rawLine)
@@ -330,12 +342,12 @@ func parseOutOfScopeHosts(description string) []string {
 			continue
 		}
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(strings.ToLower(trimmed), "in-scope") {
-			if len(out) > 0 || strings.HasPrefix(trimmed, "#") {
+			if len(hosts) > 0 || len(paths) > 0 || len(packages) > 0 || strings.HasPrefix(trimmed, "#") {
 				break
 			}
 			continue
 		}
-		// Strip bullet markers (`- `, `+ `, `• `, `* `), scheme, path, and trailing annotations (" [URL]").
+		// Strip bullet markers (`- `, `+ `, `• `, `* `), scheme, and trailing annotations.
 		cand := trimmed
 		for _, pref := range []string{"- ", "+ ", "• ", "* "} {
 			if strings.HasPrefix(cand, pref) {
@@ -346,20 +358,135 @@ func parseOutOfScopeHosts(description string) []string {
 		if idx := strings.IndexAny(cand, " \t[("); idx > 0 {
 			cand = cand[:idx]
 		}
-		cand = strings.TrimPrefix(strings.TrimPrefix(strings.ToLower(cand), "https://"), "http://")
-		if slash := strings.IndexByte(cand, '/'); slash > 0 {
-			cand = cand[:slash]
+		raw := strings.TrimSpace(cand)
+		if raw == "" {
+			continue
 		}
-		cand = strings.TrimSuffix(strings.TrimSpace(cand), ".")
-		if m := oosHostTokenRe.FindStringSubmatch(cand); len(m) > 1 {
-			host := m[1]
-			if !seen[host] {
-				seen[host] = true
-				out = append(out, host)
+		// Mobile package/bundle ids (com.paypal.here, com.paypal.herehd) are
+		// not hostnames; keep them in a separate package namespace.
+		if isOutOfScopePackage(raw) {
+			pkg := strings.ToLower(raw)
+			if !seenPkg[pkg] {
+				seenPkg[pkg] = true
+				packages = append(packages, pkg)
+			}
+			continue
+		}
+		// URL entries with a path are path-scoped exclusions. Only the host is
+		// extracted from bare-host entries.
+		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" && (u.Scheme == "http" || u.Scheme == "https") {
+			host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+			p := u.Path
+			if p == "" || p == "/" {
+				if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 && !seenHost[m[1]] {
+					seenHost[m[1]] = true
+					hosts = append(hosts, m[1])
+				}
+				continue
+			}
+			if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 {
+				key := m[1] + p
+				if !seenPath[key] {
+					seenPath[key] = true
+					paths = append(paths, oosPathRule{Host: m[1], Pattern: p})
+				}
+			}
+			continue
+		}
+		// Scheme-less host/path entries are also path-scoped.
+		if slash := strings.IndexByte(raw, '/'); slash > 0 {
+			host := strings.ToLower(strings.TrimSuffix(raw[:slash], "."))
+			p := raw[slash:]
+			if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 && p != "" && p != "/" {
+				key := m[1] + p
+				if !seenPath[key] {
+					seenPath[key] = true
+					paths = append(paths, oosPathRule{Host: m[1], Pattern: p})
+				}
+			}
+			continue
+		}
+		host := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(raw, "https://"), "http://"), "."))
+		if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 && !seenHost[m[1]] {
+			seenHost[m[1]] = true
+			hosts = append(hosts, m[1])
+		}
+	}
+	return hosts, paths, packages
+}
+
+// parseOutOfScopeHosts returns only host-scoped exclusions. Path-scoped rules
+// are returned by parseOutOfScopePaths and enforced separately.
+func parseOutOfScopeHosts(description string) []string {
+	hosts, _, _ := parseOutOfScopeRules(description)
+	return hosts
+}
+
+// parseOutOfScopePaths returns path-scoped exclusions (for example
+// https://stripchat.com/wiki -> host=stripchat.com, pattern=/wiki).
+func parseOutOfScopePaths(description string) []oosPathRule {
+	_, paths, _ := parseOutOfScopeRules(description)
+	return paths
+}
+
+// parseOutOfScopePackages returns mobile package/bundle ids excluded by the
+// program policy.
+func parseOutOfScopePackages(description string) []string {
+	_, _, packages := parseOutOfScopeRules(description)
+	return packages
+}
+
+// taskPackageExcluded checks whether app is a mobile package explicitly listed
+// as out-of-scope for the task.
+func (s *Server) taskPackageExcluded(taskID int64, app string) (bool, string) {
+	if s == nil || s.m == nil || taskID <= 0 {
+		return false, ""
+	}
+	app = strings.TrimSpace(app)
+	if !isOutOfScopePackage(app) {
+		return false, ""
+	}
+	assets := s.m.Assets()
+	if assets == nil {
+		return false, ""
+	}
+	excluded, reason, err := assets.TaskExcludesPackage(taskID, app)
+	if err != nil {
+		return false, ""
+	}
+	return excluded, reason
+}
+
+var oosPackagePrefixes = map[string]bool{
+	"com": true, "org": true, "net": true, "io": true, "app": true,
+	"cn": true, "co": true, "uk": true, "de": true, "jp": true, "fr": true,
+	"au": true, "ca": true, "in": true, "br": true, "ru": true, "ch": true,
+	"se": true, "nl": true, "es": true, "it": true, "pl": true, "kr": true,
+	"tw": true, "hk": true, "sg": true,
+}
+
+// isOutOfScopePackage recognizes a reverse-DNS mobile package id without
+// mistaking ordinary web hostnames (www.example.com, braintree.com) for one.
+func isOutOfScopePackage(raw string) bool {
+	raw = strings.ToLower(strings.TrimSpace(raw))
+	if raw == "" || strings.ContainsAny(raw, "/:*?[]@ \t") {
+		return false
+	}
+	parts := strings.Split(raw, ".")
+	if len(parts) < 3 || !oosPackagePrefixes[parts[0]] {
+		return false
+	}
+	for _, p := range parts {
+		if p == "" {
+			return false
+		}
+		for _, r := range p {
+			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' {
+				return false
 			}
 		}
 	}
-	return out
+	return true
 }
 
 // parsePolicyRateLimitRPS extracts the strictest explicit request rate limit from a
@@ -464,9 +591,23 @@ func applyTaskPolicyRuntime(pg *pgdb.DB, assets *pgdb.AssetStore, tr *traffic.Tr
 
 	// 1. Sync explicit out-of-scope hosts into task_scope_exclusion.
 	if assets != nil {
+		var policyKeep []string
 		for _, host := range parseOutOfScopeHosts(t.Description) {
 			_ = assets.AddScopeExclusion(tid, host, "description out-of-scope asset", "policy")
+			policyKeep = append(policyKeep, strings.ToLower(host))
 		}
+		for _, rule := range parseOutOfScopePaths(t.Description) {
+			_ = assets.AddScopeExclusion(tid, rule.Host+rule.Pattern, "description out-of-scope path", "policy")
+			policyKeep = append(policyKeep, strings.ToLower(rule.Host+rule.Pattern))
+		}
+		for _, pkg := range parseOutOfScopePackages(t.Description) {
+			rule := "pkg:" + pkg
+			_ = assets.AddScopeExclusion(tid, rule, "description out-of-scope package", "policy")
+			policyKeep = append(policyKeep, rule)
+		}
+		// Drop stale policy rows left by an older parser (for example a root
+		// domain created from a path-scoped URL) so existing tasks recover on reload.
+		_ = assets.PruneDescriptionScopeExclusions(tid, policyKeep)
 		if pg != nil {
 			// Also sync any non-submission-eligible program assets for associated companies.
 			rows, qerr := pg.Query(`

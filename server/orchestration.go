@@ -15,6 +15,7 @@ import (
 	actool "obsidra-sdk/tool"
 	"obsidra/agent"
 	"obsidra/db"
+	"obsidra/runctx"
 )
 
 // decodeToolInputLogged unmarshals a tool's JSON input into v, logging any
@@ -118,6 +119,9 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolRecordSecondAccountReplay(),
 		s.toolFindFindingCandidates(),
 		s.toolCheckSubmissionReadiness(),
+		s.toolRecordFindingSubmission(),
+		s.toolFindingSubmissionStatus(),
+		s.toolRootCauseClusters(),
 		s.toolRenderEvidenceScreenshot(),
 		s.toolAndroidStealthBrowse(),
 		s.toolObsidraMail(),
@@ -139,6 +143,7 @@ func (s *Server) orchestrationTools() []actool.CoreTool {
 		s.toolDismissEscalationCandidate(),
 		s.toolReopenEscalationCandidate(),
 		s.toolDismissTriageFeedback(),
+		s.toolTaskPreflight(),
 		s.toolRequestMobilePentest(),
 		s.toolMobileEnsureDevice(),
 		s.toolMobileShutdownDevice(),
@@ -169,7 +174,7 @@ func (s *Server) toolRequestMobilePentest() actool.CoreTool {
 			"objective": strParam("what to assess or prove on that app (e.g. exported components and deep-link authorization; payment-flow tampering with two accounts; token storage)"),
 			"notes":     strParam("optional: test accounts/credentials, device or OS constraints, scope boundaries, already-known endpoints"),
 		}, "app", "objective"),
-		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
+		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct{ App, Objective, Notes string }
 			if err := json.Unmarshal(in, &a); err != nil {
 				return actool.Errorf("invalid input"), nil
@@ -177,6 +182,11 @@ func (s *Server) toolRequestMobilePentest() actool.CoreTool {
 			a.App, a.Objective, a.Notes = strings.TrimSpace(a.App), strings.TrimSpace(a.Objective), strings.TrimSpace(a.Notes)
 			if a.App == "" || a.Objective == "" {
 				return actool.Errorf("app and objective are required"), nil
+			}
+			if tid := runctx.From(ctx).TaskID; tid > 0 {
+				if excluded, reason := s.taskPackageExcluded(tid, a.App); excluded {
+					return actool.Errorf(fmt.Sprintf("app %s is explicitly out of scope (%s); do not test or install it", a.App, reason)), nil
+				}
 			}
 			a2, err := s.m.pg.GetAgentByKey(mobilePentestAgentKey)
 			if err != nil || a2 == nil || !a2.Enabled {
@@ -718,6 +728,12 @@ func (s *Server) seedOrchestrationTools() {
 			bindings = json.RawMessage(`["auto","worker","planner"]`)
 		} else if t.Name() == raceProbeToolName {
 			bindings = json.RawMessage(`["auto","worker","planner"]`)
+		} else if t.Name() == taskPreflightToolName {
+			bindings = json.RawMessage(`["worker","planner"]`)
+		} else if t.Name() == recordFindingSubmissionToolName {
+			bindings = json.RawMessage(`["auto","planner","triager"]`)
+		} else if t.Name() == findingSubmissionStatusToolName || t.Name() == rootCauseClustersToolName {
+			bindings = json.RawMessage(`["auto","worker","planner","triager"]`)
 		}
 		_ = s.m.PG().SeedTool(t.Name(), t.Description(), schema, bindings)
 	}
@@ -729,6 +745,31 @@ func (s *Server) seedOrchestrationTools() {
 		}
 		if err := s.m.pg.SetSetting("identity_flow_tool_v1", "true"); err != nil {
 			log.Printf("[identity-flow] record seed flag failed: %v", err)
+		}
+	}
+	if v, _, _ := s.m.pg.GetSetting("task_preflight_tool_v1"); v != "true" {
+		for _, agentKey := range []string{"worker", "planner"} {
+			if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{taskPreflightToolName}); err != nil {
+				log.Printf("[preflight] bind %s failed: %v", agentKey, err)
+			}
+		}
+		if err := s.m.pg.SetSetting("task_preflight_tool_v1", "true"); err != nil {
+			log.Printf("[preflight] record seed flag failed: %v", err)
+		}
+	}
+	if v, _, _ := s.m.pg.GetSetting("finding_lifecycle_tools_v1"); v != "true" {
+		for _, agentKey := range []string{"auto", "planner", "triager"} {
+			if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{recordFindingSubmissionToolName}); err != nil {
+				log.Printf("[finding-lifecycle] bind %s failed: %v", agentKey, err)
+			}
+		}
+		for _, agentKey := range []string{"auto", "worker", "planner", "triager"} {
+			if err := s.m.pg.AddAgentToToolBinding(agentKey, []string{findingSubmissionStatusToolName, rootCauseClustersToolName}); err != nil {
+				log.Printf("[finding-lifecycle] bind %s failed: %v", agentKey, err)
+			}
+		}
+		if err := s.m.pg.SetSetting("finding_lifecycle_tools_v1", "true"); err != nil {
+			log.Printf("[finding-lifecycle] record seed flag failed: %v", err)
 		}
 	}
 	if v, _, _ := s.m.pg.GetSetting("graphql_probe_tool_v1"); v != "true" {

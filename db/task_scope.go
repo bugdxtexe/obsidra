@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -1092,8 +1093,7 @@ WHERE (lower(COALESCE(domain,''))=$1 OR lower(COALESCE(root_domain,''))=$1 OR $1
 			if err := exclRows.Scan(&ex); err != nil {
 				return false, err
 			}
-			ex = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(ex), "."))
-			if ex != "" && (trimmed == ex || strings.HasSuffix(trimmed, "."+ex)) {
+			if exclusionMatchesHost(ex, trimmed) {
 				return false, nil
 			}
 		}
@@ -1102,6 +1102,146 @@ WHERE (lower(COALESCE(domain,''))=$1 OR lower(COALESCE(root_domain,''))=$1 OR $1
 		}
 	}
 	return allowed, nil
+}
+
+// exclusionMatchesHost reports whether host is covered by one out-of-scope
+// exclusion rule. Path-scoped rules are stored as "host/path" and never match
+// a bare host; wildcard labels such as "mta*.stripchat.com" or
+// "*.atlassian.net" are matched with path.Match.
+func exclusionMatchesHost(ex, host string) bool {
+	ex = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(ex), "."))
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if ex == "" || host == "" || strings.Contains(ex, "/") {
+		return false
+	}
+	if strings.ContainsAny(ex, "*?[") {
+		ok, err := path.Match(ex, host)
+		return err == nil && ok
+	}
+	return host == ex || strings.HasSuffix(host, "."+ex)
+}
+
+// TaskExcludesURL reports whether a full URL is covered by a path-scoped
+// out-of-scope rule. The rule is stored as "host/path-pattern" in
+// task_scope_exclusion so the schema stays backward compatible while path
+// exclusions (for example https://stripchat.com/wiki) never become host-wide
+// exclusions.
+func (s *AssetStore) TaskExcludesURL(taskID int64, rawURL string) (bool, string, error) {
+	if s == nil || taskID <= 0 {
+		return false, "", nil
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Hostname() == "" {
+		return false, "", nil
+	}
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	reqPath := u.EscapedPath()
+	if reqPath == "" {
+		reqPath = "/"
+	}
+	rows, err := s.db.Query(`SELECT COALESCE(domain,''), COALESCE(reason,'') FROM task_scope_exclusion WHERE task_id=$1 AND domain LIKE '%/%'`, taskID)
+	if err != nil {
+		return false, "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rule, reason string
+		if err := rows.Scan(&rule, &reason); err != nil {
+			return false, "", err
+		}
+		slash := strings.IndexByte(rule, '/')
+		if slash <= 0 || slash == len(rule)-1 {
+			continue
+		}
+		ruleHost, pattern := rule[:slash], rule[slash:]
+		if !pathRuleHostMatches(ruleHost, host) || !pathExclusionMatches(pattern, reqPath) {
+			continue
+		}
+		if reason == "" {
+			reason = "explicitly excluded out-of-scope path (" + rule + ")"
+		}
+		return true, reason, nil
+	}
+	return false, "", rows.Err()
+}
+
+// TaskExcludesPackage reports whether a mobile package/bundle id is explicitly
+// excluded out-of-scope. Package rules are stored as "pkg:<id>" (or a wildcard
+// such as "pkg:com.paypal.*") so they never masquerade as host exclusions.
+func (s *AssetStore) TaskExcludesPackage(taskID int64, pkg string) (bool, string, error) {
+	if s == nil || taskID <= 0 {
+		return false, "", nil
+	}
+	pkg = strings.ToLower(strings.TrimSpace(pkg))
+	pkg = strings.TrimPrefix(pkg, "pkg:")
+	if pkg == "" {
+		return false, "", nil
+	}
+	rows, err := s.db.Query(`SELECT COALESCE(domain,''), COALESCE(reason,'') FROM task_scope_exclusion WHERE task_id=$1 AND lower(domain) LIKE 'pkg:%'`, taskID)
+	if err != nil {
+		return false, "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rule, reason string
+		if err := rows.Scan(&rule, &reason); err != nil {
+			return false, "", err
+		}
+		rule = strings.TrimPrefix(strings.ToLower(strings.TrimSpace(rule)), "pkg:")
+		if rule == "" {
+			continue
+		}
+		match := rule == pkg
+		if !match && strings.ContainsAny(rule, "*?[") {
+			ok, merr := path.Match(rule, pkg)
+			match = merr == nil && ok
+		}
+		if !match {
+			continue
+		}
+		if reason == "" {
+			reason = "explicitly excluded out-of-scope package (" + pkg + ")"
+		}
+		return true, reason, nil
+	}
+	return false, "", rows.Err()
+}
+
+// pathRuleHostMatches keeps a path-scoped rule on its named host (or an
+// explicit wildcard such as *.example.com) instead of widening a root-domain
+// path exclusion to every subdomain.
+func pathRuleHostMatches(ruleHost, host string) bool {
+	ruleHost = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(ruleHost), "."))
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if ruleHost == "" || host == "" {
+		return false
+	}
+	if strings.ContainsAny(ruleHost, "*?[") {
+		ok, err := path.Match(ruleHost, host)
+		return err == nil && ok
+	}
+	return ruleHost == host
+}
+
+// pathExclusionMatches matches a path rule such as "/wiki", "/page*", or
+// "/api/*/internal". A non-wildcard rule covers the exact path and its subtree.
+func pathExclusionMatches(pattern, reqPath string) bool {
+	pattern = strings.TrimSpace(pattern)
+	if pattern == "" {
+		return false
+	}
+	if !strings.HasPrefix(pattern, "/") {
+		pattern = "/" + pattern
+	}
+	if strings.HasSuffix(pattern, "*") {
+		return strings.HasPrefix(reqPath, strings.TrimSuffix(pattern, "*"))
+	}
+	if strings.ContainsAny(pattern, "*?[") {
+		ok, err := path.Match(pattern, reqPath)
+		return err == nil && ok
+	}
+	pattern = strings.TrimSuffix(pattern, "/")
+	return reqPath == pattern || strings.HasPrefix(reqPath, pattern+"/")
 }
 
 // TaskDeclaresScope reports whether the task has any explicit scope rows. The egress
@@ -1123,7 +1263,7 @@ func (s *AssetStore) AddScopeExclusion(taskID int64, domain, reason, source stri
 	if s == nil || taskID <= 0 {
 		return nil
 	}
-	d := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(domain), "."))
+	d := normalizeScopeExclusion(domain)
 	if d == "" {
 		return nil
 	}
@@ -1137,6 +1277,36 @@ func (s *AssetStore) AddScopeExclusion(taskID int64, domain, reason, source stri
 VALUES ($1, $2, $3, $4)
 ON CONFLICT (task_id, lower(domain)) DO NOTHING`,
 		taskID, d, reason, source)
+	return err
+}
+
+// normalizeScopeExclusion lowercases host/package identifiers while preserving
+// the case of path-scoped rules, which may be case-sensitive on the target.
+func normalizeScopeExclusion(domain string) string {
+	d := strings.TrimSuffix(strings.TrimSpace(domain), ".")
+	if strings.HasPrefix(strings.ToLower(d), "pkg:") {
+		return "pkg:" + strings.ToLower(strings.TrimSpace(d[4:]))
+	}
+	if slash := strings.IndexByte(d, '/'); slash > 0 {
+		return strings.ToLower(d[:slash]) + d[slash:]
+	}
+	return strings.ToLower(d)
+}
+
+// PruneDescriptionScopeExclusions removes stale policy-derived exclusions for a
+// task that are no longer present in the description (for example a root-domain
+// row created by an older parser from https://host/wiki). Program- and
+// agent-sourced exclusions are never touched.
+func (s *AssetStore) PruneDescriptionScopeExclusions(taskID int64, keep []string) error {
+	if s == nil || taskID <= 0 {
+		return nil
+	}
+	if keep == nil {
+		keep = []string{}
+	}
+	_, err := s.db.Exec(`DELETE FROM task_scope_exclusion
+WHERE task_id=$1 AND source='policy' AND reason LIKE 'description out-of-scope%'
+  AND NOT (lower(domain) = ANY($2::text[]))`, taskID, keep)
 	return err
 }
 
@@ -1161,8 +1331,7 @@ func (s *AssetStore) TaskExcludesHost(taskID int64, host string) (bool, string, 
 		if err := rows.Scan(&ex, &reason); err != nil {
 			return false, "", err
 		}
-		ex = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(ex), "."))
-		if ex != "" && (trimmed == ex || strings.HasSuffix(trimmed, "."+ex)) {
+		if exclusionMatchesHost(ex, trimmed) {
 			if reason == "" {
 				reason = "explicitly excluded out-of-scope asset (" + ex + ")"
 			}

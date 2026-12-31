@@ -374,6 +374,32 @@ func TestGuardHardBlocksExplicitExclusionInWarnMode(t *testing.T) {
 	}
 }
 
+func TestGuardHardBlocksPathScopedExclusionWithoutHostBlock(t *testing.T) {
+	g := New()
+	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) {
+		return host == "stripchat.com" || strings.HasSuffix(host, ".stripchat.com"), true, nil
+	})
+	g.SetExclusionCheck(func(_ int64, host string) (bool, string, error) {
+		return false, "", nil
+	})
+	g.SetURLExclusionCheck(func(_ int64, rawURL string) (bool, string, error) {
+		if strings.Contains(rawURL, "stripchat.com/wiki") {
+			return true, "description out-of-scope path", nil
+		}
+		return false, "", nil
+	})
+	ctx := runctx.With(context.Background(), runctx.Info{TaskID: 166})
+
+	blockedEv := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":"curl -s https://stripchat.com/wiki"}`)}
+	if res, blocked := g.enforceScope(ctx, blockedEv, "curl -s https://stripchat.com/wiki"); !blocked || !strings.Contains(res.Message, "explicitly out of scope") {
+		t.Fatalf("path-scoped exclusion must hard-block, got blocked=%v res=%+v", blocked, res)
+	}
+	allowedEv := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":"curl -s https://go.stripchat.com/api/front"}`)}
+	if _, blocked := g.enforceScope(ctx, allowedEv, "curl -s https://go.stripchat.com/api/front"); blocked {
+		t.Fatal("in-scope Stripchat host must remain allowed when only a path is excluded")
+	}
+}
+
 // GD-2: payload-flag stripping must only fire at a token boundary. A "-d"
 // buried inside another token (a URL path segment like /path-d) is data in
 // that token, not a curl flag: the old substring regex swallowed the NEXT

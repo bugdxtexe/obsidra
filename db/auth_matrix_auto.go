@@ -260,6 +260,10 @@ RETURNING id, (xmax = 0)`,
 // privileged routes that do not carry an object id. Object-backed planning
 // alone leaves BFLA/collection/export/report routes invisible to the matrix.
 func (d *DB) planRouteMatrixCellsForHost(ctx context.Context, taskID int64, host string) int {
+	existing := d.authMatrixTaskCellCount(ctx, taskID)
+	if existing >= authMatrixTaskCellCap {
+		return 0
+	}
 	pRows, err := d.QueryContext(ctx, `
 SELECT id, task_id, vault_account_id, role_label, tenant_label, privilege_rank, session_status
 FROM test_principals WHERE task_id = $1 AND session_status = 'active'
@@ -302,6 +306,9 @@ ORDER BY r.id DESC LIMIT 20`, taskID, stripHostPort(host))
 	planned := 0
 	for _, r := range routes {
 		for _, cell := range PlanAuthMatrixCells(r, nil, principals) {
+			if existing+planned >= authMatrixTaskCellCap {
+				return planned
+			}
 			if cell.Relation == "owner" {
 				continue
 			}
@@ -321,6 +328,10 @@ ON CONFLICT (route_id, COALESCE(object_id, 0), COALESCE(actor_principal_id, 0), 
 }
 
 func (d *DB) planMatrixCellsForHost(ctx context.Context, taskID int64, host string, objectIDs []int64) int {
+	existing := d.authMatrixTaskCellCount(ctx, taskID)
+	if existing >= authMatrixTaskCellCap {
+		return 0
+	}
 	// Load active principals for this task.
 	// DB-10: privilege-diverse + recency-ordered selection instead of the
 	// oldest 12 forever (which permanently froze out any principal minted
@@ -380,6 +391,9 @@ ORDER BY r.id DESC LIMIT 20`, taskID, stripHostPort(host))
 		for _, r := range routes {
 			cells := PlanAuthMatrixCells(r, &obj, principals)
 			for _, cell := range cells {
+				if existing+planned >= authMatrixTaskCellCap {
+					return planned
+				}
 				if cell.Relation == "owner" {
 					continue // only queue cross-principal / unauthenticated authorization tests
 				}
@@ -404,6 +418,19 @@ ON CONFLICT (route_id, COALESCE(object_id, 0), COALESCE(actor_principal_id, 0), 
 		log.Printf("[auth-matrix] task=%d: planned %d cell(s), dropped %d cell insert(s) on error", taskID, planned, dropped)
 	}
 	return planned
+}
+
+// authMatrixTaskCellCap bounds the combinatorial authorization matrix per task.
+// Without a cap, route x object x principal planning can create hundreds of
+// thousands of untested cells that no worker can ever drain.
+const authMatrixTaskCellCap = 5000
+
+func (d *DB) authMatrixTaskCellCount(ctx context.Context, taskID int64) int {
+	var n int
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM auth_matrix_cells WHERE task_id=$1`, taskID).Scan(&n); err != nil {
+		return 0
+	}
+	return n
 }
 
 // AuthMatrixSummaryForTask returns counts and top entries for the task's principals,

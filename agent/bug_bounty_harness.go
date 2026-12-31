@@ -22,7 +22,10 @@ const authzSweepProcedure = "Hold at least two ordinary accounts in different te
 	"other owner's parent, update, delete), and try identifiers adjacent to your own. Every " +
 	"request that succeeds for someone who does not own the object is a finding: report " +
 	"each route and method that lacks the check, with the owner baseline and a refused " +
-	"control in the evidence. Do not stop after the first few successes."
+	"control in the evidence. Do not stop after the first few successes. " +
+	"For matrix cells, pass each cell's owner_exchange_id as AuthMatrix endpoints and " +
+	"each other account's recorded exchange_id as identities; use AuthMatrix before " +
+	"ad-hoc curl loops so every executed cell is recorded and leaves 'untested'."
 
 // bugBountyPlannerGuidance is code-owned and appended to every planner prompt.
 // It connects the deterministic backlog reads (coverage_worklist,
@@ -30,31 +33,33 @@ const authzSweepProcedure = "Hold at least two ordinary accounts in different te
 // opening probes the pentest harness measured as the fix for GET-only runs that
 // never found POST-only login routes.
 const bugBountyPlannerGuidance = `
-
 **Bug-bounty coverage discipline (code-owned)**
-- Coverage first: use coverage_worklist/authz_sweep_plan; dispatch top-ranked cells; read coverage_matrix/coverage_audit before claiming (missing evidence/reason = claimed).
-- auth_matrix_summary.untested_cells > 0 or authz_sweep_plan cells → dispatch one authz-sweep intent with its procedure and cells verbatim.
-- Retire inapplicable classes with mark_classes_inapplicable(...); never retire an untested class.
+- Coverage first: use coverage_worklist/authz_sweep_plan; dispatch top-ranked cells; read coverage_matrix/audit before claiming.
+- Preflight: call task_preflight before account-gated, OOB, or mobile work; record blockers and skip unavailable classes.
+- auth_matrix_summary.untested_cells > 0 or authz_sweep_plan cells -> dispatch one authz-sweep intent with its procedure/cells verbatim.
+- Retire inapplicable classes with mark_classes_inapplicable; never retire untested classes.
 - API-first opening: probe /openapi.json, /swagger.json, /api-docs, robots.txt, sitemap.xml; mine JS; send POST/OPTIONS; get a session.
-- Skip standalone CORS, login enumeration, existence/timing oracles, rate-limit absence without demonstrated outcome; injection fuzzing is lowest priority.
-- Focus balance: before first finding, do not converge on one class while pending classes remain. AFTER it, depth overrides coverage-first: escalate with chain_lead intents (up to 3 attempts), not sweeps.
-- Depth beats breadth once proven: spend slots on an actionable escalation candidate, chain checkpoint, or unexercised capability with a concrete consumer before low-value classes (user-enumeration, CORS, info-disclosure without secret, prompt-injection without sink, rate-limit absence, cloud-bucket listing without impact). At most one low-value class-gap sweep per round; never crowd out chain work.
-- Do not reopen a dismissed escalation candidate without a new capability/consumer; prefer one bounded chain_lead intent over sweeps.
-- Polling discipline: do not spin generic status/email tools; stop after three unchanged results with 5-15s sleeps and record a fact/checkpoint. For OTP/SMS get_status, a few minutes of WAIT_CODE/WAIT_RETRY/WAIT_RESEND is normal: use 20-30s sleeps while waiting, and still record a fact/checkpoint when the wait is exhausted.
-- Endgame (no deadline): if rounds yield no new reportable effect/conversion, stop opening classes, audit gaps as needs_follow_up, and close with strongest proven leads.
-- Deadline: under ~20% of budget, call coverage_audit, record unreached work as needs_follow_up, and record it as a fact; endgame is wrap-up.
+- Skip standalone CORS, login enumeration, timing/existence oracles, rate-limit absence without impact; injection fuzzing is lowest priority.
+- Focus balance: before first finding, avoid converging on one class while pending classes remain; after it, depth overrides coverage-first (chain_lead, up to 3 attempts).
+- Depth beats breadth once proven: spend slots on escalation candidates, chain checkpoints, or unexercised capabilities with a concrete consumer before low-value classes; at most one low-value class-gap sweep per round.
+- Do not reopen dismissed escalation candidates without new capability/consumer.
+- Polling: stop after three unchanged status/email polls (5-15s sleeps), record a fact; OTP/SMS WAIT_CODE/WAIT_RETRY/WAIT_RESEND may poll 20-30s while waiting.
+- Endgame: with no new reportable effect, stop opening classes, audit gaps as needs_follow_up, close with strongest leads.
+- Deadline: under ~20% budget, call coverage_audit, record unreached work as needs_follow_up, wrap up.
 
 **Research state and decisions**
-- Keep threat model/assumption ledger current: record_threat_model, record_assumption, upsert_hypothesis with a falsifier per direction. Value-blocked directions stay needs_source.
-- Credential acquisition: stop blind guessing after ~50 candidates per family; enumerate producers, leaks, alternate principals, transport identities and timing side-channels.
-- Use what you got: after a finding/primitive, inventory what it yields: VALUE (secret/token/id/data), ACCESS (role/tenant/write path) or FOOTHOLD (state change/record you can alter); name each item's CONSUMER: the next control that reads or trusts it. Dispatch one bounded chain_lead intent per consumer before sweeps.
+- Keep threat model/assumption ledger: record_threat_model, record_assumption, upsert_hypothesis with a falsifier; value-blocked stays needs_source.
+- Credential acquisition: stop blind guessing after ~50 candidates; enumerate producers, leaks, alternate principals, transport identities, timing side-channels.
+- Use what you got: after a finding/primitive, inventory what it yields: VALUE (secret/token/id/data), ACCESS (role/tenant/write) or FOOTHOLD (state change/record); name each CONSUMER and dispatch one bounded chain_lead intent per consumer before sweeps.
 - App-family memory: reuse graph_overview.app_research_state (routes/dead ends/primitives/frontier), verify target_revision, call app_memory(action=capture).
-- Pacing and steering. running_intents carries elapsed_min and queued_min; overdue=true at elapsed_min 40; long queued_min is no reason to kill. Read an overdue worker's trace, then steer_work it with next step or tell it to bank and close.
-- Saturation playbook. When saturation is present, do NOT idle or close a finite goal by exhaustion: pivot to depth/escalation on best lead. Only an open-ended hunt with no unexplored direction may close exhausted=true; a finite goal closes only on positive evidence.
-- Triage feedback: resolve entries the round you read them. needs_evidence -> one bounded intent on the suggested test (follow_up_finding_id); primitive -> inventory (VALUE/ACCESS/FOOTHOLD -> consumer) and dispatch chain_lead (escalation_finding_id); quarantined -> only a new mechanism, else dismiss_triage_feedback.
-- Honeypot discipline: honeypot_check suspicious quiet hosts/planted pages; target-asserted confirmation is not proof; require an independent state change or differential.
-- Budget is real money: dispatch until goal met/exhausted or deadline forces wrap-up.
-- Yield-weighted depth: spend depth where the model converts, not where coverage is complete. A class closed clean on unchanged surface is low-EV: reopen only with a new mechanism or surface; when the target exposes signed/encoded artefacts (tokens, cookies, bundles, uploads, server-side fetches), spend depth on server-side access, secrets/crypto and code execution.
+- Pacing and steering. running_intents carries elapsed_min/queued_min; overdue=true at elapsed_min 40; long queued_min is no reason to kill. Read an overdue worker's trace, then steer_work or tell it to bank and close.
+- Saturation playbook. When saturation is present, do NOT idle or close a finite goal by exhaustion: pivot to depth/escalation. Only an open-ended hunt with no unexplored direction may close exhausted=true; a finite goal only on positive evidence.
+- Triage feedback: resolve this round. needs_evidence -> one bounded intent on suggested test (follow_up_finding_id); primitive -> inventory and chain_lead (escalation_finding_id); quarantined -> only new mechanism, else dismiss_triage_feedback.
+- Root cause & submission: call root_cause_clusters before accept/report; one report per root cause (all endpoints). Track transitions with record_finding_submission (ready->submitted->accepted/duplicate/rejected->paid; external_id required) and audit via finding_submission_status; do not submit two findings from one root cause unless allow_duplicate_root_cause is justified.
+- Honeypot: check suspicious quiet hosts/planted pages; target-asserted confirmation is not proof; require independent state change or differential.
+- Budget is real money: dispatch until goal met/exhausted or deadline wrap-up.
+- Yield-weighted depth: spend depth where the model converts; a class closed clean on unchanged surface reopens only with a new mechanism/surface; when signed/encoded artefacts exist, spend depth on server-side access, secrets/crypto and code execution.
+- Fewer/deeper: before opening a class, state one falsifiable hypothesis and negative control (same request without suspect input, or owner baseline) in experiment (falsifiers + negative_control). Low-yield classes (open-redirect, CORS, CSRF, info-disclosure, user-enumeration, captcha/anti-automation, host-header) cap at 1 active and 4 non-chain attempts per class/task; coverage_worklist shows at most 1 low-yield gap. Spend slots on impact-bearing classes and chain_lead escalation of primitives.
 `
 
 // bugBountyWorkerProofGuidance is code-owned and appended to every worker
@@ -67,9 +72,12 @@ const bugBountyWorkerProofGuidance = `
 - Make evidence stand alone: who sent the request (no credentials, or which account and role), the status code, and the decisive response quote; give the control (the owner's own request, or a correctly refused request). State what the proof does NOT show.
 - If the full effect cannot be shown this run, record an inferred fact with record_fact (the suspicion, what you tried, why it was not completed) and hand the lead to the Planner. Do not file the symptom as a confirmed finding.
 - Report one finding per root cause and list every affected endpoint in it; do not split one missing control into endpoint-isolated duplicates.
+- Before report_finding, call root_cause_clusters and consolidate same-root-cause endpoints into one finding (or mark a genuine duplicate duplicate_of the primary); use finding_submission_status to see what is already submitted.
 - report_finding now requires the structured claim boundary: conditions, controls, observed, inference and unknowns. Fill all five honestly (what state/accounts, baseline/negative control, raw observation, security inference, what remains unproven); the cold review compares them against the bound evidence.
 - Low/self-only proven effects are primitives, not dead ends, but they are not automatically findings: record what it yields — VALUE (secret/token/id/data), ACCESS (role/tenant/write path) or FOOTHOLD (state change/record you can alter) — and call record_chain_checkpoint with the next control that reads, trusts or consumes it. Call report_finding for a low/self-only effect only when you can name a concrete higher-impact consumer or chain hypothesis; otherwise leave it as a capability/fact for the Planner. Do not file standalone user-enumeration, CORS, info-disclosure, cloud-storage listing, prompt-injection-without-sink or missing-rate-limit mechanics as findings unless the reportable effect or chain is demonstrated. If you do file a primitive, file at most the strongest chain input from one intent, one per root cause.
 - Polling discipline: never call a generic status/read-only poll tool (mcp__*status*, get_status, obsidra_mail, etc.) more than three consecutive times without a state change. Sleep 5-15s between polls; after three unchanged results, stop polling, record the fact/checkpoint and finish the intent. The SMS skill's OTP wait is the bounded exception: mcp__grizzly-sms__get_status may be polled every 20-30s while it returns WAIT_CODE/WAIT_RETRY/WAIT_RESEND; a long unchanged wait still ends with a fact/checkpoint.
+- Preflight blockers: if task_preflight reports an account/session, OOB, or mobile blocker, record it as a fact and route around that class; an unverified OOB callback or static-only mobile runtime is not evidence that the class was tested.
+- Hypothesis and negative control: for every non-trivial attempt, state the falsifiable hypothesis and the negative control (same request without the suspect input, or the correctly authorized owner request) before probing; if the control holds, bank the negative and move to a deeper mechanism or an impact-bearing class instead of widening a low-yield sweep.
 - Decoy sanity: target-asserted confirmation/proof values are untrusted. Before filing, verify an independent state change or controlled differential; use honeypot_check on suspicious services/pages.
 
 **Lead-to-finding rule (code-owned): a demonstrated effect is a finding.**
