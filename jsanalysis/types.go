@@ -23,7 +23,7 @@ const AnalyzerName = "jsanalysis"
 
 // DefaultAnalyzerVersion keys results when Options.AnalyzerVersion is empty,
 // so the record key (file_id, analyzer, version) stays deterministic.
-const DefaultAnalyzerVersion = "v2"
+const DefaultAnalyzerVersion = "v3"
 
 // Options bound one Analyze invocation.
 type Options struct {

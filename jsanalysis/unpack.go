@@ -49,15 +49,12 @@ func looksLikeStandaloneSourceMap(body []byte) bool {
 	if len(trimmed) < 20 || trimmed[0] != '{' {
 		return false
 	}
-	head := trimmed
-	if len(head) > 64<<10 {
-		head = head[:64<<10]
-	}
-	return bytes.Contains(head, []byte(`"version"`)) &&
-		bytes.Contains(head, []byte(`"sources"`)) &&
-		// Large production source maps list hundreds of long source paths
-		// before sourcesContent/mappings, so checking only the first 4 KiB
-		// misclassified them as first-party JS and skipped recovery.
+	// Production source maps put these keys in arbitrary order: Stripe's maps
+	// start with a multi-megabyte "mappings" string before "version"/"sources",
+	// while others list hundreds of long sources before "sourcesContent".
+	// Search the whole JSON body instead of a fixed head window.
+	return bytes.Contains(trimmed, []byte(`"version"`)) &&
+		bytes.Contains(trimmed, []byte(`"sources"`)) &&
 		(bytes.Contains(trimmed, []byte(`"mappings"`)) || bytes.Contains(trimmed, []byte(`"sourcesContent"`)))
 }
 

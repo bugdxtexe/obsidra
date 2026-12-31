@@ -87,6 +87,7 @@ func (s *Server) backfillJSAnalysisVersions(ctx context.Context) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return
 	}
+	flagKey := "js_backfill_" + jsanalysis.DefaultAnalyzerVersion
 	rows, err := s.m.pg.QueryContext(ctx, `
 SELECT f.task_id, t.exploration_id,
        count(*) AS files,
@@ -139,7 +140,7 @@ ORDER BY maps DESC, files DESC`, jsanalysis.DefaultAnalyzerVersion)
 		}
 	}
 	if ctx.Err() == nil {
-		if err := s.m.pg.SetSetting("js_backfill_v2", "true"); err != nil {
+		if err := s.m.pg.SetSetting(flagKey, "true"); err != nil {
 			log.Printf("[js-backfill] completion flag failed: %v", err)
 		}
 		log.Printf("[js-backfill] analyzer %s upgrade complete: %d bundle(s)", jsanalysis.DefaultAnalyzerVersion, total)

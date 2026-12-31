@@ -346,3 +346,41 @@ func TestLargeStandaloneSourceMapIsClassifiedAndRecovered(t *testing.T) {
 		t.Fatalf("endpoint inside recovered source map was not extracted: %+v", res.Candidates)
 	}
 }
+
+func TestSourceMapWithMappingsBeforeVersionIsClassified(t *testing.T) {
+	type mappingsFirst struct {
+		Mappings       string   `json:"mappings"`
+		Sources        []string `json:"sources"`
+		SourcesContent []string `json:"sourcesContent"`
+		Version        int      `json:"version"`
+	}
+	// A large mappings field pushes version/sources beyond the old head window.
+	doc := mappingsFirst{
+		Mappings:       strings.Repeat("AAAA", 30000),
+		Sources:        []string{"webpack:///src/admin.ts"},
+		SourcesContent: []string{`fetch("/api/admin/export");`},
+		Version:        3,
+	}
+	sm, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := testFile("https://static.example.com/assets/admin.js.map", string(sm))
+	res, err := Analyze(file, sm, Options{BaseURL: file.URL})
+	if err != nil {
+		t.Fatalf("Analyze mappings-first source map: %v", err)
+	}
+	if res.Classification.Kind != BundleSourceMap {
+		t.Fatalf("classification = %q, want sourcemap (reason=%q)", res.Classification.Kind, res.Classification.Reason)
+	}
+	found := false
+	for _, c := range res.Candidates {
+		if strings.Contains(c.URL, "/api/admin/export") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("source-map content candidate missing: %+v", res.Candidates)
+	}
+}
