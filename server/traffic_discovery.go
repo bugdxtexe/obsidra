@@ -121,22 +121,23 @@ ORDER BY maps DESC, files DESC`, jsanalysis.DefaultAnalyzerVersion)
 	}
 	rows.Close()
 	total := 0
-	for _, t := range targets {
-		if ctx.Err() != nil {
-			return
-		}
-		analyzedTask := 0
-		for ctx.Err() == nil {
+	for ctx.Err() == nil {
+		progressed := false
+		for _, t := range targets {
+			if ctx.Err() != nil {
+				return
+			}
 			n, _ := s.retryFailedJSAnalyses(ctx, t.taskID, t.expID, jsPipelineAutoRetryPerCycle)
 			if n == 0 {
-				break
+				continue
 			}
-			analyzedTask += n
+			progressed = true
 			total += n
-		}
-		if analyzedTask > 0 {
 			_, _ = s.m.PG().SyncReconObservationsToCanonical(ctx, t.taskID)
-			log.Printf("[js-backfill] task %d re-analyzed %d JS bundle(s) with %s", t.taskID, analyzedTask, jsanalysis.DefaultAnalyzerVersion)
+			log.Printf("[js-backfill] task %d re-analyzed %d JS bundle(s) with %s (total %d)", t.taskID, n, jsanalysis.DefaultAnalyzerVersion, total)
+		}
+		if !progressed {
+			break
 		}
 	}
 	if ctx.Err() == nil {
