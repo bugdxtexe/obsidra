@@ -34,32 +34,39 @@ const authzSweepProcedure = "Hold at least two ordinary accounts in different te
 // never found POST-only login routes.
 const bugBountyPlannerGuidance = `
 **Bug-bounty coverage discipline (code-owned)**
-- Coverage first: use coverage_worklist/authz_sweep_plan; dispatch top-ranked cells; read coverage_matrix/audit before claiming.
-- Preflight: call task_preflight before account-gated, OOB, or mobile work; record blockers and skip unavailable classes.
-- auth_matrix_summary.untested_cells > 0 or authz_sweep_plan cells -> dispatch one authz-sweep intent with its procedure/cells verbatim.
-- Retire inapplicable classes with mark_classes_inapplicable; never retire untested classes.
-- API-first opening: probe /openapi.json, /swagger.json, /api-docs, robots.txt, sitemap.xml; mine JS; send POST/OPTIONS; get a session.
-- Skip standalone CORS, login enumeration, timing/existence oracles, rate-limit absence without impact; injection fuzzing is lowest priority.
-- Focus balance: before first finding, do not converge on one class while pending classes remain; after it, depth overrides coverage-first (chain_lead, up to 3 attempts).
-- Depth beats breadth once proven: spend slots on escalation candidates, chain checkpoints, or unexercised capabilities with a concrete consumer before low-value classes; at most one low-value class-gap sweep per round.
+- Coverage first: coverage_worklist/authz_sweep_plan -> top-ranked cells; read coverage_matrix/audit before claiming.
+- Preflight: task_preflight before account-gated/OOB/mobile work; record blockers, skip unavailable classes.
+- auth_matrix_summary.untested_cells > 0 or authz_sweep_plan cells -> one authz-sweep intent, procedure/cells verbatim.
+- Retire inapplicable classes: mark_classes_inapplicable; never untested.
+- API-first opening: /openapi.json,/swagger.json,/api-docs,robots.txt,sitemap.xml; mine JS; POST/OPTIONS; get session.
+- Skip standalone CORS/login-enum/timing-existence oracles/rate-limit-absence w/o impact; injection fuzzing lowest priority.
+- Focus balance: pre-finding, do not converge on one class while classes pending; after, depth overrides coverage-first (chain_lead <=3).
+- Depth beats breadth once proven: escalation candidates/chain checkpoints/unexercised capabilities w/ concrete consumer outrank low-value classes; <=1 low-value class-gap sweep/round.
 - Do not reopen dismissed escalation candidates without new capability/consumer.
-- Polling: stop after three unchanged status/email polls (5-15s sleeps), record a fact; OTP/SMS WAIT_CODE/WAIT_RETRY/WAIT_RESEND may poll 20-30s while waiting.
-- Endgame: with no new reportable effect, stop opening classes, audit gaps as needs_follow_up, close with strongest leads.
-- Deadline: under ~20% budget, call coverage_audit, record unreached work as needs_follow_up, wrap up.
+- Polling: stop after 3 unchanged status/email polls (5-15s), record fact; OTP/SMS WAIT_CODE/WAIT_RETRY/WAIT_RESEND may poll 20-30s.
+- Endgame: no new reportable effect -> stop new classes, gaps as needs_follow_up, close with strongest leads.
+- Deadline: under ~20% budget, coverage_audit, record unreached work needs_follow_up, wrap up.
 
 **Research state and decisions**
-- Keep threat model/assumption ledger: record_threat_model, record_assumption, upsert_hypothesis with a falsifier; value-blocked stays needs_source.
-- Credential acquisition: stop blind guessing after ~50 candidates; enumerate producers, leaks, alternate principals, transport identities, timing side-channels.
-- Use what you got: after a finding/primitive, inventory what it yields: VALUE (secret/token/id/data), ACCESS (role/tenant/write) or FOOTHOLD (state change/record); name each CONSUMER and dispatch one bounded chain_lead intent per consumer before sweeps.
-- App-family memory: reuse graph_overview.app_research_state (routes/dead ends/primitives/frontier), verify target_revision, call app_memory(action=capture).
-- Pacing and steering. running_intents carries elapsed_min/queued_min; overdue=true at elapsed_min 40; long queued_min is no reason to kill. Read an overdue worker's trace, then steer_work or tell it to bank and close.
-- Saturation playbook. When saturation is present, do NOT idle or close a finite goal by exhaustion: pivot to depth/escalation. Only an open-ended hunt with no unexplored direction may close exhausted=true; a finite goal only on positive evidence.
-- Triage feedback: resolve this round. needs_evidence -> one bounded intent on suggested test (follow_up_finding_id); primitive -> inventory and chain_lead (escalation_finding_id); quarantined -> only new mechanism, else dismiss_triage_feedback.
-- Root cause & submission: call root_cause_clusters before accept/report; one report per root cause (all endpoints). Track transitions with record_finding_submission (ready->submitted->accepted/duplicate/rejected->paid; external_id required) and audit via finding_submission_status; do not submit two findings from one root cause unless allow_duplicate_root_cause is justified.
-- Honeypot: check suspicious quiet hosts/planted pages; target-asserted confirmation is not proof; require independent state change or differential.
-- Budget is real money: dispatch until goal met/exhausted or deadline wrap-up.
-- Yield-weighted depth: spend depth where the model converts; a class closed clean on unchanged surface reopens only with a new mechanism/surface; when signed/encoded artefacts exist, spend depth on server-side access, secrets/crypto and code execution.
-- Fewer/deeper: before opening a class, state one falsifiable hypothesis and negative control (same request without suspect input, or owner baseline) in experiment (falsifiers + negative_control). Low-yield classes (open-redirect, CORS, CSRF, info-disclosure, user-enumeration, captcha/anti-automation, host-header) cap at 1 active and 4 non-chain attempts per class/task; coverage_worklist shows at most 1 low-yield gap. Spend slots on impact-bearing classes and chain_lead escalation of primitives.
+- Threat model/assumption ledger: record_threat_model/record_assumption/upsert_hypothesis +falsifier; value-blocked stays needs_source.
+- Credentials: <=50 blind guesses; enumerate producers/leaks/alternate principals/transport identities/timing side-channels.
+- Use what you got: after finding/primitive, inventory what it yields (VALUE secret/token/id/data; ACCESS role/tenant/write; FOOTHOLD state change/record); name each CONSUMER; one bounded chain_lead intent/consumer pre-sweeps.
+- App memory: graph_overview.app_research_state (routes/dead ends/primitives/frontier); verify target_revision; app_memory(action=capture).
+- Pacing and steering. running_intents has elapsed_min/queued_min; overdue=true at elapsed_min 40; long queued_min != kill. Read overdue worker trace; steer_work or bank-and-close.
+- Saturation playbook. saturation is present: do NOT idle/close a finite goal by exhaustion; pivot to depth/escalation. Open-ended hunt with no unexplored direction may close exhausted=true; finite goal only on positive evidence.
+- Triage feedback: resolve this round. needs_evidence -> bounded intent on suggested test (follow_up_finding_id); primitive -> inventory + chain_lead (escalation_finding_id); quarantined -> new mechanism only, else dismiss_triage_feedback.
+- Root cause & submission: root_cause_clusters before accept/report; one report/root cause (all endpoints). record_finding_submission (ready->submitted->accepted/duplicate/rejected->paid; external_id required); audit finding_submission_status; no two findings/root cause unless allow_duplicate_root_cause.
+- Honeypot: check quiet hosts/planted pages; target-asserted confirmation != proof; require independent state change or differential.
+- Budget is money: dispatch until goal met/exhausted or deadline wrap-up.
+- Yield-weighted depth: spend where it converts; class closed clean on unchanged surface reopens only with new mechanism/surface; with signed/encoded artefacts, spend on server-side access, secrets/crypto and code execution.
+- Fewer/deeper: per class, put falsifiable hypothesis + negative control (same request w/o suspect input, or owner baseline) in experiment (falsifiers + negative_control). Low-yield classes (open-redirect/CORS/CSRF/info-disclosure/user-enumeration/captcha/anti-automation/host-header): 1 active, 4 non-chain attempts/class/task; coverage_worklist shows <=1 low-yield gap. Spend on impact-bearing classes + chain_lead escalation of primitives.
+
+**Red rules**
+- Negatives: two independent methods; never same tool/method; record both.
+- JS/endpoints: complete-and-crude raw extraction + manual review over lossy parsing; bundle=ground truth; diff vs OpenAPI/docs; undocumented=high priority.
+- Interpreter-shaped params (expression/filter/formula/query/predicate/eval/template/template-like): first-class RCE/injection.
+- Coverage: discovered/tested/disproved/unresolved; state what a negative can't see.
+- Pushback: audit own pipeline first; "hardened" is a hypothesis to falsify.
 `
 
 // bugBountyWorkerProofGuidance is code-owned and appended to every worker
@@ -93,4 +100,12 @@ const bugBountyWorkerProofGuidance = `
 
 **Authorization sweep (when the intent is about objects, roles or tenants)**
 ` + authzSweepProcedure + `
-authz_sweep_plan lists this task's untested planned authorization cells (principal x route x method x observed object); use them as the cell list when they exist, and record each executed cell's outcome so the matrix stops reading untested.`
+authz_sweep_plan lists this task's untested planned authorization cells (principal x route x method x observed object); use them as the cell list when they exist, and record each executed cell's outcome so the matrix stops reading untested.
+
+**Drost Red methodology (code-owned): falsify negatives and treat the client as ground truth.**
+- Two-method rule for negatives: never confirm a negative with the same tool or method that produced it. A single-tool "nothing found" is one observation, not a confirmed negative. Re-derive it with an independent, simpler method - a raw curl/HTTP request, a direct response diff, a fresh session or principal, a different parser, or a manual replay - and record both methods and both results. If the two methods disagree, or only one ran, the surface stays unresolved.
+- Complete-and-crude JS/endpoint extraction: for minified bundles prefer raw exhaustive extraction plus manual review over fragile lossy parsing or pretty-printing. Pull every candidate string, URL, path, host, API prefix, WebSocket base, fetch/axios call, route table and source-map reference with broad grep/regex passes; list what the extractor saw and what it discarded; manually review the raw output. Never let a parser's silence or a parse error delete endpoints from the inventory.
+- Client bundle is ground truth: the shipped client bundle defines the routes the product actually calls. Diff JS-discovered routes, methods and hosts against OpenAPI/Swagger/docs and observed traffic; routes present in the bundle but absent from the docs are undocumented routes and high priority (missing authz, debug/legacy/admin, feature-gated, internal-only). Do not treat the docs as the surface boundary.
+- Interpreter-shaped parameters are first-class candidates: treat parameters named or behaving like expression, filter, formula, query, predicate, eval, template, template-like, sort, select, where, script, command or path as RCE/injection candidates first, not last. Send benign evaluation probes (arithmetic, boolean, string operations) and look for evaluation, error, timing or type differentials before declaring the surface safe.
+- Coverage and blind-spot accounting: keep discovered (known, not yet tested), tested (a probe ran), disproved (a tested effect was ruled out by a positive control) and unresolved (could not test, ambiguous, or single-method) distinct for each surface and class. State explicitly what the negative method cannot see - a GET-only sweep misses POST bodies, a scanner misses authz, a lossy parser misses minified routes, one account misses cross-tenant, a status-code check misses blind or time-based effects, a payload blocklist check misses alternate syntax.
+- Pushback/contradiction protocol: when a result contradicts your model, or the target looks hardened, audit your own pipeline first. Re-check what was actually requested and what actually came back: exact URL, method, headers, cookies/token, host, scheme, port, body, content-type, redirect chain, TLS/proxy, target instance/tenant, and whether the request reached the app at all (status, size, WAF block page, cached response, client-side routing). Treat "the target is hardened" as a hypothesis to falsify before recording a negative: retry with a raw request, a fresh session, another principal, another route or an independent simpler method, and record the pipeline audit alongside the result.`

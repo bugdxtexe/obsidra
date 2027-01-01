@@ -260,3 +260,120 @@ func TestWorklistCreditsClassDispatchHostFromAssetIDs(t *testing.T) {
 		t.Fatalf("nil resolver must not credit any host, got %+v", byHostNil)
 	}
 }
+
+// The Drost Red methodology is additive code-owned guidance: the planner gets a
+// compact decision contract (within the 4500-char budget) and the worker gets the
+// full procedures. None of the rules may silently disappear.
+func TestRedMethodologyGuidancePresent(t *testing.T) {
+	plannerRules := []string{
+		"two independent methods",
+		"complete-and-crude",
+		"bundle=ground truth",
+		"undocumented=high priority",
+		"Interpreter-shaped params",
+		"expression/filter/formula/query/predicate/eval/template",
+		"discovered/tested/disproved/unresolved",
+		"state what a negative can't see",
+		"audit own pipeline first",
+		"hypothesis to falsify",
+	}
+	for _, want := range plannerRules {
+		if !strings.Contains(bugBountyPlannerGuidance, want) {
+			t.Errorf("planner Red guidance missing %q", want)
+		}
+	}
+	if n := len(bugBountyPlannerGuidance); n > 4500 {
+		t.Errorf("planner guidance grew to %d chars (budget 4500)", n)
+	}
+	workerRules := []string{
+		"Two-method rule for negatives",
+		"Complete-and-crude JS/endpoint extraction",
+		"Client bundle is ground truth",
+		"Interpreter-shaped parameters are first-class candidates",
+		"Coverage and blind-spot accounting",
+		"Pushback/contradiction protocol",
+		"what the negative method cannot see",
+		"audit your own pipeline first",
+	}
+	for _, want := range workerRules {
+		if !strings.Contains(bugBountyWorkerProofGuidance, want) {
+			t.Errorf("worker Red guidance missing %q", want)
+		}
+	}
+	// The worker prompt assembly must actually carry the detailed block.
+	sys := workerSystem("127.0.0.1:8788", "/ca.pem", "/data", "/data/tasks/1/i2")
+	for _, want := range []string{"Drost Red methodology (code-owned)", "Two-method rule for negatives", "Client bundle is ground truth"} {
+		if !strings.Contains(sys, want) {
+			t.Errorf("workerSystem missing Red methodology block %q", want)
+		}
+	}
+}
+
+// TestDrostRedRulesInPlannerAndWorkerPrompts pins each of the six Drost Red
+// rules to both code-owned prompt blocks: the planner's compact decision
+// contract and the worker's detailed procedure. Every rule must survive in the
+// constants and in the assembled plannerSystem/workerSystem prompts, and the
+// planner block must stay within its 4500-char context budget.
+func TestDrostRedRulesInPlannerAndWorkerPrompts(t *testing.T) {
+	planner := plannerSystem("goal", "/data", "/data")
+	worker := workerSystem("127.0.0.1:8788", "", "/data", "/data/tasks/1/i2")
+	rules := []struct {
+		name        string
+		plannerWant []string
+		workerWant  []string
+	}{
+		{
+			name:        "two-method negatives",
+			plannerWant: []string{"two independent methods", "never same tool/method", "record both"},
+			workerWant:  []string{"Two-method rule for negatives", "never confirm a negative with the same tool or method", "independent, simpler method", "record both methods and both results"},
+		},
+		{
+			name:        "complete-and-crude JS extraction",
+			plannerWant: []string{"complete-and-crude raw extraction", "manual review over lossy parsing"},
+			workerWant:  []string{"Complete-and-crude JS/endpoint extraction", "minified bundles", "manual review over fragile lossy parsing", "delete endpoints from the inventory"},
+		},
+		{
+			name:        "client bundle is ground truth",
+			plannerWant: []string{"bundle=ground truth", "diff vs OpenAPI/docs", "undocumented=high priority"},
+			workerWant:  []string{"Client bundle is ground truth", "Diff JS-discovered routes", "OpenAPI/Swagger/docs", "undocumented routes and high priority"},
+		},
+		{
+			name:        "interpreter-shaped parameters",
+			plannerWant: []string{"Interpreter-shaped params", "expression/filter/formula/query/predicate/eval/template/template-like", "first-class RCE/injection"},
+			workerWant:  []string{"Interpreter-shaped parameters are first-class candidates", "expression, filter, formula, query, predicate, eval, template, template-like", "RCE/injection candidates"},
+		},
+		{
+			name:        "coverage and blind spots",
+			plannerWant: []string{"discovered/tested/disproved/unresolved", "state what a negative can't see"},
+			workerWant:  []string{"Coverage and blind-spot accounting", "discovered", "tested", "disproved", "unresolved", "what the negative method cannot see"},
+		},
+		{
+			name:        "pushback pipeline audit",
+			plannerWant: []string{"audit own pipeline first", "hypothesis to falsify"},
+			workerWant:  []string{"Pushback/contradiction protocol", "audit your own pipeline first", "what was actually requested and what actually came back", "the target is hardened", "hypothesis to falsify"},
+		},
+	}
+	for _, rule := range rules {
+		t.Run(rule.name, func(t *testing.T) {
+			for _, want := range rule.plannerWant {
+				if !strings.Contains(bugBountyPlannerGuidance, want) {
+					t.Errorf("bugBountyPlannerGuidance missing %q", want)
+				}
+				if !strings.Contains(planner, want) {
+					t.Errorf("plannerSystem prompt missing %q", want)
+				}
+			}
+			for _, want := range rule.workerWant {
+				if !strings.Contains(bugBountyWorkerProofGuidance, want) {
+					t.Errorf("bugBountyWorkerProofGuidance missing %q", want)
+				}
+				if !strings.Contains(worker, want) {
+					t.Errorf("workerSystem prompt missing %q", want)
+				}
+			}
+		})
+	}
+	if n := len(bugBountyPlannerGuidance); n > 4500 {
+		t.Fatalf("bugBountyPlannerGuidance = %d chars, budget is 4500", n)
+	}
+}
