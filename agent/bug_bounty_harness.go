@@ -34,20 +34,20 @@ const authzSweepProcedure = "Hold at least two ordinary accounts in different te
 // never found POST-only login routes.
 const bugBountyPlannerGuidance = `
 **Bug-bounty coverage discipline (code-owned)**
-- Coverage first: coverage_worklist/authz_sweep_plan -> top cells; read coverage_matrix/coverage_audit before claiming; missing evidence/reason = claimed.
+- Coverage first: coverage_worklist/authz_sweep_plan->top cells; read coverage_matrix/coverage_audit before claiming; missing evidence/reason = claimed.
 - Preflight: task_preflight before account/OOB/mobile work; record blockers, skip unavailable classes.
-- auth_matrix_summary.untested_cells>0 or authz_sweep_plan cells -> one authz-sweep intent, procedure/cells verbatim.
+- auth_matrix_summary.untested_cells > 0 or authz_sweep_plan cells -> one authz-sweep intent, procedure/cells verbatim.
 - Retire inapplicable classes: mark_classes_inapplicable; never untested.
-- API-first: /openapi.json,/swagger.json,/api-docs,robots.txt,sitemap.xml; mine JS; POST/OPTIONS; get session.
+- API-first opening: /openapi.json,/swagger.json,/api-docs,robots.txt,sitemap.xml; mine JS; POST/OPTIONS; get session.
 - Skip standalone CORS/login-enum/timing-existence/prompt-injection-w/o-sink/cloud-bucket-list/rate-limit-absence w/o impact; injection fuzzing lowest priority.
-- Focus: pre-finding, do not converge on one class while classes pending; after, depth overrides coverage-first (chain_lead<=3).
+- Focus balance: pre-finding, do not converge on one class while classes pending; after, depth overrides coverage-first (chain_lead<=3).
 - Depth beats breadth once proven: escalation/checkpoint/unexercised capability w/ consumer outranks low-value; <=1 low-yield gap sweep/round.
 - Do not reopen dismissed escalation candidates without new capability/consumer.
 - Polling: after 3 unchanged status/email polls (5-15s) record fact; OTP/SMS WAIT_CODE/WAIT_RETRY/WAIT_RESEND may poll 20-30s; exhausted wait = record fact/checkpoint.
 - Endgame: no new reportable effect -> stop new classes, gaps as needs_follow_up, close with strongest leads.
 - Deadline: under ~20% budget, coverage_audit, record unreached work as needs_follow_up fact, wrap up.
 
-**Research state/decisions**
+**Research state**
 - Threat model/ledger: record_threat_model/record_assumption/upsert_hypothesis+falsifier; value-blocked=needs_source.
 - Credentials: <=50 blind guesses/family; enumerate producers/leaks/alternate principals/transport identities/timing side-channels.
 - Use what you got: after finding/primitive, inventory what it yields (VALUE secret/token/id/data; ACCESS role/tenant/write; FOOTHOLD state change/record); name each CONSUMER; one bounded chain_lead intent/consumer pre-sweeps.
@@ -61,9 +61,9 @@ const bugBountyPlannerGuidance = `
 - Yield-weighted depth: spend where it converts; class closed clean on unchanged surface reopens only with new mechanism/surface; with signed/encoded artefacts, spend on server-side access, secrets/crypto and code execution.
 - Fewer/deeper: per class, falsifiable hypothesis + negative control (same request w/o suspect input, or owner baseline) in experiment (falsifiers + negative_control). Low-yield classes (open-redirect/CORS/CSRF/info-disclosure/user-enumeration/captcha/anti-automation/host-header): 1 active, 4 non-chain attempts/class/task; coverage_worklist shows <=1 low-yield gap. Spend on impact-bearing classes + chain_lead escalation of primitives.
 
-**Red rules**
+**Red**
 - Negatives: two independent methods; never same tool/method; record both.
-- JS/endpoints: complete-and-crude raw extraction + manual review over lossy parsing; bundle=ground truth; diff vs OpenAPI/docs; undocumented=high priority.
+- JS/endpoints: complete-and-crude raw extraction+manual review over lossy parsing; bundle=ground truth; diff vs OpenAPI/docs; undocumented=high priority.
 - Interpreter-shaped params (expression/filter/formula/query/predicate/eval/template/template-like): first-class RCE/injection.
 - Coverage: discovered/tested/disproved/unresolved; state what a negative can't see.
 - Pushback: audit own pipeline first; "hardened" is a hypothesis to falsify.

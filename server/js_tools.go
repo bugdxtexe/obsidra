@@ -49,6 +49,18 @@ const jsPipelineToolName = "js_pipeline"
 // the same js_files row twice and burn two attempts on one upgrade pass.
 var jsRetryMu sync.Mutex
 
+// jsTaskLocks serializes all JS pipeline work (auto, manual, backfill) per
+// task so the startup upgrade goroutine and discovery/manual runs cannot
+// analyze and integrate the same bundle concurrently.
+var jsTaskLocks sync.Map // int64 -> *sync.Mutex
+
+func lockJSTask(taskID int64) func() {
+	v, _ := jsTaskLocks.LoadOrStore(taskID, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
 // jsPipelineMaxBodyBytes bounds one analyzed body read so a synchronous run
 // cannot be blown up by a tampered or pathological protected file.
 const jsPipelineMaxBodyBytes = 16 << 20
@@ -331,6 +343,8 @@ func (s *Server) analyzeJSFile(ctx context.Context, taskID int64, runInfo agent.
 
 // runJSPipelineFiles processes already-selected files into the run summary.
 func (s *Server) runJSPipelineFiles(ctx context.Context, runInfo agent.RunInfo, files []pgdb.JSFile, run *jsPipelineRunOut) {
+	unlock := lockJSTask(runInfo.TaskID)
+	defer unlock()
 	for _, file := range files {
 		if err := ctx.Err(); err != nil {
 			run.Warnings = append(run.Warnings, fmt.Sprintf("The JavaScript pipeline was cancelled while processing file %d: %v.", file.ID, err))
@@ -622,6 +636,8 @@ func (s *Server) autoRunTaskJSPipeline(ctx context.Context, taskID, expID int64,
 	if s == nil || s.m == nil || s.m.PG() == nil || s.m.Traffic() == nil || taskID <= 0 {
 		return 0, 0
 	}
+	unlock := lockJSTask(taskID)
+	defer unlock()
 	if limit <= 0 || limit > 100 {
 		limit = 25
 	}

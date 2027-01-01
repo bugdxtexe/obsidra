@@ -150,7 +150,9 @@ ORDER BY maps DESC, files DESC`, jsanalysis.DefaultAnalyzerVersion)
 			if ctx.Err() != nil {
 				return
 			}
+			unlock := lockJSTask(t.taskID)
 			n, _, attempted, rerr := s.retryFailedJSAnalysesProgress(ctx, t.taskID, t.expID, jsPipelineAutoRetryPerCycle)
+			unlock()
 			if rerr != nil {
 				log.Printf("[js-backfill] task %d retry failed, aborting upgrade without completion flag: %v", t.taskID, rerr)
 				return
