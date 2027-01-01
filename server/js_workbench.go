@@ -281,7 +281,8 @@ func (s *Server) toolJSRead() actool.CoreTool {
 					return actool.Errorf(fmt.Sprintf("module %q was not found in file %d", want, args.FileID)), nil
 				}
 			} else {
-				if len(mods) > 0 && jsanalysis.ClassifyBundle(file.URL, body).Kind == jsanalysis.BundleSourceMap {
+				class := jsanalysis.ClassifyBundle(file.URL, body)
+				if len(mods) > 0 && (class.Kind == jsanalysis.BundleSourceMap || mods[0].Kind == "sourcemap") {
 					for _, m := range mods {
 						if m.Vendor {
 							continue
@@ -408,6 +409,7 @@ func (s *Server) toolJSSearch() actool.CoreTool {
 					text string
 				}{}
 				if class.Kind == jsanalysis.BundleSourceMap ||
+					bytes.Contains(body, []byte("sourceMappingURL=")) ||
 					bytes.Contains(body, []byte("webpackChunk")) ||
 					bytes.Contains(body, []byte("__webpack_require__")) ||
 					bytes.Contains(body, []byte("__webpack_modules__")) {

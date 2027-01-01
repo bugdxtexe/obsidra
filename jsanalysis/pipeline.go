@@ -302,9 +302,16 @@ func analysisMetadata(
 		metadata["dataflow_leads"] = dataflows
 	}
 	if sourceMap.reference != "" {
+		reference, url := sourceMap.reference, sourceMap.url
+		if strings.HasPrefix(reference, "data:") {
+			// Never persist a multi-megabyte inline base64 map twice into the
+			// analysis record / js_inventory output; the recovered sources are
+			// already materialized in modules.
+			reference, url = "inline-data-uri", "inline-data-uri"
+		}
 		entry := map[string]any{
-			"reference": sourceMap.reference,
-			"url":       sourceMap.url,
+			"reference": reference,
+			"url":       url,
 			"recovered": sourceMap.recovered,
 		}
 		if len(sourceMap.sources) > 0 {

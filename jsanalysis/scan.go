@@ -60,13 +60,16 @@ var secretPatterns = []secretPattern{
 	{"jwt", regexp.MustCompile(`\beyJ[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\.[0-9A-Za-z_-]{8,}\b`)},
 	{"private_key", regexp.MustCompile(`-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----`)},
 	{"basic_auth_url", regexp.MustCompile(`https?://[A-Za-z0-9._-]{2,40}:[^@\s"'/]{4,80}@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`)},
-	{"assigned_secret", regexp.MustCompile(`(?i)\b(?:api[_-]?key|apikey|secret|client[_-]?secret|signing[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|session[_-]?token|token|password|passwd|pwd)\b\s*[:=]\s*["']([^"'\s]{12,256})["']`)},
+	{"assigned_secret", regexp.MustCompile(`(?i)\b(?:api[_-]?key|apikey|x[_-]?api[_-]?key|secret|client[_-]?secret|signing[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|aws[_-]?secret[_-]?access[_-]?key|aws[_-]?secret[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|session[_-]?token|oauth[_-]?token|csrf[_-]?token|xsrf[_-]?token|session[_-]?id|token|password|passwd|pwd)\b\s*[:=]\s*["']([^"'\s]{12,256})["']`)},
 }
 
 // urlQuerySecretPattern catches credentials embedded in URL query strings or
 // fragments (for example ?api_key=..., &token=..., #access_token=...). The
 // value is reported only as a fingerprint; readback redacts it.
-var urlQuerySecretPattern = regexp.MustCompile("(?i)([?&#](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|client[_-]?secret|password|passwd|pwd|sig|signature|auth|authorization|key)=)([^&\\s\"'<>`{}$]+)")
+// The key is filtered with sensitiveParamName/valueLooksSecret below so
+// compound names (session_id, csrf_token, oauth_token, access_key,
+// private_key, x-api-key, X-Amz-Signature, ...) are all covered.
+var urlQuerySecretPattern = regexp.MustCompile("([?&#;]([A-Za-z0-9_.%\\-\\[\\]]+)=)([^&;\\s\"'<>`]+)")
 
 type sinkPattern struct {
 	kind    string
@@ -168,22 +171,22 @@ func scanSecretsAndSinks(body []byte, sourceFile string) scanOutput {
 	// during extraction; record them as safe secret findings too, otherwise the
 	// worker sees a redacted endpoint with no lead explaining why it matters.
 	for _, location := range urlQuerySecretPattern.FindAllSubmatchIndex(body, -1) {
-		if len(location) < 6 || location[4] < 0 || location[5] <= location[4] {
+		if len(location) < 8 || location[6] < 0 || location[7] <= location[6] {
 			continue
 		}
-		valueStart, valueEnd := location[4], location[5]
+		valueStart, valueEnd := location[6], location[7]
 		if overlaps(valueStart, valueEnd) {
 			continue
 		}
 		value := string(body[valueStart:valueEnd])
 		lowerValue := strings.ToLower(value)
+		param := strings.ToLower(string(body[location[4]:location[5]]))
+		if param == "" || (!sensitiveParamName(param) && !valueLooksSecret(value)) {
+			continue
+		}
 		if len(value) < 6 || strings.HasPrefix(value, "{") || strings.HasPrefix(value, "$") ||
 			strings.ContainsAny(value, "<>") || lowerValue == "undefined" || lowerValue == "null" ||
 			lowerValue == "true" || lowerValue == "false" || lowerValue == "[redacted]" {
-			continue
-		}
-		param := strings.ToLower(strings.TrimSuffix(strings.TrimLeft(string(body[location[2]:location[3]]), "?&#"), "="))
-		if param == "" {
 			continue
 		}
 		fingerprint := secretFingerprint("url_query_secret", value)

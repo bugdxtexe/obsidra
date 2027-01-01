@@ -158,16 +158,16 @@ func TestPlannerDispatchGuardExploitRequiresDepth(t *testing.T) {
 	}
 	// No finding/primitive exists: an exploit-labelled intent must not bypass
 	// the coverage-first guard merely by changing its kind.
-	if err := ts.plannerDispatchGuard("idor", 0, 0, "exploit"); err == nil || !strings.Contains(err.Error(), "coverage-first guard") {
+	if err := ts.plannerDispatchGuard("idor", 0, 0, 0, "exploit"); err == nil || !strings.Contains(err.Error(), "coverage-first guard") {
 		t.Fatalf("exploit without depth must hit coverage-first guard, got %v", err)
 	}
-	if err := ts.plannerDispatchGuard("idor", 0, 42, "exploit"); err != nil {
+	if err := ts.plannerDispatchGuard("idor", 0, 42, 0, "exploit"); err != nil {
 		t.Fatalf("triage follow-up must be exempt: %v", err)
 	}
-	if err := ts.plannerDispatchGuard("idor", 0, 0, "recon"); err != nil {
+	if err := ts.plannerDispatchGuard("idor", 0, 0, 0, "recon"); err != nil {
 		t.Fatalf("recon must be exempt: %v", err)
 	}
-	if err := ts.plannerDispatchGuard("idor", 0, 0, "browser"); err != nil {
+	if err := ts.plannerDispatchGuard("idor", 0, 0, 0, "browser"); err != nil {
 		t.Fatalf("browser exploration lane must be exempt from the coverage-first guard: %v", err)
 	}
 }

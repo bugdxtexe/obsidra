@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +43,11 @@ import (
 // raw JavaScript bodies and secret values never leave the pipeline.
 
 const jsPipelineToolName = "js_pipeline"
+
+// jsRetryMu serializes retry/backfill selection+attempt bookkeeping within the
+// process so the startup backfill goroutine and the discovery loop do not pick
+// the same js_files row twice and burn two attempts on one upgrade pass.
+var jsRetryMu sync.Mutex
 
 // jsPipelineMaxBodyBytes bounds one analyzed body read so a synchronous run
 // cannot be blown up by a tampered or pathological protected file.
@@ -284,6 +290,7 @@ func (s *Server) analyzeJSFile(ctx context.Context, taskID int64, runInfo agent.
 	if putErr != nil {
 		return out, fmt.Errorf("The analysis record for JavaScript file %d could not be persisted: %v.", file.ID, putErr)
 	}
+	s.carryDeepREMetadata(ctx, file.ID, record.ID)
 	out.RecordID = record.ID
 	out.RecordStatus = record.Status
 	out.Classification = result.Classification.Kind
@@ -369,6 +376,46 @@ WHERE id = $2
 	}
 }
 
+// carryDeepREMetadata preserves a completed/partial deep-RE dossier and its
+// failure backoff when a newer analyzer version writes a fresh record for the
+// same file. Deep-RE readers inspect only the latest record, so without this an
+// analyzer upgrade would re-send the bundle to the LLM and orphan the dossier.
+func (s *Server) carryDeepREMetadata(ctx context.Context, fileID, newRecordID int64) {
+	if s == nil || s.m == nil || s.m.PG() == nil || fileID <= 0 || newRecordID <= 0 {
+		return
+	}
+	var raw []byte
+	err := s.m.PG().QueryRowContext(ctx, `
+SELECT metadata FROM js_analysis_records
+WHERE file_id=$1 AND id<>$2
+  AND (COALESCE(metadata,'{}'::jsonb) ? 'deep_re' OR COALESCE(metadata,'{}'::jsonb) ? 'deep_re_failed')
+ORDER BY updated_at DESC, id DESC
+LIMIT 1`, fileID, newRecordID).Scan(&raw)
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var meta map[string]any
+	if json.Unmarshal(raw, &meta) != nil {
+		return
+	}
+	carry := map[string]any{}
+	for _, key := range []string{"deep_re", "deep_re_failed"} {
+		if v, ok := meta[key]; ok && v != nil {
+			carry[key] = v
+		}
+	}
+	if len(carry) == 0 {
+		return
+	}
+	blob, err := json.Marshal(carry)
+	if err != nil {
+		return
+	}
+	_, _ = s.m.PG().ExecContext(ctx, `UPDATE js_analysis_records
+SET metadata = COALESCE(metadata, '{}'::jsonb) || $2::jsonb
+WHERE id=$1`, newRecordID, string(blob))
+}
+
 // integrateJSFileAnalysis is the single post-success hook used by the manual
 // and automatic pipelines: emit deduped mining hints, opportunistically fetch
 // lazy chunks/source maps, then mark the record integrated.
@@ -387,24 +434,26 @@ func (s *Server) integrateJSFileAnalysis(ctx context.Context, taskID, expID int6
 // export cursor moved past the bundle is still retried. Attempts are bounded
 // per js_files row.
 func (s *Server) retryFailedJSAnalyses(ctx context.Context, taskID, expID int64, limit int) (analyzed, promoted int) {
-	analyzed, promoted, _ = s.retryFailedJSAnalysesProgress(ctx, taskID, expID, limit)
+	analyzed, promoted, _, _ = s.retryFailedJSAnalysesProgress(ctx, taskID, expID, limit)
 	return analyzed, promoted
 }
 
 // retryFailedJSAnalysesProgress is retryFailedJSAnalyses plus the number of
 // files actually attempted, so a caller can distinguish "nothing eligible"
 // from "eligible files were attempted but all failed".
-func (s *Server) retryFailedJSAnalysesProgress(ctx context.Context, taskID, expID int64, limit int) (analyzed, promoted, attempted int) {
+func (s *Server) retryFailedJSAnalysesProgress(ctx context.Context, taskID, expID int64, limit int) (analyzed, promoted, attempted int, err error) {
 	if s == nil || s.m == nil || s.m.PG() == nil || s.m.PG().JavaScript() == nil || taskID <= 0 {
-		return 0, 0, 0
+		return 0, 0, 0, nil
 	}
 	if limit <= 0 || limit > jsPipelineAutoRetryPerCycle {
 		limit = jsPipelineAutoRetryPerCycle
 	}
+	jsRetryMu.Lock()
+	defer jsRetryMu.Unlock()
 	rows, err := s.m.PG().QueryContext(ctx, `
 SELECT f.id
 FROM js_files f
-JOIN LATERAL (
+LEFT JOIN LATERAL (
     SELECT id, version, status, metadata
     FROM js_analysis_records
     WHERE file_id = f.id
@@ -421,11 +470,11 @@ WHERE f.task_id = $1
   AND (
     COALESCE((f.metadata->>'auto_retry_attempts')::int, 0) < $2
   )
-ORDER BY (CASE WHEN lower(f.url) LIKE '%.map%' THEN 0 ELSE 1 END), f.id DESC
+ORDER BY (CASE WHEN lower(split_part(f.url,'?',1)) LIKE '%.map' THEN 0 ELSE 1 END), f.id DESC
 LIMIT $3`, taskID, jsPipelineAutoRetryMaxAttempts, limit, jsanalysis.DefaultAnalyzerVersion)
 	if err != nil {
 		log.Printf("[js-pipeline] failed-record retry query task %d failed: %v", taskID, err)
-		return 0, 0, 0
+		return 0, 0, 0, err
 	}
 	var ids []int64
 	for rows.Next() {
@@ -436,11 +485,11 @@ LIMIT $3`, taskID, jsPipelineAutoRetryMaxAttempts, limit, jsanalysis.DefaultAnal
 	}
 	rows.Close()
 	if len(ids) == 0 {
-		return 0, 0, 0
+		return 0, 0, 0, nil
 	}
 	registered, ferr := s.m.PG().JavaScript().Files(&taskID)
 	if ferr != nil {
-		return 0, 0, 0
+		return 0, 0, 0, ferr
 	}
 	byID := make(map[int64]pgdb.JSFile, len(registered))
 	for _, f := range registered {
@@ -462,6 +511,7 @@ SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{auto_retry_attempts}
     to_jsonb(COALESCE((metadata->>'auto_retry_attempts')::int, 0) + 1), true)
 WHERE id = $1 AND task_id = $2`, fileID, taskID); berr != nil {
 			log.Printf("[js-pipeline] retry attempt bookkeeping task %d file %d failed: %v", taskID, fileID, berr)
+			return analyzed, promoted, attempted, berr
 		}
 		entry, aerr := s.analyzeJSFile(ctx, taskID, runInfo, file)
 		if aerr != nil {
@@ -472,7 +522,7 @@ WHERE id = $1 AND task_id = $2`, fileID, taskID); berr != nil {
 		promoted += len(entry.Promoted)
 		s.integrateJSFileAnalysis(ctx, taskID, expID, file, entry)
 	}
-	return analyzed, promoted, attempted
+	return analyzed, promoted, attempted, nil
 }
 
 // taskAuthorizedJSHostSuffixes collects all authorized host suffixes for a task,
@@ -535,7 +585,34 @@ func (s *Server) jsRecordAllowedForTask(taskID int64, rawURL string) bool {
 		return false
 	}
 	allowed, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, u.Hostname())
-	return aerr == nil && allowed
+	if aerr != nil || !allowed {
+		return false
+	}
+	excluded, _, xerr := s.m.Assets().TaskExcludesURL(taskID, rawURL)
+	return xerr == nil && !excluded
+}
+
+// taskAllowsBackgroundFetch reports whether a task is still active enough for
+// background JS analysis to make outbound requests (lazy chunks/source maps).
+// Paused, deleted, and terminal tasks must not generate target traffic.
+func (s *Server) taskAllowsBackgroundFetch(taskID int64) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || taskID <= 0 {
+		return false
+	}
+	var paused bool
+	var status string
+	if err := s.m.pg.QueryRow(`SELECT COALESCE(paused,false), COALESCE(status,'')
+FROM tasks WHERE id=$1 AND deleted_at IS NULL`, taskID).Scan(&paused, &status); err != nil {
+		return false
+	}
+	if paused {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "done", "failed", "timeout", "cancelled", "canceled":
+		return false
+	}
+	return true
 }
 
 // autoRunTaskJSPipeline exports newly captured in-scope JavaScript bundles for one task,
@@ -719,8 +796,13 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 		if publicJWT > 0 {
 			parts = append(parts, fmt.Sprintf("public_jwt x%d", publicJWT))
 		}
-		for k, n := range kinds {
-			parts = append(parts, fmt.Sprintf("%s x%d", k, n))
+		kindNames := make([]string, 0, len(kinds))
+		for k := range kinds {
+			kindNames = append(kindNames, k)
+		}
+		sort.Strings(kindNames)
+		for _, k := range kindNames {
+			parts = append(parts, fmt.Sprintf("%s x%d", k, kinds[k]))
 		}
 		highlights = append(highlights, "secrets("+strings.Join(parts, ", ")+")")
 	}
@@ -824,10 +906,14 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 	}
 	hasDeclaredMap := false
 	if sm, ok := meta["source_map"].(map[string]any); ok {
-		if smURL, _ := sm["url"].(string); strings.HasPrefix(smURL, "http://") || strings.HasPrefix(smURL, "https://") {
+		smURL, _ := sm["url"].(string)
+		recovered, _ := sm["recovered"].(bool)
+		if strings.HasPrefix(smURL, "http://") || strings.HasPrefix(smURL, "https://") {
 			hasDeclaredMap = true
 			highlights = append(highlights, "source_map: "+smURL)
 			addTarget(smURL)
+		} else if recovered || smURL == "inline-data-uri" || strings.HasPrefix(smURL, "data:") {
+			hasDeclaredMap = true
 		}
 	}
 	// Opportunistically probe `<bundle>.js.map` on first-party bundles when no
@@ -839,7 +925,6 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 				probe := *u
 				probe.Path = u.Path + ".map"
 				probe.RawPath = ""
-				probe.RawQuery = ""
 				probe.Fragment = ""
 				addTarget(probe.String())
 			}
@@ -869,6 +954,11 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 	if len(fetchTargets) == 0 || s.m.Traffic() == nil || s.m.Assets() == nil {
 		return
 	}
+	// Paused or terminal tasks must not keep making outbound requests to the
+	// target just because a background analyzer upgrade re-ran a bundle.
+	if !s.taskAllowsBackgroundFetch(taskID) {
+		return
+	}
 	proxyRaw := s.m.Traffic().ProxyAddr()
 	if signed := s.m.CaptureProxyURLForTask(taskID, false); signed != "" {
 		proxyRaw = signed
@@ -888,6 +978,9 @@ FROM js_analysis_records WHERE id = $1`, entry.RecordID).Scan(&chunksRaw, &secre
 			continue
 		}
 		if allowed, aerr := s.m.Assets().TaskAllowsHostAuthorized(taskID, u.Hostname()); aerr != nil || !allowed {
+			continue
+		}
+		if excluded, _, xerr := s.m.Assets().TaskExcludesURL(taskID, rawURL); xerr != nil || excluded {
 			continue
 		}
 		var seen int
@@ -960,6 +1053,13 @@ func (s *Server) jsLazyFetchHTTPClient(taskID int64, proxyURL *url.URL) *http.Cl
 		}
 		if !allowed {
 			return fmt.Errorf("redirect to unauthorized host %s refused", req.URL.Hostname())
+		}
+		excluded, _, xerr := s.m.Assets().TaskExcludesURL(taskID, req.URL.String())
+		if xerr != nil {
+			return fmt.Errorf("redirect path exclusion lookup failed: %w", xerr)
+		}
+		if excluded {
+			return fmt.Errorf("redirect to excluded path %s refused", req.URL.Path)
 		}
 		return nil
 	}

@@ -24,12 +24,15 @@ const redactedPlaceholder = "[redacted]"
 // credential. Matching is deliberately broad: a false positive costs one redacted
 // value, a false negative leaks a credential.
 func sensitiveParamName(name string) bool {
+	if unescaped, err := url.PathUnescape(name); err == nil && unescaped != "" {
+		name = unescaped
+	}
 	normalised := normaliseParamName(name)
 	switch normalised {
 	case "api_key", "apikey", "secret", "token", "password", "passwd", "pwd",
 		"access_token", "refresh_token", "id_token", "auth", "authorization",
 		"client_secret", "private_key", "session_key", "sessionid", "session_id",
-		"x_api_key", "key", "sig", "signature":
+		"x_api_key", "key", "sig", "signature", "auth_code", "oauth_code":
 		return true
 	}
 	// Substring rules catch compound names the exact list cannot enumerate
@@ -44,7 +47,10 @@ func sensitiveParamName(name string) bool {
 	return strings.HasSuffix(normalised, "_key") ||
 		strings.HasSuffix(normalised, "_secret") ||
 		strings.HasSuffix(normalised, "_token") ||
-		strings.HasSuffix(normalised, "_password")
+		strings.HasSuffix(normalised, "_password") ||
+		strings.HasSuffix(normalised, "_signature") ||
+		strings.HasSuffix(normalised, "_credential") ||
+		strings.HasSuffix(normalised, "_auth")
 }
 
 // normaliseParamName lowercases a parameter name and folds camelCase and
@@ -103,11 +109,18 @@ var secretValuePatterns = []*regexp.Regexp{
 	regexp.MustCompile(`-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----[\s\S]{0,900}?-----END [A-Z ]{0,32}PRIVATE KEY-----`),
 	regexp.MustCompile(`-----BEGIN [A-Z ]{0,32}PRIVATE KEY-----`),
 	regexp.MustCompile(`(?i)\bAccountKey=([A-Za-z0-9+/=]{40,100})`),
+	regexp.MustCompile(`(?i)\baws[_-]?secret[_-]?access[_-]?key\b\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})["']?`),
 }
 
-var assignedSecretRedactPattern = regexp.MustCompile(`(?i)(\b(?:api[_-]?key|apikey|secret|client[_-]?secret|signing[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|session[_-]?token|token|password|passwd|pwd)\b\s*[:=]\s*["'])([^"'\s]{12,256})(["'])`)
+var assignedSecretRedactPattern = regexp.MustCompile(`(?i)(\b(?:api[_-]?key|apikey|x[_-]?api[_-]?key|secret|client[_-]?secret|signing[_-]?key|private[_-]?key|access[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|aws[_-]?secret[_-]?access[_-]?key|aws[_-]?secret[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|bearer[_-]?token|session[_-]?token|oauth[_-]?token|csrf[_-]?token|xsrf[_-]?token|session[_-]?id|token|password|passwd|pwd)\b\s*[:=]\s*["'])([^"'\s]{12,256})(["'])`)
 
-var querySecretRedactPattern = regexp.MustCompile("(?i)([?&#](?:api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token|token|secret|client[_-]?secret|password|passwd|pwd|sig|signature|auth|authorization|key)=)([^&\\s\"'<>`{}$]+)")
+// queryParamRedactPattern matches any query/fragment key=value; the redaction
+// pass then applies sensitiveParamName/valueLooksSecret so compound names
+// (session_id, csrf_token, oauth_token, access_key, private_key, x-api-key,
+// X-Amz-Signature, ...) are covered without enumerating every spelling here.
+// Values may contain $, { and } because real tokens sometimes do; template
+// placeholders are safer redacted than leaked.
+var queryParamRedactPattern = regexp.MustCompile("([?&#;]([A-Za-z0-9_.%\\-\\[\\]]+)=)([^&;#\\s\"'<>`]+)")
 
 var authorizationRedactPattern = regexp.MustCompile(`(?i)\b(Bearer|Basic)\s+([A-Za-z0-9._~+/=-]{12,})`)
 
@@ -136,9 +149,12 @@ func RedactText(text string) (string, int) {
 		redacted++
 		return sub[1] + redactedPlaceholder + sub[3]
 	})
-	out = querySecretRedactPattern.ReplaceAllStringFunc(out, func(match string) string {
-		sub := querySecretRedactPattern.FindStringSubmatch(match)
-		if len(sub) != 3 || sub[2] == redactedPlaceholder {
+	out = queryParamRedactPattern.ReplaceAllStringFunc(out, func(match string) string {
+		sub := queryParamRedactPattern.FindStringSubmatch(match)
+		if len(sub) != 4 || sub[3] == redactedPlaceholder {
+			return match
+		}
+		if !sensitiveParamName(sub[2]) && !valueLooksSecret(sub[3]) {
 			return match
 		}
 		redacted++
@@ -171,6 +187,39 @@ func valueLooksSecret(value string) bool {
 		}
 	}
 	return false
+}
+
+var rawQueryPairPattern = regexp.MustCompile(`(^|[&;])([^=&;\s]+)=([^&;]*)`)
+
+// redactRawQuery redacts credential-bearing pairs directly on the raw query
+// string. url.Values.Encode/ParseQuery silently drops malformed percent
+// escapes and treats ';' as an invalid separator, which used to leave the raw
+// secret in the candidate URL even when the parsed view was redacted.
+func redactRawQuery(raw string) (string, int) {
+	if raw == "" {
+		return raw, 0
+	}
+	count := 0
+	out := rawQueryPairPattern.ReplaceAllStringFunc(raw, func(match string) string {
+		sub := rawQueryPairPattern.FindStringSubmatch(match)
+		if len(sub) != 4 {
+			return match
+		}
+		name := sub[2]
+		if un, err := url.PathUnescape(name); err == nil && un != "" {
+			name = un
+		}
+		val := sub[3]
+		if un, err := url.PathUnescape(val); err == nil {
+			val = un
+		}
+		if !sensitiveParamName(name) && !valueLooksSecret(val) {
+			return match
+		}
+		count++
+		return sub[1] + sub[2] + "=" + redactedPlaceholder
+	})
+	return out, count
 }
 
 // redactCandidateURL replaces credential-bearing query values, userinfo and
@@ -211,21 +260,9 @@ func redactCandidateURL(raw string) (string, int) {
 		changed = true
 	}
 	if parsed.RawQuery != "" {
-		query := parsed.Query()
-		queryRedacted := 0
-		for name, values := range query {
-			for index, value := range values {
-				if !sensitiveParamName(name) && !valueLooksSecret(value) {
-					continue
-				}
-				values[index] = redactedPlaceholder
-				queryRedacted++
-			}
-			query[name] = values
-		}
-		if queryRedacted > 0 {
-			parsed.RawQuery = query.Encode()
-			redacted += queryRedacted
+		if rq, n := redactRawQuery(parsed.RawQuery); n > 0 {
+			parsed.RawQuery = rq
+			redacted += n
 			changed = true
 		}
 	}

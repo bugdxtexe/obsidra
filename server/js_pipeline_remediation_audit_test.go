@@ -346,6 +346,7 @@ func TestAutoJSPipelineReanalyzesOlderAnalyzerVersion(t *testing.T) {
 	rawURL := fmt.Sprintf("https://static.%s/assets/version-repair.js", f.baseHost)
 	file, recID := seedJSPipelineAuditFile(t, f, rawURL, body, pgdb.JSStatusAnalyzed, map[string]any{
 		"classification": map[string]any{"kind": "first_party"},
+		"deep_re":        map[string]any{"partial": false, "attempts": 1, "summary": "existing dossier"},
 	})
 	// Simulate a complete old-version analysis: without version-aware dedupe
 	// the v2 analyzer would never revisit this bundle.
@@ -373,5 +374,61 @@ FROM js_analysis_records WHERE file_id=$1 ORDER BY updated_at DESC, id DESC LIMI
 	}
 	if records != 2 {
 		t.Fatalf("records after version upgrade = %d, want old v1 plus new v2", records)
+	}
+	var carried string
+	if err := f.manager.PG().QueryRow(`SELECT COALESCE(metadata->'deep_re'->>'summary','') FROM js_analysis_records WHERE file_id=$1 ORDER BY updated_at DESC, id DESC LIMIT 1`, file.ID).Scan(&carried); err != nil {
+		t.Fatal(err)
+	}
+	if carried != "existing dossier" {
+		t.Fatalf("deep_re dossier was not carried to the new analyzer-version record: %q", carried)
+	}
+}
+
+// Regression: a bundle registered in js_files with no analysis record yet
+// (crash after capture, protected-body read failure, or interrupted pipeline)
+// must still be selected by the retry/backfill query. The lateral subquery
+// needs LEFT JOIN so r.id IS NULL / r.version IS NULL can match.
+func TestRetryFailedJSAnalysesPicksUpRegisteredFileWithNoRecord(t *testing.T) {
+	f := newJSPipelineFixture(t, true)
+	body := []byte(`fetch("/api/v1/no-record-repair");`)
+	sum := sha256.Sum256(body)
+	sha := hex.EncodeToString(sum[:])
+	if err := os.MkdirAll(f.protectedJSDir(), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(f.protectedJSDir(), sha+".js")
+	if err := os.WriteFile(path, body, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	taskID := f.taskID
+	file, err := f.manager.PG().JavaScript().PutFile(pgdb.JSFile{
+		TaskID:      &taskID,
+		URL:         fmt.Sprintf("https://static.%s/assets/no-record-repair.js", f.baseHost),
+		ContentType: "application/javascript",
+		SHA256:      sha,
+		Path:        path,
+		Bytes:       int64(len(body)),
+		Status:      200,
+		Metadata:    map[string]any{"audit_fixture": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := countPipelineAuditRows(t, f, `SELECT count(*) FROM js_analysis_records WHERE file_id=$1`, file.ID); n != 0 {
+		t.Fatalf("precondition: expected no analysis record, got %d", n)
+	}
+	analyzed, _, attempted, err := f.server.retryFailedJSAnalysesProgress(context.Background(), f.taskID, f.expID, 25)
+	if err != nil {
+		t.Fatalf("retry returned error: %v", err)
+	}
+	if attempted != 1 || analyzed != 1 {
+		t.Fatalf("retry for no-record file: attempted=%d analyzed=%d, want 1/1", attempted, analyzed)
+	}
+	var version, status string
+	if err := f.manager.PG().QueryRow(`SELECT version, status FROM js_analysis_records WHERE file_id=$1 ORDER BY id DESC LIMIT 1`, file.ID).Scan(&version, &status); err != nil {
+		t.Fatalf("missing analysis record after retry: %v", err)
+	}
+	if version != jsanalysis.DefaultAnalyzerVersion || status != pgdb.JSStatusAnalyzed {
+		t.Fatalf("no-record repair produced version=%q status=%q", version, status)
 	}
 }

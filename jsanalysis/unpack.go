@@ -53,9 +53,21 @@ func looksLikeStandaloneSourceMap(body []byte) bool {
 	// start with a multi-megabyte "mappings" string before "version"/"sources",
 	// while others list hundreds of long sources before "sourcesContent".
 	// Search the whole JSON body instead of a fixed head window.
-	return bytes.Contains(trimmed, []byte(`"version"`)) &&
-		bytes.Contains(trimmed, []byte(`"sources"`)) &&
-		(bytes.Contains(trimmed, []byte(`"mappings"`)) || bytes.Contains(trimmed, []byte(`"sourcesContent"`)))
+	if !bytes.Contains(trimmed, []byte(`"version"`)) ||
+		!bytes.Contains(trimmed, []byte(`"sources"`)) ||
+		(!bytes.Contains(trimmed, []byte(`"mappings"`)) && !bytes.Contains(trimmed, []byte(`"sourcesContent"`))) {
+		return false
+	}
+	// Require actual SourceMap v3 JSON shape: a JS object literal that merely
+	// contains the strings "version"/"sources"/"mappings" is not a source map.
+	var probe struct {
+		Version        int      `json:"version"`
+		Sources        []string `json:"sources"`
+		Mappings       string   `json:"mappings"`
+		SourcesContent []string `json:"sourcesContent"`
+	}
+	return json.Unmarshal(trimmed, &probe) == nil && probe.Version > 0 &&
+		len(probe.Sources) > 0 && (probe.Mappings != "" || len(probe.SourcesContent) > 0)
 }
 
 // sourceMapFile pairs one original source path with its recovered source body.
@@ -90,7 +102,7 @@ func parseSourceMapFiles(raw []byte) ([]sourceMapFile, error) {
 		if i < len(doc.SourcesContent) {
 			code = doc.SourcesContent[i]
 		}
-		if totalBytes+len(code) > maxSourceMapBytes*2 {
+		if totalBytes+len(code) > maxSourceMapContentBytes {
 			code = ""
 		} else {
 			totalBytes += len(code)
@@ -131,8 +143,11 @@ func UnpackModules(body []byte, smFiles []sourceMapFile) []LogicalModule {
 		}
 	}
 	var fromMap []LogicalModule
+	// First-party sources come first and get the module budget before vendor
+	// sources; a map whose first 120 sources are node_modules must not starve
+	// first-party code out of js_read/js_search/deep RE.
 	for _, f := range smFiles {
-		if strings.TrimSpace(f.Code) == "" {
+		if f.Vendor || strings.TrimSpace(f.Code) == "" {
 			continue
 		}
 		formatted := string(BeautifyJS([]byte(f.Code)))
@@ -148,6 +163,27 @@ func UnpackModules(body []byte, smFiles []sourceMapFile) []LogicalModule {
 		})
 		if len(fromMap) >= maxUnpackedModules {
 			break
+		}
+	}
+	if len(fromMap) < maxUnpackedModules {
+		for _, f := range smFiles {
+			if !f.Vendor || strings.TrimSpace(f.Code) == "" {
+				continue
+			}
+			formatted := string(BeautifyJS([]byte(f.Code)))
+			lines := countLines([]byte(formatted))
+			fromMap = append(fromMap, LogicalModule{
+				Name:      cleanModuleName(f.Name),
+				Kind:      "sourcemap",
+				Vendor:    true,
+				StartLine: 1,
+				EndLine:   lines,
+				Bytes:     len(formatted),
+				Code:      formatted,
+			})
+			if len(fromMap) >= maxUnpackedModules {
+				break
+			}
 		}
 	}
 	if len(fromMap) > 0 {

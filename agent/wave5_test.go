@@ -141,7 +141,7 @@ func TestCoverageFirstGuardRefusalNamesEscapeHatch(t *testing.T) {
 	if err != nil || res.IsError {
 		t.Fatalf("record_coverage setup failed: %v %s", err, res.Flatten())
 	}
-	gerr := ts.plannerDispatchGuard("sqli", 0, 0, "matrix")
+	gerr := ts.plannerDispatchGuard("sqli", 0, 0, 0, "matrix")
 	if gerr == nil || !strings.Contains(gerr.Error(), "coverage-first guard") {
 		t.Fatalf("want coverage-first refusal, got %v", gerr)
 	}

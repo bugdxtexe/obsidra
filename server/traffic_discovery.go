@@ -87,7 +87,12 @@ func (s *Server) backfillJSAnalysisVersions(ctx context.Context) {
 	if s == nil || s.m == nil || s.m.pg == nil {
 		return
 	}
-	flagKey := "js_backfill_" + jsanalysis.DefaultAnalyzerVersion
+	// The _r2 suffix re-runs the corrected LEFT JOIN upgrade once on
+	// deployments that already recorded the older v3 completion flag.
+	flagKey := "js_backfill_" + jsanalysis.DefaultAnalyzerVersion + "_r2"
+	if v, _, _ := s.m.pg.GetSetting(flagKey); v == "true" {
+		return
+	}
 	// Give each file one bounded retry budget for the new analyzer version,
 	// even if an older version previously exhausted its attempts. The reset
 	// only applies when the latest record is still from another version, so a
@@ -108,10 +113,10 @@ WHERE COALESCE((f.metadata->>'auto_retry_attempts')::int, 0) >= $2
 	rows, err := s.m.pg.QueryContext(ctx, `
 SELECT f.task_id, t.exploration_id,
        count(*) AS files,
-       count(*) FILTER (WHERE lower(f.url) LIKE '%.map%') AS maps
+       count(*) FILTER (WHERE lower(split_part(f.url,'?',1)) LIKE '%.map') AS maps
 FROM js_files f
 JOIN tasks t ON t.id = f.task_id
-JOIN LATERAL (
+LEFT JOIN LATERAL (
   SELECT version
   FROM js_analysis_records
   WHERE file_id = f.id
@@ -145,7 +150,11 @@ ORDER BY maps DESC, files DESC`, jsanalysis.DefaultAnalyzerVersion)
 			if ctx.Err() != nil {
 				return
 			}
-			n, _, attempted := s.retryFailedJSAnalysesProgress(ctx, t.taskID, t.expID, jsPipelineAutoRetryPerCycle)
+			n, _, attempted, rerr := s.retryFailedJSAnalysesProgress(ctx, t.taskID, t.expID, jsPipelineAutoRetryPerCycle)
+			if rerr != nil {
+				log.Printf("[js-backfill] task %d retry failed, aborting upgrade without completion flag: %v", t.taskID, rerr)
+				return
+			}
 			if attempted == 0 {
 				continue
 			}

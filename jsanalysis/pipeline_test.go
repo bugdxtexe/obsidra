@@ -365,7 +365,7 @@ func TestAnalyzeExtractsSourceMapCandidatesAndSafeLocalRecovery(t *testing.T) {
 		if len(sources) != 1 || sources[0] != "inline://a.js" {
 			t.Fatalf("inline sources=%+v", sources)
 		}
-		if url, _ := sourceMap["url"].(string); !strings.HasPrefix(url, "data:") {
+		if url, _ := sourceMap["url"].(string); url != "inline-data-uri" {
 			t.Fatalf("inline source map url=%q", url)
 		}
 	})

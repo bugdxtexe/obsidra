@@ -15,9 +15,14 @@ import (
 // inside the analyzed body or files already present under the trusted
 // workspace, with traversal, symlink and size bounds.
 const (
-	maxSourceMapBytes   = 2 << 20
-	maxSourceMapSources = 200
-	maxSourceNameLength = 512
+	// maxSourceMapBytes bounds a workspace-local map file (and any map read
+	// from disk). Inline data: URIs get a larger bound below because production
+	// bundles routinely carry 5-20 MB inline maps.
+	maxSourceMapBytes        = 2 << 20
+	maxInlineSourceMapBytes  = 24 << 20
+	maxSourceMapContentBytes = 32 << 20
+	maxSourceMapSources      = 400
+	maxSourceNameLength      = 512
 )
 
 var sourceMappingURLPattern = regexp.MustCompile(`//[#@]\s*sourceMappingURL=(.*)`)
@@ -79,7 +84,11 @@ func analyzeSourceMap(body []byte, opts Options, resolver referenceResolver) sou
 		out.url = reference
 		files, err := decodeInlineSourceMapFiles(reference)
 		if err != nil {
-			out.warnings = append(out.warnings, "The inline source map could not be parsed, so original sources were not recovered.")
+			if strings.Contains(err.Error(), "size limit") {
+				out.warnings = append(out.warnings, "The inline source map exceeds the recovery size limit, so original sources were not recovered.")
+			} else {
+				out.warnings = append(out.warnings, "The inline source map could not be parsed, so original sources were not recovered.")
+			}
 			out.degraded = true
 			return out
 		}
@@ -117,10 +126,10 @@ func flattenSourceMapFiles(files []sourceMapFile) ([]string, []byte) {
 	for _, f := range files {
 		sources = append(sources, f.Name)
 		srcBody := strings.TrimSpace(f.Code)
-		if srcBody == "" || contentBuf.Len() >= maxSourceMapBytes {
+		if srcBody == "" || contentBuf.Len() >= maxSourceMapContentBytes {
 			continue
 		}
-		rem := maxSourceMapBytes - contentBuf.Len()
+		rem := maxSourceMapContentBytes - contentBuf.Len()
 		if len(srcBody) > rem {
 			srcBody = srcBody[:rem]
 		}
@@ -206,18 +215,40 @@ func decodeInlineSourceMapFiles(reference string) ([]sourceMapFile, error) {
 	payload := reference[comma+1:]
 	var raw []byte
 	if strings.Contains(reference[:comma], ";base64") {
+		// Percent-encoded base64 (%2B/%2F/%3D) and unpadded payloads are both
+		// common in inline data: URIs. PathUnescape (not QueryUnescape) keeps
+		// literal '+' characters intact.
+		if unescaped, err := url.PathUnescape(payload); err == nil {
+			payload = unescaped
+		}
+		payload = strings.Map(func(r rune) rune {
+			switch r {
+			case ' ', '\t', '\r', '\n':
+				return -1
+			}
+			return r
+		}, payload)
+		if len(payload) > maxInlineSourceMapBytes*2 {
+			return nil, errors.New("jsanalysis: data source map exceeds the recovery size limit")
+		}
 		decoded, err := base64.StdEncoding.DecodeString(payload)
+		if err != nil {
+			decoded, err = base64.RawStdEncoding.DecodeString(payload)
+		}
+		if err != nil {
+			decoded, err = base64.RawURLEncoding.DecodeString(payload)
+		}
 		if err != nil {
 			return nil, err
 		}
 		raw = decoded
 	} else {
-		if unescaped, err := url.QueryUnescape(payload); err == nil {
+		if unescaped, err := url.PathUnescape(payload); err == nil {
 			payload = unescaped
 		}
 		raw = []byte(payload)
 	}
-	if len(raw) > maxSourceMapBytes {
+	if len(raw) > maxInlineSourceMapBytes {
 		return nil, errors.New("jsanalysis: data source map exceeds the recovery size limit")
 	}
 	return parseSourceMapFiles(raw)
