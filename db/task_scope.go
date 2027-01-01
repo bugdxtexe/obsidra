@@ -1135,11 +1135,18 @@ func (s *AssetStore) TaskExcludesURL(taskID int64, rawURL string) (bool, string,
 		return false, "", nil
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	reqPaths := []string{u.Path}
-	if u.Path == "" {
-		reqPaths = []string{"/"}
-	} else if escaped := u.EscapedPath(); escaped != "" && escaped != u.Path {
-		reqPaths = append(reqPaths, escaped)
+	cleanReqPath := func(p string) string {
+		if strings.TrimSpace(p) == "" {
+			return "/"
+		}
+		if cleaned := path.Clean(p); cleaned != "" {
+			return cleaned
+		}
+		return p
+	}
+	reqPaths := []string{cleanReqPath(u.Path)}
+	if escaped := u.EscapedPath(); escaped != "" && escaped != u.Path {
+		reqPaths = append(reqPaths, cleanReqPath(escaped))
 	}
 	rows, err := s.db.Query(`SELECT COALESCE(domain,''), COALESCE(reason,'') FROM task_scope_exclusion WHERE task_id=$1 AND domain LIKE '%/%'`, taskID)
 	if err != nil {
@@ -1238,10 +1245,11 @@ func pathRuleHostMatches(ruleHost, host string) bool {
 // pathExclusionMatches matches a path rule such as "/wiki", "/page*", or
 // "/api/*/internal". A non-wildcard rule covers the exact path and its subtree.
 func pathExclusionMatches(pattern, reqPath string) bool {
-	pattern = strings.TrimSpace(pattern)
+	pattern = strings.ToLower(strings.TrimSpace(pattern))
 	if pattern == "" {
 		return false
 	}
+	reqPath = strings.ToLower(reqPath)
 	if !strings.HasPrefix(pattern, "/") {
 		pattern = "/" + pattern
 	}
@@ -1333,7 +1341,8 @@ func (s *AssetStore) PruneProgramScopeExclusions(taskID int64, keep []string) er
 		keep = []string{}
 	}
 	_, err := s.db.Exec(`DELETE FROM task_scope_exclusion
-WHERE task_id=$1 AND source='program' AND reason LIKE 'program out-of-scope%'
+WHERE task_id=$1 AND source='program'
+  AND (reason LIKE 'program out-of-scope%' OR reason LIKE 'program exclusion %')
   AND NOT (lower(domain) = ANY($2::text[]))`, taskID, keep)
 	return err
 }

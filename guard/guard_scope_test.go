@@ -97,6 +97,35 @@ func TestEgressScopeGateHelperReaders(t *testing.T) {
 	}
 }
 
+func TestEgressScopeGateHelperReaderPathExclusion(t *testing.T) {
+	g := New()
+	g.SetScopeMode(ScopeModeBlock)
+	g.SetScopeCheck(func(_ int64, host string) (bool, bool, error) {
+		return host == "in.example" || strings.HasSuffix(host, ".in.example"), true, nil
+	})
+	g.SetURLExclusionCheck(func(_ int64, rawURL string) (bool, string, error) {
+		if strings.Contains(strings.ToLower(rawURL), "in.example/wiki") {
+			return true, "excluded path", nil
+		}
+		return false, "", nil
+	})
+	ctx := runctx.With(context.Background(), runctx.Info{TaskID: 1})
+	blocked := func(cmd string) bool {
+		ev := hook.Event{ToolName: "Bash", Input: json.RawMessage(`{"command":` + strconvQuote(cmd) + `}`)}
+		_, wasBlocked := g.enforceScope(ctx, ev, cmd)
+		return wasBlocked
+	}
+	if !blocked(`curl -s "https://r.jina.ai/https://in.example/wiki"`) {
+		t.Fatal("reader carrying an excluded target path was not blocked")
+	}
+	if !blocked(`curl -s "https://api.allorigins.win/raw?url=https%3A%2F%2Fin.example%2Fwiki"`) {
+		t.Fatal("query-proxy carrying an excluded target path was not blocked")
+	}
+	if blocked(`curl -s "https://r.jina.ai/https://in.example/page"`) {
+		t.Fatal("reader carrying an allowed target path was blocked")
+	}
+}
+
 // TestEgressScopeGateExemptsCollaboratorAndPayloadHosts: hosts a worker contacts only
 // as out-of-band callback targets, disposable inboxes, XML namespace identifiers, or
 // RFC 2606 documentation placeholders are not target traffic and must never trip the

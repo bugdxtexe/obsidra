@@ -161,6 +161,9 @@ func TestPruneProgramScopeExclusionsRemovesStaleHostRow(t *testing.T) {
 	if err := as.AddScopeExclusion(task.ID, "stripchat.com/keep", "description out-of-scope path", "policy"); err != nil {
 		t.Fatal(err)
 	}
+	if err := as.AddScopeExclusion(task.ID, "stripchat.com/legacy", "program exclusion https://stripchat.com/legacy", "program"); err != nil {
+		t.Fatal(err)
+	}
 	if err := as.PruneProgramScopeExclusions(task.ID, []string{"stripchat.com/wiki"}); err != nil {
 		t.Fatal(err)
 	}
@@ -172,6 +175,9 @@ func TestPruneProgramScopeExclusionsRemovesStaleHostRow(t *testing.T) {
 	}
 	if excluded, _, err := as.TaskExcludesURL(task.ID, "https://stripchat.com/keep"); err != nil || !excluded {
 		t.Fatalf("policy-sourced path rule must not be pruned: excluded=%v err=%v", excluded, err)
+	}
+	if excluded, _, err := as.TaskExcludesURL(task.ID, "https://stripchat.com/legacy"); err != nil || excluded {
+		t.Fatalf("stale importer program path row must be pruned: excluded=%v err=%v", excluded, err)
 	}
 }
 
@@ -187,6 +193,15 @@ func TestPathScopedExclusionMatchesPercentEncodedPath(t *testing.T) {
 	}
 	if excluded, _, err := as.TaskExcludesURL(task.ID, "https://example.com/wiki%20page"); err != nil || !excluded {
 		t.Fatalf("percent-encoded path must match the decoded exclusion: excluded=%v err=%v", excluded, err)
+	}
+	for _, raw := range []string{
+		"https://example.com/foo/../wiki page",
+		"https://example.com/./wiki%20page",
+		"https://example.com/Wiki%20Page",
+	} {
+		if excluded, _, err := as.TaskExcludesURL(task.ID, raw); err != nil || !excluded {
+			t.Fatalf("normalized/case-variant path %q must match the exclusion: excluded=%v err=%v", raw, excluded, err)
+		}
 	}
 }
 

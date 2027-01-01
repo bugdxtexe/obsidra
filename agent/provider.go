@@ -218,6 +218,19 @@ func compactionConfigWithLimits(windowTokens int, limits CompactionLimits) *comp
 		if mo < 8000 {
 			mo = 8000
 		}
+		// Never let a large per-reply cap eat a small (scout/tier) window:
+		// the summarizer reservation must leave the effective window and
+		// automatic threshold positive.
+		maxReserve := windowTokens / 4
+		if windowTokens <= 40000 && maxReserve > windowTokens-14000 {
+			maxReserve = windowTokens - 14000
+		}
+		if maxReserve < 1000 {
+			maxReserve = 1000
+		}
+		if mo > maxReserve {
+			mo = maxReserve
+		}
 		cfg.MaxOutputTokens = mo
 	}
 	if limits.ThresholdTokens > 0 {

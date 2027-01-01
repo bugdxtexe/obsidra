@@ -295,6 +295,132 @@ https://stripchat.com/wiki`
 	}
 }
 
+// Hostnames whose first label resembles a reverse-DNS package prefix
+// (app.example.com) must still be enforced as host exclusions. Ambiguous
+// entries are kept in both namespaces rather than leaving the web host open.
+func TestParseOutOfScopeAmbiguousPackageLikeHostsStayBlocked(t *testing.T) {
+	desc := `Out-of-scope assets:
+app.example.com
+com.example.app
+com.paypal.here
+`
+	hosts := parseOutOfScopeHosts(desc)
+	gotHosts := map[string]bool{}
+	for _, h := range hosts {
+		gotHosts[h] = true
+	}
+	for _, want := range []string{"app.example.com", "com.example.app"} {
+		if !gotHosts[want] {
+			t.Errorf("host exclusion missing %q (hosts=%v)", want, hosts)
+		}
+	}
+	pkgs := parseOutOfScopePackages(desc)
+	gotPkgs := map[string]bool{}
+	for _, p := range pkgs {
+		gotPkgs[p] = true
+	}
+	if !gotPkgs["com.paypal.here"] {
+		t.Errorf("unambiguous package com.paypal.here missing (packages=%v)", pkgs)
+	}
+	if gotHosts["com.paypal.here"] {
+		t.Errorf("unambiguous package com.paypal.here must not become a host exclusion")
+	}
+}
+
+func TestParseOutOfScopeHostLikeNamesAreNotPackages(t *testing.T) {
+	desc := `Out-of-scope assets:
+app.example.com
+io.example.com
+de.example.com
+https://app.example.com/admin
+`
+	hosts := parseOutOfScopeHosts(desc)
+	gotHosts := map[string]bool{}
+	for _, h := range hosts {
+		gotHosts[h] = true
+	}
+	for _, want := range []string{"app.example.com", "io.example.com", "de.example.com"} {
+		if !gotHosts[want] {
+			t.Errorf("OOS host %q was not parsed as a host (hosts=%v)", want, hosts)
+		}
+	}
+	paths := parseOutOfScopePaths(desc)
+	foundPath := false
+	for _, p := range paths {
+		if p.Host == "app.example.com" && p.Pattern == "/admin" {
+			foundPath = true
+		}
+	}
+	if !foundPath {
+		t.Errorf("OOS path https://app.example.com/admin was not parsed as a path rule (paths=%+v)", paths)
+	}
+	for _, pkg := range parseOutOfScopePackages(desc) {
+		if pkg == "app.example.com" || pkg == "io.example.com" || pkg == "de.example.com" {
+			t.Errorf("web host %q misclassified as a mobile package", pkg)
+		}
+	}
+}
+
+func TestParseOutOfScopeMarkdownFormsAndInScopeTerminator(t *testing.T) {
+	desc := `**Out-of-scope assets**
+- ` + "`payments.example.com`" + `
+- **billing.example.com**
+1. admin.example.com
+[docs.example.com](https://docs.example.com/path)
+
+**In Scope**
+- inscope.example.com
+`
+	hosts := parseOutOfScopeHosts(desc)
+	got := map[string]bool{}
+	for _, h := range hosts {
+		got[h] = true
+	}
+	for _, want := range []string{"payments.example.com", "billing.example.com", "admin.example.com", "docs.example.com"} {
+		if !got[want] {
+			t.Errorf("Markdown OOS host %q not parsed (hosts=%v)", want, hosts)
+		}
+	}
+	if got["inscope.example.com"] {
+		t.Errorf("In Scope entry was parsed as out of scope: %v", hosts)
+	}
+	// Scheme-less path query/fragment must not become a glob pattern.
+	paths := parseOutOfScopePaths("Out-of-scope assets:\nexample.com/wiki?x=1#frag\n")
+	if len(paths) != 1 || paths[0].Host != "example.com" || paths[0].Pattern != "/wiki" {
+		t.Errorf("scheme-less path with query = %+v, want example.com/wiki", paths)
+	}
+}
+
+func TestPackageCandidatesFromAppShapesAndWildcard(t *testing.T) {
+	for _, app := range []string{
+		"com.paypal.here",
+		"pkg:com.paypal.here",
+		"https://play.google.com/store/apps/details?id=com.paypal.here",
+		"https://cdn.example.test/apps/com.paypal.here.apk",
+		"/tmp/com.paypal.here.apk",
+	} {
+		cands := packageCandidatesFromApp(app)
+		found := false
+		for _, c := range cands {
+			if c == "com.paypal.here" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("packageCandidatesFromApp(%q) = %v, want com.paypal.here", app, cands)
+		}
+	}
+	if !isOutOfScopePackage("com.example.my-app") {
+		t.Error("hyphenated iOS bundle id must be recognized as a package")
+	}
+	if !isOutOfScopePackage("com.paypal.*") {
+		t.Error("wildcard package rule must be recognized as a package")
+	}
+	if isOutOfScopePackage("app.example.com") {
+		t.Error("common web host app.example.com must not be recognized as a package")
+	}
+}
+
 func TestTaskPackageExcludedEnforcesOOSPackage(t *testing.T) {
 	f := newAPIFixture(t)
 	task, err := f.pg.CreateTask("test mobile package", "assess mobile app", nil, 0, 0)
@@ -306,6 +432,12 @@ func TestTaskPackageExcludedEnforcesOOSPackage(t *testing.T) {
 	if err := assets.AddScopeExclusion(task.ID, "pkg:com.paypal.here", "description out-of-scope package", "policy"); err != nil {
 		t.Fatal(err)
 	}
+	if err := assets.AddScopeExclusion(task.ID, "pkg:com.paypal.*", "description out-of-scope package wildcard", "policy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := assets.AddScopeExclusion(task.ID, "pkg:com.example.my-app", "description out-of-scope package hyphen", "policy"); err != nil {
+		t.Fatal(err)
+	}
 	s := &Server{m: &Manager{pg: f.pg, assets: assets}}
 	if excluded, reason := s.taskPackageExcluded(task.ID, "com.paypal.here"); !excluded || reason == "" {
 		t.Fatalf("out-of-scope package must be excluded: excluded=%v reason=%q", excluded, reason)
@@ -315,6 +447,12 @@ func TestTaskPackageExcludedEnforcesOOSPackage(t *testing.T) {
 	}
 	if excluded, _ := s.taskPackageExcluded(task.ID, "https://app.example.test/app.apk"); excluded {
 		t.Fatal("APK URL must not be treated as a package id")
+	}
+	if excluded, _ := s.taskPackageExcluded(task.ID, "https://play.google.com/store/apps/details?id=com.paypal.here"); !excluded {
+		t.Fatal("Play Store URL for an out-of-scope package must be excluded")
+	}
+	if excluded, _ := s.taskPackageExcluded(task.ID, "/tmp/com.example.my-app.apk"); !excluded {
+		t.Fatal("APK path for a hyphenated out-of-scope bundle id must be excluded")
 	}
 }
 

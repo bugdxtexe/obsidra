@@ -309,6 +309,24 @@ func TestRedMethodologyGuidancePresent(t *testing.T) {
 	}
 }
 
+// Compression of the planner guidance must not silently drop original rules.
+func TestPlannerGuidancePreservesOriginalCoverageRules(t *testing.T) {
+	for _, want := range []string{
+		"coverage_audit",
+		"missing evidence/reason = claimed",
+		"<=50 blind guesses/family",
+		"exhausted wait = record fact/checkpoint",
+		"honeypot_check",
+		"prompt-injection-w/o-sink",
+		"cloud-bucket-list",
+		"record unreached work as needs_follow_up fact",
+	} {
+		if !strings.Contains(bugBountyPlannerGuidance, want) {
+			t.Errorf("planner guidance dropped original rule %q", want)
+		}
+	}
+}
+
 // TestDrostRedRulesInPlannerAndWorkerPrompts pins each of the six Drost Red
 // rules to both code-owned prompt blocks: the planner's compact decision
 // contract and the worker's detailed procedure. Every rule must survive in the

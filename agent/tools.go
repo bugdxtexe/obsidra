@@ -2458,7 +2458,9 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, bool, error) {
 		if perr != nil {
 			return 0, false, perr
 		}
-		if plannerPath && db.IsLowYieldIntentClass(class) && (exp == nil || strings.TrimSpace(exp.NegativeControl) == "") {
+		chainExempt := it.EscalationFindingID > 0 || it.FollowUpFindingID > 0 || it.ContinuationCheckpointID > 0 ||
+			intentKind == "exploit" || intentKind == "recon" || intentKind == "browser"
+		if plannerPath && db.IsLowYieldIntentClass(class) && !chainExempt && (exp == nil || strings.TrimSpace(exp.NegativeControl) == "") {
 			return 0, false, fmt.Errorf("low-yield class %q requires experiment.negative_control (the same request without the suspect input/parameter, or a correctly authorized owner baseline) and a falsifiable hypothesis; alternatively dispatch an impact-bearing class", class)
 		}
 	}
@@ -2483,7 +2485,7 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, bool, error) {
 	// Anti-tunnel caps (planner only): one active escalation per finding, at most
 	// two escalation intents in total, and while the coverage matrix still lists
 	// pending classes no new intent on an already-covered class / crowded class.
-	if gerr := t.plannerDispatchGuard(class, it.EscalationFindingID, it.FollowUpFindingID, intentKind); gerr != nil {
+	if gerr := t.plannerDispatchGuard(class, it.EscalationFindingID, it.FollowUpFindingID, it.ContinuationCheckpointID, intentKind); gerr != nil {
 		return 0, false, gerr
 	}
 	id, err := t.ts.AddIntent(payload, priority, anchors, "planner")

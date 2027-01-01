@@ -173,10 +173,11 @@ WHERE NOT EXISTS (
 			// Always record explicit program exclusions (not just for open-scope
 			// programs): a wildcard rule like *.cursor.sh + excluded host
 			// authenticator.cursor.sh would otherwise allow the excluded host!
+			exclusionDomain := programScopeExclusionDomain(a.identifier, domain)
 			if _, err := tx.Exec(`INSERT INTO task_scope_exclusion (task_id, domain, reason, source)
 VALUES ($1,$2,$3,'program')
 ON CONFLICT (task_id, lower(domain)) DO NOTHING`,
-				taskID, domain, fmt.Sprintf("program exclusion %s", a.identifier)); err != nil {
+				taskID, exclusionDomain, fmt.Sprintf("program exclusion %s", a.identifier)); err != nil {
 				return 0, err
 			}
 			continue
@@ -186,4 +187,33 @@ ON CONFLICT (task_id, lower(domain)) DO NOTHING`,
 		}
 	}
 	return inserted, tx.Commit()
+}
+
+// programScopeExclusionDomain keeps a path-scoped program exclusion as
+// host/path (the task_scope_exclusion convention) instead of flattening it to a
+// host-wide block. Bare hosts/package-ish identifiers keep the scope parser's
+// domain fallback.
+func programScopeExclusionDomain(identifier, fallbackHost string) string {
+	raw := strings.TrimSpace(identifier)
+	low := strings.ToLower(raw)
+	switch {
+	case strings.HasPrefix(low, "https://"):
+		raw = raw[len("https://"):]
+	case strings.HasPrefix(low, "http://"):
+		raw = raw[len("http://"):]
+	}
+	if i := strings.IndexAny(raw, "?#"); i >= 0 {
+		raw = raw[:i]
+	}
+	if slash := strings.IndexByte(raw, '/'); slash > 0 {
+		host := strings.ToLower(strings.TrimSuffix(raw[:slash], "."))
+		p := raw[slash:]
+		if host != "" && p != "" && p != "/" {
+			return host + p
+		}
+		if host != "" {
+			return host
+		}
+	}
+	return fallbackHost
 }

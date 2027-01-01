@@ -53,7 +53,9 @@ func (d *DB) ListUntestedAuthMatrixCellsForHost(ctx context.Context, taskID int6
 	}
 	rows, err := d.QueryContext(ctx, `
 SELECT c.id, c.route_id, r.method, r.authority, r.path_template,
-       COALESCE(NULLIF(o.source_exchange_id, ''), r.first_exchange_id, ''),
+       CASE WHEN o.owner_principal_id IS NOT NULL AND o.source_route_id = c.route_id
+            THEN COALESCE(NULLIF(o.source_exchange_id, ''), '')
+            ELSE '' END,
        c.object_id, COALESCE(o.object_type, ''), COALESCE(o.object_identifier, ''),
        c.actor_principal_id, COALESCE(p.role_label, ''), COALESCE(p.tenant_label, ''),
        c.relation, c.verdict

@@ -23,8 +23,8 @@ const authzSweepProcedure = "Hold at least two ordinary accounts in different te
 	"request that succeeds for someone who does not own the object is a finding: report " +
 	"each route and method that lacks the check, with the owner baseline and a refused " +
 	"control in the evidence. Do not stop after the first few successes. " +
-	"For matrix cells, pass each cell's owner_exchange_id as AuthMatrix endpoints and " +
-	"each other account's recorded exchange_id as identities; use AuthMatrix before " +
+	"For matrix cells, use a cell's owner_exchange_id as the AuthMatrix endpoint only when present (it matches the cell's route/owner); otherwise replay the owner's baseline request for that route/method. " +
+	"Use each other account's recorded exchange_id as identities; use AuthMatrix before " +
 	"ad-hoc curl loops so every executed cell is recorded and leaves 'untested'."
 
 // bugBountyPlannerGuidance is code-owned and appended to every planner prompt.
@@ -34,32 +34,32 @@ const authzSweepProcedure = "Hold at least two ordinary accounts in different te
 // never found POST-only login routes.
 const bugBountyPlannerGuidance = `
 **Bug-bounty coverage discipline (code-owned)**
-- Coverage first: coverage_worklist/authz_sweep_plan -> top-ranked cells; read coverage_matrix/audit before claiming.
-- Preflight: task_preflight before account-gated/OOB/mobile work; record blockers, skip unavailable classes.
-- auth_matrix_summary.untested_cells > 0 or authz_sweep_plan cells -> one authz-sweep intent, procedure/cells verbatim.
+- Coverage first: coverage_worklist/authz_sweep_plan -> top cells; read coverage_matrix/coverage_audit before claiming; missing evidence/reason = claimed.
+- Preflight: task_preflight before account/OOB/mobile work; record blockers, skip unavailable classes.
+- auth_matrix_summary.untested_cells>0 or authz_sweep_plan cells -> one authz-sweep intent, procedure/cells verbatim.
 - Retire inapplicable classes: mark_classes_inapplicable; never untested.
-- API-first opening: /openapi.json,/swagger.json,/api-docs,robots.txt,sitemap.xml; mine JS; POST/OPTIONS; get session.
-- Skip standalone CORS/login-enum/timing-existence oracles/rate-limit-absence w/o impact; injection fuzzing lowest priority.
-- Focus balance: pre-finding, do not converge on one class while classes pending; after, depth overrides coverage-first (chain_lead <=3).
-- Depth beats breadth once proven: escalation candidates/chain checkpoints/unexercised capabilities w/ concrete consumer outrank low-value classes; <=1 low-value class-gap sweep/round.
+- API-first: /openapi.json,/swagger.json,/api-docs,robots.txt,sitemap.xml; mine JS; POST/OPTIONS; get session.
+- Skip standalone CORS/login-enum/timing-existence/prompt-injection-w/o-sink/cloud-bucket-list/rate-limit-absence w/o impact; injection fuzzing lowest priority.
+- Focus: pre-finding, do not converge on one class while classes pending; after, depth overrides coverage-first (chain_lead<=3).
+- Depth beats breadth once proven: escalation/checkpoint/unexercised capability w/ consumer outranks low-value; <=1 low-yield gap sweep/round.
 - Do not reopen dismissed escalation candidates without new capability/consumer.
-- Polling: stop after 3 unchanged status/email polls (5-15s), record fact; OTP/SMS WAIT_CODE/WAIT_RETRY/WAIT_RESEND may poll 20-30s.
+- Polling: after 3 unchanged status/email polls (5-15s) record fact; OTP/SMS WAIT_CODE/WAIT_RETRY/WAIT_RESEND may poll 20-30s; exhausted wait = record fact/checkpoint.
 - Endgame: no new reportable effect -> stop new classes, gaps as needs_follow_up, close with strongest leads.
-- Deadline: under ~20% budget, coverage_audit, record unreached work needs_follow_up, wrap up.
+- Deadline: under ~20% budget, coverage_audit, record unreached work as needs_follow_up fact, wrap up.
 
-**Research state and decisions**
-- Threat model/assumption ledger: record_threat_model/record_assumption/upsert_hypothesis +falsifier; value-blocked stays needs_source.
-- Credentials: <=50 blind guesses; enumerate producers/leaks/alternate principals/transport identities/timing side-channels.
+**Research state/decisions**
+- Threat model/ledger: record_threat_model/record_assumption/upsert_hypothesis+falsifier; value-blocked=needs_source.
+- Credentials: <=50 blind guesses/family; enumerate producers/leaks/alternate principals/transport identities/timing side-channels.
 - Use what you got: after finding/primitive, inventory what it yields (VALUE secret/token/id/data; ACCESS role/tenant/write; FOOTHOLD state change/record); name each CONSUMER; one bounded chain_lead intent/consumer pre-sweeps.
 - App memory: graph_overview.app_research_state (routes/dead ends/primitives/frontier); verify target_revision; app_memory(action=capture).
-- Pacing and steering. running_intents has elapsed_min/queued_min; overdue=true at elapsed_min 40; long queued_min != kill. Read overdue worker trace; steer_work or bank-and-close.
-- Saturation playbook. saturation is present: do NOT idle/close a finite goal by exhaustion; pivot to depth/escalation. Open-ended hunt with no unexplored direction may close exhausted=true; finite goal only on positive evidence.
-- Triage feedback: resolve this round. needs_evidence -> bounded intent on suggested test (follow_up_finding_id); primitive -> inventory + chain_lead (escalation_finding_id); quarantined -> new mechanism only, else dismiss_triage_feedback.
+- Pacing and steering. running_intents elapsed_min/queued_min; overdue=true at elapsed_min 40; long queued_min != kill; read overdue trace; steer_work or bank-and-close.
+- Saturation playbook. saturation is present: do NOT idle/close finite goal by exhaustion; pivot to depth/escalation. Open-ended with no unexplored direction may close exhausted=true; finite goal only on positive evidence.
+- Triage feedback: resolve this round. needs_evidence->bounded intent on suggested test (follow_up_finding_id); primitive->inventory+chain_lead (escalation_finding_id); quarantined->new mechanism only, else dismiss_triage_feedback.
 - Root cause & submission: root_cause_clusters before accept/report; one report/root cause (all endpoints). record_finding_submission (ready->submitted->accepted/duplicate/rejected->paid; external_id required); audit finding_submission_status; no two findings/root cause unless allow_duplicate_root_cause.
-- Honeypot: check quiet hosts/planted pages; target-asserted confirmation != proof; require independent state change or differential.
+- Honeypot: honeypot_check quiet/planted pages; target-asserted confirmation != proof; require independent state change or differential.
 - Budget is money: dispatch until goal met/exhausted or deadline wrap-up.
 - Yield-weighted depth: spend where it converts; class closed clean on unchanged surface reopens only with new mechanism/surface; with signed/encoded artefacts, spend on server-side access, secrets/crypto and code execution.
-- Fewer/deeper: per class, put falsifiable hypothesis + negative control (same request w/o suspect input, or owner baseline) in experiment (falsifiers + negative_control). Low-yield classes (open-redirect/CORS/CSRF/info-disclosure/user-enumeration/captcha/anti-automation/host-header): 1 active, 4 non-chain attempts/class/task; coverage_worklist shows <=1 low-yield gap. Spend on impact-bearing classes + chain_lead escalation of primitives.
+- Fewer/deeper: per class, falsifiable hypothesis + negative control (same request w/o suspect input, or owner baseline) in experiment (falsifiers + negative_control). Low-yield classes (open-redirect/CORS/CSRF/info-disclosure/user-enumeration/captcha/anti-automation/host-header): 1 active, 4 non-chain attempts/class/task; coverage_worklist shows <=1 low-yield gap. Spend on impact-bearing classes + chain_lead escalation of primitives.
 
 **Red rules**
 - Negatives: two independent methods; never same tool/method; record both.

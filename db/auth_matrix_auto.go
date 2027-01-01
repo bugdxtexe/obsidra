@@ -260,7 +260,11 @@ RETURNING id, (xmax = 0)`,
 // privileged routes that do not carry an object id. Object-backed planning
 // alone leaves BFLA/collection/export/report routes invisible to the matrix.
 func (d *DB) planRouteMatrixCellsForHost(ctx context.Context, taskID int64, host string) int {
-	existing := d.authMatrixTaskCellCount(ctx, taskID)
+	existing, cerr := d.authMatrixTaskCellCount(ctx, taskID)
+	if cerr != nil {
+		log.Printf("[auth-matrix] task cell count failed for task=%d (planning skipped): %v", taskID, cerr)
+		return 0
+	}
 	if existing >= authMatrixTaskCellCap {
 		return 0
 	}
@@ -328,7 +332,11 @@ ON CONFLICT (route_id, COALESCE(object_id, 0), COALESCE(actor_principal_id, 0), 
 }
 
 func (d *DB) planMatrixCellsForHost(ctx context.Context, taskID int64, host string, objectIDs []int64) int {
-	existing := d.authMatrixTaskCellCount(ctx, taskID)
+	existing, cerr := d.authMatrixTaskCellCount(ctx, taskID)
+	if cerr != nil {
+		log.Printf("[auth-matrix] task cell count failed for task=%d (planning skipped): %v", taskID, cerr)
+		return 0
+	}
 	if existing >= authMatrixTaskCellCap {
 		return 0
 	}
@@ -425,12 +433,14 @@ ON CONFLICT (route_id, COALESCE(object_id, 0), COALESCE(actor_principal_id, 0), 
 // thousands of untested cells that no worker can ever drain.
 const authMatrixTaskCellCap = 5000
 
-func (d *DB) authMatrixTaskCellCount(ctx context.Context, taskID int64) int {
+func (d *DB) authMatrixTaskCellCount(ctx context.Context, taskID int64) (int, error) {
 	var n int
-	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM auth_matrix_cells WHERE task_id=$1`, taskID).Scan(&n); err != nil {
-		return 0
+	// Count only still-untested cells: a long-lived task that resolved 5000
+	// historical cells must still be able to plan a new host/object.
+	if err := d.QueryRowContext(ctx, `SELECT count(*) FROM auth_matrix_cells WHERE task_id=$1 AND verdict='untested'`, taskID).Scan(&n); err != nil {
+		return 0, err
 	}
-	return n
+	return n, nil
 }
 
 // AuthMatrixSummaryForTask returns counts and top entries for the task's principals,

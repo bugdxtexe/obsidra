@@ -208,6 +208,55 @@ func egressHosts(toolName string, input json.RawMessage, cmd string) []string {
 	return out
 }
 
+// egressTargetURLs returns both the explicit outer URLs and any target URLs
+// carried inside helper-reader/proxy URLs (r.jina.ai/<url>, allorigins?url=).
+// Host scope checking already unwraps these transports; path exclusions must
+// apply to the embedded target too or a reader becomes an OOS-path bypass.
+func egressTargetURLs(toolName string, input json.RawMessage, cmd string) []string {
+	urls := egressURLs(toolName, input, cmd)
+	out := make([]string, 0, len(urls)*2)
+	seen := map[string]bool{}
+	add := func(u string) {
+		u = strings.TrimSpace(u)
+		if u == "" || seen[u] {
+			return
+		}
+		seen[u] = true
+		out = append(out, u)
+	}
+	for _, raw := range urls {
+		add(raw)
+		current := strings.TrimSpace(raw)
+		for depth := 0; depth < maxEmbeddedTargetLayers; depth++ {
+			if !helperReaderHost(urlHost(current)) {
+				break
+			}
+			cand := embeddedQueryTargetURL(current)
+			if cand == "" {
+				rest, ok := pathAfterAuthority(current)
+				if !ok || rest == "" {
+					break
+				}
+				decoded := rest
+				if u, err := url.PathUnescape(rest); err == nil {
+					decoded = u
+				}
+				c, ok := firstEmbeddedURL(decoded)
+				if !ok {
+					break
+				}
+				cand = c
+			}
+			if cand == "" {
+				break
+			}
+			add(cand)
+			current = cand
+		}
+	}
+	return out
+}
+
 // genericEgressKeys are the string fields (any depth, case-insensitive) whose
 // values are treated as potential destinations for tools without a dedicated
 // egress case (GD-6).
@@ -688,7 +737,7 @@ func (g *Guard) enforceScope(ctx context.Context, ev hook.Event, cmd string) (ho
 		return hook.Result{}, false
 	}
 	if g.urlExclusionCheck != nil {
-		for _, rawURL := range egressURLs(ev.ToolName, ev.Input, cmd) {
+		for _, rawURL := range egressTargetURLs(ev.ToolName, ev.Input, cmd) {
 			excluded, reason, err := g.urlExclusionCheck(taskID, rawURL)
 			if err != nil {
 				return g.block(ev.ToolName, "out-of-scope path exclusion check failed: "+err.Error(), cmd), true

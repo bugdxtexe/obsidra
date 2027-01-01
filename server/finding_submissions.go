@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 
 	actool "obsidra-sdk/tool"
 	"obsidra/db"
@@ -16,6 +17,11 @@ const (
 	findingSubmissionStatusToolName = "finding_submission_status"
 	rootCauseClustersToolName       = "root_cause_clusters"
 )
+
+// findingSubmissionMu serializes the root-cause gate + insert within the
+// process so two concurrent submissions for clustered findings cannot both
+// pass the gate before either event is written.
+var findingSubmissionMu sync.Mutex
 
 // toolRecordFindingSubmission records one external submission-lifecycle
 // transition (ready -> submitted -> accepted/duplicate/rejected -> paid) and
@@ -63,7 +69,12 @@ func (s *Server) toolRecordFindingSubmission() actool.CoreTool {
 			if !db.ValidFindingSubmissionStatus(status) {
 				return actool.Errorf("status must be one of ready, submitted, accepted, duplicate, rejected, paid, withdrawn"), nil
 			}
-			clusters, _ := s.m.pg.ListFindingRootCauseClusters(ctx, *f.TaskID)
+			findingSubmissionMu.Lock()
+			defer findingSubmissionMu.Unlock()
+			clusters, cerr := s.m.pg.ListFindingRootCauseClusters(ctx, *f.TaskID)
+			if cerr != nil {
+				return actool.Errorf("root-cause cluster lookup failed: " + cerr.Error()), nil
+			}
 			var cluster *db.FindingRootCauseCluster
 			for i := range clusters {
 				for _, id := range clusters[i].FindingIDs {
@@ -78,23 +89,42 @@ func (s *Server) toolRecordFindingSubmission() actool.CoreTool {
 			// an explicit override instead of silently filing a duplicate.
 			// Transitions of a finding that is already tracked (submitted ->
 			// accepted/paid) are always allowed.
-			prev, _ := s.m.pg.LatestFindingSubmission(ctx, a.FindingID)
-			alreadyActive := prev != nil && (prev.Status == "submitted" || prev.Status == "accepted" || prev.Status == "paid")
+			history, herr := s.m.pg.FindingSubmissionHistory(ctx, a.FindingID)
+			if herr != nil {
+				return actool.Errorf("submission history lookup failed: " + herr.Error()), nil
+			}
+			alreadyActive := false
+			for _, h := range history {
+				if h.Status == "submitted" || h.Status == "accepted" || h.Status == "paid" {
+					alreadyActive = true
+					break
+				}
+			}
 			if cluster != nil && !a.AllowDuplicateRootCause && !alreadyActive && status != "duplicate" && status != "ready" && status != "withdrawn" {
 				for _, id := range cluster.FindingIDs {
 					if id == a.FindingID {
 						continue
 					}
-					other, _ := s.m.pg.LatestFindingSubmission(ctx, id)
-					if other == nil {
+					otherHistory, oerr := s.m.pg.FindingSubmissionHistory(ctx, id)
+					if oerr != nil {
+						return actool.Errorf("root-cause submission lookup failed: " + oerr.Error()), nil
+					}
+					var active *db.FindingSubmission
+					for i := range otherHistory {
+						switch otherHistory[i].Status {
+						case "submitted", "accepted", "paid":
+							active = &otherHistory[i]
+						}
+						if active != nil {
+							break
+						}
+					}
+					if active == nil {
 						continue
 					}
-					switch other.Status {
-					case "submitted", "accepted", "paid":
-						return actool.Errorf(fmt.Sprintf(
-							"root-cause gate: finding #%d shares root-cause cluster %q with finding #%d, which already has submission status %q (external_id %q); report one root cause per finding or set allow_duplicate_root_cause=true after verifying the issues are distinct",
-							a.FindingID, cluster.ClusterID, id, other.Status, other.ExternalID)), nil
-					}
+					return actool.Errorf(fmt.Sprintf(
+						"root-cause gate: finding #%d shares root-cause cluster %q with finding #%d, which already has submission status %q (external_id %q); report one root cause per finding or set allow_duplicate_root_cause=true after verifying the issues are distinct",
+						a.FindingID, cluster.ClusterID, id, active.Status, active.ExternalID)), nil
 				}
 			}
 			rec, err := s.m.pg.RecordFindingSubmission(ctx, a.FindingID, status, a.ExternalID, a.Payout, a.Notes, "agent")
@@ -111,8 +141,8 @@ func (s *Server) toolRecordFindingSubmission() actool.CoreTool {
 			if cluster != nil {
 				out["root_cause_cluster"] = cluster
 			}
-			history, _ := s.m.pg.FindingSubmissionHistory(ctx, a.FindingID)
-			out["history"] = history
+			afterHistory, _ := s.m.pg.FindingSubmissionHistory(ctx, a.FindingID)
+			out["history"] = afterHistory
 			return jsonResult(out)
 		})
 }

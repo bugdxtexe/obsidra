@@ -24,8 +24,8 @@ func buildAuthzSweepPlan(sum db.AuthMatrixSummary, cells []db.AuthMatrixUntested
 		"cells_shown":    len(cells),
 		"cells":          cells,
 		"procedure":      authzSweepProcedure,
-		"next": "Use each cell's owner_exchange_id as AuthMatrix endpoints, and each other account's recorded exchange_id as identities. " +
-			"Call AuthMatrix first instead of ad-hoc curl loops; it replays anon plus every identity and records each executed cell.",
+		"next": "When a cell carries owner_exchange_id (the object's discovery exchange matches the cell's route and owner), use it as the AuthMatrix endpoint; otherwise replay the owner's baseline request for the cell's route/method. " +
+			"Use each other account's recorded exchange_id as identities. Call AuthMatrix first instead of ad-hoc curl loops; it replays anon plus every identity and records each executed cell.",
 		"note": "Every untested cell is an uncovered authorization direction: replay the owner's request as the " +
 			"actor principal and again with no credentials, then compare against the owner baseline. A success " +
 			"for someone who does not own the object is a finding; record each cell's outcome so it leaves 'untested'.",

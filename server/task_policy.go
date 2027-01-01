@@ -304,10 +304,13 @@ func resolveTaskUASuffix(pg *pgdb.DB, description string) string {
 }
 
 var (
-	oosAssetsHeadingRe = regexp.MustCompile(`(?i)^#*\s*out[- ]of[- ]scope\s+(?:assets|domains|products|urls|websites|applications?)\b`)
-	oosHostTokenRe     = regexp.MustCompile(`^(?:\*\.)?([a-z0-9*](?:[a-z0-9*-]{0,61}[a-z0-9*])?(?:\.[a-z0-9*](?:[a-z0-9*-]{0,61}[a-z0-9*])?)+)$`)
-	policyReqPerSecRe  = regexp.MustCompile(`(?i)\b(\d+(?:\.\d+)?)\s*(?:requests?|reqs?)\s*(?:/|per\s+)(?:s|sec|second)\b`)
-	policyReqPerMinRe  = regexp.MustCompile(`(?i)\b(\d+(?:\.\d+)?)\s*(?:requests?|reqs?)\s*(?:/|per\s+)(?:m|min|minute)\b`)
+	oosAssetsHeadingRe  = regexp.MustCompile(`(?i)^[#*\s]*out[- ]of[- ]scope\s+(?:assets|domains|products|urls|websites|applications?)\b`)
+	oosInScopeHeadingRe = regexp.MustCompile(`(?i)^[#*\s]*in[- ]scope\b`)
+	oosNumberedBulletRe = regexp.MustCompile(`^\d{1,3}[.)]\s+`)
+	oosMarkdownLinkRe   = regexp.MustCompile(`^\[([^\]]+)\]\([^)]*\)$`)
+	oosHostTokenRe      = regexp.MustCompile(`^(?:\*\.)?([a-z0-9*](?:[a-z0-9*-]{0,61}[a-z0-9*])?(?:\.[a-z0-9*](?:[a-z0-9*-]{0,61}[a-z0-9*])?)+)$`)
+	policyReqPerSecRe   = regexp.MustCompile(`(?i)\b(\d+(?:\.\d+)?)\s*(?:requests?|reqs?)\s*(?:/|per\s+)(?:s|sec|second)\b`)
+	policyReqPerMinRe   = regexp.MustCompile(`(?i)\b(\d+(?:\.\d+)?)\s*(?:requests?|reqs?)\s*(?:/|per\s+)(?:m|min|minute)\b`)
 	// Bare `HackerOne:` is the header Stripchat (and some other programs) require;
 	// keep the X-HackerOne alternatives first so `X-HackerOne:` is never truncated
 	// to the bare `HackerOne` match.
@@ -331,6 +334,32 @@ func parseOutOfScopeRules(description string) (hosts []string, paths []oosPathRu
 	seenHost := map[string]bool{}
 	seenPath := map[string]bool{}
 	seenPkg := map[string]bool{}
+	addHost := func(h string) {
+		h = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(h), "."))
+		if m := oosHostTokenRe.FindStringSubmatch(h); len(m) > 1 && !seenHost[m[1]] {
+			seenHost[m[1]] = true
+			hosts = append(hosts, m[1])
+		}
+	}
+	addPath := func(host, pattern string) {
+		if pattern == "" || pattern == "/" {
+			return
+		}
+		if pathHost, ok := oosPathHost(host); ok {
+			key := pathHost + pattern
+			if !seenPath[key] {
+				seenPath[key] = true
+				paths = append(paths, oosPathRule{Host: pathHost, Pattern: pattern})
+			}
+		}
+	}
+	addPkg := func(pkg string) {
+		pkg = strings.ToLower(strings.TrimSpace(pkg))
+		if pkg != "" && !seenPkg[pkg] {
+			seenPkg[pkg] = true
+			packages = append(packages, pkg)
+		}
+	}
 	inOOS := false
 	for _, rawLine := range strings.Split(description, "\n") {
 		trimmed := strings.TrimSpace(rawLine)
@@ -341,24 +370,14 @@ func parseOutOfScopeRules(description string) (hosts []string, paths []oosPathRu
 		if !inOOS {
 			continue
 		}
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(strings.ToLower(trimmed), "in-scope") {
-			if len(hosts) > 0 || len(paths) > 0 || len(packages) > 0 || strings.HasPrefix(trimmed, "#") {
+		if trimmed == "" || oosInScopeHeadingRe.MatchString(trimmed) || strings.HasPrefix(trimmed, "#") {
+			if len(hosts) > 0 || len(paths) > 0 || len(packages) > 0 ||
+				strings.HasPrefix(trimmed, "#") || oosInScopeHeadingRe.MatchString(trimmed) {
 				break
 			}
 			continue
 		}
-		// Strip bullet markers (`- `, `+ `, `• `, `* `), scheme, and trailing annotations.
-		cand := trimmed
-		for _, pref := range []string{"- ", "+ ", "• ", "* "} {
-			if strings.HasPrefix(cand, pref) {
-				cand = strings.TrimSpace(cand[len(pref):])
-				break
-			}
-		}
-		if idx := strings.IndexAny(cand, " \t[("); idx > 0 {
-			cand = cand[:idx]
-		}
-		raw := strings.TrimSpace(cand)
+		raw := normalizeOOSEntry(trimmed)
 		if raw == "" {
 			continue
 		}
@@ -366,9 +385,12 @@ func parseOutOfScopeRules(description string) (hosts []string, paths []oosPathRu
 		// not hostnames; keep them in a separate package namespace.
 		if isOutOfScopePackage(raw) {
 			pkg := strings.ToLower(raw)
-			if !seenPkg[pkg] {
-				seenPkg[pkg] = true
-				packages = append(packages, pkg)
+			addPkg(pkg)
+			// A hostname like app.example.com has a reverse-DNS-looking first
+			// label; keep the package interpretation but also enforce it as a
+			// host so the web asset is never left unblocked.
+			if oosPackageAlsoHost(pkg) {
+				addHost(pkg)
 			}
 			continue
 		}
@@ -378,48 +400,72 @@ func parseOutOfScopeRules(description string) (hosts []string, paths []oosPathRu
 			host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 			p := u.Path
 			if isOutOfScopePackage(host) {
-				if !seenPkg[host] {
-					seenPkg[host] = true
-					packages = append(packages, host)
+				addPkg(host)
+				addPath(host, p)
+				if oosPackageAlsoHost(host) {
+					addHost(host)
 				}
 				continue
 			}
 			if p == "" || p == "/" {
-				if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 && !seenHost[m[1]] {
-					seenHost[m[1]] = true
-					hosts = append(hosts, m[1])
-				}
+				addHost(host)
 				continue
 			}
-			if pathHost, ok := oosPathHost(host); ok {
-				key := pathHost + p
-				if !seenPath[key] {
-					seenPath[key] = true
-					paths = append(paths, oosPathRule{Host: pathHost, Pattern: p})
-				}
-			}
+			addPath(host, p)
 			continue
 		}
 		// Scheme-less host/path entries are also path-scoped.
 		if slash := strings.IndexByte(raw, '/'); slash > 0 {
 			host := strings.ToLower(strings.TrimSuffix(raw[:slash], "."))
 			p := raw[slash:]
-			if pathHost, ok := oosPathHost(host); ok && p != "" && p != "/" {
-				key := pathHost + p
-				if !seenPath[key] {
-					seenPath[key] = true
-					paths = append(paths, oosPathRule{Host: pathHost, Pattern: p})
-				}
-			}
+			addPath(host, p)
 			continue
 		}
 		host := strings.ToLower(strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(raw, "https://"), "http://"), "."))
-		if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 && !seenHost[m[1]] {
-			seenHost[m[1]] = true
-			hosts = append(hosts, m[1])
-		}
+		addHost(host)
 	}
 	return hosts, paths, packages
+}
+
+// normalizeOOSEntry strips common Markdown list/emphasis/link syntax and any
+// query/fragment suffix so an OOS entry like "- **payments.example.com**" or
+// "1. [admin.example.com](https://...)" parses the same as a bare host.
+func normalizeOOSEntry(trimmed string) string {
+	s := strings.TrimSpace(trimmed)
+	for {
+		changed := false
+		for _, pref := range []string{"- ", "+ ", "• ", "* "} {
+			if strings.HasPrefix(s, pref) {
+				s = strings.TrimSpace(s[len(pref):])
+				changed = true
+				break
+			}
+		}
+		if !changed {
+			if m := oosNumberedBulletRe.FindString(s); m != "" {
+				s = strings.TrimSpace(s[len(m):])
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	for _, wrap := range []string{"**", "__", "`", "*"} {
+		if strings.HasPrefix(s, wrap) && strings.HasSuffix(s, wrap) && len(s) > 2*len(wrap) {
+			s = strings.TrimSpace(s[len(wrap) : len(s)-len(wrap)])
+		}
+	}
+	if m := oosMarkdownLinkRe.FindStringSubmatch(s); len(m) > 1 {
+		s = strings.TrimSpace(m[1])
+	}
+	if idx := strings.IndexAny(s, " \t[("); idx > 0 {
+		s = s[:idx]
+	}
+	if i := strings.IndexAny(s, "?#"); i >= 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	return s
 }
 
 // oosPathHost keeps a leading "*." wildcard for path-scoped rules. Host-only
@@ -519,18 +565,70 @@ func (s *Server) taskPackageExcluded(taskID int64, app string) (bool, string) {
 		return false, ""
 	}
 	app = strings.TrimSpace(app)
-	if !isOutOfScopePackage(app) {
-		return false, ""
-	}
 	assets := s.m.Assets()
 	if assets == nil {
 		return false, ""
 	}
-	excluded, reason, err := assets.TaskExcludesPackage(taskID, app)
-	if err != nil {
-		return false, ""
+	for _, candidate := range packageCandidatesFromApp(app) {
+		excluded, reason, err := assets.TaskExcludesPackage(taskID, candidate)
+		if err != nil {
+			// Scope gates fail closed on a lookup error.
+			return true, "package exclusion lookup failed: " + err.Error()
+		}
+		if excluded {
+			return true, reason
+		}
 	}
-	return excluded, reason
+	return false, ""
+}
+
+// packageCandidatesFromApp extracts package/bundle identifiers from the shapes
+// the mobile tools accept: a bare package id, pkg:<id>, a Play Store URL with
+// ?id=, or an APK/IPA path/URL whose basename is the package id.
+func packageCandidatesFromApp(app string) []string {
+	app = strings.TrimSpace(app)
+	if app == "" {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = strings.ToLower(strings.TrimSpace(s))
+		s = strings.TrimPrefix(s, "pkg:")
+		if s != "" && isOutOfScopePackage(s) && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	trimmed := strings.TrimPrefix(strings.TrimPrefix(app, "pkg:"), "PKG:")
+	add(strings.Trim(trimmed, "/"))
+	if u, err := url.Parse(app); err == nil {
+		if id := strings.TrimSpace(u.Query().Get("id")); id != "" {
+			add(id)
+		}
+		base := u.Path
+		if i := strings.LastIndexAny(base, `/\`); i >= 0 {
+			base = base[i+1:]
+		}
+		for _, ext := range []string{".apk", ".ipa", ".aab"} {
+			if strings.HasSuffix(strings.ToLower(base), ext) {
+				add(base[:len(base)-len(ext)])
+				break
+			}
+		}
+	}
+	// Local APK path without a URL scheme.
+	base := app
+	if i := strings.LastIndexAny(base, `/\`); i >= 0 {
+		base = base[i+1:]
+	}
+	for _, ext := range []string{".apk", ".ipa", ".aab"} {
+		if strings.HasSuffix(strings.ToLower(base), ext) {
+			add(base[:len(base)-len(ext)])
+			break
+		}
+	}
+	return out
 }
 
 var oosPackagePrefixes = map[string]bool{
@@ -538,14 +636,37 @@ var oosPackagePrefixes = map[string]bool{
 	"cn": true, "co": true, "uk": true, "de": true, "jp": true, "fr": true,
 	"au": true, "ca": true, "in": true, "br": true, "ru": true, "ch": true,
 	"se": true, "nl": true, "es": true, "it": true, "pl": true, "kr": true,
-	"tw": true, "hk": true, "sg": true,
+	"tw": true, "hk": true, "sg": true, "me": true, "tv": true, "us": true,
+	"eu": true, "edu": true, "gov": true, "biz": true, "info": true, "xyz": true,
+	"cloud": true, "tech": true, "online": true, "site": true, "ai": true,
+	"dev": true, "test": true, "example": true,
+}
+
+// hostLikeTLDs are endings that make a dotted token far more likely to be a
+// web hostname than a reverse-DNS mobile package. A weak first label (app, io,
+// de, ...) plus one of these endings is parsed as a host/path, not a package;
+// strong reverse-DNS prefixes (com/org/net/co/edu/gov) ending in a TLD are
+// enforced in both namespaces (see oosPackageAlsoHost).
+var hostLikeTLDs = map[string]bool{
+	"com": true, "org": true, "net": true, "io": true, "app": true,
+	"cn": true, "co": true, "uk": true, "de": true, "jp": true, "fr": true,
+	"au": true, "ca": true, "in": true, "br": true, "ru": true, "ch": true,
+	"se": true, "nl": true, "es": true, "it": true, "pl": true, "kr": true,
+	"tw": true, "hk": true, "sg": true, "me": true, "tv": true, "us": true,
+	"eu": true, "edu": true, "gov": true, "biz": true, "info": true, "xyz": true,
+	"cloud": true, "tech": true, "online": true, "site": true, "ai": true,
+	"dev": true, "test": true, "example": true,
+}
+
+var strongPackagePrefixes = map[string]bool{
+	"com": true, "org": true, "net": true, "co": true, "edu": true, "gov": true,
 }
 
 // isOutOfScopePackage recognizes a reverse-DNS mobile package id without
 // mistaking ordinary web hostnames (www.example.com, braintree.com) for one.
 func isOutOfScopePackage(raw string) bool {
 	raw = strings.ToLower(strings.TrimSpace(raw))
-	if raw == "" || strings.ContainsAny(raw, "/:*?[]@ \t") {
+	if raw == "" || strings.ContainsAny(raw, "/:@?[] \t") {
 		return false
 	}
 	parts := strings.Split(raw, ".")
@@ -557,12 +678,28 @@ func isOutOfScopePackage(raw string) bool {
 			return false
 		}
 		for _, r := range p {
-			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' {
+			if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' && r != '-' && r != '*' {
 				return false
 			}
 		}
 	}
+	if hostLikeTLDs[parts[len(parts)-1]] && !strongPackagePrefixes[parts[0]] {
+		return false
+	}
 	return true
+}
+
+// oosPackageAlsoHost reports whether a package-shaped identifier ends in a
+// common TLD and could equally be a web hostname (app.example.com,
+// com.example.app). Those ambiguous entries must be enforced in both namespaces
+// rather than silently treated as package-only and leaving the web host open.
+func oosPackageAlsoHost(pkg string) bool {
+	pkg = strings.ToLower(strings.TrimSpace(pkg))
+	parts := strings.Split(pkg, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	return hostLikeTLDs[parts[len(parts)-1]]
 }
 
 // parsePolicyRateLimitRPS extracts the strictest explicit request rate limit from a
@@ -710,6 +847,11 @@ WHERE ts.task_id = $1 AND ts.kind = 'company' AND cps.eligible_for_submission = 
 						}
 						_ = assets.AddScopeExclusion(tid, value, reason, "program")
 						programKeep = append(programKeep, strings.ToLower(value))
+						if kind == "package" && oosPackageAlsoHost(strings.TrimPrefix(value, "pkg:")) {
+							host := strings.TrimPrefix(value, "pkg:")
+							_ = assets.AddScopeExclusion(tid, host, "program out-of-scope host ("+ident+")", "program")
+							programKeep = append(programKeep, strings.ToLower(host))
+						}
 					}
 				}
 				rows.Close()

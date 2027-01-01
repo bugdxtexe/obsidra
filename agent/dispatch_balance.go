@@ -82,6 +82,9 @@ func (t *ToolSet) activeIntentSnapshot() *activeIntentSnapshot {
 		if n == nil || n.Kind != db.KindIntent {
 			continue
 		}
+		if n.State == "deleted" {
+			continue
+		}
 		var p map[string]any
 		_ = json.Unmarshal(n.Payload, &p)
 		summary, _ := p["summary"].(string)
@@ -91,7 +94,7 @@ func (t *ToolSet) activeIntentSnapshot() *activeIntentSnapshot {
 		}
 		kind, _ := p["kind"].(string)
 		lowYieldExempt := payloadInt64(p["escalation_finding_id"]) > 0 || payloadInt64(p["follow_up_finding_id"]) > 0 ||
-			kind == "exploit" || kind == "recon" || kind == "browser"
+			payloadInt64(p["continuation_checkpoint_id"]) > 0 || kind == "exploit" || kind == "recon" || kind == "browser"
 		if db.IsLowYieldIntentClass(class) && !lowYieldExempt {
 			s.lowYieldTotal[class]++
 		}
@@ -198,7 +201,7 @@ func classSample(classes []string, n int) []string {
 //
 // The guard fails open when the store cannot be read: it is a scheduling aid,
 // not a safety boundary.
-func (t *ToolSet) plannerDispatchGuard(class string, escalationFindingID, followUpFindingID int64, kind string) error {
+func (t *ToolSet) plannerDispatchGuard(class string, escalationFindingID, followUpFindingID, continuationCheckpointID int64, kind string) error {
 	if t == nil || t.ts == nil || t.worker != "planner" {
 		return nil
 	}
@@ -230,11 +233,11 @@ func (t *ToolSet) plannerDispatchGuard(class string, escalationFindingID, follow
 		}
 		return nil
 	}
-	if kind == "recon" || kind == "browser" || followUpFindingID > 0 {
+	if kind == "recon" || kind == "browser" || followUpFindingID > 0 || continuationCheckpointID > 0 {
 		return nil
 	}
 	key, ok := db.CanonicalCoverageClass(class)
-	if db.IsLowYieldIntentClass(class) && escalationFindingID == 0 && followUpFindingID == 0 && kind != "exploit" {
+	if db.IsLowYieldIntentClass(class) && escalationFindingID == 0 && followUpFindingID == 0 && continuationCheckpointID == 0 && kind != "exploit" {
 		capClass := class
 		if ok {
 			capClass = key

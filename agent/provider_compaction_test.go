@@ -99,6 +99,12 @@ func TestCompactionConfigWithLimits(t *testing.T) {
 	if low.MaxOutputTokens != 8000 {
 		t.Fatalf("low output cap produced MaxOutputTokens=%d, want floor 8000", low.MaxOutputTokens)
 	}
+	// A large per-reply cap must not consume a scout tier's 32K window and
+	// collapse the automatic compaction threshold to zero/negative.
+	scout := compactionConfigWithLimits(32_000, CompactionLimits{MaxOutputTokens: 64_000})
+	if scout.MaxOutputTokens != 8000 {
+		t.Fatalf("scout window reservation = %d, want capped 8000", scout.MaxOutputTokens)
+	}
 
 	// An oversized threshold is clamped to the context window so compaction can
 	// never be silently disabled by a stale profile.

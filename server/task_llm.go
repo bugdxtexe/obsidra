@@ -288,15 +288,39 @@ func (r *taskLLMRuntime) maxTokens() int {
 	return cfg.MaxTokens
 }
 
-// compactionLimits returns the currently-active source's long-run context
-// policy (explicit compaction trigger + output-cap reservation), mirroring
-// current()'s precedence. Unresolvable → zero limits, i.e. historical defaults.
+// compactionLimits returns a conservative long-run context policy for the
+// task's eligible chain: the earliest explicit trigger and the largest output
+// reservation among profiles the worker may actually stream on. This matches
+// CompactionWindow's minimum-window safety and avoids applying one profile's
+// threshold to a request routed to another profile (fast/alt-vendor routing).
+// Unresolvable → zero limits, i.e. historical defaults.
 func (r *taskLLMRuntime) compactionLimits() agent.CompactionLimits {
-	cfg, ok := r.activeCfg()
-	if !ok {
-		return agent.CompactionLimits{}
+	if _, cfg, ok := r.s.agentBindingProvider(r.agentKey); ok {
+		return cfg.CompactionLimits()
 	}
-	return cfg.CompactionLimits()
+	taskNum, err := parseTaskID(r.taskID)
+	if err != nil {
+		cfg, _ := r.activeCfg()
+		return cfg.CompactionLimits()
+	}
+	chain, err := r.s.m.pg.TaskLLMProfiles(taskNum)
+	if err != nil || len(chain) == 0 {
+		cfg, _ := r.activeCfg()
+		return cfg.CompactionLimits()
+	}
+	var out agent.CompactionLimits
+	for _, entry := range chain {
+		if cfg, ok := r.s.loadProfileConfig(entry.ProfileID); ok {
+			lim := cfg.CompactionLimits()
+			if lim.ThresholdTokens > 0 && (out.ThresholdTokens == 0 || lim.ThresholdTokens < out.ThresholdTokens) {
+				out.ThresholdTokens = lim.ThresholdTokens
+			}
+			if lim.MaxOutputTokens > out.MaxOutputTokens {
+				out.MaxOutputTokens = lim.MaxOutputTokens
+			}
+		}
+	}
+	return out
 }
 
 func parseTaskID(id string) (int64, error) {
