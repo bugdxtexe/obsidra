@@ -125,7 +125,7 @@ func UnpackModules(body []byte, smFiles []sourceMapFile) []LogicalModule {
 	}
 	// Inline source maps (data: URIs) are recoverable without a workspace, so
 	// js_read/js_search/js_deep_analyze can address their original modules too.
-	if len(smFiles) == 0 {
+	if len(smFiles) == 0 && bytes.Contains(body, []byte("sourceMappingURL=")) {
 		if sm := analyzeSourceMap(body, Options{}, referenceResolver{}); len(sm.files) > 0 {
 			smFiles = sm.files
 		}

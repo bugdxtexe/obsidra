@@ -37,7 +37,7 @@ func (s *Server) runTaskPreflight(ctx context.Context, taskID int64) map[string]
 		"ok":       true,
 		"blockers": []map[string]any{},
 	}
-	var blockers []map[string]any
+	blockers := []map[string]any{}
 	addBlocker := func(component, blocker, action string) {
 		blockers = append(blockers, map[string]any{
 			"component": component,

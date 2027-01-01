@@ -141,8 +141,10 @@ func (s *Server) toolFindingSubmissionStatus() actool.CoreTool {
 				if err != nil || f == nil {
 					return actool.Errorf("finding not found"), nil
 				}
-				if runTask := runctx.From(ctx).TaskID; runTask > 0 && f.TaskID != nil && *f.TaskID != runTask {
-					return actool.Errorf(fmt.Sprintf("finding %d belongs to another task", a.FindingID)), nil
+				if runTask := runctx.From(ctx).TaskID; runTask > 0 {
+					if f.TaskID == nil || *f.TaskID != runTask {
+						return actool.Errorf(fmt.Sprintf("finding %d is not attached to the current task", a.FindingID)), nil
+					}
 				}
 				history, err := s.m.pg.FindingSubmissionHistory(ctx, a.FindingID)
 				if err != nil {
@@ -176,6 +178,9 @@ func (s *Server) toolFindingSubmissionStatus() actool.CoreTool {
 			}
 			if taskID <= 0 {
 				return actool.Errorf("finding_id or task_id is required"), nil
+			}
+			if runTask := runctx.From(ctx).TaskID; runTask > 0 && taskID != runTask {
+				return actool.Errorf(fmt.Sprintf("task_id %d does not match the current task context %d", taskID, runTask)), nil
 			}
 			rows, err := s.m.pg.QueryContext(ctx, `SELECT id, COALESCE(name,''), COALESCE(vulnclass,''), COALESCE(status,'')
 FROM findings WHERE task_id=$1 ORDER BY id`, taskID)
@@ -227,6 +232,9 @@ func (s *Server) toolRootCauseClusters() actool.CoreTool {
 			}
 			if taskID <= 0 {
 				return actool.Errorf("task_id is required"), nil
+			}
+			if runTask := runctx.From(ctx).TaskID; runTask > 0 && taskID != runTask {
+				return actool.Errorf(fmt.Sprintf("task_id %d does not match the current task context %d", taskID, runTask)), nil
 			}
 			clusters, err := s.m.pg.ListFindingRootCauseClusters(ctx, taskID)
 			if err != nil {

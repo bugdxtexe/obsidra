@@ -1135,9 +1135,11 @@ func (s *AssetStore) TaskExcludesURL(taskID int64, rawURL string) (bool, string,
 		return false, "", nil
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
-	reqPath := u.EscapedPath()
-	if reqPath == "" {
-		reqPath = "/"
+	reqPaths := []string{u.Path}
+	if u.Path == "" {
+		reqPaths = []string{"/"}
+	} else if escaped := u.EscapedPath(); escaped != "" && escaped != u.Path {
+		reqPaths = append(reqPaths, escaped)
 	}
 	rows, err := s.db.Query(`SELECT COALESCE(domain,''), COALESCE(reason,'') FROM task_scope_exclusion WHERE task_id=$1 AND domain LIKE '%/%'`, taskID)
 	if err != nil {
@@ -1154,7 +1156,17 @@ func (s *AssetStore) TaskExcludesURL(taskID int64, rawURL string) (bool, string,
 			continue
 		}
 		ruleHost, pattern := rule[:slash], rule[slash:]
-		if !pathRuleHostMatches(ruleHost, host) || !pathExclusionMatches(pattern, reqPath) {
+		if !pathRuleHostMatches(ruleHost, host) {
+			continue
+		}
+		pathMatched := false
+		for _, reqPath := range reqPaths {
+			if pathExclusionMatches(pattern, reqPath) {
+				pathMatched = true
+				break
+			}
+		}
+		if !pathMatched {
 			continue
 		}
 		if reason == "" {

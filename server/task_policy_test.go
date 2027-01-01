@@ -337,3 +337,60 @@ func TestParseProgramScopeExclusionClassifiesPathPackageAndHost(t *testing.T) {
 		}
 	}
 }
+
+func TestWildcardPathRulesPreserveWildcardHost(t *testing.T) {
+	desc := `Out-of-scope assets:
+https://*.stripchat.com/wiki
+https://*.stripchat.com/page*
+`
+	paths := parseOutOfScopePaths(desc)
+	if len(paths) != 2 {
+		t.Fatalf("parseOutOfScopePaths = %+v, want two wildcard path rules", paths)
+	}
+	for _, p := range paths {
+		if p.Host != "*.stripchat.com" {
+			t.Fatalf("wildcard path rule host = %q, want *.stripchat.com (rule=%+v)", p.Host, p)
+		}
+	}
+	kind, value := parseProgramScopeExclusion("https://*.stripchat.com/wiki")
+	if kind != "path" || value != "*.stripchat.com/wiki" {
+		t.Fatalf("parseProgramScopeExclusion wildcard = (%q, %q), want (path, *.stripchat.com/wiki)", kind, value)
+	}
+}
+
+func TestURLFormPackageIDsAreStoredAsPackageRules(t *testing.T) {
+	desc := `Out-of-scope assets:
+https://com.paypal.here
+com.paypal.herehd
+`
+	hosts := parseOutOfScopeHosts(desc)
+	for _, h := range hosts {
+		if h == "com.paypal.here" || h == "com.paypal.herehd" {
+			t.Fatalf("package id leaked into host exclusions: %v", hosts)
+		}
+	}
+	pkgs := parseOutOfScopePackages(desc)
+	if len(pkgs) != 2 || pkgs[0] != "com.paypal.here" || pkgs[1] != "com.paypal.herehd" {
+		t.Fatalf("parseOutOfScopePackages = %v, want both package ids", pkgs)
+	}
+}
+
+func TestMarkdownOOSAssetHeadingIsParsed(t *testing.T) {
+	desc := `###Out-of-Scope Assets, Domains, and Products
+- www.paypal-support.com
+- com.paypal.here
+
+Some unrelated section`
+	hosts := parseOutOfScopeHosts(desc)
+	if len(hosts) != 1 || hosts[0] != "www.paypal-support.com" {
+		t.Fatalf("parseOutOfScopeHosts(markdown heading) = %v, want www.paypal-support.com", hosts)
+	}
+	pkgs := parseOutOfScopePackages(desc)
+	if len(pkgs) != 1 || pkgs[0] != "com.paypal.here" {
+		t.Fatalf("parseOutOfScopePackages(markdown heading) = %v, want com.paypal.here", pkgs)
+	}
+	domains := parseOutOfScopeHosts("## Out-of-Scope Domains\n- excluded.example.com\n")
+	if len(domains) != 1 || domains[0] != "excluded.example.com" {
+		t.Fatalf("parseOutOfScopeHosts(Out-of-Scope Domains) = %v, want excluded.example.com", domains)
+	}
+}

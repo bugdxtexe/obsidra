@@ -88,6 +88,23 @@ func (s *Server) backfillJSAnalysisVersions(ctx context.Context) {
 		return
 	}
 	flagKey := "js_backfill_" + jsanalysis.DefaultAnalyzerVersion
+	// Give each file one bounded retry budget for the new analyzer version,
+	// even if an older version previously exhausted its attempts. The reset
+	// only applies when the latest record is still from another version, so a
+	// failed v3 record is not retried forever across restarts.
+	if _, rerr := s.m.pg.ExecContext(ctx, `
+UPDATE js_files f
+SET metadata = jsonb_set(COALESCE(f.metadata, '{}'::jsonb), '{auto_retry_attempts}', '0'::jsonb, true)
+WHERE COALESCE((f.metadata->>'auto_retry_attempts')::int, 0) >= $2
+  AND (
+    SELECT r.version
+    FROM js_analysis_records r
+    WHERE r.file_id = f.id
+    ORDER BY r.updated_at DESC, r.id DESC
+    LIMIT 1
+  ) IS DISTINCT FROM $1`, jsanalysis.DefaultAnalyzerVersion, jsPipelineAutoRetryMaxAttempts); rerr != nil {
+		log.Printf("[js-backfill] retry attempt reset failed: %v", rerr)
+	}
 	rows, err := s.m.pg.QueryContext(ctx, `
 SELECT f.task_id, t.exploration_id,
        count(*) AS files,
@@ -103,6 +120,7 @@ JOIN LATERAL (
 ) r ON true
 WHERE f.task_id IS NOT NULL
   AND t.exploration_id > 0
+  AND t.deleted_at IS NULL
   AND (r.version IS NULL OR r.version <> $1)
 GROUP BY f.task_id, t.exploration_id
 ORDER BY maps DESC, files DESC`, jsanalysis.DefaultAnalyzerVersion)
@@ -127,14 +145,14 @@ ORDER BY maps DESC, files DESC`, jsanalysis.DefaultAnalyzerVersion)
 			if ctx.Err() != nil {
 				return
 			}
-			n, _ := s.retryFailedJSAnalyses(ctx, t.taskID, t.expID, jsPipelineAutoRetryPerCycle)
-			if n == 0 {
+			n, _, attempted := s.retryFailedJSAnalysesProgress(ctx, t.taskID, t.expID, jsPipelineAutoRetryPerCycle)
+			if attempted == 0 {
 				continue
 			}
 			progressed = true
 			total += n
 			_, _ = s.m.PG().SyncReconObservationsToCanonical(ctx, t.taskID)
-			log.Printf("[js-backfill] task %d re-analyzed %d JS bundle(s) with %s (total %d)", t.taskID, n, jsanalysis.DefaultAnalyzerVersion, total)
+			log.Printf("[js-backfill] task %d attempted %d JS bundle(s), re-analyzed %d with %s (total %d)", t.taskID, attempted, n, jsanalysis.DefaultAnalyzerVersion, total)
 		}
 		if !progressed {
 			break

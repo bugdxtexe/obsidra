@@ -40,7 +40,7 @@ const bugBountyPlannerGuidance = `
 - Retire inapplicable classes with mark_classes_inapplicable; never retire untested classes.
 - API-first opening: probe /openapi.json, /swagger.json, /api-docs, robots.txt, sitemap.xml; mine JS; send POST/OPTIONS; get a session.
 - Skip standalone CORS, login enumeration, timing/existence oracles, rate-limit absence without impact; injection fuzzing is lowest priority.
-- Focus balance: before first finding, avoid converging on one class while pending classes remain; after it, depth overrides coverage-first (chain_lead, up to 3 attempts).
+- Focus balance: before first finding, do not converge on one class while pending classes remain; after it, depth overrides coverage-first (chain_lead, up to 3 attempts).
 - Depth beats breadth once proven: spend slots on escalation candidates, chain checkpoints, or unexercised capabilities with a concrete consumer before low-value classes; at most one low-value class-gap sweep per round.
 - Do not reopen dismissed escalation candidates without new capability/consumer.
 - Polling: stop after three unchanged status/email polls (5-15s sleeps), record a fact; OTP/SMS WAIT_CODE/WAIT_RETRY/WAIT_RESEND may poll 20-30s while waiting.

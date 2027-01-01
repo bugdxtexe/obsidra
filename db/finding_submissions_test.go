@@ -92,4 +92,12 @@ func TestFindingRootCauseClustersGroupSharedEndpointAndClass(t *testing.T) {
 			t.Fatalf("different class finding must not join cluster: %+v", c)
 		}
 	}
+	// A non-null duplicate_of must scan cleanly; clustering must still work
+	// while duplicate markers are present.
+	if _, err := d.Exec(`UPDATE findings SET duplicate_of=$2 WHERE id=$1`, f2, f1); err != nil {
+		t.Fatal(err)
+	}
+	if again, err := d.ListFindingRootCauseClusters(ctx, task.ID); err != nil || len(again) != 1 {
+		t.Fatalf("clusters with duplicate_of set: clusters=%+v err=%v", again, err)
+	}
 }

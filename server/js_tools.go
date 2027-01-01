@@ -387,8 +387,16 @@ func (s *Server) integrateJSFileAnalysis(ctx context.Context, taskID, expID int6
 // export cursor moved past the bundle is still retried. Attempts are bounded
 // per js_files row.
 func (s *Server) retryFailedJSAnalyses(ctx context.Context, taskID, expID int64, limit int) (analyzed, promoted int) {
+	analyzed, promoted, _ = s.retryFailedJSAnalysesProgress(ctx, taskID, expID, limit)
+	return analyzed, promoted
+}
+
+// retryFailedJSAnalysesProgress is retryFailedJSAnalyses plus the number of
+// files actually attempted, so a caller can distinguish "nothing eligible"
+// from "eligible files were attempted but all failed".
+func (s *Server) retryFailedJSAnalysesProgress(ctx context.Context, taskID, expID int64, limit int) (analyzed, promoted, attempted int) {
 	if s == nil || s.m == nil || s.m.PG() == nil || s.m.PG().JavaScript() == nil || taskID <= 0 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	if limit <= 0 || limit > jsPipelineAutoRetryPerCycle {
 		limit = jsPipelineAutoRetryPerCycle
@@ -411,15 +419,13 @@ WHERE f.task_id = $1
     OR (r.status = 'analyzed' AND COALESCE(r.metadata->'pipeline_integration'->>'completed_at', '') = '')
   )
   AND (
-    r.id IS NULL
-    OR r.version <> $4
-    OR COALESCE((f.metadata->>'auto_retry_attempts')::int, 0) < $2
+    COALESCE((f.metadata->>'auto_retry_attempts')::int, 0) < $2
   )
 ORDER BY (CASE WHEN lower(f.url) LIKE '%.map%' THEN 0 ELSE 1 END), f.id DESC
 LIMIT $3`, taskID, jsPipelineAutoRetryMaxAttempts, limit, jsanalysis.DefaultAnalyzerVersion)
 	if err != nil {
 		log.Printf("[js-pipeline] failed-record retry query task %d failed: %v", taskID, err)
-		return 0, 0
+		return 0, 0, 0
 	}
 	var ids []int64
 	for rows.Next() {
@@ -430,11 +436,11 @@ LIMIT $3`, taskID, jsPipelineAutoRetryMaxAttempts, limit, jsanalysis.DefaultAnal
 	}
 	rows.Close()
 	if len(ids) == 0 {
-		return 0, 0
+		return 0, 0, 0
 	}
 	registered, ferr := s.m.PG().JavaScript().Files(&taskID)
 	if ferr != nil {
-		return 0, 0
+		return 0, 0, 0
 	}
 	byID := make(map[int64]pgdb.JSFile, len(registered))
 	for _, f := range registered {
@@ -449,6 +455,7 @@ LIMIT $3`, taskID, jsPipelineAutoRetryMaxAttempts, limit, jsanalysis.DefaultAnal
 		if !ok {
 			continue
 		}
+		attempted++
 		if _, berr := s.m.PG().ExecContext(ctx, `
 UPDATE js_files
 SET metadata = jsonb_set(COALESCE(metadata, '{}'::jsonb), '{auto_retry_attempts}',
@@ -465,7 +472,7 @@ WHERE id = $1 AND task_id = $2`, fileID, taskID); berr != nil {
 		promoted += len(entry.Promoted)
 		s.integrateJSFileAnalysis(ctx, taskID, expID, file, entry)
 	}
-	return analyzed, promoted
+	return analyzed, promoted, attempted
 }
 
 // taskAuthorizedJSHostSuffixes collects all authorized host suffixes for a task,

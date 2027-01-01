@@ -69,3 +69,48 @@ func TestFindingSubmissionToolGateAndStatus(t *testing.T) {
 		t.Fatalf("root cause cluster tool output unexpected: %s", res.Flatten())
 	}
 }
+
+func TestFindingSubmissionToolsRejectForeignTaskID(t *testing.T) {
+	f := newAPIFixture(t)
+	taskA, err := f.pg.CreateTask("task A", "goal A", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.pg.DeleteTask(taskA.ID) })
+	taskB, err := f.pg.CreateTask("task B", "goal B", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.pg.DeleteTask(taskB.ID) })
+	if _, err := f.pg.AddFinding(taskB.ID, 0, "idor", "Task B order read", "high", "GET /api/orders/1", "evidence", "worker", nil); err != nil {
+		t.Fatal(err)
+	}
+	s := &Server{m: &Manager{pg: f.pg, dir: t.TempDir()}}
+	ctx := runctx.With(context.Background(), runctx.Info{TaskID: taskA.ID})
+	res, err := s.toolFindingSubmissionStatus().Call(ctx, json.RawMessage(`{"task_id":`+strconv.FormatInt(taskB.ID, 10)+`}`), &actool.ToolContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError {
+		t.Fatalf("finding_submission_status leaked foreign task B data: %s", res.Flatten())
+	}
+	res, err = s.toolRootCauseClusters().Call(ctx, json.RawMessage(`{"task_id":`+strconv.FormatInt(taskB.ID, 10)+`}`), &actool.ToolContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError {
+		t.Fatalf("root_cause_clusters leaked foreign task B data: %s", res.Flatten())
+	}
+	globalFinding, err := f.pg.AddFinding(0, 0, "idor", "Global order read", "high", "GET /api/global", "evidence", "worker", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = f.pg.Exec(`DELETE FROM findings WHERE id=$1`, globalFinding) })
+	res, err = s.toolFindingSubmissionStatus().Call(ctx, json.RawMessage(`{"finding_id":`+strconv.FormatInt(globalFinding, 10)+`}`), &actool.ToolContext{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.IsError {
+		t.Fatalf("finding_submission_status leaked unattached global finding: %s", res.Flatten())
+	}
+}

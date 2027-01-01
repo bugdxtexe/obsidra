@@ -102,6 +102,20 @@ func TestPlannerDispatchGuardCapsLowYieldBreadth(t *testing.T) {
 	}
 }
 
+func TestLowYieldCapDoesNotCountExemptReconIntent(t *testing.T) {
+	ts, _, _ := discoveryToolSet(t)
+	if out, isErr := addIntentOutcome(t, ts, map[string]any{
+		"summary": "Recon the docs site for info disclosure hints", "vuln_class": "info-disclosure", "kind": "recon",
+	}); isErr {
+		t.Fatalf("recon intent refused: %s", out)
+	}
+	if out, isErr := addIntentOutcome(t, ts, map[string]any{
+		"summary": "Open redirect check on the login return URL", "vuln_class": "open-redirect",
+	}); isErr {
+		t.Fatalf("exempt recon intent must not consume the low-yield active cap: %s", out)
+	}
+}
+
 // TestPlannerDispatchGuardCoverageFirst: while the coverage matrix has pending
 // classes, a planner intent on an already-covered class is refused and the error
 // names the pending list; a pending class is accepted, up to the per-class cap.

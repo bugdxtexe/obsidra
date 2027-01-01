@@ -282,8 +282,18 @@ func (s *Server) toolJSRead() actool.CoreTool {
 				}
 			} else {
 				if len(mods) > 0 && jsanalysis.ClassifyBundle(file.URL, body).Kind == jsanalysis.BundleSourceMap {
-					sourceText = mods[0].Code
-					selectedModule = mods[0].Name
+					for _, m := range mods {
+						if m.Vendor {
+							continue
+						}
+						sourceText = m.Code
+						selectedModule = m.Name
+						break
+					}
+					if sourceText == "" {
+						sourceText = mods[0].Code
+						selectedModule = mods[0].Name
+					}
 				} else {
 					sourceText = string(jsanalysis.BeautifyJS(body))
 				}
@@ -386,8 +396,9 @@ func (s *Server) toolJSSearch() actool.CoreTool {
 				if rerr != nil {
 					continue
 				}
+				class := jsanalysis.ClassifyBundle(f.URL, body)
 				if !args.IncludeVendor {
-					if c := jsanalysis.ClassifyBundle(f.URL, body); !c.IsDeepReadWorthy() {
+					if !class.IsDeepReadWorthy() {
 						continue
 					}
 				}
@@ -396,7 +407,6 @@ func (s *Server) toolJSSearch() actool.CoreTool {
 					name string
 					text string
 				}{}
-				class := jsanalysis.ClassifyBundle(f.URL, body)
 				if class.Kind == jsanalysis.BundleSourceMap ||
 					bytes.Contains(body, []byte("webpackChunk")) ||
 					bytes.Contains(body, []byte("__webpack_require__")) ||
@@ -404,6 +414,9 @@ func (s *Server) toolJSSearch() actool.CoreTool {
 					if mods := jsanalysis.UnpackModules(body, nil); len(mods) > 0 {
 						for _, m := range mods {
 							if m.Vendor && !args.IncludeVendor {
+								continue
+							}
+							if strings.TrimSpace(m.Code) == "" {
 								continue
 							}
 							searchTargets = append(searchTargets, struct{ name, text string }{m.Name, m.Code})

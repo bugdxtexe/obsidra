@@ -304,7 +304,7 @@ func resolveTaskUASuffix(pg *pgdb.DB, description string) string {
 }
 
 var (
-	oosAssetsHeadingRe = regexp.MustCompile(`(?i)^out[- ]of[- ]scope\s+assets\b`)
+	oosAssetsHeadingRe = regexp.MustCompile(`(?i)^#*\s*out[- ]of[- ]scope\s+(?:assets|domains|products|urls|websites|applications?)\b`)
 	oosHostTokenRe     = regexp.MustCompile(`^(?:\*\.)?([a-z0-9*](?:[a-z0-9*-]{0,61}[a-z0-9*])?(?:\.[a-z0-9*](?:[a-z0-9*-]{0,61}[a-z0-9*])?)+)$`)
 	policyReqPerSecRe  = regexp.MustCompile(`(?i)\b(\d+(?:\.\d+)?)\s*(?:requests?|reqs?)\s*(?:/|per\s+)(?:s|sec|second)\b`)
 	policyReqPerMinRe  = regexp.MustCompile(`(?i)\b(\d+(?:\.\d+)?)\s*(?:requests?|reqs?)\s*(?:/|per\s+)(?:m|min|minute)\b`)
@@ -377,6 +377,13 @@ func parseOutOfScopeRules(description string) (hosts []string, paths []oosPathRu
 		if u, err := url.Parse(raw); err == nil && u.Hostname() != "" && (u.Scheme == "http" || u.Scheme == "https") {
 			host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 			p := u.Path
+			if isOutOfScopePackage(host) {
+				if !seenPkg[host] {
+					seenPkg[host] = true
+					packages = append(packages, host)
+				}
+				continue
+			}
 			if p == "" || p == "/" {
 				if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 && !seenHost[m[1]] {
 					seenHost[m[1]] = true
@@ -384,11 +391,11 @@ func parseOutOfScopeRules(description string) (hosts []string, paths []oosPathRu
 				}
 				continue
 			}
-			if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 {
-				key := m[1] + p
+			if pathHost, ok := oosPathHost(host); ok {
+				key := pathHost + p
 				if !seenPath[key] {
 					seenPath[key] = true
-					paths = append(paths, oosPathRule{Host: m[1], Pattern: p})
+					paths = append(paths, oosPathRule{Host: pathHost, Pattern: p})
 				}
 			}
 			continue
@@ -397,11 +404,11 @@ func parseOutOfScopeRules(description string) (hosts []string, paths []oosPathRu
 		if slash := strings.IndexByte(raw, '/'); slash > 0 {
 			host := strings.ToLower(strings.TrimSuffix(raw[:slash], "."))
 			p := raw[slash:]
-			if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 && p != "" && p != "/" {
-				key := m[1] + p
+			if pathHost, ok := oosPathHost(host); ok && p != "" && p != "/" {
+				key := pathHost + p
 				if !seenPath[key] {
 					seenPath[key] = true
-					paths = append(paths, oosPathRule{Host: m[1], Pattern: p})
+					paths = append(paths, oosPathRule{Host: pathHost, Pattern: p})
 				}
 			}
 			continue
@@ -413,6 +420,25 @@ func parseOutOfScopeRules(description string) (hosts []string, paths []oosPathRu
 		}
 	}
 	return hosts, paths, packages
+}
+
+// oosPathHost keeps a leading "*." wildcard for path-scoped rules. Host-only
+// rules intentionally store the base domain (which covers subdomains), but a
+// path rule on *.example.com must not become an exact example.com path rule.
+func oosPathHost(host string) (string, bool) {
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	wildcard := strings.HasPrefix(host, "*.")
+	if wildcard {
+		host = strings.TrimPrefix(host, "*.")
+	}
+	m := oosHostTokenRe.FindStringSubmatch(host)
+	if len(m) < 2 {
+		return "", false
+	}
+	if wildcard {
+		return "*." + m[1], true
+	}
+	return m[1], true
 }
 
 // parseOutOfScopeHosts returns only host-scoped exclusions. Path-scoped rules
@@ -457,8 +483,8 @@ func parseProgramScopeExclusion(ident string) (kind, value string) {
 			return "package", "pkg:" + host
 		}
 		if p := u.Path; p != "" && p != "/" {
-			if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 {
-				return "path", m[1] + p
+			if pathHost, ok := oosPathHost(host); ok {
+				return "path", pathHost + p
 			}
 		}
 		host = strings.TrimPrefix(host, "*.")
@@ -474,8 +500,8 @@ func parseProgramScopeExclusion(ident string) (kind, value string) {
 		host := strings.ToLower(strings.TrimSuffix(raw[:slash], "."))
 		p := raw[slash:]
 		if p != "" && p != "/" {
-			if m := oosHostTokenRe.FindStringSubmatch(host); len(m) > 1 {
-				return "path", m[1] + p
+			if pathHost, ok := oosPathHost(host); ok {
+				return "path", pathHost + p
 			}
 		}
 	}

@@ -174,3 +174,36 @@ func TestPruneProgramScopeExclusionsRemovesStaleHostRow(t *testing.T) {
 		t.Fatalf("policy-sourced path rule must not be pruned: excluded=%v err=%v", excluded, err)
 	}
 }
+
+func TestPathScopedExclusionMatchesPercentEncodedPath(t *testing.T) {
+	d := reviewDB(t)
+	task, err := d.CreateTaskWithOptions("encoded-path-scope", "goal", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	as := d.Assets()
+	if err := as.AddScopeExclusion(task.ID, "example.com/wiki page", "description out-of-scope path", "policy"); err != nil {
+		t.Fatal(err)
+	}
+	if excluded, _, err := as.TaskExcludesURL(task.ID, "https://example.com/wiki%20page"); err != nil || !excluded {
+		t.Fatalf("percent-encoded path must match the decoded exclusion: excluded=%v err=%v", excluded, err)
+	}
+}
+
+func TestWildcardPathScopedExclusionMatchesSubdomainsOnly(t *testing.T) {
+	d := reviewDB(t)
+	task, err := d.CreateTaskWithOptions("wildcard-path-scope", "goal", TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	as := d.Assets()
+	if err := as.AddScopeExclusion(task.ID, "*.stripchat.com/wiki", "program out-of-scope path", "program"); err != nil {
+		t.Fatal(err)
+	}
+	if excluded, _, err := as.TaskExcludesURL(task.ID, "https://go.stripchat.com/wiki"); err != nil || !excluded {
+		t.Fatalf("wildcard path rule must match subdomain: excluded=%v err=%v", excluded, err)
+	}
+	if excluded, _, err := as.TaskExcludesURL(task.ID, "https://stripchat.com/wiki"); err != nil || excluded {
+		t.Fatalf("wildcard *.stripchat.com path rule must not match apex: excluded=%v err=%v", excluded, err)
+	}
+}

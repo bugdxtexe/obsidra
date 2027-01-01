@@ -90,7 +90,8 @@ func (t *ToolSet) activeIntentSnapshot() *activeIntentSnapshot {
 			class = "unclassified"
 		}
 		kind, _ := p["kind"].(string)
-		lowYieldExempt := payloadInt64(p["escalation_finding_id"]) > 0 || payloadInt64(p["follow_up_finding_id"]) > 0 || kind == "exploit"
+		lowYieldExempt := payloadInt64(p["escalation_finding_id"]) > 0 || payloadInt64(p["follow_up_finding_id"]) > 0 ||
+			kind == "exploit" || kind == "recon" || kind == "browser"
 		if db.IsLowYieldIntentClass(class) && !lowYieldExempt {
 			s.lowYieldTotal[class]++
 		}
