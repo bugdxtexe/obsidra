@@ -417,6 +417,7 @@ function ProfileSheet({
   const [streaming, setStreaming] = React.useState(true); // true = streaming (default); false = non-streaming
   const [maxTokens, setMaxTokens] = React.useState("0"); // Max output per reply; 0 = do not send
   const [maxTokensField, setMaxTokensField] = React.useState(NONE); // Which field carries the cap; NONE = max_tokens
+  const [compactionThreshold, setCompactionThreshold] = React.useState("0"); // Explicit compaction trigger (tokens); 0 = automatic
   const [sessionHeaderKey, setSessionHeaderKey] = React.useState(""); // Custom session header name; empty = do not send
   const [retry, setRetry] = React.useState<LLMRetryOverride>(ZERO_OVERRIDE); // Retry overrides for this profile; all 0 = follow the global
   const [testing, setTesting] = React.useState(false);
@@ -444,6 +445,7 @@ function ProfileSheet({
     setStreaming(profile?.streaming ?? true);
     setMaxTokens(String(profile?.max_tokens ?? 0));
     setMaxTokensField(fromStore(profile?.max_tokens_field));
+    setCompactionThreshold(String(profile?.compaction_threshold_tokens ?? 0));
     setSessionHeaderKey(profile?.session_header_key ?? "");
     setRetry(profile?.retry ?? ZERO_OVERRIDE);
     setApiKey("");
@@ -553,6 +555,7 @@ function ProfileSheet({
         pool_exclude: poolExclude,
         streaming,
         max_tokens: Math.max(0, Number(maxTokens) || 0),
+        compaction_threshold_tokens: Math.max(0, Number(compactionThreshold) || 0),
         // The field-name switch only matters for openai (Chat Completions); other formats fall
         // back to the default. The backend normalizes the same way, so this just keeps the UI from
         // sending self-contradictory values.
@@ -885,6 +888,27 @@ function ProfileSheet({
                   ))}
                 </SelectContent>
               </Select>
+            </div>
+            <div className="flex items-center justify-between gap-4 border-t pt-3">
+              <div className="grid gap-0.5">
+                <Label htmlFor="p-compaction-threshold" className="text-sm">
+                  Compaction trigger (tokens)
+                </Label>
+                <p className="text-muted-foreground text-xs">
+                  Token count at which the agent compacts its context. 0 (default) derives thresholds from the context
+                  window. Set an explicit count to compact earlier during long autonomous hunts; capped at the context
+                  window, minimum 1000.
+                </p>
+              </div>
+              <Input
+                id="p-compaction-threshold"
+                type="number"
+                min={0}
+                className="w-28 shrink-0"
+                value={compactionThreshold}
+                onChange={(e) => setCompactionThreshold(e.target.value)}
+                placeholder="0"
+              />
             </div>
           </div>
 

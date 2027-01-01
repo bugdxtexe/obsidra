@@ -81,6 +81,40 @@ func TestAutoAndMicroThresholds(t *testing.T) {
 	}
 }
 
+func TestExplicitCompactionThresholdTokens(t *testing.T) {
+	// Effective window is 192000 (200000 - 8000). An explicit 80000 threshold
+	// pins AutoCompact at 80000 and caps MicroCompact there too.
+	c := raw(200000, 8000)
+	c.cfg.CompactionThresholdTokens = 80000
+	if got := c.autoThreshold(); got != 80000 {
+		t.Errorf("autoThreshold=%d, want explicit 80000", got)
+	}
+	if got := c.microThreshold(); got != 80000 {
+		t.Errorf("microThreshold=%d, want explicit 80000 cap", got)
+	}
+
+	// A threshold above the default micro threshold leaves MicroCompact at its
+	// automatic percentage while AutoCompact waits for the explicit count.
+	c.cfg.CompactionThresholdTokens = 150000
+	if got := c.autoThreshold(); got != 150000 {
+		t.Errorf("autoThreshold=%d, want 150000", got)
+	}
+	if got := c.microThreshold(); got != 115200 {
+		t.Errorf("microThreshold=%d, want automatic 115200", got)
+	}
+
+	// A threshold past the automatic threshold is capped there: an explicit
+	// value can only make compaction trigger earlier, never later than default.
+	c.cfg.CompactionThresholdTokens = 999000
+	if got := c.autoThreshold(); got != 179000 {
+		t.Errorf("autoThreshold=%d, want automatic 179000", got)
+	}
+	c.cfg.CompactionThresholdTokens = 180000 // just above automatic 179000
+	if got := c.autoThreshold(); got != 179000 {
+		t.Errorf("autoThreshold=%d, want automatic 179000", got)
+	}
+}
+
 func TestMaxTurnGrowthTable(t *testing.T) {
 	cases := []struct{ mo, want int }{
 		{8000, 23000},  // 8000 + 15000

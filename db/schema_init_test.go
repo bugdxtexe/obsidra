@@ -21,8 +21,8 @@ func TestSchemaSQLOwnsRuntimeTables(t *testing.T) {
 			t.Fatalf("schema.sql missing %q", want)
 		}
 	}
-	if schemaVersion != 85 {
-		t.Fatalf("schemaVersion = %d, want 85", schemaVersion)
+	if schemaVersion != 86 {
+		t.Fatalf("schemaVersion = %d, want 86", schemaVersion)
 	}
 }
 

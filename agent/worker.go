@@ -122,6 +122,9 @@ type Worker struct {
 	// maxTokensFn resolves the per-reply output cap in tokens, on the same
 	// per-run basis. nil or 0 = send no cap and let the endpoint decide.
 	maxTokensFn func() int
+	// compactionLimitsFn resolves the per-profile long-run compaction policy
+	// (explicit trigger + output-cap reservation). nil = historical defaults.
+	compactionLimitsFn func() CompactionLimits
 	// cfgMu guards the per-run resolver funcs toggled live from settings
 	// (windowFn, nonStreamingFn, freshContextFn, noaEnabledFn, maxTokensFn,
 	// injectConstraints): setters lock, readers snapshot (AG-5).
@@ -275,6 +278,24 @@ func (w *Worker) maxTokens() int {
 	w.cfgMu.RUnlock()
 	if fn == nil {
 		return 0
+	}
+	return fn()
+}
+
+// SetCompactionLimitsResolver wires a resolver for the per-profile long-run
+// context policy. nil/unset keeps the historical automatic thresholds.
+func (w *Worker) SetCompactionLimitsResolver(fn func() CompactionLimits) {
+	w.cfgMu.Lock()
+	w.compactionLimitsFn = fn
+	w.cfgMu.Unlock()
+}
+
+func (w *Worker) compactionLimits() CompactionLimits {
+	w.cfgMu.RLock()
+	fn := w.compactionLimitsFn
+	w.cfgMu.RUnlock()
+	if fn == nil {
+		return CompactionLimits{}
 	}
 	return fn()
 }
@@ -1006,10 +1027,10 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 		// large tool output spills to cmd-output/ with a head + pointer (SDK tool.Capture);
 		// full output preserved on disk. Truncation limit uses the SDK default (30000 characters).
 		ToolOutputDir: cmdOutDir(runDir),
-		Compaction:    compactionConfig(tierCompactionWin), // tier-aware worker compaction window (32K scout / 64K standard / 128K chain_lead)
-		Todos:         actool.NewTodoStore(),               // session-level scratch todos (TodoWrite), for planning only, dropped on exit
-		NonStreaming:  w.nonStreaming(),                    // when this profile picks non-streaming, go through Provider.Complete
-		MaxTokens:     w.maxTokens(),                       // 0 = send no limit, the server default decides
+		Compaction:    compactionConfigWithLimits(tierCompactionWin, w.compactionLimits()), // tier-aware worker compaction window + per-profile long-run limits
+		Todos:         actool.NewTodoStore(),                                               // session-level scratch todos (TodoWrite), for planning only, dropped on exit
+		NonStreaming:  w.nonStreaming(),                                                    // when this profile picks non-streaming, go through Provider.Complete
+		MaxTokens:     w.maxTokens(),                                                       // 0 = send no limit, the server default decides
 	}
 	if hooks != nil { // typed-nil guard: only set when concrete (avoids harness panic)
 		opts.Hooks = hooks

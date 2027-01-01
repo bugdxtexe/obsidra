@@ -1595,6 +1595,9 @@ export interface LLMProfile {
   // Which request field name carries the cap; only meaningful for format="openai":
   // ""=max_tokens (default) | "max_completion_tokens" (the only one OpenAI reasoning models accept)
   max_tokens_field?: string;
+  // Explicit context-compaction trigger in tokens. 0 = automatic thresholds derived from the context window;
+  // >0 triggers compaction at this count (capped at the context window). Useful for long autonomous runs.
+  compaction_threshold_tokens?: number;
   // Custom session header name: when non-empty every request carries this HTTP header, with the current session/intent session id as its value.
   // ""=not sent. For gateways that do prompt caching / sticky routing on a session-id header.
   session_header_key?: string;

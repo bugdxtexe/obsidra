@@ -577,6 +577,7 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.ReasoningEffort = p.ReasoningEffort
 	cfg.Stream = p.Streaming
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
+	cfg.CompactionThresholdTokens = p.CompactionThresholdTokens
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.Options = p.Options
 	s.applyProfileRetry(&cfg, p)
@@ -603,6 +604,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 	streaming := true // legacy and new profiles default to streaming
 	var maxTokens int
 	var maxTokensField string
+	var compactionThreshold int
 	var sessionHeaderKey string
 	var affinityOptions llmpolicy.Options
 	var retry db.RetryOverride
@@ -611,6 +613,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 			if p.Name == "default" {
 				id, priority, poolExclude, streaming = p.ID, p.Priority, p.PoolExclude, p.Streaming
 				maxTokens, maxTokensField = p.MaxTokens, p.MaxTokensField
+				compactionThreshold = p.CompactionThresholdTokens
 				sessionHeaderKey = p.SessionHeaderKey
 				affinityOptions = p.Options
 				retry = p.Retry
@@ -623,7 +626,7 @@ func (s *Server) saveLLMConfig(cfg agent.Config) error {
 		APIKey: cfg.APIKey, RatePerSecond: cfg.RatePerSecond, RatePerMinute: cfg.RatePerMinute,
 		ContextWindowK: cfg.ContextWindowK, ThinkingType: cfg.ThinkingType, ReasoningEffort: cfg.ReasoningEffort, IsDefault: true,
 		Priority: priority, PoolExclude: poolExclude, Streaming: streaming,
-		MaxTokens: maxTokens, MaxTokensField: maxTokensField, SessionHeaderKey: sessionHeaderKey,
+		MaxTokens: maxTokens, MaxTokensField: maxTokensField, CompactionThresholdTokens: compactionThreshold, SessionHeaderKey: sessionHeaderKey,
 		Options: affinityOptions,
 		Retry:   retry,
 	})
@@ -729,6 +732,7 @@ func (s *Server) applyLLM(cfg agent.Config) error {
 	s.chatAgent.SetGuard(s.chatGuard())
 	s.chatAgent.SetNonStreaming(nonStreamingResolver(cfg))
 	s.chatAgent.SetMaxTokens(maxTokensResolver(cfg))
+	s.chatAgent.SetCompactionLimitsResolver(func() agent.CompactionLimits { return cfg.CompactionLimits() })
 	s.chatAgent.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
 	s.llmProv = prov
 	s.llmCfg = cfg
@@ -760,6 +764,7 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.ReasoningEffort = p.ReasoningEffort
 	cfg.Stream = p.Streaming
 	cfg.MaxTokens, cfg.MaxTokensField = p.MaxTokens, p.MaxTokensField
+	cfg.CompactionThresholdTokens = p.CompactionThresholdTokens
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.Options = p.Options
 	s.applyProfileRetry(&cfg, p)
@@ -876,6 +881,7 @@ func (s *Server) chatAgentForProfile(id int64) *agent.ChatAgent {
 	ca.SetGuard(s.chatGuard())
 	ca.SetNonStreaming(nonStreamingResolver(cfg))
 	ca.SetMaxTokens(maxTokensResolver(cfg))
+	ca.SetCompactionLimitsResolver(func() agent.CompactionLimits { return cfg.CompactionLimits() })
 	ca.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (read per run)
 	s.profMu.Lock()
 	if ex := s.profChatAgents[id]; ex != nil { // lost the race → keep the winner

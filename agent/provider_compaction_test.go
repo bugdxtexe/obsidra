@@ -69,6 +69,56 @@ func TestCompactionConfigPreserves30RungToolResultsBelow85PctWindow(t *testing.T
 	}
 }
 
+func TestCompactionConfigWithLimits(t *testing.T) {
+	// Zero limits keep the exact historical configuration.
+	base := compactionConfigWithLimits(200_000, CompactionLimits{})
+	if base.ContextWindow != 200_000 || base.CompactionThresholdTokens != 0 || base.MaxOutputTokens != 0 {
+		t.Fatalf("zero limits changed defaults: %+v", base)
+	}
+	if base.MicroThresholdPct != 85 || base.KeepRecent != 24 || base.MicroKeepRecent != 32 {
+		t.Fatalf("zero limits changed retention defaults: %+v", base)
+	}
+
+	// Per-profile controls flow into the compactor config.
+	cfg := compactionConfigWithLimits(1_000_000, CompactionLimits{
+		ThresholdTokens: 600_000,
+		MaxOutputTokens: 16_384,
+	})
+	if cfg.CompactionThresholdTokens != 600_000 {
+		t.Fatalf("CompactionThresholdTokens = %d, want 600000", cfg.CompactionThresholdTokens)
+	}
+	if cfg.MaxOutputTokens != 16_384 {
+		t.Fatalf("MaxOutputTokens = %d, want 16384", cfg.MaxOutputTokens)
+	}
+	if cfg.MicroThresholdPct != 85 || cfg.KeepRecent != 24 || cfg.MicroKeepRecent != 32 {
+		t.Fatalf("limits altered retention defaults: %+v", cfg)
+	}
+	// A tiny per-reply cap must not shrink the summarizer reservation below the
+	// historical default and delay compaction.
+	low := compactionConfigWithLimits(200_000, CompactionLimits{MaxOutputTokens: 512})
+	if low.MaxOutputTokens != 8000 {
+		t.Fatalf("low output cap produced MaxOutputTokens=%d, want floor 8000", low.MaxOutputTokens)
+	}
+
+	// An oversized threshold is clamped to the context window so compaction can
+	// never be silently disabled by a stale profile.
+	clamped := compactionConfigWithLimits(200_000, CompactionLimits{ThresholdTokens: 900_000})
+	if clamped.CompactionThresholdTokens != 200_000 {
+		t.Fatalf("clamped CompactionThresholdTokens = %d, want 200000", clamped.CompactionThresholdTokens)
+	}
+}
+
+func TestConfigCompactionLimits(t *testing.T) {
+	cfg := Config{ContextWindowK: 200, MaxTokens: 12_000, CompactionThresholdTokens: 150_000}
+	got := cfg.CompactionLimits()
+	if got.ThresholdTokens != 150_000 || got.MaxOutputTokens != 12_000 {
+		t.Fatalf("CompactionLimits() = %+v, want threshold 150000 output 12000", got)
+	}
+	if (Config{}).CompactionLimits() != (CompactionLimits{}) {
+		t.Fatalf("zero Config must yield zero CompactionLimits")
+	}
+}
+
 func TestWorkerSystemEnforcesFourRungChainAndSurgicalProbing(t *testing.T) {
 	sys := workerSystem("127.0.0.1:8788", "/ca.pem", "/data", "/data/tasks/1/i2")
 	for _, want := range []string{

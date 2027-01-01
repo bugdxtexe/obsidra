@@ -288,6 +288,17 @@ func (r *taskLLMRuntime) maxTokens() int {
 	return cfg.MaxTokens
 }
 
+// compactionLimits returns the currently-active source's long-run context
+// policy (explicit compaction trigger + output-cap reservation), mirroring
+// current()'s precedence. Unresolvable → zero limits, i.e. historical defaults.
+func (r *taskLLMRuntime) compactionLimits() agent.CompactionLimits {
+	cfg, ok := r.activeCfg()
+	if !ok {
+		return agent.CompactionLimits{}
+	}
+	return cfg.CompactionLimits()
+}
+
 func parseTaskID(id string) (int64, error) {
 	n, err := strconv.ParseInt(id, 10, 64)
 	if err != nil || n <= 0 {
@@ -1062,6 +1073,7 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	}
 	wk.SetFindingRecorder(s.evidenceStore())
 	wk.SetCompactionWindowResolver(workerRuntime.CompactionWindow)
+	wk.SetCompactionLimitsResolver(workerRuntime.compactionLimits)
 	wk.SetNonStreaming(workerRuntime.nonStreaming)                                              // follow the streaming switch of the task's currently active profile (read every round)
 	wk.SetMaxTokens(workerRuntime.maxTokens)                                                    // same as above, the output cap also follows the currently active profile
 	wk.SetNoaEnabled(s.m.NoaCompactionEnabled)                                                  // experimental: noa context compaction (platform-level switch, read every run)
@@ -1088,6 +1100,7 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	}
 	pl.SetOOB(s.oobCollaborator()) // the planner files findings too; blind classes need the proof tools
 	pl.SetCompactionWindowResolver(plannerRuntime.CompactionWindow)
+	pl.SetCompactionLimitsResolver(plannerRuntime.compactionLimits)
 	pl.SetNonStreaming(plannerRuntime.nonStreaming)
 	pl.SetMaxTokens(plannerRuntime.maxTokens)
 	pl.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (platform-level switch, read every run)
@@ -1120,6 +1133,7 @@ func (s *Server) buildTaskAgentBundle(t *Task) *taskAgentBundle {
 	main.SetCaptureEnabled(func() bool { return s.m != nil && s.m.TrafficEnabled() }) // AG-15
 	main.SetOOB(s.oobCollaborator())                                                  // same gate applies to the human-facing agent's filings
 	main.SetCompactionWindowResolver(mainRuntime.CompactionWindow)
+	main.SetCompactionLimitsResolver(mainRuntime.compactionLimits)
 	main.SetNonStreaming(mainRuntime.nonStreaming)
 	main.SetMaxTokens(mainRuntime.maxTokens)
 	main.SetNoaEnabled(s.m.NoaCompactionEnabled) // experimental: noa context compaction (platform-level switch, read every run)

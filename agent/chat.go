@@ -37,6 +37,8 @@ type ChatAgent struct {
 	nonStreamingFn func() bool  // resolver: use non-streaming (Complete) path? (nil = streaming)
 	noaEnabledFn   func() bool  // resolver: use experimental noa compaction? (nil = off)
 	maxTokensFn    func() int   // resolver: per-reply output cap (nil/0 = send no cap)
+	// resolver: per-profile long-run compaction policy (nil = historical defaults)
+	compactionLimitsFn func() CompactionLimits
 }
 
 func NewChatAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window int) *ChatAgent {
@@ -63,6 +65,20 @@ func (c *ChatAgent) maxTokens() int {
 		return 0
 	}
 	return c.maxTokensFn()
+}
+
+// SetCompactionLimitsResolver wires a resolver for the per-profile long-run
+// context policy (explicit compaction threshold + output-cap reservation).
+// nil/unset keeps the historical automatic thresholds.
+func (c *ChatAgent) SetCompactionLimitsResolver(fn func() CompactionLimits) {
+	c.compactionLimitsFn = fn
+}
+
+func (c *ChatAgent) compactionLimits() CompactionLimits {
+	if c.compactionLimitsFn == nil {
+		return CompactionLimits{}
+	}
+	return c.compactionLimitsFn()
 }
 
 // SetProxy points the chat agent's WebFetch/Bash at the recording proxy plus the
@@ -159,7 +175,7 @@ func (c *ChatAgent) Chat(ctx context.Context, agentKey, sessionID, message strin
 		WorkingDir:            sessionWorkDir,
 		MaxTurns:              maxTurns,
 		MaxDuration:           maxDuration,
-		Compaction:            compactionConfig(c.window),
+		Compaction:            compactionConfigWithLimits(c.window, c.compactionLimits()),
 		Todos:                 actool.NewTodoStore(),
 		// large tool output spills to cmd-output/ under the session dir.
 		// Truncation limit uses the SDK default (tool.Capture's 30000 characters).

@@ -411,6 +411,10 @@ CREATE TABLE IF NOT EXISTS llm_profiles (
     -- anthropic (max_tokens required) and openai-responses (max_output_tokens) bring their own field names and
     -- ignore this value.
     max_tokens_field TEXT NOT NULL DEFAULT '',
+    -- Explicit context-compaction trigger in tokens. 0 = automatic (derived from context_window_k);
+    -- >0 = AutoCompact fires at this count and MicroCompact never waits past it. Must not exceed the
+    -- resolved context window.
+    compaction_threshold_tokens INTEGER NOT NULL DEFAULT 0,
     -- Custom session header: when non-empty, every request carries an HTTP header with this name whose value
     -- is the current run's session id (chat conversation / worker intent). For gateways that do prompt caching or
     -- sticky routing off a session-id header. '' = do not send.
@@ -467,6 +471,11 @@ ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_tokens_field_check
 ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_max_tokens_check;
 ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_max_tokens_check
     CHECK (max_tokens >= 0);
+-- Per-profile explicit compaction trigger (tokens); backfills older databases. 0 = automatic thresholds.
+ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS compaction_threshold_tokens INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE llm_profiles DROP CONSTRAINT IF EXISTS llm_profiles_compaction_threshold_check;
+ALTER TABLE llm_profiles ADD  CONSTRAINT llm_profiles_compaction_threshold_check
+    CHECK (compaction_threshold_tokens >= 0);
 -- Custom session header name; backfills older databases. Default '' = do not send, old configs unchanged.
 ALTER TABLE llm_profiles ADD COLUMN IF NOT EXISTS session_header_key TEXT NOT NULL DEFAULT '';
 

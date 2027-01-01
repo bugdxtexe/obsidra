@@ -52,36 +52,37 @@ type Planner struct {
 	findingRecorder FindingRecorder
 	// captureEnabledFn reports traffic-capture state for the capture-off
 	// finding downgrade; nil = unknown = allow (AG-15).
-	captureEnabledFn  func() bool
-	prov              llm.Provider
-	model             string
-	tx                *transcript.Store                      // raw LLM conversation persistence (nil = off)
-	window            int                                    // context window in tokens (for compaction)
-	windowFn          func() int                             // optional dynamic task-chain minimum
-	maxTurns          int                                    // max agent turns per run (0 = unlimited)
-	killWork          func(intentID int64) error             // engine callback to terminate a running work (nil = off)
-	steerWork         func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
-	proxyAddr         string                                 // recording proxy for WebFetch (empty = direct)
-	proxyCACert       string                                 // recording proxy's CA cert path (HTTPS verify)
-	uaSuffix          string                                 // program-required User-Agent suffix (e.g. "(h1)")
-	policyHeaders     map[string]string                      // resolved program-required researcher headers (e.g. HackerOne: handle)
-	hexBrainMCP       bool                                   // HexBrain MCP is enabled and directly visible to this planner
-	hexBrainSkill     bool                                   // the hexbrain skill is visible to this planner
-	egressProxies     []string                               // per-task egress proxy pool (empty = instance-wide pool)
-	webSearch         WebSearchOpts                          // web_search tool backend selection (off by default)
-	workDir           string                                 // shared work dir (surfaced in prompt as artifact-output target)
-	injectConstraints func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
-	nonStreamingFn    func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn      func() bool                            // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn       func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
-	compactor         *Compactor                             // cold-node compaction (§7); nil = disabled
-	huntMemory        HuntMemoryStore                        // cross-task memory; nil = hunt_memory tool not offered
-	kb                KBStore                                // experiential playbook KB; nil = kb tools not offered
-	learningStore     TargetLearningStore                    // evidence-gated expiring memory; nil = learning tools not offered
-	exchangeVerifier  ExchangeVerifier                       // verifies traffic_id exists before admitting a learning
-	oob               OOBCollaborator                        // out-of-band collaborator; nil = oob tools not offered
-	lessonsBlock      string                                 // code-owned RSI lesson block; empty = off
-	strategyOverlays  []StrategyOverlay                      // code-owned active strategy overlays captured at bundle build
+	captureEnabledFn   func() bool
+	prov               llm.Provider
+	model              string
+	tx                 *transcript.Store                      // raw LLM conversation persistence (nil = off)
+	window             int                                    // context window in tokens (for compaction)
+	windowFn           func() int                             // optional dynamic task-chain minimum
+	maxTurns           int                                    // max agent turns per run (0 = unlimited)
+	killWork           func(intentID int64) error             // engine callback to terminate a running work (nil = off)
+	steerWork          func(intentID int64, msg string) error // engine callback to steer a running work mid-run (nil = off)
+	proxyAddr          string                                 // recording proxy for WebFetch (empty = direct)
+	proxyCACert        string                                 // recording proxy's CA cert path (HTTPS verify)
+	uaSuffix           string                                 // program-required User-Agent suffix (e.g. "(h1)")
+	policyHeaders      map[string]string                      // resolved program-required researcher headers (e.g. HackerOne: handle)
+	hexBrainMCP        bool                                   // HexBrain MCP is enabled and directly visible to this planner
+	hexBrainSkill      bool                                   // the hexbrain skill is visible to this planner
+	egressProxies      []string                               // per-task egress proxy pool (empty = instance-wide pool)
+	webSearch          WebSearchOpts                          // web_search tool backend selection (off by default)
+	workDir            string                                 // shared work dir (surfaced in prompt as artifact-output target)
+	injectConstraints  func() bool                            // resolver: inject task operation constraints into system prompt? (nil = yes)
+	nonStreamingFn     func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn       func() bool                            // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn        func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	compactionLimitsFn func() CompactionLimits                // resolver: per-profile long-run compaction policy (nil = defaults)
+	compactor          *Compactor                             // cold-node compaction (§7); nil = disabled
+	huntMemory         HuntMemoryStore                        // cross-task memory; nil = hunt_memory tool not offered
+	kb                 KBStore                                // experiential playbook KB; nil = kb tools not offered
+	learningStore      TargetLearningStore                    // evidence-gated expiring memory; nil = learning tools not offered
+	exchangeVerifier   ExchangeVerifier                       // verifies traffic_id exists before admitting a learning
+	oob                OOBCollaborator                        // out-of-band collaborator; nil = oob tools not offered
+	lessonsBlock       string                                 // code-owned RSI lesson block; empty = off
+	strategyOverlays   []StrategyOverlay                      // code-owned active strategy overlays captured at bundle build
 
 	// cfgMu guards the per-run resolver funcs toggled live from settings
 	// (windowFn, nonStreamingFn, noaEnabledFn, maxTokensFn, injectConstraints):
@@ -188,6 +189,24 @@ func (p *Planner) maxTokens() int {
 	p.cfgMu.RUnlock()
 	if fn == nil {
 		return 0
+	}
+	return fn()
+}
+
+// SetCompactionLimitsResolver wires a resolver for the per-profile long-run
+// context policy. nil/unset keeps the historical automatic thresholds.
+func (p *Planner) SetCompactionLimitsResolver(fn func() CompactionLimits) {
+	p.cfgMu.Lock()
+	p.compactionLimitsFn = fn
+	p.cfgMu.Unlock()
+}
+
+func (p *Planner) compactionLimits() CompactionLimits {
+	p.cfgMu.RLock()
+	fn := p.compactionLimitsFn
+	p.cfgMu.RUnlock()
+	if fn == nil {
+		return CompactionLimits{}
 	}
 	return fn()
 }
@@ -907,7 +926,7 @@ func (p *Planner) Plan(ctx context.Context, taskID int64, as *db.AssetStore, ts 
 		ToolOutputDir:         cmdOutDir(taskDir),
 		MaxTurns:              p.maxTurns, // 0 = unlimited (configurable in agent management)
 		MaxDuration:           maxDur,     // 0 = unlimited; with a deadline = time remaining to the deadline
-		Compaction:            compactionConfig(p.compactionWindow()),
+		Compaction:            compactionConfigWithLimits(p.compactionWindow(), p.compactionLimits()),
 		// Planning todos shared across wake-ups: they keep serial chains across rounds (the session is new, the store is not).
 		Todos: p.todoFor(expID, ts),
 		// Budget exhausted for [this round], in steps → the SDK runs wrap-up: land the conclusions already worked out this round (the add_intent that should be dispatched,

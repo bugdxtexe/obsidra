@@ -77,6 +77,12 @@ type Config struct {
 	// OpenAI reasoning models (o series/GPT-5) only accept the latter and report
 	// unsupported_parameter when they get max_tokens, while most compatible gateways only accept the former, so it is not inferred automatically - the user picks per endpoint.
 	MaxTokensField string
+	// CompactionThresholdTokens, when > 0, pins the token count at which the
+	// agent compacts context instead of deriving the threshold from the model
+	// window alone. 0 = automatic (historical behavior). Clamped to the
+	// effective window by the compactor so a bad value can never disable
+	// compaction.
+	CompactionThresholdTokens int
 	// SessionHeaderKey names the custom session header. With Options (llmpolicy)
 	// it resolves per endpoint: Custom sends this name on every request, Auto
 	// uses the endpoint table by host+format (this name is then ignored), Off
@@ -161,6 +167,22 @@ func (c Config) CompactionWindow() int {
 	return k * 1000
 }
 
+// CompactionLimits is the per-profile long-run context policy: an optional
+// explicit compaction trigger (tokens) and the reply output cap used to size
+// the summarizer reservation. Zero values preserve the historical defaults.
+type CompactionLimits struct {
+	ThresholdTokens int
+	MaxOutputTokens int
+}
+
+// CompactionLimits returns the long-run context policy derived from this config.
+func (c Config) CompactionLimits() CompactionLimits {
+	return CompactionLimits{
+		ThresholdTokens: c.CompactionThresholdTokens,
+		MaxOutputTokens: c.MaxTokens,
+	}
+}
+
 // compactionConfig builds the agent-core compaction config for a context window
 // in tokens. agentcore.NewSession wires the summarizer (same provider) when this
 // is set on Options.Compaction.
@@ -172,15 +194,43 @@ func (c Config) CompactionWindow() int {
 //     tokens, IDs, headers and response bodies remain directly readable)
 //   - KeepRecent: 24 (keep the last 24 messages un-summarized on AutoCompact)
 func compactionConfig(windowTokens int) *compaction.Config {
+	return compactionConfigWithLimits(windowTokens, CompactionLimits{})
+}
+
+// compactionConfigWithLimits is compactionConfig plus per-profile long-run
+// controls. ThresholdTokens=0 and MaxOutputTokens=0 keep the exact historical
+// defaults; a positive threshold is clamped to the effective window so a stale
+// or oversized value can never turn compaction off.
+func compactionConfigWithLimits(windowTokens int, limits CompactionLimits) *compaction.Config {
 	if windowTokens <= 0 {
 		windowTokens = defaultWindowK * 1000
 	}
-	return &compaction.Config{
+	cfg := &compaction.Config{
 		ContextWindow:     windowTokens,
 		KeepRecent:        24,
 		MicroKeepRecent:   32,
 		MicroThresholdPct: 85,
 	}
+	if limits.MaxOutputTokens > 0 {
+		// Never reserve less than the historical 8000-token default: a small
+		// per-reply cap must not move the compaction threshold later.
+		mo := limits.MaxOutputTokens
+		if mo < 8000 {
+			mo = 8000
+		}
+		cfg.MaxOutputTokens = mo
+	}
+	if limits.ThresholdTokens > 0 {
+		// Clamp against the context window; the compactor additionally caps an
+		// explicit threshold at the automatic threshold so it can only trigger
+		// earlier, never delay compaction.
+		t := limits.ThresholdTokens
+		if t > windowTokens {
+			t = windowTokens
+		}
+		cfg.CompactionThresholdTokens = t
+	}
+	return cfg
 }
 
 // FromEnv resolves the LLM provider config:

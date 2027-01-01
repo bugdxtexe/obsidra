@@ -2243,6 +2243,15 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	if p.MaxTokens < 0 {
 		p.MaxTokens = 0
 	}
+	// Explicit compaction trigger: negative is meaningless (treat as automatic);
+	// a positive value must be a sane token count that fits the resolved window.
+	if p.CompactionThresholdTokens < 0 {
+		p.CompactionThresholdTokens = 0
+	}
+	if err := validateLLMProfileCompactionThreshold(&p); err != nil {
+		writeErr(w, 400, err.Error())
+		return
+	}
 	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
 	}
@@ -2260,6 +2269,23 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 	// engine's provider has to be rebuilt either way.
 	s.reapplyActiveProfile()
 	writeJSON(w, 200, map[string]any{"id": id})
+}
+
+// validateLLMProfileCompactionThreshold validates the optional explicit
+// compaction trigger against the profile's resolved context window. 0 keeps the
+// historical automatic thresholds.
+func validateLLMProfileCompactionThreshold(p *db.LLMProfile) error {
+	if p == nil || p.CompactionThresholdTokens == 0 {
+		return nil
+	}
+	if p.CompactionThresholdTokens < 1000 {
+		return fmt.Errorf("compaction_threshold_tokens must be at least 1000 tokens (or 0 for automatic)")
+	}
+	window := (agent.Config{Model: p.Model, ContextWindowK: p.ContextWindowK}).CompactionWindow()
+	if p.CompactionThresholdTokens > window {
+		return fmt.Errorf("compaction_threshold_tokens (%d) cannot exceed the context window (%d tokens)", p.CompactionThresholdTokens, window)
+	}
+	return nil
 }
 
 // pgGetLLMRetryPolicy returns the global retry policy (attempts + interval for each of the five layers). Never configured -> all zeros,

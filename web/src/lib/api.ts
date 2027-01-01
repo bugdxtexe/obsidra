@@ -1401,6 +1401,7 @@ export const api = {
     streaming?: boolean; // true (default) = streaming | false = non-streaming
     max_tokens?: number; // output cap per reply; 0 = not sent, the server default applies
     max_tokens_field?: string; // ""=max_tokens (default) | "max_completion_tokens" (openai format only)
+    compaction_threshold_tokens?: number; // explicit compaction trigger in tokens; 0 = automatic
     session_header_key?: string; // non-empty = every request carries this HTTP header with the current session id; ""=not sent
     retry?: LLMRetryOverride; // retry overrides for this profile; leaving entries at 0 = follow the global retry policy
   }) => post<{ id: number }>("/llm/profiles", p),

@@ -721,6 +721,9 @@ type LLMProfileDTO struct {
 	// (''=max_tokens | 'max_completion_tokens', only meaningful for the openai format).
 	MaxTokens      int    `json:"max_tokens"`
 	MaxTokensField string `json:"max_tokens_field"`
+	// Explicit context-compaction trigger in tokens (0 = automatic thresholds).
+	// Never exceeds the resolved context window.
+	CompactionThresholdTokens int `json:"compaction_threshold_tokens"`
 	// Custom session header name: when non-empty, every request carries this HTTP header, with the current session/intent session id as its value.
 	// ''=do not send. For gateways that do prompt caching / sticky routing on a session-id header.
 	SessionHeaderKey string `json:"session_header_key"`
@@ -732,27 +735,28 @@ type LLMProfileDTO struct {
 
 func llmProfileDTO(p *db.LLMProfile) LLMProfileDTO {
 	return LLMProfileDTO{
-		Options:          p.Options,
-		ID:               i64s(p.ID),
-		Name:             p.Name,
-		Format:           p.Format,
-		BaseURL:          p.BaseURL,
-		Proxy:            p.Proxy,
-		Model:            p.Model,
-		APIKeyHint:       p.APIKeyHint,
-		RatePerSecond:    p.RatePerSecond,
-		RatePerMinute:    p.RatePerMinute,
-		ContextWindowK:   p.ContextWindowK,
-		ThinkingType:     p.ThinkingType,
-		ReasoningEffort:  p.ReasoningEffort,
-		IsDefault:        p.IsDefault,
-		Priority:         p.Priority,
-		PoolExclude:      p.PoolExclude,
-		Streaming:        p.Streaming,
-		MaxTokens:        p.MaxTokens,
-		MaxTokensField:   p.MaxTokensField,
-		SessionHeaderKey: p.SessionHeaderKey,
-		Retry:            p.Retry,
+		Options:                   p.Options,
+		ID:                        i64s(p.ID),
+		Name:                      p.Name,
+		Format:                    p.Format,
+		BaseURL:                   p.BaseURL,
+		Proxy:                     p.Proxy,
+		Model:                     p.Model,
+		APIKeyHint:                p.APIKeyHint,
+		RatePerSecond:             p.RatePerSecond,
+		RatePerMinute:             p.RatePerMinute,
+		ContextWindowK:            p.ContextWindowK,
+		ThinkingType:              p.ThinkingType,
+		ReasoningEffort:           p.ReasoningEffort,
+		IsDefault:                 p.IsDefault,
+		Priority:                  p.Priority,
+		PoolExclude:               p.PoolExclude,
+		Streaming:                 p.Streaming,
+		MaxTokens:                 p.MaxTokens,
+		MaxTokensField:            p.MaxTokensField,
+		CompactionThresholdTokens: p.CompactionThresholdTokens,
+		SessionHeaderKey:          p.SessionHeaderKey,
+		Retry:                     p.Retry,
 	}
 }
 

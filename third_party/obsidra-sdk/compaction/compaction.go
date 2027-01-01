@@ -48,6 +48,12 @@ type Config struct {
 	// MicroThresholdPct overrides the effective-window percentage at which MicroCompact
 	// begins clearing older tool results (0 = default 60%).
 	MicroThresholdPct int
+	// CompactionThresholdTokens, when > 0, pins an EARLIER token count at which
+	// compaction triggers instead of deriving it from the context window alone.
+	// AutoCompact fires at this count (capped at the automatic threshold so an
+	// explicit value can only trigger earlier, never delay compaction) and
+	// MicroCompact never waits past it. 0 keeps the automatic threshold math.
+	CompactionThresholdTokens int
 }
 
 func (c *Config) defaults() {
@@ -115,13 +121,26 @@ func (c *Compactor) buffer() int {
 		return 13000
 	}
 }
-func (c *Compactor) autoThreshold() int { return c.effectiveWindow() - c.buffer() }
+func (c *Compactor) autoThreshold() int {
+	ew := c.effectiveWindow()
+	auto := ew - c.buffer()
+	if t := c.cfg.CompactionThresholdTokens; t > 0 && t < auto {
+		return t
+	}
+	return auto
+}
 func (c *Compactor) microThreshold() int {
 	pct := c.cfg.MicroThresholdPct
 	if pct <= 0 || pct > 100 {
 		pct = 60
 	}
-	return c.effectiveWindow() * pct / 100
+	micro := c.effectiveWindow() * pct / 100
+	// An explicit compaction threshold is an upper bound for MicroCompact too:
+	// never let stale tool results linger past the point AutoCompact triggers.
+	if t := c.cfg.CompactionThresholdTokens; t > 0 && t < micro {
+		return t
+	}
+	return micro
 }
 func (c *Compactor) keepRecentResults() int {
 	if c.cfg.MicroKeepRecent > 0 {

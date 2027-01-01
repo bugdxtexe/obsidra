@@ -25,27 +25,28 @@ type MainAgent struct {
 	// captureEnabledFn reports traffic-capture state; nil = unknown = allow (AG-15).
 	captureEnabledFn func() bool
 	// visionAnalyze is the server-wired image analysis lane (nil = analyze_image is not offered).
-	visionAnalyze  func(ctx context.Context, imagePath, question string) (string, error)
-	prov           llm.Provider
-	model          string
-	tx             *transcript.Store                      // raw LLM conversation persistence (nil = off)
-	window         int                                    // context window in tokens (for compaction)
-	windowFn       func() int                             // optional dynamic task-chain minimum
-	maxTurns       int                                    // max agent turns per run (0 = unlimited)
-	proxyAddr      string                                 // recording proxy for WebFetch (empty = direct)
-	proxyCACert    string                                 // recording proxy's CA cert path (HTTPS verify)
-	uaSuffix       string                                 // program-required User-Agent suffix (e.g. "(h1)")
-	policyHeaders  map[string]string                      // resolved program-required researcher headers (e.g. HackerOne: handle)
-	hexBrainMCP    bool                                   // HexBrain MCP is enabled and directly visible to this agent
-	hexBrainSkill  bool                                   // the hexbrain skill is visible to this agent
-	egressProxies  []string                               // per-task egress proxy pool (empty = instance-wide pool)
-	webSearch      WebSearchOpts                          // web_search tool backend selection (off by default)
-	workDir        string                                 // shared work dir (surfaced in prompt as artifact-output target)
-	steerWork      func(intentID int64, msg string) error // engine callback: steer a running work (nil = off)
-	nonStreamingFn func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
-	noaEnabledFn   func() bool                            // resolver: use experimental noa compaction? (nil = off)
-	maxTokensFn    func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
-	oob            OOBCollaborator                        // out-of-band collaborator; nil = oob tools not offered
+	visionAnalyze      func(ctx context.Context, imagePath, question string) (string, error)
+	prov               llm.Provider
+	model              string
+	tx                 *transcript.Store                      // raw LLM conversation persistence (nil = off)
+	window             int                                    // context window in tokens (for compaction)
+	windowFn           func() int                             // optional dynamic task-chain minimum
+	maxTurns           int                                    // max agent turns per run (0 = unlimited)
+	proxyAddr          string                                 // recording proxy for WebFetch (empty = direct)
+	proxyCACert        string                                 // recording proxy's CA cert path (HTTPS verify)
+	uaSuffix           string                                 // program-required User-Agent suffix (e.g. "(h1)")
+	policyHeaders      map[string]string                      // resolved program-required researcher headers (e.g. HackerOne: handle)
+	hexBrainMCP        bool                                   // HexBrain MCP is enabled and directly visible to this agent
+	hexBrainSkill      bool                                   // the hexbrain skill is visible to this agent
+	egressProxies      []string                               // per-task egress proxy pool (empty = instance-wide pool)
+	webSearch          WebSearchOpts                          // web_search tool backend selection (off by default)
+	workDir            string                                 // shared work dir (surfaced in prompt as artifact-output target)
+	steerWork          func(intentID int64, msg string) error // engine callback: steer a running work (nil = off)
+	nonStreamingFn     func() bool                            // resolver: use non-streaming (Complete) path? (nil = streaming)
+	noaEnabledFn       func() bool                            // resolver: use experimental noa compaction? (nil = off)
+	maxTokensFn        func() int                             // resolver: per-reply output cap (nil/0 = send no cap)
+	compactionLimitsFn func() CompactionLimits                // resolver: per-profile long-run compaction policy (nil = defaults)
+	oob                OOBCollaborator                        // out-of-band collaborator; nil = oob tools not offered
 }
 
 // SetNoaEnabled wires a resolver deciding whether runs use the experimental noa
@@ -73,6 +74,19 @@ func (m *MainAgent) maxTokens() int {
 		return 0
 	}
 	return m.maxTokensFn()
+}
+
+// SetCompactionLimitsResolver wires a resolver for the per-profile long-run
+// context policy. nil/unset keeps the historical automatic thresholds.
+func (m *MainAgent) SetCompactionLimitsResolver(fn func() CompactionLimits) {
+	m.compactionLimitsFn = fn
+}
+
+func (m *MainAgent) compactionLimits() CompactionLimits {
+	if m.compactionLimitsFn == nil {
+		return CompactionLimits{}
+	}
+	return m.compactionLimitsFn()
 }
 
 func NewMainAgent(prov llm.Provider, model, workDir string, tx *transcript.Store, window, maxTurns int) *MainAgent {
@@ -216,9 +230,9 @@ func (m *MainAgent) Chat(ctx context.Context, taskID int64, mainSeg int, as *db.
 		BashEnv:               withTaskSandbox(m.workDir, taskID, mainDir, withUASuffix(proxyEnvForTask(m.proxyAddr, m.proxyCACert, taskID), m.uaSuffix)), // Bash subcommands use the proxy and trust the CA by default
 		WorkingDir:            mainDir,                                                                                                                    // this task's working directory <workDir>/tasks/<taskID>
 		ToolOutputDir:         cmdOutDir(mainDir),
-		MaxTurns:              m.maxTurns,                             // 0 = unlimited (configurable in agent management)
-		Compaction:            compactionConfig(m.compactionWindow()), // long chats stay within the window
-		Todos:                 actool.NewTodoStore(),                  // session-level scratch todos (TodoWrite), for planning only, dropped on exit
+		MaxTurns:              m.maxTurns,                                                             // 0 = unlimited (configurable in agent management)
+		Compaction:            compactionConfigWithLimits(m.compactionWindow(), m.compactionLimits()), // long chats stay within the window
+		Todos:                 actool.NewTodoStore(),                                                  // session-level scratch todos (TodoWrite), for planning only, dropped on exit
 		// Budget exhausted (in steps) → the SDK runs wrap-up: output one progress summary to the user. The prompt and wrap-up turn count are editable in the backend (default 10 turns).
 		Settlement: wrapupSettlement("mainagent", nil),
 		// A blank model turn (no text, no tool call) must not end the session with
