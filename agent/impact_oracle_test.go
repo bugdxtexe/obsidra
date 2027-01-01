@@ -181,12 +181,19 @@ func TestReportFindingImpactOracleUsesCitedExchanges(t *testing.T) {
 	t.Cleanup(func() { SetFindingTrafficBindingEnabled(old) })
 
 	d := testDB(t)
-	defer d.Close()
+	// Register close as a cleanup so the task-deletion cleanup below runs
+	// first; a defer would close the pool before t.Cleanup and strand rows in
+	// the shared test database.
+	t.Cleanup(func() { d.Close() })
 	task, err := d.CreateTask("impact oracle", "fixture", nil, 0, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	t.Cleanup(func() {
+		if err := d.DeleteTask(task.ID); err != nil {
+			t.Errorf("cleanup impact oracle task %d: %v", task.ID, err)
+		}
+	})
 	tr, err := traffic.Open(t.TempDir(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)

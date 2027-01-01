@@ -28,6 +28,32 @@ func TestHuntPackMergeAndTombstone(t *testing.T) {
 	if err != nil || a == nil {
 		t.Fatalf("worker agent: %v", err)
 	}
+	// Snapshot the shared DB's hunt-pack visibility and merge flag; this test
+	// deliberately simulates legacy state and must restore the operator state.
+	type savedVis struct {
+		name    string
+		enabled bool
+	}
+	var saved []savedVis
+	if rows, qerr := d.Query(`SELECT skill_name, enabled FROM agent_skill_visibility
+WHERE agent_id=$1 AND skill_name = ANY($2)`, a.ID, builtinSkillVisibilityHuntPack); qerr == nil {
+		for rows.Next() {
+			var r savedVis
+			if rows.Scan(&r.name, &r.enabled) == nil {
+				saved = append(saved, r)
+			}
+		}
+		rows.Close()
+	}
+	oldFlag, _, _ := d.GetSetting("builtin_skill_visibility_huntpack_v1")
+	t.Cleanup(func() {
+		_, _ = d.Exec(`DELETE FROM agent_skill_visibility WHERE agent_id=$1 AND skill_name = ANY($2)`, a.ID, builtinSkillVisibilityHuntPack)
+		for _, r := range saved {
+			_, _ = d.Exec(`INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled) VALUES($1,$2,$3)
+ON CONFLICT (agent_id, skill_name) DO UPDATE SET enabled=EXCLUDED.enabled`, a.ID, r.name, r.enabled)
+		}
+		_ = d.SetSetting("builtin_skill_visibility_huntpack_v1", oldFlag)
+	})
 	// Legacy state: the rows do not exist at all (pre-tombstone deletes) and the
 	// merge flag is cleared.
 	for _, name := range builtinSkillVisibilityHuntPack {

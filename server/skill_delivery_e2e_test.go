@@ -46,7 +46,10 @@ func TestWorkerSkillDeliveryEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Skipf("database not reachable: %v", err)
 	}
-	defer d.Close()
+	// t.Cleanup runs in LIFO order: the visibility restore below is registered
+	// after this close, so it runs while the pool is still open. A defer here
+	// would close the DB first and silently leave browser-session disabled.
+	t.Cleanup(func() { d.Close() })
 	skillDir, err := filepath.Abs(filepath.Join("..", "skills"))
 	if err != nil {
 		t.Fatal(err)
