@@ -114,9 +114,12 @@ func TestSelectSkillsWithFeedbackRecordsDecisionAndFallsBack(t *testing.T) {
 		ts2.SetTaskID(task.ID)
 		ts2.SetVisibleSkills(func() map[string]bool { return map[string]bool{base[0]: true, base[1]: true} })
 		// Record two improved outcomes selecting base[1], then retry selection.
+		// Workers run under work#N slot labels, but routing feedback and
+		// decisions are canonicalized to the "worker" agent key so they match
+		// metered skill_usage rows.
 		for i := 0; i < 2; i++ {
 			if _, err := d.RecordSkillRoutingDecision(context.Background(), db.SkillRoutingDecisionInput{
-				TaskID: task.ID, AgentKey: "work#2", Context: "boost", Outcome: "improved",
+				TaskID: task.ID, AgentKey: "worker", Context: "boost", Outcome: "improved",
 				Selected: []db.SelectedSkill{{Skill: base[1]}},
 			}); err != nil {
 				t.Fatalf("seed improved decision: %v", err)
@@ -176,13 +179,24 @@ func TestRouteWorkerSkillsBlockWithFeedbackRecordsDecision(t *testing.T) {
 	if strings.Contains(block, hidden) || strings.Contains(block, "HIDDEN_OVERLAY_SECRET") {
 		t.Fatalf("hidden skill/overlay leaked into prompt block: %s", block)
 	}
-	decisions, _, err := d.ListSkillRoutingDecisionsForAgent(context.Background(), task.ID, "work#route", 10, 0)
+	decisions, _, err := d.ListSkillRoutingDecisionsForAgent(context.Background(), task.ID, "worker", 10, 0)
 	if err != nil || len(decisions) != 1 {
 		t.Fatalf("worker routing decisions = %+v err=%v", decisions, err)
+	}
+	if decisions[0].AgentKey != "worker" {
+		t.Fatalf("worker routing decision agent_key = %q, want canonical worker", decisions[0].AgentKey)
 	}
 	// nil tsx/DB keeps legacy base routing unchanged.
 	legacy := routeWorkerSkillsBlockWithFeedback(context.Background(), intent, visible, nil, nil)
 	if strings.Contains(legacy, hidden) {
 		t.Fatalf("legacy base routing included hidden skill: %s", legacy)
+	}
+}
+
+func TestSelectSkillsForIntentWithFeedbackNilToolSet(t *testing.T) {
+	var ts *ToolSet
+	res := ts.SelectSkillsForIntentWithFeedback(context.Background(), "idor", "cross-tenant account export idor", 1)
+	if len(res.Selected) == 0 {
+		t.Fatalf("nil ToolSet selection empty: %+v", res)
 	}
 }

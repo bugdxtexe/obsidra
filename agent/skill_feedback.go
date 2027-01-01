@@ -124,9 +124,12 @@ func (t *ToolSet) SelectSkillsForIntentWithFeedback(ctx context.Context, vulnCla
 	// Workers run under slot labels (work#1..work#8) while Skill calls are
 	// metered under the canonical agent key ("worker"); keeping work#N here
 	// made decision_id linkage and feedback adjustments never match.
-	agentKey := strings.TrimSpace(t.worker)
-	if strings.HasPrefix(agentKey, "work#") {
-		agentKey = "worker"
+	agentKey := ""
+	if t != nil {
+		agentKey = strings.TrimSpace(t.worker)
+		if strings.HasPrefix(agentKey, "work#") {
+			agentKey = "worker"
+		}
 	}
 	if t != nil && t.ts != nil && t.ts.DB() != nil {
 		rawDB = t.ts.DB()
