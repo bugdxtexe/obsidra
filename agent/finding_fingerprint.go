@@ -496,3 +496,54 @@ func (t *ToolSet) fingerprintDuplicateWithRefs(in db.RecordFindingInput, refs []
 	}
 	return findingFingerprintMatch{}, false
 }
+
+// fingerprintDismissedMatchWithRefs finds a previously dismissed/quarantined
+// finding with the same fingerprint. report_finding uses it to return the
+// dismissal reason and require new_information before re-filing the same claim.
+func (t *ToolSet) fingerprintDismissedMatchWithRefs(in db.RecordFindingInput, refs []db.TrafficRef) (findingFingerprintMatch, string, string, bool) {
+	if t.ts == nil {
+		return findingFingerprintMatch{}, "", "", false
+	}
+	candComp, ok := t.fingerprintComponentsWithTraffic(in, refs)
+	if !ok {
+		return findingFingerprintMatch{}, "", "", false
+	}
+	nodes, err := t.ts.ListByKindWithSources(db.KindFinding, 500)
+	if err != nil || len(nodes) == 0 {
+		return findingFingerprintMatch{}, "", "", false
+	}
+	_ = t.ts.PopulateFindingTrafficIDs(nodes)
+	sort.SliceStable(nodes, func(i, j int) bool { return nodes[i].ID > nodes[j].ID })
+	for _, n := range nodes {
+		if n == nil || n.ID == 0 {
+			continue
+		}
+		cand, status, storedRefs, ok := findingPayloadAndRefs(n.Payload)
+		if !ok {
+			continue
+		}
+		if n.FindingID > 0 {
+			dbStatus, found, serr := t.ts.FindingStatusForNode(n.ID)
+			if serr != nil {
+				continue
+			}
+			if found {
+				status = dbStatus
+			}
+		}
+		if !isDismissedFindingStatus(status) {
+			continue
+		}
+		cand.AssetIDs = n.Anchors
+		if storedComp, sok := fingerprintComponentsWithRefs(cand, storedRefs, t.trafficURLResolver); sok && candComp.compatible(storedComp) {
+			reason := ""
+			if t.ts.DB() != nil && n.FindingID > 0 {
+				if f, ferr := t.ts.DB().GetFinding(n.FindingID); ferr == nil && f != nil {
+					reason = f.AcceptanceReason
+				}
+			}
+			return findingFingerprintMatch{FindingID: n.FindingID, NodeID: n.ID, Fingerprint: fingerprintFromComponents(candComp)}, status, reason, true
+		}
+	}
+	return findingFingerprintMatch{}, "", "", false
+}

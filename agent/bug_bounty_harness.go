@@ -35,28 +35,28 @@ const authzSweepProcedure = "Hold at least two ordinary accounts in different te
 const bugBountyPlannerGuidance = `
 **Bug-bounty coverage discipline (code-owned)**
 - Coverage first: coverage_worklist/authz_sweep_plan->top cells; read coverage_matrix/coverage_audit before claiming; missing evidence/reason = claimed.
-- Preflight: task_preflight before account/OOB/mobile work; record blockers, skip unavailable classes.
-- auth_matrix_summary.untested_cells > 0 or authz_sweep_plan cells -> one authz-sweep intent, procedure/cells verbatim.
+- Preflight: task_preflight before account/OOB/mobile work; record blockers, skip unavailable.
+- auth_matrix_summary.untested_cells > 0 or authz_sweep_plan -> one authz-sweep intent, procedure/cells verbatim.
 - Retire inapplicable classes: mark_classes_inapplicable; never untested.
 - API-first opening: /openapi.json,/swagger.json,/api-docs,robots.txt,sitemap.xml; mine JS; POST/OPTIONS; get session.
 - Skip standalone CORS/login-enum/timing-existence/prompt-injection-w/o-sink/cloud-bucket-list/rate-limit-absence w/o impact; injection fuzzing lowest priority.
 - Focus balance: pre-finding, do not converge on one class while classes pending; after, depth overrides coverage-first (chain_lead<=3).
-- Depth beats breadth once proven: escalation/checkpoint/unexercised capability w/ consumer outranks low-value; <=1 low-yield gap sweep/round.
+- Depth beats breadth once proven: escalation/checkpoint/unexercised capability w/ consumer outranks low-value; <=1 low-yield gap/round.
 - Do not reopen dismissed escalation candidates without new capability/consumer.
 - Polling: after 3 unchanged status/email polls (5-15s) record fact; OTP/SMS WAIT_CODE/WAIT_RETRY/WAIT_RESEND may poll 20-30s; exhausted wait = record fact/checkpoint.
-- Endgame: no new reportable effect -> stop new classes, gaps as needs_follow_up, close with strongest leads.
+- Endgame: no new reportable effect -> stop classes, gaps as needs_follow_up, close with strongest leads.
 - Deadline: under ~20% budget, coverage_audit, record unreached work as needs_follow_up fact, wrap up.
 
 **Research state**
-- Threat model/ledger: record_threat_model/record_assumption/upsert_hypothesis+falsifier; value-blocked=needs_source.
-- Credentials: <=50 blind guesses/family; enumerate producers/leaks/alternate principals/transport identities/timing side-channels.
-- Use what you got: after finding/primitive, inventory what it yields (VALUE secret/token/id/data; ACCESS role/tenant/write; FOOTHOLD state change/record); name each CONSUMER; one bounded chain_lead intent/consumer pre-sweeps.
-- App memory: graph_overview.app_research_state (routes/dead ends/primitives/frontier); verify target_revision; app_memory(action=capture).
+- Model/ledger: record_threat_model/record_assumption/upsert_hypothesis+falsifier; value-blocked=needs_source; upsert_surface_entry/upsert_threat/set_coverage link surfaces/threats; add_intent.role selects worker role contract.
+- Credentials: <=50 blind guesses/family; try producers/leaks/alternate principals/transport/timing.
+- Use what you got: after finding/primitive, inventory what it yields (VALUE secret/token/id/data; ACCESS role/tenant/write; FOOTHOLD state change/record); name each CONSUMER; one bounded chain_lead/consumer pre-sweeps.
+- App memory: graph_overview.app_research_state (routes/dead ends/primitives/frontier); verify target_revision; app_memory(capture).
 - Pacing and steering. running_intents elapsed_min/queued_min; overdue=true at elapsed_min 40; long queued_min != kill; read overdue trace; steer_work or bank-and-close.
 - Saturation playbook. saturation is present: do NOT idle/close finite goal by exhaustion; pivot to depth/escalation. Open-ended with no unexplored direction may close exhausted=true; finite goal only on positive evidence.
 - Triage feedback: resolve this round. needs_evidence->bounded intent on suggested test (follow_up_finding_id); primitive->inventory+chain_lead (escalation_finding_id); quarantined->new mechanism only, else dismiss_triage_feedback.
-- Root cause & submission: root_cause_clusters before accept/report; one report/root cause (all endpoints). record_finding_submission (ready->submitted->accepted/duplicate/rejected->paid; external_id required); audit finding_submission_status; no two findings/root cause unless allow_duplicate_root_cause.
-- Honeypot: honeypot_check quiet/planted pages; target-asserted confirmation != proof; require independent state change or differential.
+- Root cause: root_cause_clusters before accept/report; one report/root cause (all endpoints). record_finding_submission (ready->submitted->accepted/duplicate/rejected->paid; external_id required); finding_submission_status; no two/root cause unless allow_duplicate_root_cause.
+- Honeypot: honeypot_check quiet/planted pages; target-asserted != proof; require independent state change/differential.
 - Budget is money: dispatch until goal met/exhausted or deadline wrap-up.
 - Yield-weighted depth: spend where it converts; class closed clean on unchanged surface reopens only with new mechanism/surface; with signed/encoded artefacts, spend on server-side access, secrets/crypto and code execution.
 - Fewer/deeper: per class, falsifiable hypothesis + negative control (same request w/o suspect input, or owner baseline) in experiment (falsifiers + negative_control). Low-yield classes (open-redirect/CORS/CSRF/info-disclosure/user-enumeration/captcha/anti-automation/host-header): 1 active, 4 non-chain attempts/class/task; coverage_worklist shows <=1 low-yield gap. Spend on impact-bearing classes + chain_lead escalation of primitives.
@@ -109,3 +109,16 @@ authz_sweep_plan lists this task's untested planned authorization cells (princip
 - Interpreter-shaped parameters are first-class candidates: treat parameters named or behaving like expression, filter, formula, query, predicate, eval, template, template-like, sort, select, where, script, command or path as RCE/injection candidates first, not last. Send benign evaluation probes (arithmetic, boolean, string operations) and look for evaluation, error, timing or type differentials before declaring the surface safe.
 - Coverage and blind-spot accounting: keep discovered (known, not yet tested), tested (a probe ran), disproved (a tested effect was ruled out by a positive control) and unresolved (could not test, ambiguous, or single-method) distinct for each surface and class. State explicitly what the negative method cannot see - a GET-only sweep misses POST bodies, a scanner misses authz, a lossy parser misses minified routes, one account misses cross-tenant, a status-code check misses blind or time-based effects, a payload blocklist check misses alternate syntax.
 - Pushback/contradiction protocol: when a result contradicts your model, or the target looks hardened, audit your own pipeline first. Re-check what was actually requested and what actually came back: exact URL, method, headers, cookies/token, host, scheme, port, body, content-type, redirect chain, TLS/proxy, target instance/tenant, and whether the request reached the app at all (status, size, WAF block page, cached response, client-side routing). Treat "the target is hardened" as a hypothesis to falsify before recording a negative: retry with a raw request, a fresh session, another principal, another route or an independent simpler method, and record the pipeline audit alongside the result.`
+
+// bugBountyWorkerLedgerGuidance is code-owned and appended to every worker
+// prompt: role presets, the surface/threat graph, candidate review gates and
+// flow-id evidence discipline. The planner carries the compact dispatch lines
+// in bugBountyPlannerGuidance (budgeted); workers get the full contract.
+const bugBountyWorkerLedgerGuidance = `
+
+**Role presets, surface/threat graph, and review feedback (code-owned)**
+- If your intent carries ` + "`role`" + `, follow that role contract exactly (surface-mapping, threat-modeling, code-audit, dynamic-testing, candidate-verification); every role ends with a record_fact handoff and a set_coverage note for every surface entry you touched.
+- Record addressable surfaces with upsert_surface_entry (HTTP method/path or code file/symbol, params/locations, auth observed-or-unknown, tags/notes) and link threat_model elements, threats and findings. Update coverage with set_coverage (untested|in_progress|tested; note required for in_progress/tested).
+- Model STRIDE threats with upsert_threat and set_threat_status (note required); link surface_refs and findings. Read list_surface/list_threats/get_surface_entry before adding duplicates.
+- Before reporting, check list_findings/search; if report_finding answers previously_dismissed, do not re-file the same claim without new_information answering the reason. reviewer_feedback returns reviewer/triager decisions once per session; use it to calibrate.
+- Cite captured exchanges by real traffic/flow id (the captured exchange id or the flow_id alias on evidence refs); never guess an id or re-probe just to fill traffic.`

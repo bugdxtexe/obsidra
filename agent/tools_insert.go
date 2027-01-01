@@ -491,6 +491,11 @@ func (t *ToolSet) WorkerTools() []actool.CoreTool {
 		// threat-model + assumption ledgers: workers see them in graph_overview and
 		// update the row/claim their intent proved or refuted.
 		t.threatModelLedger(), t.recordThreatModel(), t.assumptionLedger(), t.recordAssumption(),
+		// surface -> threat model -> finding graph: addressable entries, STRIDE
+		// threats, mandatory coverage notes and links.
+		t.upsertSurfaceEntryTool(), t.listSurfaceTool(), t.getSurfaceEntryTool(), t.setCoverageTool(),
+		t.linkSurfaceEntryTool(), t.upsertThreatTool(), t.listThreatsTool(), t.setThreatStatusTool(),
+		t.reviewerFeedbackTool(),
 		t.knowledgeLookup(),
 		// ghidra_*: optional static binary analysis sidecar (OBSIDRA_GHIDRA_URL).
 		// Kept in this list for DB catalog seeding; the worker composition drops

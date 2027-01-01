@@ -697,7 +697,7 @@ func workerSystem(proxyAddr, caCert, dataDir, runDir string) string {
 	if caCert == "" {
 		note = captureOffGuidance
 	}
-	return body + workerTrafficBlock(caCert != "") + note + workerArtifactSpec(runDir) + untrustedContentTail(body) + reconToolGuidance + jsGuidance + wafFingerprintGuidance + accountWorkerGuidance + escalationWorkerGuidance + humanNamingGuidance + bugBountyWorkerProofGuidance
+	return body + workerTrafficBlock(caCert != "") + note + workerArtifactSpec(runDir) + untrustedContentTail(body) + reconToolGuidance + jsGuidance + wafFingerprintGuidance + accountWorkerGuidance + escalationWorkerGuidance + humanNamingGuidance + bugBountyWorkerProofGuidance + bugBountyWorkerLedgerGuidance
 }
 
 // captureOffGuidance tells every worker the evidence consequence of capture being
@@ -918,6 +918,9 @@ func (w *Worker) execute(ctx context.Context, name string, taskID int64, as *db.
 	}
 	// Intent block → auto-routed offensive skill digest → tier contract → intent-anchored asset block → startup instruction.
 	sysBody += renderIntentTask(intent)
+	if role := intentRole(intent); role != "" {
+		sysBody += rolePresetGuidance(role)
+	}
 	sysBody += browserRequirementContract(intent)
 	sysBody += routeWorkerSkillsBlockWithFeedback(ctx, intent, w.currentVisibleSkills(), w.strategySkillOverlayDigestTexts(), tsx)
 	sysBody += tierGuidanceBlock(tier)

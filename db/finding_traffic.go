@@ -42,8 +42,11 @@ func (d *DB) WithEvidenceTx(ctx context.Context, fn func(*sql.Tx) error) error {
 
 type TrafficRef struct {
 	TrafficID string `json:"traffic_id"`
-	Role      string `json:"role"`
-	Note      string `json:"note"`
+	// FlowID is an alias for the captured exchange/flow id (gori-style flow
+	// citations); either field identifies the exchange.
+	FlowID string `json:"flow_id,omitempty"`
+	Role   string `json:"role"`
+	Note   string `json:"note"`
 }
 
 func NormalizeTrafficRefs(refs []TrafficRef) ([]TrafficRef, error) {
@@ -51,8 +54,15 @@ func NormalizeTrafficRefs(refs []TrafficRef) ([]TrafficRef, error) {
 	seen := map[string]bool{}
 	for _, ref := range refs {
 		ref.TrafficID = strings.TrimSpace(ref.TrafficID)
+		ref.FlowID = strings.TrimSpace(ref.FlowID)
+		if ref.TrafficID == "" && ref.FlowID != "" {
+			ref.TrafficID = ref.FlowID
+		}
+		if ref.TrafficID != "" && ref.FlowID != "" && ref.TrafficID != ref.FlowID {
+			return nil, fmt.Errorf("traffic_id %q and flow_id %q refer to different exchanges; pass one id", ref.TrafficID, ref.FlowID)
+		}
 		if ref.TrafficID == "" {
-			return nil, errors.New("traffic_id must not be empty")
+			return nil, errors.New("traffic_id (or flow_id) must not be empty")
 		}
 		// Models occasionally paste a whole note/role sentence, a placeholder,
 		// or an invisible-character copy into traffic_id. Those cannot be a
@@ -413,6 +423,9 @@ type RecordFindingInput struct {
 	// controls/baseline evidence, the raw observation, the inference drawn from
 	// it, and what remains unknown. Stored on the finding node as "claim".
 	Conditions, Controls, Observed, Inference, Unknowns string
+	// NewInformation is required by report_finding when the same fingerprint was
+	// previously dismissed; it is stored in the finding claim for reviewer context.
+	NewInformation string
 	// Status overrides the default 'pending' when the recorder decided the finding is
 	// not collectable. AcceptanceReason documents that decision for the operator.
 	Status           string
@@ -479,6 +492,9 @@ func RecordFindingTx(ctx context.Context, tx *sql.Tx, in RecordFindingInput, pre
 		if strings.TrimSpace(v) != "" {
 			claim[k] = v
 		}
+	}
+	if strings.TrimSpace(in.NewInformation) != "" {
+		claim["new_information"] = strings.TrimSpace(in.NewInformation)
 	}
 	if len(claim) > 0 {
 		payloadFields["claim"] = claim

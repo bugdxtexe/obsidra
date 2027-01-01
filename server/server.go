@@ -581,6 +581,10 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.Options = p.Options
 	s.applyProfileRetry(&cfg, p)
+	if s.profileProxyUsesTargetCapture(p) {
+		log.Printf("[llm] profile %q refused: proxy %q is the target capture proxy; model-provider traffic must stay off the target recorder", p.Name, p.Proxy)
+		return agent.Config{}, false
+	}
 	if cfg.APIKey == "" {
 		return cfg, false
 	}
@@ -588,6 +592,53 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	s.llmProf = p.Name
 	s.cfgMu.Unlock()
 	return cfg, true
+}
+
+// sameProxyEndpoint compares two proxy URLs by resolved host:port, tolerating
+// a missing scheme or default port.
+func sameProxyEndpoint(a, b string) bool {
+	norm := func(raw string) string {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return ""
+		}
+		if !strings.Contains(raw, "://") {
+			raw = "http://" + raw
+		}
+		u, err := url.Parse(raw)
+		if err != nil || u.Host == "" {
+			return ""
+		}
+		port := u.Port()
+		if port == "" {
+			if strings.EqualFold(u.Scheme, "https") {
+				port = "443"
+			} else {
+				port = "80"
+			}
+		}
+		return strings.ToLower(u.Hostname()) + ":" + port
+	}
+	na := norm(a)
+	return na != "" && na == norm(b)
+}
+
+// profileProxyUsesTargetCapture reports whether an LLM profile's proxy is the
+// task target recording proxy. Routing model traffic through the target
+// recorder would leak provider traffic into captured evidence and bypass the
+// "model provider stays off the target proxy" invariant.
+func (s *Server) profileProxyUsesTargetCapture(p *db.LLMProfile) bool {
+	if s == nil || s.m == nil || p == nil || strings.TrimSpace(p.Proxy) == "" {
+		return false
+	}
+	if !s.m.TrafficEnabled() {
+		return false
+	}
+	capture := strings.TrimSpace(s.m.ProxyAddr())
+	if capture == "" {
+		return false
+	}
+	return sameProxyEndpoint(p.Proxy, capture)
 }
 
 // saveLLMConfig persists the LLM config as the active "default" profile in PG.
@@ -768,6 +819,10 @@ func (s *Server) loadProfileConfig(id int64) (agent.Config, bool) {
 	cfg.SessionHeaderKey = p.SessionHeaderKey
 	cfg.Options = p.Options
 	s.applyProfileRetry(&cfg, p)
+	if s.profileProxyUsesTargetCapture(p) {
+		log.Printf("[llm] profile %q refused: proxy %q is the target capture proxy; model-provider traffic must stay off the target recorder", p.Name, p.Proxy)
+		return agent.Config{}, false
+	}
 	if cfg.APIKey == "" {
 		return cfg, false
 	}

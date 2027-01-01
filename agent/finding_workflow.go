@@ -111,7 +111,7 @@ func stripTrafficParameters(schema map[string]any) {
 
 // HintTrafficSchema is shared by the task-local and cross-task hint tools.
 func HintTrafficSchema() map[string]any {
-	return map[string]any{"type": "array", "description": "Optional: verified traffic references that correspond to the specific vulnerability in this hint, order preserved; after handoff, report_finding can pass evidence_hint_id to carry these references.", "items": obj(map[string]any{"traffic_id": str("real traffic ID"), "role": str("baseline / proof / verification / supporting"), "note": str("which conclusion this traffic supports")}, "traffic_id")}
+	return map[string]any{"type": "array", "description": "Optional: verified traffic references that correspond to the specific vulnerability in this hint, order preserved; after handoff, report_finding can pass evidence_hint_id to carry these references.", "items": obj(map[string]any{"traffic_id": str("real traffic/exchange ID returned by traffic_search"), "flow_id": str("alias for traffic_id (captured flow/exchange id)"), "role": str("baseline / proof / verification / supporting"), "note": str("which conclusion this traffic supports")})}
 }
 
 func (t *ToolSet) findingRefsFromHint(hintID int64, explicit []db.TrafficRef) ([]db.TrafficRef, error) {

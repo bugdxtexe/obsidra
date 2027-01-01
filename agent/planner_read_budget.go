@@ -32,8 +32,10 @@ var plannerReadToolNames = map[string]bool{
 	"canonical_surface_matrix": true, "coverage_worklist": true, "authz_sweep_plan": true,
 	"coverage_matrix": true, "coverage_audit": true, "threat_model": true,
 	"assumption_ledger": true, "hunt_memory": true, "kb_search": true, "kb_show": true,
-	"app_memory":       true,
-	"knowledge_lookup": true, "get_finding_traffic": true, "get_finding_retest_context": true,
+	"list_surface": true, "get_surface_entry": true, "list_threats": true,
+	"reviewer_feedback": true,
+	"app_memory":        true,
+	"knowledge_lookup":  true, "get_finding_traffic": true, "get_finding_retest_context": true,
 	"Read": true, "LS": true, "Grep": true, "Glob": true,
 }
 
@@ -43,6 +45,8 @@ var plannerActionToolNames = map[string]bool{
 	"report_finding": true, "record_fact": true, "record_coverage": true,
 	"mark_classes_inapplicable": true, "upsert_hypothesis": true, "propose_hypothesis": true,
 	"record_threat_model": true, "record_assumption": true, "record_capability": true,
+	"upsert_surface_entry": true, "set_coverage": true, "link_surface_entry": true,
+	"upsert_threat": true, "set_threat_status": true,
 	"record_chain_checkpoint": true, "set_surface_verdict": true,
 	"kill_work": true, "steer_work": true, "dismiss_triage_feedback": true,
 	"add_hint": true, "add_task_hint": true, "set_goals": true, "set_constraints": true,

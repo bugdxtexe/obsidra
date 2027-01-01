@@ -645,6 +645,23 @@ func (t *ToolSet) graphOverviewData() map[string]any {
 	}
 	out["open_hypotheses"] = openH
 	out["closed_hypotheses"] = closedH
+	// Surface/threat ledgers: compact counts + the next untested surface keys /
+	// needs_test threat keys so the planner can dispatch role-tagged intents
+	// without re-reading the whole ledger.
+	untestedSurface := []string{}
+	for _, r := range t.surfaceRows(0) {
+		if r.CoverageStatus == "untested" && len(untestedSurface) < 8 {
+			untestedSurface = append(untestedSurface, r.Key)
+		}
+	}
+	needsTestThreat := []string{}
+	for _, r := range t.threatRows(0) {
+		if r.Status == "needs_test" && len(needsTestThreat) < 8 {
+			needsTestThreat = append(needsTestThreat, r.Key)
+		}
+	}
+	out["surface_ledger"] = map[string]any{"counts": t.surfaceCounts(), "untested_keys": untestedSurface}
+	out["threat_ledger"] = map[string]any{"counts": t.threatCounts(), "needs_test_keys": needsTestThreat}
 	// Capability ledger: what the operator can already do, what an open goal still
 	// needs, and what is out of reach. Without it a chain goal has no durable state.
 	held, required, closedCaps := t.capabilityOverview()
@@ -2224,6 +2241,9 @@ type intentItem struct {
 	// the planner can balance enumeration against depth.
 	ModelRef string `json:"model_ref"`
 	Kind     string `json:"kind"`
+	// Role selects a code-owned worker role contract (surface-mapping,
+	// threat-modeling, code-audit, dynamic-testing, candidate-verification).
+	Role string `json:"role"`
 }
 
 // normalizeIntentKind canonicalizes the optional intent kind.
@@ -2412,6 +2432,14 @@ func (t *ToolSet) addOneIntent(it intentItem) (int64, bool, error) {
 	if intentKind != "" {
 		payload["kind"] = intentKind
 	}
+	if strings.TrimSpace(it.Role) != "" {
+		role := normalizeIntentRole(it.Role)
+		if role == "" {
+			return 0, false, fmt.Errorf("role must be surface-mapping, threat-modeling, code-audit, dynamic-testing or candidate-verification")
+		}
+		it.Role = role
+		payload["role"] = role
+	}
 	applyDepthIntentTier(&it)
 	for k, v := range buildCanonicalIntentPayloadFields(it) {
 		payload[k] = v
@@ -2552,6 +2580,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			"reopen_reason":              str("optional: why the closed hypothesis' close_reason no longer holds"),
 			"model_ref":                  str("optional but expected: the threat-model row key (threat_model / record_threat_model) this direction tests, e.g. \"flow:password_reset\" or \"trigger:cross_tenant_read\". model_gaps in graph_overview lists rows no intent has cited yet."),
 			"kind":                       map[string]any{"type": "string", "enum": []string{"recon", "matrix", "browser", "exploit", "followup"}, "description": "optional: what kind of work this direction is. Enumeration (recon/matrix) should stay a small share of the round; browser is the bounded real-browser exploration lane (walk unauth + authenticated, read the returned routes/endpoints/js_files/forms, import the session into http_session); exploit/followup directions test a modelled flow or trigger."},
+			"role":                       map[string]any{"type": "string", "enum": []string{"surface-mapping", "threat-modeling", "code-audit", "dynamic-testing", "candidate-verification"}, "description": "optional worker role preset: injects that role's code-owned contract (mandatory handoff + coverage notes); use surface-mapping for route/entry mapping, threat-modeling for DFD/STRIDE, code-audit for source, dynamic-testing for live tests, candidate-verification for independent reproduction"},
 		}),
 		func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
@@ -3042,10 +3071,11 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"observed":         str("Structured claim: the raw observation/effect actually seen, separated from inference"),
 		"inference":        str("Structured claim: the security conclusion drawn from the observation (what is broken and why)"),
 		"unknowns":         str("Structured claim: what the proof does NOT establish, untested conditions/variants, and open questions"),
+		"new_information":  str("Required when the same vulnerability class/location was previously dismissed: state what is genuinely new that answers the dismissal reason; otherwise report_finding returns previously_dismissed without registering."),
 		"evidence_hint_id": idp("Optional: the ID of the hint node in this task that corresponds to this vulnerability; its structured traffic_refs are carried automatically. Cannot reference an inherited hint or another vulnerability's hint"),
 		"force_new":        map[string]any{"type": "boolean", "description": "Optional: set true to register this finding even if it fingerprint-matches an existing finding (distinct bug on the same endpoint/class that dedup would wrongly suppress). Default false: exact class+method+endpoint duplicates are not re-registered."},
 		"traffic_refs": map[string]any{"type": "array", "description": "Optional; for HTTP/HTTPS vulnerabilities, first search and verify one by one that the request/response really supports the conclusion, then fill in the real IDs in reproduction order. For non-HTTP vulnerabilities such as TCP, or when nothing was captured or no exact record is found, omit it or pass [] - reporting is not blocked; you may explain why in evidence and supply other verifiable evidence. Do not guess IDs, do not infer a link from host name/timestamp, and do not re-probe merely to fill in traffic. Roles: baseline normal control / proof vulnerability demonstration / verification supplementary verification / supporting auxiliary evidence.",
-			"items": obj(map[string]any{"traffic_id": str("real traffic ID returned by traffic_search"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("how this traffic supports the vulnerability conclusion")}, "traffic_id")},
+			"items": obj(map[string]any{"traffic_id": str("real traffic/exchange ID returned by traffic_search"), "flow_id": str("alias for traffic_id (captured flow/exchange id)"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("how this traffic supports the vulnerability conclusion")})},
 	}, "severity", "summary", "description", "impact", "remediation", "conditions", "controls", "observed", "inference", "unknowns"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass      string            `json:"vulnclass"`
@@ -3062,6 +3092,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 			Observed       string            `json:"observed"`
 			Inference      string            `json:"inference"`
 			Unknowns       string            `json:"unknowns"`
+			NewInformation string            `json:"new_information"`
 			IntentID       json.RawMessage   `json:"intent_id"`
 			AssetIDs       []json.RawMessage `json:"asset_ids"`
 			TrafficRefs    []db.TrafficRef   `json:"traffic_refs"`
@@ -3162,6 +3193,7 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		input := db.RecordFindingInput{TaskID: t.taskID, ExplorationID: t.ts.ID(), IntentID: pid(a.IntentID), VulnClass: a.VulnClass, Name: a.Name, Severity: a.Severity, Summary: a.Summary, Evidence: a.Evidence, Worker: t.worker, AssetIDs: pidList(a.AssetIDs),
 			Description: a.Description, Impact: a.Impact, Remediation: a.Remediation,
 			Conditions: a.Conditions, Controls: a.Controls, Observed: a.Observed, Inference: a.Inference, Unknowns: a.Unknowns,
+			NewInformation:     a.NewInformation,
 			EvidenceHintNodeID: hintID}
 		if impact.doubt != "" {
 			input.Unknowns = strings.TrimSpace(a.Unknowns + "\n" + impactPrefix + impact.doubt)
@@ -3184,6 +3216,20 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 					dupOut["impact_check"] = impact.doubt
 				}
 				return jsonResult(dupOut)
+			}
+		}
+		if !a.ForceNew && strings.TrimSpace(a.NewInformation) == "" {
+			if match, status, reason, ok := t.fingerprintDismissedMatchWithRefs(input, refs); ok {
+				return jsonResult(map[string]any{
+					"finding_id":            0,
+					"previously_dismissed":  true,
+					"prior_finding_id":      match.FindingID,
+					"prior_finding_node_id": match.NodeID,
+					"prior_status":          status,
+					"prior_reason":          reason,
+					"fingerprint":           match.Fingerprint,
+					"note":                  "This class/location was previously dismissed. Do not re-file the same claim: read the prior finding, address the dismissal reason, and pass new_information (what is genuinely new) when reporting again.",
+				})
 			}
 		}
 		if CurrentTriageAgentEnabled() {
@@ -4371,6 +4417,11 @@ func (t *ToolSet) PlannerTools() []actool.CoreTool {
 		// flows, trigger conditions) and explicit beliefs that stay needs_source
 		// instead of being killed on a failed guess.
 		t.threatModelLedger(), t.recordThreatModel(), t.assumptionLedger(), t.recordAssumption(),
+		// surface -> threat model -> finding graph: addressable entries, STRIDE
+		// threats, mandatory coverage notes and links.
+		t.upsertSurfaceEntryTool(), t.listSurfaceTool(), t.getSurfaceEntryTool(), t.setCoverageTool(),
+		t.linkSurfaceEntryTool(), t.upsertThreatTool(), t.listThreatsTool(), t.setThreatStatusTool(),
+		t.reviewerFeedbackTool(),
 		// capability ledger (#613): the chain state a goal-proof can rest on.
 		t.recordCapability(),
 		t.knowledgeLookup(),

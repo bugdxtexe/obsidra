@@ -41,3 +41,13 @@ func TestNormalizeTrafficRefsAcceptsRealIDs(t *testing.T) {
 		t.Fatalf("NormalizeTrafficRefs = %+v, want 3 refs and default role supporting", got)
 	}
 }
+
+func TestNormalizeTrafficRefsAcceptsFlowIDAlias(t *testing.T) {
+	got, err := NormalizeTrafficRefs([]TrafficRef{{FlowID: "flow-123", Role: "proof"}})
+	if err != nil || len(got) != 1 || got[0].TrafficID != "flow-123" || got[0].FlowID != "flow-123" {
+		t.Fatalf("flow_id alias normalization = %+v err=%v", got, err)
+	}
+	if _, err := NormalizeTrafficRefs([]TrafficRef{{TrafficID: "a", FlowID: "b"}}); err == nil {
+		t.Fatal("mismatched traffic_id/flow_id must be rejected")
+	}
+}
