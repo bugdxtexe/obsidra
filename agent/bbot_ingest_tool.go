@@ -234,10 +234,7 @@ func openBbotOutputIn(base, dir, p string) (*os.File, error) {
 // the ToolContext) and wrapped in the same exploration guard.
 func (t *ToolSet) ingestBbot() actool.CoreTool {
 	const name = "ingest_bbot"
-	if t.expOnly == nil {
-		t.expOnly = map[string]bool{}
-	}
-	t.expOnly[name] = true
+	t.markExpOnly(name)
 	return actool.Build(actool.Spec{
 		Name: name,
 		Description: "Ingest a bbot output file (JSONL, output.json) by path. Only the typed fields of each event are read.\n" +

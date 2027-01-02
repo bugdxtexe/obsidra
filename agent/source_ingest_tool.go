@@ -89,10 +89,7 @@ func (b *toolSetSourceIngestBackend) RecordSourceFact(fact factItem) (db.FactMem
 // here proves a vulnerability or makes a network request.
 func (t *ToolSet) ingestSourceSurface() actool.CoreTool {
 	const name = "ingest_source_surface"
-	if t.expOnly == nil {
-		t.expOnly = map[string]bool{}
-	}
-	t.expOnly[name] = true
+	t.markExpOnly(name)
 	return actool.Build(actool.Spec{
 		Name: name,
 		Description: "Static source intelligence for an in-scope web target. Extracts server-side routes, auth hints, request parameters, dangerous sinks and missing-guard leads from local application source (Go/Python/JS/TS/Java/PHP, including .js.map sourcesContent) and registers the routes as canonical routes for planning.\n" +

@@ -45,14 +45,18 @@ WHERE agent_id=$1 AND skill_name = ANY($2)`, a.ID, builtinSkillVisibilityHuntPac
 		}
 		rows.Close()
 	}
-	oldFlag, _, _ := d.GetSetting("builtin_skill_visibility_huntpack_v1")
+	oldFlag, hadFlag, _ := d.GetSetting("builtin_skill_visibility_huntpack_v1")
 	t.Cleanup(func() {
 		_, _ = d.Exec(`DELETE FROM agent_skill_visibility WHERE agent_id=$1 AND skill_name = ANY($2)`, a.ID, builtinSkillVisibilityHuntPack)
 		for _, r := range saved {
 			_, _ = d.Exec(`INSERT INTO agent_skill_visibility(agent_id, skill_name, enabled) VALUES($1,$2,$3)
 ON CONFLICT (agent_id, skill_name) DO UPDATE SET enabled=EXCLUDED.enabled`, a.ID, r.name, r.enabled)
 		}
-		_ = d.SetSetting("builtin_skill_visibility_huntpack_v1", oldFlag)
+		if hadFlag {
+			_ = d.SetSetting("builtin_skill_visibility_huntpack_v1", oldFlag)
+		} else {
+			_, _ = d.Exec(`DELETE FROM settings WHERE key=$1`, "builtin_skill_visibility_huntpack_v1")
+		}
 	})
 	// Legacy state: the rows do not exist at all (pre-tombstone deletes) and the
 	// merge flag is cleared.

@@ -17,7 +17,7 @@ func TestSetFindingReportAndClaimVersionByNodeID(t *testing.T) {
 	st := d.Exploration(task.ExplorationID)
 	nodeID, err := st.AddNode(KindFinding, map[string]any{
 		"name": "stale claim", "summary": "stale claim",
-		"claim": map[string]any{"conditions": "old", "controls": "old", "observed": "old", "inference": "old", "unknowns": "old"},
+		"claim": map[string]any{"conditions": "old", "controls": "old", "observed": "old", "inference": "old", "unknowns": "old", "new_information": "new proof answers the prior dismissal"},
 	}, 0, "confirmed", "test", nil)
 	if err != nil {
 		t.Fatal(err)
@@ -58,6 +58,9 @@ VALUES($1,$2,'idor','claim fixture','high','summary','evidence','test','needs_ev
 		if payload.Claim[k] != want {
 			t.Fatalf("claim[%s] = %q, want %q", k, payload.Claim[k], want)
 		}
+	}
+	if got := payload.Claim["new_information"]; got != "new proof answers the prior dismissal" {
+		t.Fatalf("claim update erased new_information: %q", got)
 	}
 	events, err := d.FindingEvents(id, 10)
 	if err != nil {

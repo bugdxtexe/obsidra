@@ -594,33 +594,144 @@ func (s *Server) loadLLMConfig() (agent.Config, bool) {
 	return cfg, true
 }
 
-// sameProxyEndpoint compares two proxy URLs by resolved host:port, tolerating
-// a missing scheme or default port.
-func sameProxyEndpoint(a, b string) bool {
-	norm := func(raw string) string {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			return ""
+// proxyEndpointParts parses a proxy endpoint into a normalized host and port.
+// A missing scheme defaults to http and a missing port to the scheme default;
+// leading-zero ports are canonicalized numerically.
+func proxyEndpointParts(raw string) (host, port string, ok bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", "", false
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "http://" + raw
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return "", "", false
+	}
+	host = strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return "", "", false
+	}
+	port = u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		case "socks5", "socks5h":
+			port = "1080"
+		default:
+			port = "80"
 		}
-		if !strings.Contains(raw, "://") {
-			raw = "http://" + raw
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return "", "", false
+	}
+	return host, strconv.Itoa(n), true
+}
+
+func normalizeProxyIP(ip net.IP) string {
+	if ip == nil {
+		return ""
+	}
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	return ip.String()
+}
+
+// proxyHostCandidates expands host aliases that can reach the same listener:
+// localhost/loopback forms, IPv4-mapped IPv6, and wildcard binds (which also
+// accept every local interface address). When resolve is true, DNS names are
+// resolved with a short timeout so a hostname aliasing a local listener cannot
+// bypass the guard.
+func proxyHostCandidates(host string, resolve bool) map[string]struct{} {
+	out := map[string]struct{}{}
+	add := func(h string) {
+		if h != "" {
+			out[h] = struct{}{}
 		}
-		u, err := url.Parse(raw)
-		if err != nil || u.Host == "" {
-			return ""
-		}
-		port := u.Port()
-		if port == "" {
-			if strings.EqualFold(u.Scheme, "https") {
-				port = "443"
-			} else {
-				port = "80"
+	}
+	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if host == "" {
+		return out
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		norm := normalizeProxyIP(ip)
+		add(norm)
+		if ip.IsUnspecified() {
+			add("127.0.0.1")
+			add("::1")
+			if addrs, err := net.InterfaceAddrs(); err == nil {
+				for _, a := range addrs {
+					var ip net.IP
+					switch v := a.(type) {
+					case *net.IPNet:
+						ip = v.IP
+					case *net.IPAddr:
+						ip = v.IP
+					}
+					if n := normalizeProxyIP(ip); n != "" {
+						add(n)
+					}
+				}
 			}
 		}
-		return strings.ToLower(u.Hostname()) + ":" + port
+		return out
 	}
-	na := norm(a)
-	return na != "" && na == norm(b)
+	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
+		add("127.0.0.1")
+		add("::1")
+	}
+	add(host)
+	if resolve {
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		defer cancel()
+		if ips, err := net.DefaultResolver.LookupIPAddr(ctx, host); err == nil {
+			for _, ip := range ips {
+				if n := normalizeProxyIP(ip.IP); n != "" {
+					add(n)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func proxyHostSetsIntersect(a, b map[string]struct{}) bool {
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	for k := range a {
+		if _, ok := b[k]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// sameProxyEndpoint compares two proxy URLs by canonical host:port, treating
+// equivalent loopback/wildcard/IPv6-mapped forms and DNS aliases as the same
+// endpoint.
+func sameProxyEndpoint(a, b string) bool {
+	ha, pa, oka := proxyEndpointParts(a)
+	hb, pb, okb := proxyEndpointParts(b)
+	if !oka || !okb || pa != pb {
+		return false
+	}
+	if ha == hb {
+		return true
+	}
+	if proxyHostSetsIntersect(proxyHostCandidates(ha, false), proxyHostCandidates(hb, false)) {
+		return true
+	}
+	// Resolve only when at least one side is a hostname; IP literals are
+	// already fully expanded above.
+	if net.ParseIP(ha) == nil || net.ParseIP(hb) == nil {
+		return proxyHostSetsIntersect(proxyHostCandidates(ha, true), proxyHostCandidates(hb, true))
+	}
+	return false
 }
 
 // profileProxyUsesTargetCapture reports whether an LLM profile's proxy is the
@@ -631,18 +742,19 @@ func (s *Server) profileProxyUsesTargetCapture(p *db.LLMProfile) bool {
 	if s == nil || s.m == nil || p == nil || strings.TrimSpace(p.Proxy) == "" {
 		return false
 	}
-	if !s.m.TrafficEnabled() {
-		return false
+	for _, capture := range s.m.CaptureProxyAddrs() {
+		if sameProxyEndpoint(p.Proxy, capture) {
+			return true
+		}
 	}
-	capture := strings.TrimSpace(s.m.ProxyAddr())
-	if capture == "" {
-		return false
-	}
-	return sameProxyEndpoint(p.Proxy, capture)
+	return false
 }
 
 // saveLLMConfig persists the LLM config as the active "default" profile in PG.
 func (s *Server) saveLLMConfig(cfg agent.Config) error {
+	if s.profileProxyUsesTargetCapture(&db.LLMProfile{Proxy: cfg.Proxy}) {
+		return fmt.Errorf("LLM proxy %q is the target capture proxy; model-provider traffic must stay off the target recorder", cfg.Proxy)
+	}
 	// cfg.Provider() already returns one of the three valid format strings
 	// (anthropic / openai / openai-responses), matching the DB CHECK constraint.
 	format := cfg.Provider()
@@ -732,6 +844,9 @@ func maxTokensResolver(cfg agent.Config) func() int {
 // applyLLM (re)builds the planner/worker/main-agent from cfg and installs them on
 // the running engine as the GLOBAL active pair. Safe to call at runtime (UI configures LLM).
 func (s *Server) applyLLM(cfg agent.Config) error {
+	if s.profileProxyUsesTargetCapture(&db.LLMProfile{Proxy: cfg.Proxy}) {
+		return fmt.Errorf("LLM proxy %q is the target capture proxy; model-provider traffic must stay off the target recorder", cfg.Proxy)
+	}
 	var prov llm.Provider
 	// A persisted active profile must use the same cached provider as task chains
 	// and Agent bindings, otherwise each path owns a separate rate limiter.
@@ -880,8 +995,13 @@ func (s *Server) chatUnavailableReason() string {
 func (s *Server) providerForProfile(id int64) (llm.Provider, agent.Config, bool) {
 	s.provCacheMu.Lock()
 	if e := s.provByProfile[id]; e != nil {
-		s.provCacheMu.Unlock()
-		return e.prov, e.cfg, true
+		if s.profileProxyUsesTargetCapture(&db.LLMProfile{Proxy: e.cfg.Proxy}) {
+			delete(s.provByProfile, id)
+			s.provCacheGen++
+		} else {
+			s.provCacheMu.Unlock()
+			return e.prov, e.cfg, true
+		}
 	}
 	generation := s.provCacheGen
 	s.provCacheMu.Unlock()
@@ -1971,6 +2091,10 @@ func (s *Server) setLLM(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "api_key required")
 		return
 	}
+	if s.profileProxyUsesTargetCapture(&db.LLMProfile{Proxy: cfg.Proxy}) {
+		writeErr(w, 400, "LLM proxy must not be the target capture proxy; model-provider traffic must stay off the target recorder")
+		return
+	}
 	// Validate provider construction before persisting it as the active profile.
 	if _, err := cfg.NewProvider(); err != nil {
 		writeErr(w, 400, "provider init failed: "+err.Error())
@@ -2089,6 +2213,15 @@ func (s *Server) testLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	} else {
 		cfg.Options = normalized
+	}
+	if s.profileProxyUsesTargetCapture(&db.LLMProfile{Proxy: cfg.Proxy}) {
+		writeJSON(w, 200, map[string]any{
+			"ok":    false,
+			"error": "LLM proxy is the target capture proxy; model-provider traffic must stay off the target recorder",
+			"code":  "capture_proxy_conflict",
+			"hint":  "Use a different proxy for model providers or clear the profile proxy; the target recording proxy is reserved for captured target traffic.",
+		})
+		return
 	}
 	// If no key was available from either the form or a stored profile, retain the
 	// legacy fallback to the global active configuration.
@@ -4651,6 +4784,10 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	changed := false
+	prevTrafficOn := s.m.TrafficEnabled()
+	prevGlobalProxy := s.m.GlobalProxy()
+	trafficChanged := false
+	globalProxyChanged := false
 	if req.LLMPoolEnabled != nil {
 		if err := s.m.SetLLMPoolEnabled(*req.LLMPoolEnabled); err != nil {
 			writeErr(w, 500, err.Error())
@@ -4699,7 +4836,11 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, err.Error())
 			return
 		}
+		trafficChanged = true
 		changed = true
+		// Cached per-profile providers may have been built while the recorder
+		// was not considered live; drop them so every path revalidates.
+		s.invalidateProfileAgents()
 	}
 	if req.GlobalProxy != nil {
 		// Validation failure (bad scheme/host) is a client error, not a 500.
@@ -4707,6 +4848,7 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 400, err.Error())
 			return
 		}
+		globalProxyChanged = true
 		changed = true // capture-off egress is baked into agents at build time → rebuild
 	}
 	if req.WebSearchEnabled != nil || req.WebSearchBackend != nil || req.BraveKey != nil || req.TavilyKey != nil || req.WebSearchProxy != nil {
@@ -4759,6 +4901,19 @@ func (s *Server) putSettings(w http.ResponseWriter, r *http.Request) {
 		s.cfgMu.Unlock()
 		if on {
 			if err := s.applyLLM(cfg); err != nil {
+				if trafficChanged {
+					if rbErr := s.m.SetTrafficEnabled(prevTrafficOn); rbErr != nil {
+						log.Printf("[settings] rollback traffic_capture failed: %v", rbErr)
+					}
+				}
+				if globalProxyChanged {
+					if rbErr := s.m.SetGlobalProxy(prevGlobalProxy); rbErr != nil {
+						log.Printf("[settings] rollback global_proxy failed: %v", rbErr)
+					}
+				}
+				if trafficChanged || globalProxyChanged {
+					s.invalidateProfileAgents()
+				}
 				writeErr(w, 500, err.Error())
 				return
 			}

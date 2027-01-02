@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -95,10 +97,23 @@ func TestWorkerSkillDeliveryEndToEnd(t *testing.T) {
 	if err != nil || a == nil {
 		t.Fatalf("worker agent: %v", err)
 	}
+	var priorBrowserEnabled bool
+	priorBrowserRow := false
+	if err := d.QueryRow(`SELECT enabled FROM agent_skill_visibility WHERE agent_id=$1 AND skill_name='browser-session'`, a.ID).Scan(&priorBrowserEnabled); err == nil {
+		priorBrowserRow = true
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("read prior browser-session visibility: %v", err)
+	}
 	if err := d.ToggleSkillVisibility(a.ID, "browser-session", false); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = d.ToggleSkillVisibility(a.ID, "browser-session", true) })
+	t.Cleanup(func() {
+		if priorBrowserRow {
+			_ = d.ToggleSkillVisibility(a.ID, "browser-session", priorBrowserEnabled)
+			return
+		}
+		_, _ = d.Exec(`DELETE FROM agent_skill_visibility WHERE agent_id=$1 AND skill_name='browser-session'`, a.ID)
+	})
 	tools = build()
 	st = findTool(tools, "Skill")
 	if st == nil {

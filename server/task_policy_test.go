@@ -1,11 +1,72 @@
 package server
 
 import (
+	"strconv"
 	"strings"
 	"testing"
 
 	"obsidra/db"
 )
+
+func TestApplyTaskPolicyRuntimePreservesImportedClosedScopeExclusions(t *testing.T) {
+	m, err := NewManager(t.TempDir(), "")
+	if err != nil {
+		t.Skipf("postgres unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	pg := m.PG()
+	suffix := strings.ToLower(strings.NewReplacer("/", "-", "_", "-").Replace(t.Name()))
+	var companyID, bountyID, programID int64
+	if err := pg.QueryRow(`INSERT INTO companies (name, nkey) VALUES ($1,$2) RETURNING id`,
+		"Closed Co "+suffix, "closed-"+suffix).Scan(&companyID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.QueryRow(`INSERT INTO bounty_programs (platform, handle, name, open_scope) VALUES ('hackerone',$1,$2,false) RETURNING id`,
+		"closed_"+suffix, "Closed "+suffix).Scan(&bountyID); err != nil {
+		t.Fatal(err)
+	}
+	if err := pg.QueryRow(`INSERT INTO company_programs (company_id, program_id, platform, handle, name) VALUES ($1,$2,'hackerone',$3,$4) RETURNING id`,
+		companyID, bountyID, "closed_"+suffix, "Closed "+suffix).Scan(&programID); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		ident    string
+		eligible bool
+	}{
+		{"https://app.example.test/", true},
+		{"https://app.example.test:8443/admin", false},
+	} {
+		if _, err := pg.Exec(`INSERT INTO company_program_scope (company_program_id, asset_type, identifier, eligible_for_submission) VALUES ($1,'URL',$2,$3)`,
+			programID, row.ident, row.eligible); err != nil {
+			t.Fatal(err)
+		}
+	}
+	task, err := m.CreateTaskWithOptions("closed scope task", "goal", db.TaskCreateOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = m.DeleteTask(task.ID, DeleteTaskOptions{}) })
+	tid, err := strconv.ParseInt(task.ID, 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pg.ImportProgramScope(tid, programID); err != nil {
+		t.Fatal(err)
+	}
+	as := m.Assets()
+	applyTaskPolicyRuntime(pg, as, nil, task)
+	var count int
+	if err := pg.QueryRow(`SELECT count(*) FROM task_scope_exclusion WHERE task_id=$1 AND source='program' AND reason LIKE 'program exclusion %'`, tid).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("imported program exclusion rows after policy refresh = %d, want 1", count)
+	}
+	excluded, _, err := as.TaskExcludesURL(tid, "https://app.example.test:8443/admin")
+	if err != nil || !excluded {
+		t.Fatalf("imported path exclusion must remain enforced after refresh: excluded=%v err=%v", excluded, err)
+	}
+}
 
 func TestParseRequiredUASuffix(t *testing.T) {
 	cases := []struct{ desc, want string }{
@@ -100,6 +161,17 @@ func TestParseOutOfScopeClasses(t *testing.T) {
 	}
 	if strings.Contains(got[len(got)-1].Text, "Authentication") {
 		t.Fatal("in-scope section leaked into constraints")
+	}
+}
+
+func TestOutOfScopeParserDoesNotTreatHostnameAsInScopeHeading(t *testing.T) {
+	hosts, _, _ := parseOutOfScopeRules("## Out of Scope Assets\nin-scope.example.com\n## In Scope\napp.example.com\n")
+	if len(hosts) != 1 || hosts[0] != "in-scope.example.com" {
+		t.Fatalf("hostname in-scope.example.com was misread as an in-scope heading: %v", hosts)
+	}
+	hosts, _, _ = parseOutOfScopeRules("## Out of Scope Assets\nbad.example.com\n## In Scope\nin-scope.example.com\n")
+	if len(hosts) != 1 || hosts[0] != "bad.example.com" {
+		t.Fatalf("In Scope heading did not end the out-of-scope section: %v", hosts)
 	}
 }
 

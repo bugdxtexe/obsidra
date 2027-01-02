@@ -141,6 +141,50 @@ WHERE table_name='js_files' AND column_name IN ('body','content','raw')`).Scan(&
 	}
 }
 
+func TestJSPutRecordSameVersionPreservesDeepREMetadata(t *testing.T) {
+	d := openJSAnalysisTestDB(t)
+	store := d.JavaScript()
+	task, err := d.CreateTask("js deep re metadata", "preserve dossier on same-version re-analysis", nil, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.DeleteTask(task.ID) })
+	body := "console.log('deep re');\n"
+	file, err := store.PutFile(JSFile{
+		TaskID: &task.ID, URL: "https://js.example/deep.js",
+		SHA256: jsContentHash(body), Bytes: int64(len(body)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := store.PutRecord(JSAnalysisRecord{
+		FileID: file.ID, Analyzer: "jsanalysis", Version: "v3", Status: JSStatusAnalyzed,
+		Metadata: map[string]any{
+			"deep_re":        map[string]any{"partial": false, "summary": "completed dossier"},
+			"deep_re_failed": map[string]any{"attempts": 1},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := store.PutRecord(JSAnalysisRecord{
+		FileID: file.ID, Analyzer: "jsanalysis", Version: "v3", Status: JSStatusAnalyzed,
+		Metadata: map[string]any{"source_map": map[string]any{"reference": "deep.js.map"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.ID != first.ID {
+		t.Fatalf("same-version re-analysis created a new record: first=%d second=%d", first.ID, second.ID)
+	}
+	if second.Metadata["deep_re"] == nil || second.Metadata["deep_re_failed"] == nil {
+		t.Fatalf("same-version re-analysis erased deep_re metadata: %+v", second.Metadata)
+	}
+	if second.Metadata["source_map"] == nil {
+		t.Fatalf("new metadata was not persisted: %+v", second.Metadata)
+	}
+}
+
 func TestJSAnalysisRecordKeyReprocessing(t *testing.T) {
 	d := openJSAnalysisTestDB(t)
 	store := d.JavaScript()

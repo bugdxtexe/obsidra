@@ -773,8 +773,8 @@ func (s *Server) buildColdReviewPacket(ctx context.Context, f *db.DBFinding) str
 		fmt.Fprintf(&b, "\nPoC Evidence:\n%s\n", clipColdText(redact(evidence), 5000))
 	}
 	if claim := s.structuredFindingClaim(ctx, f); len(claim) > 0 {
-		b.WriteString("\nStructured claim (conditions -> controls -> observed -> inference -> unknowns):\n")
-		for _, k := range []string{"conditions", "controls", "observed", "inference", "unknowns"} {
+		b.WriteString("\nStructured claim (conditions -> controls -> observed -> inference -> unknowns; new_information records what answers a prior dismissal):\n")
+		for _, k := range []string{"conditions", "controls", "observed", "inference", "unknowns", "new_information"} {
 			if v, _ := claim[k].(string); strings.TrimSpace(v) != "" {
 				fmt.Fprintf(&b, "- %s: %s\n", k, clipColdText(redact(v), 1500))
 			}

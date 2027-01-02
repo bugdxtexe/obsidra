@@ -1330,9 +1330,13 @@ WHERE task_id=$1 AND source='policy' AND reason LIKE 'description out-of-scope%'
 	return err
 }
 
-// PruneProgramScopeExclusions removes stale company-program-derived exclusions
-// that no longer match the program scope sync (for example a host-wide row
-// created from a path-scoped program entry such as https://host/page*).
+// PruneProgramScopeExclusions removes stale legacy rows written by the
+// company-scope policy sync (reason "program out-of-scope …") that no longer
+// match that sync (for example a host-wide row created from a path-scoped
+// program entry such as https://host/page*). Rows written by ImportProgramScope
+// ("program exclusion …") are owned by the importer and are preserved: a
+// closed-scope task has no company scope row, so this company-only sync would
+// otherwise delete every imported exclusion on the next policy refresh.
 func (s *AssetStore) PruneProgramScopeExclusions(taskID int64, keep []string) error {
 	if s == nil || taskID <= 0 {
 		return nil
@@ -1342,7 +1346,7 @@ func (s *AssetStore) PruneProgramScopeExclusions(taskID int64, keep []string) er
 	}
 	_, err := s.db.Exec(`DELETE FROM task_scope_exclusion
 WHERE task_id=$1 AND source='program'
-  AND (reason LIKE 'program out-of-scope%' OR reason LIKE 'program exclusion %')
+  AND reason LIKE 'program out-of-scope%'
   AND NOT (lower(domain) = ANY($2::text[]))`, taskID, keep)
 	return err
 }

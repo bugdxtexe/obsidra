@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	actool "obsidra-sdk/tool"
+	"obsidra-sdk/transcript"
 	"obsidra/db"
 	"obsidra/runctx"
 )
@@ -33,6 +34,8 @@ func (t *ToolSet) reviewerFeedbackTool() actool.CoreTool {
 			if t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
 				return actool.Errorf("reviewer_feedback needs a task-bound exploration store and task id"), nil
 			}
+			unlock := lockTaskMutation("reviewer_feedback", t.taskID)
+			defer unlock()
 			limit := a.Limit
 			if limit <= 0 {
 				limit = 20
@@ -40,7 +43,10 @@ func (t *ToolSet) reviewerFeedbackTool() actool.CoreTool {
 			if limit > 100 {
 				limit = 100
 			}
-			session := strings.TrimSpace(runctx.From(ctx).SessionID)
+			session := strings.TrimSpace(transcript.SessionIDFrom(ctx))
+			if session == "" {
+				session = strings.TrimSpace(runctx.From(ctx).SessionID)
+			}
 			if session == "" {
 				session = "worker:" + t.worker
 			}
@@ -64,8 +70,7 @@ SELECT id, COALESCE(name,''), COALESCE(vulnclass,''), COALESCE(severity,''), COA
        COALESCE(acceptance_reason,''), COALESCE(missing_evidence::text,'[]'), COALESCE(verification_note,'')
 FROM findings
 WHERE task_id=$1 AND status <> 'pending' AND (triage_at IS NOT NULL OR status IN ('confirmed','false_positive','ignored','duplicate','risk_accepted','quarantined','needs_evidence','needs_review','primitive'))
-ORDER BY triage_at DESC NULLS LAST, id DESC
-LIMIT $2`, t.taskID, limit)
+ORDER BY triage_at DESC NULLS LAST, id DESC`, t.taskID)
 			if err != nil {
 				return actool.Errorf("reviewer_feedback query failed: " + err.Error()), nil
 			}
@@ -95,10 +100,15 @@ LIMIT $2`, t.taskID, limit)
 				if !seen {
 					delivered = append(delivered, map[string]any{"feedback_key": key, "finding_id": id, "status": status})
 				}
+				if len(items) >= limit {
+					break
+				}
 			}
 			if err := rows.Err(); err != nil {
 				return actool.Errorf("reviewer_feedback rows failed: " + err.Error()), nil
 			}
+			var markErrors []string
+			marked := 0
 			for _, d := range delivered {
 				payload := map[string]any{
 					"subtype":      "reviewer_feedback_seen",
@@ -108,8 +118,16 @@ LIMIT $2`, t.taskID, limit)
 					"session":      session,
 					"summary":      fmt.Sprintf("reviewer feedback delivered for finding #%v (%v)", d["finding_id"], d["status"]),
 				}
-				_, _ = t.ts.AddNode(db.KindFact, payload, 3, "confirmed", t.worker, nil)
+				if _, err := t.ts.AddNode(db.KindFact, payload, 3, "confirmed", t.worker, nil); err != nil {
+					markErrors = append(markErrors, fmt.Sprintf("finding #%v: %v", d["finding_id"], err))
+					continue
+				}
+				marked++
 			}
-			return jsonResult(map[string]any{"items": items, "delivered": len(delivered), "session": session})
+			out := map[string]any{"items": items, "delivered": len(delivered), "marked": marked, "session": session}
+			if len(markErrors) > 0 {
+				out["mark_error"] = strings.Join(markErrors, "; ")
+			}
+			return jsonResult(out)
 		})
 }

@@ -35,6 +35,16 @@ func sensitiveParamName(name string) bool {
 		"x_api_key", "key", "sig", "signature", "auth_code", "oauth_code":
 		return true
 	}
+	// Common non-secret *_key / *_auth names are configuration metadata, not
+	// credentials. Values that actually look secret are still caught by
+	// valueLooksSecret at every redaction call site.
+	switch normalised {
+	case "sort_key", "cache_key", "public_key", "foreign_key", "primary_key",
+		"partition_key", "routing_key", "group_key", "order_key",
+		"use_auth", "auth_type", "auth_mode", "auth_method", "auth_scheme",
+		"auth_provider", "auth_enabled", "requires_auth":
+		return false
+	}
 	// Substring rules catch compound names the exact list cannot enumerate
 	// (authToken -> auth_token already normalises above, but e.g.
 	// "tokenized" spellings and glued forms like "mytokenvalue" still

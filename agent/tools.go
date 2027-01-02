@@ -205,7 +205,8 @@ type ToolSet struct {
 	workBase string
 	// expOnly tracks domain tools built via readExpTool / writeExpTool that
 	// unconditionally require a non-nil ExplorationStore.
-	expOnly map[string]bool
+	expOnlyMu sync.RWMutex
+	expOnly   map[string]bool
 }
 
 // SetNotifyGoal wires the goal-add trigger callback (see ToolSet.notifyGoal). Set only
@@ -472,25 +473,36 @@ func writeTool(name, desc string, schema map[string]any, run func(context.Contex
 // and tool handlers run on the harness's own goroutine, so the panic is out of
 // reach of every recover() in the server and kills the whole process.
 func (t *ToolSet) readExpTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
-	if t.expOnly == nil {
-		t.expOnly = map[string]bool{}
-	}
-	t.expOnly[name] = true
+	t.markExpOnly(name)
 	return readTool(name, desc, schema, t.needExploration(name, run))
 }
 
 func (t *ToolSet) writeExpTool(name, desc string, schema map[string]any, run func(context.Context, json.RawMessage) (actool.Result, error)) actool.CoreTool {
+	t.markExpOnly(name)
+	return writeTool(name, desc, schema, t.needExploration(name, run))
+}
+
+func (t *ToolSet) markExpOnly(name string) {
+	if t == nil {
+		return
+	}
+	t.expOnlyMu.Lock()
 	if t.expOnly == nil {
 		t.expOnly = map[string]bool{}
 	}
 	t.expOnly[name] = true
-	return writeTool(name, desc, schema, t.needExploration(name, run))
+	t.expOnlyMu.Unlock()
 }
 
 // RequiresExploration reports whether a domain tool on this ToolSet requires a
 // task-bound ExplorationStore and therefore cannot execute in a task-less context.
 func (t *ToolSet) RequiresExploration(name string) bool {
-	return t != nil && t.expOnly[name]
+	if t == nil {
+		return false
+	}
+	t.expOnlyMu.RLock()
+	defer t.expOnlyMu.RUnlock()
+	return t.expOnly[name]
 }
 
 // needExploration wraps a handler so it only runs with an exploration store.
@@ -2554,7 +2566,7 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 		"★Prefer batches: put the multiple new directions you screened out this round into the intents array and submit them at once (fewer round trips than calling one by one). Returns an ids array the same length and order as intents (failed items have id=0, details in errors). For a single one, omit intents and give the top-level summary directly.\n"+
 		"★The frontier is ordered by [expected value] = expected payout x likelihood / cost, not by submission order. Give vuln_class (and expected_payout_usd when you know the program's bounty table) on every intent so the cheap high-payout direction is claimed first; priority is only the tie-breaker between equal scores.",
 		obj(map[string]any{
-			"intents":                    map[string]any{"type": "array", "description": "[Prefer this] Array of exploration directions to add, processed in order. Each element has the same fields as the top-level fields below (summary/detail/asset_ids/parent_ids/priority/vuln_class/expected_payout_usd/likelihood/cost_units/grounded). The returned ids have the same length and order as this array.", "items": map[string]any{"type": "object"}},
+			"intents":                    map[string]any{"type": "array", "description": "[Prefer this] Array of exploration directions to add, processed in order. Each element has the same fields as the top-level fields below (summary/detail/asset_ids/parent_ids/priority/vuln_class/expected_payout_usd/likelihood/cost_units/grounded/role); a top-level role is inherited by batch items that omit it. The returned ids have the same length and order as this array.", "items": map[string]any{"type": "object"}},
 			"vuln_class":                 str("★Which vulnerability class this direction hunts (idor, ssrf, xss, sqli, auth-bypass, open-redirect, info-disclosure, csrf, path-traversal, race-condition, business-logic, subdomain-takeover, jwt-weakness, graphql). The frontier is ordered by expected value = payout x likelihood / cost, and the class supplies the payout and likelihood priors. Naming the class is what makes the direction comparable with the others."),
 			"expected_payout_usd":        map[string]any{"type": "number", "description": "Optional: the payout a hit would earn. Supply it when the program's bounty table is known (highest matching row); otherwise the class prior is used."},
 			"likelihood":                 map[string]any{"type": "number", "description": "Optional 0..1: your own estimate that this direction yields a valid report (raise it for an authenticated surface or a hunch backed by a fact; keep it honest)."},
@@ -2592,6 +2604,12 @@ func (t *ToolSet) addIntent() actool.CoreTool {
 			items := a.Intents
 			if !batch {
 				items = []intentItem{a.intentItem}
+			} else if strings.TrimSpace(a.Role) != "" {
+				for i := range items {
+					if strings.TrimSpace(items[i].Role) == "" {
+						items[i].Role = a.Role
+					}
+				}
 			}
 
 			ids := make([]int64, len(items))
@@ -3074,8 +3092,20 @@ func (t *ToolSet) addFinding() actool.CoreTool {
 		"new_information":  str("Required when the same vulnerability class/location was previously dismissed: state what is genuinely new that answers the dismissal reason; otherwise report_finding returns previously_dismissed without registering."),
 		"evidence_hint_id": idp("Optional: the ID of the hint node in this task that corresponds to this vulnerability; its structured traffic_refs are carried automatically. Cannot reference an inherited hint or another vulnerability's hint"),
 		"force_new":        map[string]any{"type": "boolean", "description": "Optional: set true to register this finding even if it fingerprint-matches an existing finding (distinct bug on the same endpoint/class that dedup would wrongly suppress). Default false: exact class+method+endpoint duplicates are not re-registered."},
-		"traffic_refs": map[string]any{"type": "array", "description": "Optional; for HTTP/HTTPS vulnerabilities, first search and verify one by one that the request/response really supports the conclusion, then fill in the real IDs in reproduction order. For non-HTTP vulnerabilities such as TCP, or when nothing was captured or no exact record is found, omit it or pass [] - reporting is not blocked; you may explain why in evidence and supply other verifiable evidence. Do not guess IDs, do not infer a link from host name/timestamp, and do not re-probe merely to fill in traffic. Roles: baseline normal control / proof vulnerability demonstration / verification supplementary verification / supporting auxiliary evidence.",
-			"items": obj(map[string]any{"traffic_id": str("real traffic/exchange ID returned by traffic_search"), "flow_id": str("alias for traffic_id (captured flow/exchange id)"), "role": map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}}, "note": str("how this traffic supports the vulnerability conclusion")})},
+		"traffic_refs": map[string]any{"type": "array", "description": "Optional; for HTTP/HTTPS vulnerabilities, first search and verify one by one that the request/response really supports the conclusion, then fill in the real IDs in reproduction order. For non-HTTP vulnerabilities such as TCP, or when nothing was captured or no exact record is found, omit it or pass [] - reporting is not blocked; you may explain why in evidence and supply other verifiable evidence. Do not guess IDs, do not infer a link from host name/timestamp, and do not re-probe merely to fill in traffic. Roles: baseline normal control / proof vulnerability demonstration / verification supplementary verification / supporting auxiliary evidence. Each item needs traffic_id or its flow_id alias.",
+			"items": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"traffic_id": str("real traffic/exchange ID returned by traffic_search"),
+					"flow_id":    str("alias for traffic_id (captured flow/exchange id)"),
+					"role":       map[string]any{"type": "string", "enum": []string{"baseline", "proof", "verification", "supporting"}},
+					"note":       str("how this traffic supports the vulnerability conclusion"),
+				},
+				"anyOf": []any{
+					map[string]any{"required": []string{"traffic_id"}},
+					map[string]any{"required": []string{"flow_id"}},
+				},
+			}},
 	}, "severity", "summary", "description", "impact", "remediation", "conditions", "controls", "observed", "inference", "unknowns"), func(ctx context.Context, in json.RawMessage) (actool.Result, error) {
 		var a struct {
 			VulnClass      string            `json:"vulnclass"`

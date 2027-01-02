@@ -2252,6 +2252,10 @@ func (s *Server) pgSaveProfile(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, err.Error())
 		return
 	}
+	if s.profileProxyUsesTargetCapture(&p) {
+		writeErr(w, 400, "LLM proxy must not be the target capture proxy; model-provider traffic must stay off the target recorder")
+		return
+	}
 	if p.Format != "openai" || p.MaxTokensField != llm.MaxTokensFieldCompletion {
 		p.MaxTokensField = ""
 	}
@@ -2381,6 +2385,28 @@ func (s *Server) pgActivateProfile(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := decode(r, &body); err != nil {
 		writeDecodeError(w, err, "")
+		return
+	}
+	p, err := pg.ProfileByID(body.ID)
+	if err != nil {
+		writeErr(w, 500, err.Error())
+		return
+	}
+	if p == nil {
+		writeErr(w, 404, "LLM profile not found")
+		return
+	}
+	if s.profileProxyUsesTargetCapture(p) {
+		writeErr(w, 400, "LLM proxy must not be the target capture proxy; model-provider traffic must stay off the target recorder")
+		return
+	}
+	cfg, ok := s.loadProfileConfig(body.ID)
+	if !ok {
+		writeErr(w, 400, "LLM profile is invalid or has no API key")
+		return
+	}
+	if _, err := cfg.NewProvider(); err != nil {
+		writeErr(w, 400, "provider init failed: "+err.Error())
 		return
 	}
 	if err := pg.SetActiveProfile(body.ID); err != nil {

@@ -31,7 +31,7 @@ func TestColdReviewPacketIncludesStructuredClaim(t *testing.T) {
 		Worker:     "work#7",
 		Conditions: "epoch 3; accounts A/B different tenants", Controls: "baseline traffic t1; anonymous 403",
 		Observed: "account B received account A's order JSON", Inference: "missing object-level authorization",
-		Unknowns: "other verbs not tested",
+		Unknowns: "other verbs not tested", NewInformation: "fresh replay with a second tenant after the ownership fix",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -46,6 +46,7 @@ func TestColdReviewPacketIncludesStructuredClaim(t *testing.T) {
 		"Structured claim", "conditions: epoch 3; accounts A/B different tenants",
 		"controls: baseline traffic t1; anonymous 403", "observed: account B received account A's order JSON",
 		"inference: missing object-level authorization", "unknowns: other verbs not tested",
+		"new_information: fresh replay with a second tenant after the ownership fix",
 	} {
 		if !strings.Contains(packet, want) {
 			t.Fatalf("cold review packet missing %q:\n%s", want, packet)

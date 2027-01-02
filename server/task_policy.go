@@ -305,7 +305,7 @@ func resolveTaskUASuffix(pg *pgdb.DB, description string) string {
 
 var (
 	oosAssetsHeadingRe  = regexp.MustCompile(`(?i)^[#*\s]*out[- ]of[- ]scope\s+(?:assets|domains|products|urls|websites|applications?)\b`)
-	oosInScopeHeadingRe = regexp.MustCompile(`(?i)^[#*\s]*in[- ]scope\b`)
+	oosInScopeHeadingRe = regexp.MustCompile(`(?i)^[#*\s]*in[- ]scope(?:\s*$|[\s:#*])`)
 	oosNumberedBulletRe = regexp.MustCompile(`^\d{1,3}[.)]\s+`)
 	oosMarkdownLinkRe   = regexp.MustCompile(`^\[([^\]]+)\]\([^)]*\)$`)
 	oosHostTokenRe      = regexp.MustCompile(`^(?:\*\.)?([a-z0-9*](?:[a-z0-9*-]{0,61}[a-z0-9*])?(?:\.[a-z0-9*](?:[a-z0-9*-]{0,61}[a-z0-9*])?)+)$`)

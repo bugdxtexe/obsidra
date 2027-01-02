@@ -684,8 +684,10 @@ WHERE id=$1`, id, report)
 		if uerr != nil || n == 0 {
 			return uerr
 		}
+		// Merge the five corrected fields into the existing claim object so
+		// non-corrected keys such as new_information survive a report update.
 		nres, nerr := tx.Exec(`UPDATE exploration_nodes
-SET payload=jsonb_set(payload, '{claim}', $2::jsonb, true), content_version=content_version+1, updated_at=now()
+SET payload=jsonb_set(payload, '{claim}', COALESCE(payload->'claim','{}'::jsonb) || $2::jsonb, true), content_version=content_version+1, updated_at=now()
 WHERE id=$1`, nodeID, string(claimJSON))
 		if nerr != nil {
 			return nerr

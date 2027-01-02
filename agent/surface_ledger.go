@@ -127,6 +127,18 @@ func normalizeCoverageStatus(status string) string {
 	return strings.ToLower(strings.TrimSpace(status))
 }
 
+func parseCoverageStatus(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "untested", "not_tested":
+		return "untested", true
+	case "in_progress", "in-progress", "testing":
+		return "in_progress", true
+	case "tested", "done":
+		return "tested", true
+	}
+	return "", false
+}
+
 func normalizeSurfaceParamLocation(loc string) string {
 	switch strings.ToLower(strings.TrimSpace(loc)) {
 	case "query", "body", "path", "header", "cookie", "form", "json_path", "other":
@@ -277,6 +289,29 @@ func normalizeThreatStatus(status string) string {
 		return "mitigated"
 	}
 	return strings.ToLower(strings.TrimSpace(status))
+}
+
+func parseThreatStatus(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "identified":
+		return "identified", true
+	case "needs_test", "needs-test", "untested":
+		return "needs_test", true
+	case "tested":
+		return "tested", true
+	case "mitigated":
+		return "mitigated", true
+	}
+	return "", false
+}
+
+func rawFieldNonEmpty(raw map[string]json.RawMessage, name string) bool {
+	b, ok := raw[name]
+	if !ok || len(b) == 0 || strings.TrimSpace(string(b)) == "null" {
+		return false
+	}
+	var s string
+	return json.Unmarshal(b, &s) == nil && strings.TrimSpace(s) != ""
 }
 
 func normalizeStride(in []string) ([]string, error) {
@@ -609,6 +644,8 @@ func (t *ToolSet) upsertSurfaceEntryTool() actool.CoreTool {
 			if t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
 				return actool.Errorf("upsert_surface_entry needs a task-bound exploration store and task id"), nil
 			}
+			unlock := lockTaskMutation("surface_ledger", t.taskID)
+			defer unlock()
 			var raw map[string]json.RawMessage
 			if err := json.Unmarshal(in, &raw); err != nil {
 				return actool.Errorf("upsert_surface_entry: invalid JSON: " + err.Error()), nil
@@ -646,6 +683,20 @@ func (t *ToolSet) upsertSurfaceEntryTool() actool.CoreTool {
 					return actool.Errorf("upsert_surface_entry: " + err.Error()), nil
 				}
 			}
+			if b, ok := raw["coverage_status"]; ok && len(b) > 0 && strings.TrimSpace(string(b)) != "null" {
+				var rawStatus string
+				if err := json.Unmarshal(b, &rawStatus); err != nil {
+					return actool.Errorf("upsert_surface_entry: coverage_status: " + err.Error()), nil
+				}
+				status, valid := parseCoverageStatus(rawStatus)
+				if !valid {
+					return actool.Errorf("coverage_status must be untested, in_progress or tested"), nil
+				}
+				e.CoverageStatus = status
+				if (status == "in_progress" || status == "tested") && !rawFieldNonEmpty(raw, "coverage_note") {
+					return actool.Errorf(fmt.Sprintf("coverage_status %q requires a non-empty coverage_note saying what was tried", status)), nil
+				}
+			}
 			e.Session = t.worker
 			if e.Source == "" {
 				e.Source = "session"
@@ -681,19 +732,28 @@ func (t *ToolSet) listSurfaceTool() actool.CoreTool {
 		obj(map[string]any{
 			"coverage_status": map[string]any{"type": "string", "enum": []string{"untested", "in_progress", "tested"}},
 			"prefix":          str("optional key prefix filter"),
-			"finding_id":      intp("optional: only entries linked to this finding"),
+			"finding_id":      idp("optional: only entries linked to this finding"),
 			"limit":           intp("maximum entries (default 30, max 100)"),
 		}),
 		func(_ context.Context, in json.RawMessage) (actool.Result, error) {
 			var a struct {
-				Status    string `json:"coverage_status"`
-				Prefix    string `json:"prefix"`
-				FindingID int64  `json:"finding_id"`
-				Limit     int    `json:"limit"`
+				Status    string          `json:"coverage_status"`
+				Prefix    string          `json:"prefix"`
+				FindingID json.RawMessage `json:"finding_id"`
+				Limit     int             `json:"limit"`
 			}
-			_ = json.Unmarshal(in, &a)
+			if err := json.Unmarshal(in, &a); err != nil {
+				return actool.Errorf("list_surface: invalid JSON: " + err.Error()), nil
+			}
 			if t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
 				return actool.Errorf("list_surface needs a task-bound exploration store and task id"), nil
+			}
+			findingID := int64(0)
+			if len(a.FindingID) > 0 && strings.TrimSpace(string(a.FindingID)) != "null" {
+				findingID = pid(a.FindingID)
+				if findingID <= 0 {
+					return actool.Errorf("finding_id must be a positive integer or numeric string"), nil
+				}
 			}
 			limit := a.Limit
 			if limit <= 0 {
@@ -719,10 +779,10 @@ func (t *ToolSet) listSurfaceTool() actool.CoreTool {
 				if prefix != "" && !strings.HasPrefix(r.Key, prefix) {
 					continue
 				}
-				if a.FindingID > 0 {
+				if findingID > 0 {
 					linked := false
 					for _, id := range r.Findings {
-						if id == a.FindingID {
+						if id == findingID {
 							linked = true
 							break
 						}
@@ -797,14 +857,22 @@ func (t *ToolSet) setCoverageTool() actool.CoreTool {
 			if t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
 				return actool.Errorf("set_coverage needs a task-bound exploration store and task id"), nil
 			}
+			unlock := lockTaskMutation("surface_ledger", t.taskID)
+			defer unlock()
+			status, valid := parseCoverageStatus(a.Status)
+			if !valid {
+				return actool.Errorf("status must be untested, in_progress or tested"), nil
+			}
+			note := strings.TrimSpace(a.Note)
+			if (status == "in_progress" || status == "tested") && note == "" {
+				return actool.Errorf(fmt.Sprintf("coverage_status %q requires a non-empty coverage_note (note) saying what you did or tried", status)), nil
+			}
 			e, ok := t.surfaceByKey(a.Key)
 			if !ok {
 				return actool.Errorf(fmt.Sprintf("surface entry %q not found; create it with upsert_surface_entry first", a.Key)), nil
 			}
-			e.CoverageStatus = normalizeCoverageStatus(a.Status)
-			if a.Note != "" {
-				e.CoverageNote = a.Note
-			}
+			e.CoverageStatus = status
+			e.CoverageNote = note
 			e = normalizeSurfaceEntry(e)
 			if err := e.Validate(); err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -849,6 +917,8 @@ func (t *ToolSet) linkSurfaceEntryTool() actool.CoreTool {
 			if t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
 				return actool.Errorf("link_surface_entry needs a task-bound exploration store and task id"), nil
 			}
+			unlock := lockTaskMutation("surface_ledger", t.taskID)
+			defer unlock()
 			e, ok := t.surfaceByKey(a.Key)
 			if !ok {
 				return actool.Errorf(fmt.Sprintf("surface entry %q not found; create it with upsert_surface_entry first", a.Key)), nil
@@ -902,6 +972,8 @@ func (t *ToolSet) upsertThreatTool() actool.CoreTool {
 			if t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
 				return actool.Errorf("upsert_threat needs a task-bound exploration store and task id"), nil
 			}
+			unlock := lockTaskMutation("surface_ledger", t.taskID)
+			defer unlock()
 			var raw map[string]json.RawMessage
 			if err := json.Unmarshal(in, &raw); err != nil {
 				return actool.Errorf("upsert_threat: invalid JSON: " + err.Error()), nil
@@ -918,6 +990,7 @@ func (t *ToolSet) upsertThreatTool() actool.CoreTool {
 			if !exists {
 				e = ThreatEntry{Key: key, TargetKind: "model", Status: "identified"}
 			}
+			oldStatus := e.Status
 			apply := func(name string, dst any) error {
 				b, ok := raw[name]
 				if !ok || len(b) == 0 || string(b) == "null" {
@@ -937,6 +1010,17 @@ func (t *ToolSet) upsertThreatTool() actool.CoreTool {
 					return actool.Errorf("upsert_threat: " + err.Error()), nil
 				}
 			}
+			if b, ok := raw["status"]; ok && len(b) > 0 && strings.TrimSpace(string(b)) != "null" {
+				var rawStatus string
+				if err := json.Unmarshal(b, &rawStatus); err != nil {
+					return actool.Errorf("upsert_threat: status: " + err.Error()), nil
+				}
+				status, valid := parseThreatStatus(rawStatus)
+				if !valid {
+					return actool.Errorf("status must be identified, needs_test, tested or mitigated"), nil
+				}
+				e.Status = status
+			}
 			e = normalizeThreatEntry(e)
 			if err := e.Validate(); err != nil {
 				return actool.Errorf(err.Error()), nil
@@ -944,9 +1028,16 @@ func (t *ToolSet) upsertThreatTool() actool.CoreTool {
 			if err := t.validateThreatRefs(e); err != nil {
 				return actool.Errorf(err.Error()), nil
 			}
+			statusChanged := exists && e.Status != oldStatus
+			if (statusChanged || (!exists && e.Status != "identified")) && !rawFieldNonEmpty(raw, "status_note") {
+				return actool.Errorf("changing threat status requires a non-empty status_note saying what you did or found; use set_threat_status or pass status_note"), nil
+			}
 			now := time.Now().UTC().Format(time.RFC3339)
-			if !exists {
+			if !exists || statusChanged {
 				e.History = append(e.History, map[string]any{"status": e.Status, "note": e.StatusNote, "at": now, "actor": t.worker})
+				if len(e.History) > 20 {
+					e.History = e.History[len(e.History)-20:]
+				}
 			}
 			e.UpdatedAt = now
 			payload := threatPayload(e, t.worker)
@@ -1055,14 +1146,20 @@ func (t *ToolSet) setThreatStatusTool() actool.CoreTool {
 			if t.ts == nil || t.ts.DB() == nil || t.taskID <= 0 {
 				return actool.Errorf("set_threat_status needs a task-bound exploration store and task id"), nil
 			}
+			unlock := lockTaskMutation("surface_ledger", t.taskID)
+			defer unlock()
 			if strings.TrimSpace(a.Note) == "" {
 				return actool.Errorf("note is required: say what you did or found"), nil
+			}
+			status, valid := parseThreatStatus(a.Status)
+			if !valid {
+				return actool.Errorf("status must be identified, needs_test, tested or mitigated"), nil
 			}
 			e, ok := t.threatByKey(a.Key)
 			if !ok {
 				return actool.Errorf(fmt.Sprintf("threat %q not found; create it with upsert_threat first", a.Key)), nil
 			}
-			e.Status = normalizeThreatStatus(a.Status)
+			e.Status = status
 			e.StatusNote = strings.TrimSpace(a.Note)
 			e = normalizeThreatEntry(e)
 			if err := e.Validate(); err != nil {

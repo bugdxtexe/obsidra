@@ -121,8 +121,20 @@ func TestEgressScopeGateHelperReaderPathExclusion(t *testing.T) {
 	if !blocked(`curl -s "https://api.allorigins.win/raw?url=https%3A%2F%2Fin.example%2Fwiki"`) {
 		t.Fatal("query-proxy carrying an excluded target path was not blocked")
 	}
+	if !blocked(`curl -s "https://r.jina.ai/https://in.example/wiki?u=https://in.example/page"`) {
+		t.Fatal("reader carrying both a path target and a query target must check the excluded path target")
+	}
+	if !blocked(`curl -s "https://r.jina.ai/https://in.example/page?u=https://in.example/wiki"`) {
+		t.Fatal("reader carrying both a path target and a query target must check the excluded query target")
+	}
+	if !blocked(`curl -s "https://r.jina.ai/https://in.example/page?u=https://evil.attacker.io/x"`) {
+		t.Fatal("reader with an in-scope path target and out-of-scope query target must block on the query target")
+	}
 	if blocked(`curl -s "https://r.jina.ai/https://in.example/page"`) {
 		t.Fatal("reader carrying an allowed target path was blocked")
+	}
+	if blocked(`curl -s "https://r.jina.ai/https://in.example/page?u=https://in.example/other"`) {
+		t.Fatal("reader carrying two allowed target paths was blocked")
 	}
 }
 

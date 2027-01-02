@@ -176,8 +176,8 @@ func TestPruneProgramScopeExclusionsRemovesStaleHostRow(t *testing.T) {
 	if excluded, _, err := as.TaskExcludesURL(task.ID, "https://stripchat.com/keep"); err != nil || !excluded {
 		t.Fatalf("policy-sourced path rule must not be pruned: excluded=%v err=%v", excluded, err)
 	}
-	if excluded, _, err := as.TaskExcludesURL(task.ID, "https://stripchat.com/legacy"); err != nil || excluded {
-		t.Fatalf("stale importer program path row must be pruned: excluded=%v err=%v", excluded, err)
+	if excluded, _, err := as.TaskExcludesURL(task.ID, "https://stripchat.com/legacy"); err != nil || !excluded {
+		t.Fatalf("importer-owned program path row must be preserved: excluded=%v err=%v", excluded, err)
 	}
 }
 

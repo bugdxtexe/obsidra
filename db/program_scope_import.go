@@ -195,25 +195,23 @@ ON CONFLICT (task_id, lower(domain)) DO NOTHING`,
 // domain fallback.
 func programScopeExclusionDomain(identifier, fallbackHost string) string {
 	raw := strings.TrimSpace(identifier)
-	low := strings.ToLower(raw)
-	switch {
-	case strings.HasPrefix(low, "https://"):
-		raw = raw[len("https://"):]
-	case strings.HasPrefix(low, "http://"):
-		raw = raw[len("http://"):]
+	if raw == "" {
+		return fallbackHost
 	}
-	if i := strings.IndexAny(raw, "?#"); i >= 0 {
-		raw = raw[:i]
+	candidate := raw
+	if !strings.Contains(candidate, "://") {
+		candidate = "https://" + candidate
 	}
-	if slash := strings.IndexByte(raw, '/'); slash > 0 {
-		host := strings.ToLower(strings.TrimSuffix(raw[:slash], "."))
-		p := raw[slash:]
-		if host != "" && p != "" && p != "/" {
-			return host + p
-		}
-		if host != "" {
-			return host
-		}
+	u, err := url.Parse(candidate)
+	if err != nil || u.Hostname() == "" {
+		return fallbackHost
 	}
-	return fallbackHost
+	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	if host == "" {
+		return fallbackHost
+	}
+	if p := u.EscapedPath(); p != "" && p != "/" {
+		return host + p
+	}
+	return host
 }

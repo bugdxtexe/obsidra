@@ -15,7 +15,7 @@ func TestSensitiveParamNameMatchesCamelCase(t *testing.T) {
 			t.Errorf("sensitiveParamName(%q) = false, want true", name)
 		}
 	}
-	for _, name := range []string{"pageSize", "user", "limit", "sessionState"} {
+	for _, name := range []string{"pageSize", "user", "limit", "sessionState", "sortKey", "cacheKey", "publicKey", "useAuth"} {
 		if sensitiveParamName(name) {
 			t.Errorf("sensitiveParamName(%q) = true, want false", name)
 		}
@@ -54,5 +54,19 @@ func TestCandidatesRedactCamelCaseObjectParams(t *testing.T) {
 	}
 	if !strings.Contains(string(raw), "alice") {
 		t.Fatalf("redaction removed an innocuous value too: %s", raw)
+	}
+}
+
+func TestNonSecretKeyAndAuthMetadataIsNotRedacted(t *testing.T) {
+	body := `fetch("https://api.example/v1/items?sort_key=created_at&cache_key=abc123&use_auth=true&public_key=xyz");`
+	result := analyzeBody(t, body)
+	if len(result.Candidates) != 1 {
+		t.Fatalf("candidates = %d, want endpoint kept", len(result.Candidates))
+	}
+	url := result.Candidates[0].URL
+	for _, want := range []string{"sort_key=created_at", "cache_key=abc123", "use_auth=true", "public_key=xyz"} {
+		if !strings.Contains(url, want) {
+			t.Fatalf("non-secret metadata %q was over-redacted: %s", want, url)
+		}
 	}
 }

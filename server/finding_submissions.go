@@ -93,13 +93,19 @@ func (s *Server) toolRecordFindingSubmission() actool.CoreTool {
 			if herr != nil {
 				return actool.Errorf("submission history lookup failed: " + herr.Error()), nil
 			}
-			alreadyActive := false
-			for _, h := range history {
-				if h.Status == "submitted" || h.Status == "accepted" || h.Status == "paid" {
-					alreadyActive = true
-					break
-				}
+			// "ready" is only a pre-submission state. Once a finding has entered
+			// the external lifecycle, resetting it to ready would erase the
+			// root-cause gate's view of that submission without recording a real
+			// terminal outcome; require withdrawn/rejected instead.
+			if status == "ready" && len(history) > 0 && history[0].Status != "ready" {
+				return actool.Errorf(fmt.Sprintf(
+					"finding #%d cannot return to ready after submission status %q; record withdrawn or rejected to close an external submission",
+					a.FindingID, history[0].Status)), nil
 			}
+			// Active state is the latest submission event, not any historical one:
+			// a finding withdrawn or rejected after submission no longer holds the
+			// root-cause cluster.
+			alreadyActive := len(history) > 0 && (history[0].Status == "submitted" || history[0].Status == "accepted" || history[0].Status == "paid")
 			if cluster != nil && !a.AllowDuplicateRootCause && !alreadyActive && status != "duplicate" && status != "ready" && status != "withdrawn" {
 				for _, id := range cluster.FindingIDs {
 					if id == a.FindingID {
@@ -110,13 +116,10 @@ func (s *Server) toolRecordFindingSubmission() actool.CoreTool {
 						return actool.Errorf("root-cause submission lookup failed: " + oerr.Error()), nil
 					}
 					var active *db.FindingSubmission
-					for i := range otherHistory {
-						switch otherHistory[i].Status {
+					if len(otherHistory) > 0 {
+						switch otherHistory[0].Status {
 						case "submitted", "accepted", "paid":
-							active = &otherHistory[i]
-						}
-						if active != nil {
-							break
+							active = &otherHistory[0]
 						}
 					}
 					if active == nil {

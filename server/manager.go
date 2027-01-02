@@ -940,6 +940,33 @@ func (m *Manager) Assets() *pgdb.AssetStore  { return m.assets }
 func (m *Manager) PG() *pgdb.DB              { return m.pg }
 func (m *Manager) Traffic() *traffic.Traffic { return m.traffic }
 
+// CaptureProxyAddrs returns every live target-recording proxy endpoint: the
+// main recorder (which starts even when the traffic_capture toggle is off, so
+// the toggle must not be used to decide whether a listener exists) plus every
+// active per-task capture/jump/egress-pool proxy.
+func (m *Manager) CaptureProxyAddrs() []string {
+	if m == nil {
+		return nil
+	}
+	var addrs []string
+	if tr := m.Traffic(); tr != nil {
+		if a := strings.TrimSpace(tr.ProxyAddr()); a != "" {
+			addrs = append(addrs, a)
+		}
+	}
+	m.jumpMu.Lock()
+	for _, j := range m.jumps {
+		if j == nil {
+			continue
+		}
+		if a := strings.TrimSpace(j.addr); a != "" {
+			addrs = append(addrs, a)
+		}
+	}
+	m.jumpMu.Unlock()
+	return addrs
+}
+
 // taskScopeHosts extracts the host/domain values from scope rows for policy
 // teardown (TR-13). Company rows carry no domain (their hosts resolve via
 // company domains at registration time); an empty result means

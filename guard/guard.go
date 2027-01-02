@@ -185,8 +185,8 @@ func egressHosts(toolName string, input json.RawMessage, cmd string) []string {
 	var raw []string
 	// Reader/archive helpers are transport, not targets: authorize the URL they carry.
 	for _, u := range urls {
-		if embedded := embeddedTargetHost(u); embedded != "" {
-			raw = append(raw, embedded)
+		if embedded := embeddedTargetHosts(u); len(embedded) > 0 {
+			raw = append(raw, embedded...)
 			continue
 		}
 		host := urlHost(u)
@@ -226,32 +226,8 @@ func egressTargetURLs(toolName string, input json.RawMessage, cmd string) []stri
 	}
 	for _, raw := range urls {
 		add(raw)
-		current := strings.TrimSpace(raw)
-		for depth := 0; depth < maxEmbeddedTargetLayers; depth++ {
-			if !helperReaderHost(urlHost(current)) {
-				break
-			}
-			cand := embeddedQueryTargetURL(current)
-			if cand == "" {
-				rest, ok := pathAfterAuthority(current)
-				if !ok || rest == "" {
-					break
-				}
-				decoded := rest
-				if u, err := url.PathUnescape(rest); err == nil {
-					decoded = u
-				}
-				c, ok := firstEmbeddedURL(decoded)
-				if !ok {
-					break
-				}
-				cand = c
-			}
-			if cand == "" {
-				break
-			}
+		for _, cand := range embeddedTargetURLs(raw) {
 			add(cand)
-			current = cand
 		}
 	}
 	return out
@@ -448,66 +424,108 @@ const maxEmbeddedTargetLayers = 4
 // query parameter (allorigins ?url=, codetabs ?quest=, corsproxy ?url=,
 // httpbin ?url=) — GD-9. Values are percent-decoded (bounded) before use.
 func embeddedQueryTargetURL(rawURL string) string {
-	u, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return ""
-	}
-	q := u.Query()
-	for _, key := range []string{"url", "quest", "target", "uri", "u", "endpoint", "fetch"} {
-		vals := q[key]
-		if len(vals) == 0 {
-			continue
-		}
-		val := strings.TrimSpace(vals[0])
-		for attempt := 0; attempt < maxEmbeddedTargetLayers; attempt++ {
-			if cand, ok := firstEmbeddedURL(val); ok {
-				if urlHost(cand) != "" {
-					return cand
-				}
-			}
-			un, err := url.PathUnescape(val)
-			if err != nil || un == val {
-				break
-			}
-			val = un
-		}
+	if all := embeddedQueryTargetURLs(rawURL); len(all) > 0 {
+		return all[0]
 	}
 	return ""
 }
 
-func embeddedTargetHost(rawURL string) string {
-	current := strings.TrimSpace(rawURL)
-	for depth := 0; depth < maxEmbeddedTargetLayers; depth++ {
-		if !helperReaderHost(urlHost(current)) {
-			return ""
-		}
-		if cand := embeddedQueryTargetURL(current); cand != "" {
-			if h := urlHost(cand); h != "" && !helperReaderHost(h) {
-				return h
+// embeddedQueryTargetURLs returns every target URL carried in a fetch-proxy
+// query parameter, in recognized-key order. Multiple parameters are all
+// candidates; a helper-reader request can carry both a path target and a
+// query target, and neither may hide the other from scope checks.
+func embeddedQueryTargetURLs(rawURL string) []string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil
+	}
+	q := u.Query()
+	var out []string
+	seen := map[string]bool{}
+	for _, key := range []string{"url", "quest", "target", "uri", "u", "endpoint", "fetch"} {
+		vals := q[key]
+		for _, rawVal := range vals {
+			val := strings.TrimSpace(rawVal)
+			for attempt := 0; attempt < maxEmbeddedTargetLayers; attempt++ {
+				if cand, ok := firstEmbeddedURL(val); ok {
+					if urlHost(cand) != "" {
+						if !seen[cand] {
+							seen[cand] = true
+							out = append(out, cand)
+						}
+						break
+					}
+				}
+				un, err := url.PathUnescape(val)
+				if err != nil || un == val {
+					break
+				}
+				val = un
 			}
-			current = cand
+		}
+	}
+	return out
+}
+
+// embeddedTargetURLs unwraps helper-reader/proxy URLs up to
+// maxEmbeddedTargetLayers and returns every carried target URL, checking both
+// query-carried and path-carried targets at each layer. Intermediate helper
+// URLs are returned too, so path exclusions can match either layer.
+func embeddedTargetURLs(rawURL string) []string {
+	var out []string
+	seen := map[string]bool{}
+	var walk func(raw string, depth int)
+	walk = func(raw string, depth int) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || depth >= maxEmbeddedTargetLayers || seen[raw] {
+			return
+		}
+		seen[raw] = true
+		if !helperReaderHost(urlHost(raw)) {
+			return
+		}
+		var candidates []string
+		candidates = append(candidates, embeddedQueryTargetURLs(raw)...)
+		if rest, ok := pathAfterAuthority(raw); ok && rest != "" {
+			decoded := rest
+			if u, err := url.PathUnescape(rest); err == nil {
+				decoded = u
+			}
+			if cand, ok := firstEmbeddedURL(decoded); ok && urlHost(cand) != "" {
+				candidates = append(candidates, cand)
+			}
+		}
+		for _, cand := range candidates {
+			if cand == "" || seen[cand] {
+				continue
+			}
+			out = append(out, cand)
+			walk(cand, depth+1)
+		}
+	}
+	walk(rawURL, 0)
+	return out
+}
+
+// embeddedTargetHosts returns every non-helper target host carried by a
+// helper-reader/proxy URL.
+func embeddedTargetHosts(rawURL string) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, cand := range embeddedTargetURLs(rawURL) {
+		h := urlHost(cand)
+		if h == "" || helperReaderHost(h) || seen[h] {
 			continue
 		}
-		rest, ok := pathAfterAuthority(current)
-		if !ok || rest == "" {
-			return ""
-		}
-		decoded := rest
-		if u, err := url.PathUnescape(rest); err == nil {
-			decoded = u
-		}
-		cand, ok := firstEmbeddedURL(decoded)
-		if !ok {
-			return ""
-		}
-		candHost := urlHost(cand)
-		if candHost == "" {
-			return ""
-		}
-		if !helperReaderHost(candHost) {
-			return candHost
-		}
-		current = cand
+		seen[h] = true
+		out = append(out, h)
+	}
+	return out
+}
+
+func embeddedTargetHost(rawURL string) string {
+	if hosts := embeddedTargetHosts(rawURL); len(hosts) > 0 {
+		return hosts[0]
 	}
 	return ""
 }

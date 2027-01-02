@@ -202,3 +202,20 @@ func TestProgramScopeToTaskScopeNetParsesIPAndCIDR(t *testing.T) {
 		}
 	}
 }
+
+func TestProgramScopeExclusionDomainHandlesPortsAndUserinfo(t *testing.T) {
+	cases := []struct {
+		ident, fallback, want string
+	}{
+		{"https://example.com:8443/wiki", "example.com", "example.com/wiki"},
+		{"https://user:pass@example.com/wiki?x=1", "example.com", "example.com/wiki"},
+		{"http://example.com:8080", "example.com", "example.com"},
+		{"example.com/a%20b", "example.com", "example.com/a%20b"},
+		{"api.example.com", "api.example.com", "api.example.com"},
+	}
+	for _, tc := range cases {
+		if got := programScopeExclusionDomain(tc.ident, tc.fallback); got != tc.want {
+			t.Errorf("programScopeExclusionDomain(%q, %q) = %q, want %q", tc.ident, tc.fallback, got, tc.want)
+		}
+	}
+}

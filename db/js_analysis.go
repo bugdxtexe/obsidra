@@ -321,7 +321,13 @@ ON CONFLICT (file_id,analyzer,version) DO UPDATE SET
  sinks=EXCLUDED.sinks,
  warnings=EXCLUDED.warnings,
  counts=EXCLUDED.counts,
- metadata=EXCLUDED.metadata,
+ metadata=CASE
+   WHEN COALESCE(js_analysis_records.metadata,'{}'::jsonb) ? 'deep_re' OR COALESCE(js_analysis_records.metadata,'{}'::jsonb) ? 'deep_re_failed' THEN
+     COALESCE(EXCLUDED.metadata,'{}'::jsonb) || jsonb_strip_nulls(jsonb_build_object(
+       'deep_re', COALESCE(EXCLUDED.metadata->'deep_re', js_analysis_records.metadata->'deep_re'),
+       'deep_re_failed', COALESCE(EXCLUDED.metadata->'deep_re_failed', js_analysis_records.metadata->'deep_re_failed')))
+   ELSE EXCLUDED.metadata
+ END,
  error=EXCLUDED.error,
  started_at=EXCLUDED.started_at,
  finished_at=EXCLUDED.finished_at

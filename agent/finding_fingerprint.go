@@ -453,7 +453,7 @@ func (t *ToolSet) fingerprintDuplicateWithRefs(in db.RecordFindingInput, refs []
 	if !ok {
 		return findingFingerprintMatch{}, false
 	}
-	nodes, err := t.ts.ListByKindWithSources(db.KindFinding, 500)
+	nodes, err := t.allFindingNodes()
 	if err != nil || len(nodes) == 0 {
 		return findingFingerprintMatch{}, false
 	}
@@ -508,7 +508,7 @@ func (t *ToolSet) fingerprintDismissedMatchWithRefs(in db.RecordFindingInput, re
 	if !ok {
 		return findingFingerprintMatch{}, "", "", false
 	}
-	nodes, err := t.ts.ListByKindWithSources(db.KindFinding, 500)
+	nodes, err := t.allFindingNodes()
 	if err != nil || len(nodes) == 0 {
 		return findingFingerprintMatch{}, "", "", false
 	}
@@ -537,13 +537,49 @@ func (t *ToolSet) fingerprintDismissedMatchWithRefs(in db.RecordFindingInput, re
 		cand.AssetIDs = n.Anchors
 		if storedComp, sok := fingerprintComponentsWithRefs(cand, storedRefs, t.trafficURLResolver); sok && candComp.compatible(storedComp) {
 			reason := ""
+			var prior *db.DBFinding
 			if t.ts.DB() != nil && n.FindingID > 0 {
 				if f, ferr := t.ts.DB().GetFinding(n.FindingID); ferr == nil && f != nil {
+					prior = f
 					reason = f.AcceptanceReason
 				}
+			}
+			// needs_evidence/quarantined are also written by the recorder's own
+			// capture-off / class-acceptance downgrades (TriageActor empty), not
+			// only by a reviewer. When the re-report now carries captured proof
+			// (bound refs) or capture is enabled so its evidence can be recorded,
+			// let it through to normal validation instead of treating the
+			// auto-downgrade as a reviewer dismissal. A reviewer-set state has a
+			// non-empty TriageActor and keeps the gate.
+			if prior != nil && (status == db.FindingNeedsEvidence || status == db.FindingQuarantined) &&
+				strings.TrimSpace(prior.TriageActor) == "" && (len(refs) > 0 || t.captureEnabled()) {
+				continue
 			}
 			return findingFingerprintMatch{FindingID: n.FindingID, NodeID: n.ID, Fingerprint: fingerprintFromComponents(candComp)}, status, reason, true
 		}
 	}
 	return findingFingerprintMatch{}, "", "", false
+}
+
+// allFindingNodes pages through this exploration and its direct sources so a
+// task with more than one page of findings still runs duplicate/dismissal
+// matching over the complete set.
+func (t *ToolSet) allFindingNodes() ([]*db.Node, error) {
+	if t == nil || t.ts == nil {
+		return nil, nil
+	}
+	var out []*db.Node
+	var before int64
+	for {
+		page, more, _, err := t.ts.ListByKindPageWithSources(db.KindFinding, before, 500, "")
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, page...)
+		if !more || len(page) == 0 {
+			break
+		}
+		before = page[len(page)-1].ID
+	}
+	return out, nil
 }

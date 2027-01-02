@@ -209,10 +209,7 @@ func (t *ToolSet) appResearchStateBlock() map[string]any {
 
 func (t *ToolSet) appMemory() actool.CoreTool {
 	strArray := map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
-	if t.expOnly == nil {
-		t.expOnly = map[string]bool{}
-	}
-	t.expOnly["app_memory"] = true
+	t.markExpOnly("app_memory")
 	actionOf := func(in json.RawMessage) string {
 		var a struct {
 			Action string `json:"action"`
